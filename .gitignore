@@ -1,0 +1,12 @@
+build/
+.cache/
+compile_commands.json
+config.local.json
+# local, non-template config carries the API key — never commit it
+config.json
+nexus-agent.log
+*.db
+*.db-shm
+*.db-wal
+*.db.*
+/tmp/

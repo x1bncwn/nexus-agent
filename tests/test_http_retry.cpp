@@ -1,0 +1,329 @@
+// Unit tests for the pure HTTP retry driver. The driver controls rotate-vs-
+// sleep-vs-terminate behavior on 429/5xx, the bug fixed for the qt-irc bot.
+#include "../src/core/http_retry.h"
+
+#include "../src/core/api_key_rotator.h"
+
+#include <chrono>
+#include <cstdio>
+#include <deque>
+#include <initializer_list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                          \
+  do {                                                                                       \
+    if (!(cond)) {                                                                           \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                  \
+      ++g_failures;                                                                          \
+    }                                                                                        \
+  } while (0)
+
+#define CHECK_EQ(a, b)                                                                       \
+  do {                                                                                       \
+    auto _a = (a);                                                                           \
+    auto _b = (b);                                                                           \
+    if (!(_a == _b)) {                                                                       \
+      std::fprintf(stderr, "FAIL %s:%d: %s != %s (%s vs %s)\n", __FILE__, __LINE__, #a, #b, \
+                   "see-code", "see-code");                                                  \
+      ++g_failures;                                                                          \
+    }                                                                                        \
+  } while (0)
+
+namespace {
+
+// Build a rotator provider pool from string-literal apiKeys. The rotator
+// drops providers with empty apiUrl, so each synthesized provider gets a
+// non-empty "u" to survive. Tests only care about the apiKey field since
+// the driver's contract rotates on Provider identity (currentIndex_), not
+// key bytes — so the test scripts assert on provider.apiKey.
+static std::vector<nexus::Provider> mkProviders(std::initializer_list<const char*> keys) {
+  std::vector<nexus::Provider> out;
+  out.reserve(keys.size());
+  for (auto* k : keys) {
+    nexus::Provider p;
+    p.apiUrl = "u";
+    p.apiKey = k ? k : "";
+    p.model = "m";
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
+// Convenience: the rotator's current provider's apiKey (the field the old
+// tests asserted via r.currentKey()).
+static std::string currentKeyStr(const nexus::ApiKeyRotator& r) {
+  return r.currentProvider().apiKey;
+}
+
+using nexus::HttpAttemptResult;
+using nexus::HttpAttemptOutcome;
+
+// Records sleeps so the test can assert "did NOT sleep on rotation" vs "did
+// sleep when the pool was exhausted".
+struct FakeClock {
+  std::vector<std::chrono::milliseconds> sleeps;
+  void reset() { sleeps.clear(); }
+  std::function<void(std::chrono::milliseconds)> sleeper() {
+    return [this](std::chrono::milliseconds d) { sleeps.push_back(d); };
+  }
+  bool neverSlept() const { return sleeps.empty(); }
+  std::chrono::milliseconds totalSlept() const {
+    std::chrono::milliseconds t(0);
+    for (auto s : sleeps) t += s;
+    return t;
+  }
+};
+
+// A scripted sequence of HTTP responses. State is held via shared_ptr so the
+// `std::function` copy inside driveHttpRetry mutates the SAME state the test
+// inspects. Scripts key on the provider's apiKey (string) since that's the
+// stable field the test harness controls via mkProviders().
+struct ScriptedPerformer {
+  struct State {
+    std::deque<std::pair<std::string, HttpAttemptResult>> responses; // (expectedKey, result)
+    std::vector<std::string> keysSeen;
+    std::size_t calls = 0;
+  };
+  std::shared_ptr<State> state = std::make_shared<State>();
+
+  ScriptedPerformer() = default;
+  // Init from a brace-list of {expectedKey, HttpAttemptResult}.
+  ScriptedPerformer(std::initializer_list<std::pair<std::string, HttpAttemptResult>> init) {
+    for (auto& e : init) state->responses.push_back(e);
+  }
+
+  HttpAttemptResult operator()(const nexus::Provider& provider) {
+    const std::string key = provider.apiKey;
+    state->keysSeen.push_back(key);
+    ++state->calls;
+    if (state->responses.empty()) {
+      return {HttpAttemptOutcome::NonRetryableError, 0, "", "exhausted-script"};
+    }
+    auto [expectedKey, res] = state->responses.front();
+    state->responses.pop_front();
+    if (!expectedKey.empty()) CHECK_EQ(key, expectedKey);
+    return res;
+  }
+
+  std::vector<std::string> const& keysSeen() const { return state->keysSeen; }
+  std::size_t calls() const { return state->calls; }
+};
+
+HttpAttemptResult r429(const std::string& retryAfter = "") {
+  return {HttpAttemptOutcome::RateLimited429, 429, retryAfter, ""};
+}
+HttpAttemptResult r200(const std::string& body = "ok") {
+  return {HttpAttemptOutcome::Success, 200, "", body};
+}
+HttpAttemptResult r500() {
+  return {HttpAttemptOutcome::Retryable5xx, 500, "", ""};
+}
+HttpAttemptResult r400() {
+  return {HttpAttemptOutcome::NonRetryableError, 400, "", "bad"};
+}
+
+} // namespace
+
+static void test_success_no_rotation_no_sleep() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  FakeClock clk;
+  ScriptedPerformer p{{{"a", r200("ok")}}};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper());
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::Success);
+  CHECK_EQ(out.httpCode, 200);
+  CHECK((p.keysSeen() == std::vector<std::string>{"a"}));
+  CHECK(clk.neverSlept());
+  CHECK_EQ(currentKeyStr(r), std::string("a"));
+}
+
+static void test_rotates_on_429_without_sleeping() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  FakeClock clk;
+  ScriptedPerformer p{{{"a", r429()}, {"b", r200("ok")}}};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper());
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::Success);
+  CHECK((p.keysSeen() == std::vector<std::string>{"a", "b"}));
+  CHECK(clk.neverSlept()); // <-- the bug fixed in this PR
+  CHECK_EQ(currentKeyStr(r), std::string("b"));
+}
+
+static void test_all_keys_429_then_sleep_then_retry_all_keys() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  FakeClock clk;
+  // 1st pass: a -> 429 (rotate, no sleep), b -> 429 (exhausted -> sleep)
+  // 2nd pass: a -> 429 (rotate, no sleep), b -> 429 (exhausted -> sleep)
+  // Out of attempts.
+  ScriptedPerformer p{{
+      {"a", r429("5")}, {"b", r429("5")},
+      {"a", r429("5")}, {"b", r429("5")},
+  }};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper(), /*maxAttempts=*/4);
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::RateLimited429);
+  CHECK_EQ(out.httpCode, 429);
+  // Two exhaustion cycles -> exactly two sleeps of 5s each.
+  CHECK_EQ(clk.sleeps.size(), 2u);
+  CHECK_EQ(clk.sleeps[0], std::chrono::milliseconds(5000));
+  CHECK_EQ(clk.sleeps[1], std::chrono::milliseconds(5000));
+  CHECK_EQ(p.keysSeen(), (std::vector<std::string>{"a", "b", "a", "b"}));
+}
+
+static void test_single_key_429_sleeps_every_time() {
+  nexus::ApiKeyRotator r(mkProviders({"only"}));
+  FakeClock clk;
+  ScriptedPerformer p{{{"only", r429("3")}, {"only", r200("after-wait")}}};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper(), /*maxAttempts=*/4);
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::Success);
+  // Single key cannot rotate -> each 429 requires a sleep.
+  CHECK_EQ(clk.sleeps.size(), 1u);
+  CHECK_EQ(clk.sleeps[0], std::chrono::milliseconds(3000));
+  CHECK_EQ(p.keysSeen(), (std::vector<std::string>{"only", "only"}));
+}
+
+static void test_5xx_uses_backoff_no_rotation() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  FakeClock clk;
+  ScriptedPerformer p{{{"a", r500()}, {"a", r500()}, {"a", r200("ok")}}};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper(), /*maxAttempts=*/4);
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::Success);
+  CHECK_EQ(currentKeyStr(r), std::string("a")); // no rotation
+  // Exponential backoff: 1s then 2s (must not be 0).
+  CHECK_EQ(clk.sleeps.size(), 2u);
+  CHECK(clk.sleeps[0] > std::chrono::milliseconds(0));
+  CHECK(clk.sleeps[1] > clk.sleeps[0]);
+}
+
+static void test_5xx_does_not_rotate_keys() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  FakeClock clk;
+  // Five 5xx in a row should exhaust maxAttempts on key "a" without ever
+  // touching key "b".
+  ScriptedPerformer p{{{"a", r500()}, {"a", r500()}, {"a", r500()}, {"a", r500()}}};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper(), /*maxAttempts=*/4);
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::Retryable5xx);
+  for (const auto& k : p.keysSeen()) CHECK_EQ(k, std::string("a"));
+}
+
+static void test_non_retryable_stops_immediately() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  FakeClock clk;
+  ScriptedPerformer p{{{"a", r400()}}};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper(), /*maxAttempts=*/4);
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::NonRetryableError);
+  CHECK_EQ(out.httpCode, 400);
+  CHECK_EQ(p.calls(), 1u);
+  CHECK(clk.neverSlept());
+}
+
+static void test_max_attempts_globally_caps_retries() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
+  FakeClock clk;
+  // Rotate forever on 429; without the cap we'd loop as long as keys exist.
+  ScriptedPerformer p{{
+      {"a", r429()}, {"b", r429()}, {"c", r429()},
+      {"a", r429()}, {"b", r429()}, {"c", r429()},
+  }};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper(), /*maxAttempts=*/3);
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::RateLimited429);
+  CHECK_EQ(p.calls(), 3u);
+}
+
+static void test_retry_after_header_honored_when_exhausted() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  FakeClock clk;
+  ScriptedPerformer p{{{"a", r429("12")}, {"b", r429("12")}, {"a", r200("ok")}}};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper(), /*maxAttempts=*/5);
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::Success);
+  CHECK_EQ(clk.sleeps.size(), 1u);
+  CHECK_EQ(clk.sleeps[0], std::chrono::milliseconds(12000));
+}
+
+// No-Retry-After 429 now uses stepped backoff (backoffFor429) NOT a flat
+// fallback. The old test asserted an exact 7000ms flat fallback — that path
+// was removed when driveHttpRetry's fallbackRetryAfter parameter became a
+// no-op (see http_retry.cpp: the pool-exhausted branch now steps through
+// backoffFor429(fourXxPoolExhaustedRetries++) just like the async path).
+//
+// Because backoffFor429 applies ±20% jitter, we can't assert exact ms
+// values; we assert:
+//   - there was exactly one sleep (pool-exhausted path entered once)
+//   - the sleep is the first step of the curve (base 2000ms × jitter[0.8..1.2])
+//     so bounded in [1600, 2400]ms — clamped floor of 500ms never triggers here
+//   - the fallbackRetryAfter parameter is truly a no-op (passes 7000ms but
+//     the resulting sleep is NOT 7000ms — proves it's not consulted)
+static void test_no_retry_after_uses_stepped_backoff() {
+  nexus::ApiKeyRotator r(mkProviders({"a"}));
+  FakeClock clk;
+  ScriptedPerformer p{{{"a", r429()}, {"a", r200("ok")}}};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper(), /*maxAttempts=*/5,
+                                 /*fallbackRetryAfter=*/std::chrono::milliseconds(7000));
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::Success);
+  CHECK_EQ(clk.sleeps.size(), 1u);
+  // backoffFor429(0): base 2000ms, ±20% jitter → [1600, 2400]ms.
+  CHECK(clk.sleeps[0] >= std::chrono::milliseconds(1600));
+  CHECK(clk.sleeps[0] <= std::chrono::milliseconds(2400));
+  // The 7000ms fallback parameter MUST be a no-op — if it were consulted we'd
+  // see exactly 7000ms. This assertion guards against accidental regression
+  // where someone re-wires the parameter.
+  CHECK(clk.sleeps[0] != std::chrono::milliseconds(7000));
+}
+
+// Repeated pool exhaustion (no Retry-After) must step UP the backoff curve.
+// Verifies the fourXxPoolExhaustedRetries counter increments so consecutive
+// entries don't flat-wait at step 0. Step 0 = 2000ms base × [0.8..1.2] =
+// [1600, 2400]ms. Step 1 = 4000ms base × [0.8..1.2] = [3200, 4800]ms.
+// Step 2 = 8000ms base × [0.8..1.2] = [6400, 9600]ms. The second sleep MUST
+// be larger than the first — proves we're stepping, not flat-waiting at the
+// step-0 value (which was NIM's failure mode when 4 concurrent requests all
+// 429'd together: they'd wake together and collide).
+static void test_no_retry_after_backoff_grows_across_exhaustions() {
+  nexus::ApiKeyRotator r(mkProviders({"a"}));
+  FakeClock clk;
+  // Three pool-exhausted 429 cycles, each with no Retry-After. Single key →
+  // every 429 enters the pool-exhausted path (no rotation possible).
+  ScriptedPerformer p{{
+      {"a", r429()}, {"a", r429()}, {"a", r429()},
+      {"a", r200("ok")},
+  }};
+  auto out = nexus::driveHttpRetry(p, r, clk.sleeper(), /*maxAttempts=*/6);
+  CHECK_EQ(out.outcome, HttpAttemptOutcome::Success);
+  CHECK_EQ(clk.sleeps.size(), 3u);
+  // Step 0: 2000ms × [0.8..1.2] = [1600, 2400]ms.
+  CHECK(clk.sleeps[0] >= std::chrono::milliseconds(1600));
+  CHECK(clk.sleeps[0] <= std::chrono::milliseconds(2400));
+  // Step 1: 4000ms × [0.8..1.2] = [3200, 4800]ms.
+  CHECK(clk.sleeps[1] >= std::chrono::milliseconds(3200));
+  CHECK(clk.sleeps[1] <= std::chrono::milliseconds(4800));
+  // Step 2: 8000ms × [0.8..1.2] = [6400, 9600]ms.
+  CHECK(clk.sleeps[2] >= std::chrono::milliseconds(6400));
+  CHECK(clk.sleeps[2] <= std::chrono::milliseconds(9600));
+  // Monotonic growth — even with jitter, step N+1's floor (3200) clears
+  // step N's ceiling (2400), so strict ordering holds regardless of roll.
+  CHECK(clk.sleeps[1] > clk.sleeps[0]);
+  CHECK(clk.sleeps[2] > clk.sleeps[1]);
+}
+
+int main() {
+  test_success_no_rotation_no_sleep();
+  test_rotates_on_429_without_sleeping();
+  test_all_keys_429_then_sleep_then_retry_all_keys();
+  test_single_key_429_sleeps_every_time();
+  test_5xx_uses_backoff_no_rotation();
+  test_5xx_does_not_rotate_keys();
+  test_non_retryable_stops_immediately();
+  test_max_attempts_globally_caps_retries();
+  test_retry_after_header_honored_when_exhausted();
+  test_no_retry_after_uses_stepped_backoff();
+  test_no_retry_after_backoff_grows_across_exhaustions();
+
+  if (g_failures == 0) {
+    std::printf("ALL HTTP-RETRY TESTS PASSED\n");
+    return 0;
+  }
+  std::fprintf(stderr, "%d http-retry test(s) FAILED\n", g_failures);
+  return 1;
+}

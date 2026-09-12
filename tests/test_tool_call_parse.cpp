@@ -1,0 +1,228 @@
+// Unit tests for src/core/tool_call_parse.h — the structural gate applied to
+// each entry of the LLM's tool_calls[] array before execution (both
+// llama_client.cpp loops: generate() sync + processAsyncBatch async).
+//
+// Contract pinned here:
+//  1. Well-formed entry (string arguments, JSON-encoded object) parses;
+//     name/id/args land in ParsedToolCall.
+//  2. Inline-object arguments (native OpenAI-style tool_calls) are tolerated.
+//  3. Missing/empty/non-string "name" → rejected with a reason.
+//  4. Non-string "id" → rejected.
+//  5. "arguments" that is neither a string nor an object → rejected.
+//  6. "arguments" string that fails JSON parse or decodes to non-object
+//     → rejected (previously executed the tool with null args).
+//  7. Non-string "name" (e.g. number) → rejected WITHOUT throwing (the old
+//     tc.get("name","").asString() path threw Json::Exception here).
+//  8. Missing/null/empty "arguments" default to an empty object.
+//  9. Non-object entry (bare string / number element) → rejected.
+#include "tool_call_parse.h"
+
+#include <json/json.h>
+
+#include <cstdio>
+#include <string>
+
+namespace {
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+      ++g_failures;                                                            \
+    }                                                                          \
+  } while (0)
+
+Json::Value parseJson(const std::string& s) {
+  Json::Value v;
+  Json::CharReaderBuilder b;
+  std::istringstream iss(s);
+  std::string errs;
+  Json::parseFromStream(b, iss, &v, &errs);
+  return v;
+}
+
+void test_wellformed_string_arguments() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value tc = parseJson(
+      R"({"id":"call_1","name":"search_messages","arguments":"{\"query\":\"hello\"}"})");
+  CHECK(nexus::parseToolCallEntry(tc, out, err));
+  CHECK(out.name == "search_messages");
+  CHECK(out.id == "call_1");
+  CHECK(out.args.isObject());
+  CHECK(out.args["query"].asString() == "hello");
+}
+
+void test_inline_object_arguments_tolerated() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value tc = parseJson(
+      R"({"name":"get_channel_history","arguments":{"channel":"#test"}})");
+  CHECK(nexus::parseToolCallEntry(tc, out, err));
+  CHECK(out.name == "get_channel_history");
+  CHECK(out.args["channel"].asString() == "#test");
+}
+
+void test_missing_name_rejected() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value tc = parseJson(R"({"id":"c1","arguments":"{}"})");
+  CHECK(!nexus::parseToolCallEntry(tc, out, err));
+  CHECK(err.find("name") != std::string::npos);
+}
+
+void test_empty_name_rejected() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value tc = parseJson(R"({"name":"","arguments":"{}"})");
+  CHECK(!nexus::parseToolCallEntry(tc, out, err));
+}
+
+void test_non_string_name_rejected_without_throwing() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value tc = parseJson(R"({"name":42,"arguments":"{}"})");
+  CHECK(!nexus::parseToolCallEntry(tc, out, err));  // old code threw Json::Exception here
+}
+
+void test_non_string_id_rejected() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value tc =
+      parseJson(R"({"id":7,"name":"web_search","arguments":"{}"})");
+  CHECK(!nexus::parseToolCallEntry(tc, out, err));
+  CHECK(err.find("id") != std::string::npos);
+}
+
+void test_arguments_wrong_type_rejected() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value tc = parseJson(R"({"name":"shell","arguments":[1,2]})");
+  CHECK(!nexus::parseToolCallEntry(tc, out, err));
+}
+
+void test_arguments_bad_json_rejected() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value tc =
+      parseJson(R"({"name":"shell","arguments":"{not json"})");
+  CHECK(!nexus::parseToolCallEntry(tc, out, err));
+  CHECK(err.find("valid JSON") != std::string::npos);
+}
+
+void test_arguments_non_object_json_rejected() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value tc = parseJson(R"({"name":"shell","arguments":"[1,2]"})");
+  CHECK(!nexus::parseToolCallEntry(tc, out, err));
+  CHECK(err.find("object") != std::string::npos);
+}
+
+void test_missing_or_null_or_empty_arguments_default_object() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value missing = parseJson(R"({"name":"a"})");
+  CHECK(nexus::parseToolCallEntry(missing, out, err));
+  CHECK(out.args.isObject() && out.args.empty());
+
+  Json::Value nul = parseJson(R"({"name":"b","arguments":null})");
+  CHECK(nexus::parseToolCallEntry(nul, out, err));
+  CHECK(out.args.isObject() && out.args.empty());
+
+  Json::Value emptyStr = parseJson(R"({"name":"c","arguments":""})");
+  CHECK(nexus::parseToolCallEntry(emptyStr, out, err));
+  CHECK(out.args.isObject() && out.args.empty());
+}
+
+void test_non_object_entry_rejected() {
+  nexus::ParsedToolCall out;
+  std::string err;
+  Json::Value bare = parseJson(R"("just a string")");
+  CHECK(!nexus::parseToolCallEntry(bare, out, err));
+
+  Json::Value num = parseJson("42");
+  CHECK(!nexus::parseToolCallEntry(num, out, err));
+}
+
+// ---------- repairUnescapedArguments ----------
+// Live failure (stealth/ox-alpha via OpenRouter, 2026-08-22): the model
+// emitted arguments as a JSON string with UNESCAPED inner quotes, making the
+// whole envelope unparseable and burning the nudge loop on a shape it would
+// never fix.
+
+void test_repairs_unescaped_arguments_envelope() {
+  std::string raw =
+      R"({"messages":[],"tool_calls":[{"id":"call_1","name":"get_current_time",)"
+      R"("arguments":"{"timezone": "America/New_York"}"}]})";
+  std::string repaired;
+  CHECK(nexus::repairUnescapedArguments(raw, repaired));
+  Json::Value env = parseJson(repaired);
+  CHECK(env.isMember("tool_calls"));
+  nexus::ParsedToolCall out;
+  std::string err;
+  CHECK(nexus::parseToolCallEntry(env["tool_calls"][0], out, err));
+  CHECK(out.name == "get_current_time");
+  CHECK(out.args["timezone"].asString() == "America/New_York");
+}
+
+void test_repair_handles_multiple_tool_calls() {
+  std::string raw =
+      R"({"messages":[],"tool_calls":[)"
+      R"({"id":"a","name":"t1","arguments":"{"q":"x"}"},)"
+      R"({"id":"b","name":"t2","arguments":"{"n":2}"}]})";
+  std::string repaired;
+  CHECK(nexus::repairUnescapedArguments(raw, repaired));
+  Json::Value env = parseJson(repaired);
+  CHECK(env["tool_calls"].size() == 2);
+  CHECK(env["tool_calls"][1]["arguments"]["n"].asInt() == 2);
+}
+
+void test_repair_noop_on_valid_json_or_prose() {
+  // Already-valid envelope (string arguments properly escaped) → untouched.
+  std::string valid =
+      R"({"messages":[{"message":"hi"}],"tool_calls":[]})";
+  std::string out;
+  CHECK(!nexus::repairUnescapedArguments(valid, out));
+
+  // Prose with no candidate pattern → untouched.
+  CHECK(!nexus::repairUnescapedArguments("I will call the tool now.", out));
+}
+
+void test_repair_abandons_result_that_still_fails_to_parse() {
+  // A stray unmatched '{' outside the repair site keeps the body unbalanced
+  // even after substitution — the helper must return false rather than hand
+  // back a half-repaired string.
+  std::string raw = "oops {\"arguments\":\"{\"a\":1}\"";
+  std::string out;
+  CHECK(!nexus::repairUnescapedArguments(raw, out));
+}
+
+}  // namespace
+
+int main() {
+  test_wellformed_string_arguments();
+  test_inline_object_arguments_tolerated();
+  test_missing_name_rejected();
+  test_empty_name_rejected();
+  test_non_string_name_rejected_without_throwing();
+  test_non_string_id_rejected();
+  test_arguments_wrong_type_rejected();
+  test_arguments_bad_json_rejected();
+  test_arguments_non_object_json_rejected();
+  test_missing_or_null_or_empty_arguments_default_object();
+  test_non_object_entry_rejected();
+  test_repairs_unescaped_arguments_envelope();
+  test_repair_handles_multiple_tool_calls();
+  test_repair_noop_on_valid_json_or_prose();
+  test_repair_abandons_result_that_still_fails_to_parse();
+
+  if (g_failures > 0) {
+    std::fprintf(stderr, "FAILED: %d assertion(s) in test_tool_call_parse\n",
+                 g_failures);
+    return 1;
+  }
+  std::printf("PASS: test_tool_call_parse (15 cases)\n");
+  return 0;
+}

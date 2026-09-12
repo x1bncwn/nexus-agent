@@ -1,0 +1,112 @@
+#ifndef NEXUS_CONTEXT_MANAGER_H
+#define NEXUS_CONTEXT_MANAGER_H
+
+// nexus-agent's persistence layer: conversation history + deep paging +
+// pre-destructive-action backups.
+//
+// A single fixed-name table (`conversation_history`) keyed by session id,
+// since this is a local multi-session agent rather than a network service.
+//
+// TIMESTAMP UNIT CONTRACT:
+// `timestamp` is unix epoch MILLISECONDS. Call sites rely on millis.
+
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <sqlite3.h>
+
+namespace nexus {
+
+struct Message {
+  long long id = -1;        // sqlite rowid; -1 when not loaded from db
+  std::string sessionId;    // only populated by queries that SELECT it
+  std::string role;         // "user" | "assistant" | "tool" | ...
+  std::string content;
+  std::string tool_call_id; // tool-result linkage ("" for plain turns)
+  long long timestamp = 0;  // epoch MILLISECONDS
+};
+
+class ContextManager {
+public:
+  // `protectedSessionId` (optional) is the session the caller must not
+  // destroy; eraseSession() refuses to erase it. Lets the UI thread hand
+  // ContextManager the active session for defense-in-depth.
+  explicit ContextManager(const std::string& dbPath,
+                          const std::string& protectedSessionId = "");
+  ~ContextManager();
+
+  ContextManager(const ContextManager&) = delete;
+  ContextManager& operator=(const ContextManager&) = delete;
+
+  const std::string& dbPath() const { return dbPath_; }
+
+  // Insert one turn. Sets msg.timestamp to now (ms) when it is 0.
+  void addMessage(const std::string& sessionId, Message msg);
+
+  // Most-recent N rows for this session, CHRONOLOGICAL (oldest-first).
+  // Selection is `ORDER BY id DESC LIMIT ?` reversed in C++ — do NOT
+  // "fix" this back to ORDER BY timestamp ASC LIMIT N: that returns the
+  // OLDEST N forever and starves the model of recent context.
+  std::vector<Message> getHistory(const std::string& sessionId, int limit);
+
+  // Page older than `beforeId` (exclusive), chronological, up to limit.
+  // Pass the smallest id already held (oldest row of the previous page).
+  std::vector<Message> getOlderHistory(const std::string& sessionId,
+                                       long long beforeId, int limit);
+
+  // Consistent snapshot via sqlite online-backup API (safe while other
+  // threads write). Returns false on any failure — callers must treat a
+  // failed backup as veto against destructive follow-ups.
+  bool backupDatabase(const std::string& outPath);
+
+  // === agent memory ==========================================================
+  // Cross-session persistent memory for the coding agent: durable "remember"
+  // notes the model saves explicitly and re-reads on session start. Keys are
+  // short slugs, values are plain text.
+  // Real read on startSession and an index of keys when listing.
+  struct MemoryEntry {
+    std::string key;
+    std::string value;
+    long long updatedAt = 0;
+  };
+
+  // Insert or overwrite one memory entry. Sets updatedAt to now (ms) when
+  // the caller leaves it 0.
+  void setMemory(const std::string& sessionScope, const std::string& key,
+                 const std::string& value);
+
+  // Most-recent-N memories for the session scope, newest-first.
+  std::vector<MemoryEntry> listMemories(const std::string& sessionScope,
+                                        int limit = 32);
+
+  // Fetch one memory entry. Returns false if not found (leaves `out` as-is).
+  bool getMemory(const std::string& sessionScope, const std::string& key,
+                 MemoryEntry* out);
+
+  // Remove one memory. Returns whether a row actually existed.
+  bool deleteMemory(const std::string& sessionScope, const std::string& key);
+
+  // Ordered list of session ids seen in the DB (used by /session list and
+  // --resume). Newest-first by last-used time.
+  std::vector<std::pair<std::string, long long>> listSessions();
+
+  // Delete the memory row AND all conversation rows for a session. The CLI
+  // name for this is /session delete — kept together so the two tables
+  // can't disagree.
+  bool eraseSession(const std::string& sessionId);
+
+  // Stamp (or create) a session row. Called by Agent on every session
+  // switch so /session list can show recency-ordered names.
+  void touchSession(const std::string& sessionId);
+
+ private:
+  std::string dbPath_;
+  std::string protectedSessionId_;
+  sqlite3* db_ = nullptr;
+  std::mutex dbMutex_;
+};
+
+}  // namespace nexus
+
+#endif  // NEXUS_CONTEXT_MANAGER_H

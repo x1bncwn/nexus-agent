@@ -1,0 +1,171 @@
+#ifndef AGENT_CORE_H
+#define AGENT_CORE_H
+
+// Agent: the orchestration core. Owns the LLM client, persistence, and tool
+// registry; the worker is a spawned actor whose mailbox is the single
+// "everything work" queue (prompts, model catalog fetches, etc). Matches the
+// concurrent architecture used throughout qt-irc-test —
+// concurrency::spawn/send/receive — not ad-hoc threads.
+//
+// Threading:
+//   - Agent::start() -> concurrency::spawn
+//   - Agent::submit()/fetchModels()/stop() -> concurrency::send(...)
+//   - The worker runs inside the spawned thread's function
+//   - Backflow to the UI is via the EventSink callback (which the caller
+//     must marshal; cpptui::App::post does this).
+
+#include <atomic>
+#include <deque>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "config.h"
+#include "core/agent_inbox.h"
+#include "core/context_manager.h"
+#include "core/llama_client.h"
+#include "core/messagequeue.hpp"
+#include "core/tool_manager.h"
+
+namespace agent {
+
+struct AgentEvent {
+  enum Type {
+    ReplyChunk,      // one reply line (envelope messages[] entry)
+    BusyChanged,     // arg: "1" processing / "0" idle
+    Error,
+    Info,            // status notes (tool activity etc.)
+    ReasonChunk,     // one streamed reasoning_content delta
+    TextChunk,       // one streamed envelope-content delta
+    ModelsFetched,   // arg: newline-separated model IDs from GET {base}/models
+    AskQuestion,     // model asked the user a question (ask_user); UI answers
+  };
+  Type type;
+  std::string text;
+};
+
+using EventSink = std::function<void(const AgentEvent&)>;
+
+class Agent {
+ public:
+  explicit Agent(const Config& cfg);
+  ~Agent();
+
+  Agent(const Agent&) = delete;
+  Agent& operator=(const Agent&) = delete;
+
+  // UI wiring. The sink is invoked ON THE WORKER THREAD — recipients must
+  // marshal onto their own thread (cpptui::App::post does exactly this).
+  void setEventSink(EventSink sink) { sink_ = std::move(sink); }
+
+  // -> mailbox, /compact -> mailbox). Deferred-init fetching and manual-init
+  // turn both ride the same queue so ordering with user prompts is preserved.
+  // Kick the standard initiation prompt (prompts/init.md) so the agent
+  // explores the repo and (over)writes an AGENTS.md at the project root.
+  // Asynchronous; runs on the worker mailbox.
+  void initProject();
+
+  // Kick a manual context compaction (summarization of current history).
+  // Squeezes the session into a single cached summary prefix so subsequent
+  // turns can drop old context and keep only the compressed prefix.
+  void compactNow();
+
+  // Queue a user prompt. Returns false if shutting down.
+  bool submit(const std::string& text);
+
+  // --- ask_user round trip -------------------------------------------------
+  // When the model calls the `ask_user` tool, the worker blocks inside that
+  // tool's execute() on a promise. The tool emits an AskQuestion event; the
+  // UI shows the question and hands the answer back through answerAsk(),
+  // which fulfills the pending promise directly — the worker resumes where
+  // it parked, and the answer becomes the tool's result.
+  void answerAsk(const std::string& answer);
+
+  // Session management: switch the active session (all turns/history are
+  // keyed by this). Immediate; takes effect at the next turn.
+  void setSession(const std::string& name);
+
+  // Start-time variant: switches AND stamps the session row but assumes the
+  // worker isn't running yet. main.cpp uses this for the CLI --session/
+  // --resume path before calling start().
+  void startWithSession(const std::string& name);
+
+  // Current session name (mostly for the status bar / CLI).
+  std::string sessionName() const;
+
+  // Queue a shutdown of the current mailbox and spawns a fresh worker that
+  // loads the target session's history. Mainly for CLI --resume.
+  void resumeSession(const std::string& name);
+
+  // Refresh the llama's system prompt by appending the session's
+  // `agent_memory` block — done at session start to reload memories into the
+  // model's world-view.
+  void refreshMemorySystemBlock();
+
+  // Kick a fetch of the provider's `/models` catalog; results land on the
+  // event sink as ModelsFetched / Info. Cheap; OK to call from the UI any
+  // time. (No-op when the agent is stopped.)
+  void fetchModels();
+
+  // Admin knobs (thread-safe via LlamaClient's internal mutex).
+  void setModel(const std::string& m) { llama_->setModel(m); }
+  void setTemperature(double t) { llama_->setTemperature(t); }
+  std::string model() const { return llama_->getModel(); }
+  // Resolved context window (tokens) for the status-bar gauge.
+  long long maxContextTokens() const { return llama_->getMaxContextTokens(); }
+  // Session usage snapshot for the status bar (thread-safe).
+  nexus::LlamaClient::UsageTotals usageTotals() const {
+    return llama_->usageTotals();
+  }
+
+  void start();
+  void stop();
+
+  // Interrupt the currently-running LLM turn (ESC/Ctrl+G in the TUI). Sets
+  // the cancel flag read by the curl progress callback; generate() unwinds.
+  void interrupt() { llama_->cancelCurrent(); }
+
+ private:
+  void run();
+
+  Config cfg_;
+  std::shared_ptr<nexus::ContextManager> ctx_;
+  std::shared_ptr<nexus::ToolManager> tools_;
+  std::unique_ptr<nexus::LlamaClient> llama_;
+
+  EventSink sink_;
+  // Worker handle: spawn() gives us the routing Tid + the std::thread
+  // handle to join at the end.
+  concurrency::Tid inferenceTid_;
+  std::thread inferenceThread_;
+  std::atomic<bool> running_{false};
+
+  // Current session name. Everything history-related is keyed by this.
+  // Set at construction ( `--resume` / `--session` in main.cpp); mutable so
+  // /session in the TUI can switch. Loaded with the session's history at
+  // start() / setSession().
+  std::string sessionId_;
+
+  // Ask-user plumbing: the worker thread that asked the question parks on
+  // this promise. The UI thread fulfills it via answerAsk(). Only one
+  // ask_user call may be pending at a time — the worker is single.
+  std::mutex askMutex_;
+  std::promise<std::string>* pendingAsk_{nullptr};
+  bool askPending_ = false;
+
+  // Set the ask handler on the AskUserTool that was registered at
+  // construction. Called once in the ctor after built-ins are registered.
+  void wireAskTool();
+
+  // Sessions: history is keyed by this name. If empty at construction,
+  // default "main" is used; the CLI sets it from `--session/--resume`
+  // before start().
+  static constexpr const char* kDefaultSessionId = "main";
+};
+
+}  // namespace agent
+
+#endif  // AGENT_CORE_H

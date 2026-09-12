@@ -1,0 +1,41 @@
+{
+  "name": "default",
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "nexus_reply",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "message": { "type": "string" }
+              },
+              "required": ["message"]
+            }
+          },
+          "tool_calls": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id":        { "type": "string" },
+                "name":      { "type": "string" },
+                "arguments": { "type": "string" }
+              },
+              "required": ["id", "name", "arguments"]
+            }
+          }
+        },
+        "required": ["messages", "tool_calls"]
+      }
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "system_prompt_path": "prompts/system.md",
+  "db_path": "nexus-agent.db",
+  "inference": {
+    "model": "openai/gpt-oss-120b",
+    "temperature": 0.2,
+    "top_p": 0.9,
+    "max_tokens": 8192,
+    "context_window": 200,
+    "max_context_tokens": 128000,
+    "reserved_context_tokens": 50000,
+    "providers": [
+      {
+        "name": "nim-main",
+        "api_url": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "api_key": "nvapi-YOUR_KEY_HERE",
+        "model": "openai/gpt-oss-120b",
+        "role": "assistant",
+
+        "comment_reasoning": "DeepSeek/NIM reasoning knobs (stream reasoning_content)",
+        "enable_thinking": true,
+        "disable_thinking": false,
+        "reasoning_effort": "medium",
+        "reasoning_budget_tokens": 4096,
+
+        "comment_starved": "NIM streaming: send_stream (true) + SSE adapter; native tools only if the model supports them:",
+        "send_stream": true,
+        "send_native_tools": false,
+        "sse_adapter": "openai"
+      }
+    ]
+  }
+}

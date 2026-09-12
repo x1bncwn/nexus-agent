@@ -1,0 +1,496 @@
+// Unit tests for the pure build-request-body helper. This is the seam
+// between the rotator (which picks a Provider) and curl_easy_perform (which
+// sends the body): no curl, no mutex, no i/o. Asserts that per-provider
+// toggles flow into the request JSON correctly:
+//   - max_tokens_param ("max_tokens" | "max_completion_tokens" | "max_output_tokens")
+//   - send_top_k
+//   - send_repetition_penalty
+//   - send_presence_penalty
+//   - send_response_format (response_format ALWAYS ships when configured+non-null)
+//   - tools/tool_choice are NEVER emitted (manual tool-call design — the
+//     model learns tool vocabulary from the system prompt and emits tool
+//     calls inside the strict response_format envelope). The `tools` and
+//     `sendToolChoice` parameters are kept on the signature for caller API
+//     stability but are ignored.
+#include "../src/core/build_request_body.h"
+
+#include <json/json.h>
+#include <cstdio>
+#include <string>
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                          \
+  do {                                                                                       \
+    if (!(cond)) {                                                                           \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                  \
+      ++g_failures;                                                                          \
+    }                                                                                        \
+  } while (0)
+
+#define CHECK_EQ(a, b)                                                                       \
+  do {                                                                                       \
+    auto _a = (a);                                                                           \
+    auto _b = (b);                                                                           \
+    if (!(_a == _b)) {                                                                       \
+      std::fprintf(stderr, "FAIL %s:%d: %s != %s (%s vs %s)\n", __FILE__, __LINE__, #a, #b, \
+                   "see-code", "see-code");                                                  \
+      ++g_failures;                                                                          \
+    }                                                                                        \
+  } while (0)
+
+namespace {
+
+nexus::Provider defaultProvider() {
+  nexus::Provider p;
+  p.name = "test";
+  p.apiUrl = "https://example.test/v1/chat/completions";
+  p.apiKey = "ignored-here";
+  p.model = "test-model";
+  // The defaults from provider.h: temperature=0.2, topP=0.7, topK=20,
+  // maxTokens=8192, presencePenalty=0.0, frequencyPenalty=0.0,
+  // repetitionPenalty=1.0, seed=-1, maxTokensParam="max_tokens",
+  // sendTopK=true, sendRepetitionPenalty=true, sendPresencePenalty=true,
+  // sendFrequencyPenalty=true, sendSeed=false, sendResponseFormat=true.
+  return p;
+}
+
+Json::Value sampleMessages() {
+  Json::Value msgs(Json::arrayValue);
+  Json::Value m1;
+  m1["role"] = "system";
+  m1["content"] = "hi";
+  msgs.append(m1);
+  Json::Value m2;
+  m2["role"] = "user";
+  m2["content"] = "yo";
+  msgs.append(m2);
+  return msgs;
+}
+
+Json::Value sampleTools() {
+  Json::Value tools(Json::arrayValue);
+  Json::Value t;
+  t["type"] = "function";
+  t["function"]["name"] = "ping";
+  tools.append(t);
+  return tools;
+}
+
+Json::Value sampleResponseFormat() {
+  Json::Value rf;
+  rf["type"] = "json_schema";
+  rf["json_schema"]["name"] = "reply";
+  return rf;
+}
+
+// Convenience: serialize for debug-print equality isn't worth it. We probe
+// fields by isMember + value.
+bool hasField(const Json::Value& v, const std::string& k) {
+  return v.isMember(k);
+}
+
+} // namespace
+
+static void test_default_provider_emits_all_fields() {
+  auto p = defaultProvider();
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/true);
+  CHECK_EQ(req["model"].asString(), std::string("test-model"));
+  CHECK(hasField(req, "messages"));
+  CHECK_EQ(req["messages"].size(), 2u);
+  // Manual tool design: tools/tool_choice are NEVER emitted, regardless of
+  // the `tools` array or `sendToolChoice` passed in.
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+  CHECK(hasField(req, "temperature"));
+  CHECK(hasField(req, "top_p"));
+  CHECK(hasField(req, "top_k"));           // sendTopK=true default
+  CHECK(hasField(req, "max_tokens"));     // default param name
+  CHECK(!hasField(req, "max_completion_tokens"));
+  CHECK(hasField(req, "presence_penalty"));
+  CHECK(hasField(req, "frequency_penalty"));   // sendFrequencyPenalty=true default
+  CHECK(hasField(req, "repetition_penalty"));
+  // sendSeed defaults to false, so `seed` MUST NOT ship by default — even when
+  // p.seed holds the conventional -1 "let server pick" sentinel. Providers
+  // whose schema would reject seed need it gated off by default.
+  CHECK(!hasField(req, "seed"));
+  CHECK(hasField(req, "stream"));
+  // response_format ALWAYS ships when configured + non-null — even when a
+  // non-empty tools array was passed in. The envelope has room for both
+  // channels (messages + tool_calls).
+  CHECK(hasField(req, "response_format"));
+}
+
+static void test_send_tool_choice_ignored_no_field_emitted() {
+  auto p = defaultProvider();
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/false);
+  // sendToolChoice is now ignored; tool_choice is never emitted.
+  CHECK(!hasField(req, "tool_choice"));
+  CHECK(!hasField(req, "tools"));
+}
+
+static void test_no_tools_array_implies_no_tool_choice_field() {
+  auto p = defaultProvider();
+  Json::Value noTools; // null
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), noTools,
+                                          Json::Value{}, /*sendToolChoice=*/true);
+  // tools/tool_choice are never emitted regardless of input shape.
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+}
+
+static void test_send_top_k_false_suppresses_top_k() {
+  auto p = defaultProvider();
+  p.sendTopK = false;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "top_k"));
+}
+
+static void test_send_repetition_penalty_false_suppresses_field() {
+  auto p = defaultProvider();
+  p.sendRepetitionPenalty = false;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "repetition_penalty"));
+}
+
+static void test_send_presence_penalty_false_suppresses_field() {
+  auto p = defaultProvider();
+  p.sendPresencePenalty = false;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "presence_penalty"));
+}
+
+// frequency_penalty: OpenAI-standard numeric field (range -2..2 on most
+// servers). GLM-5.2 accepts it; some OpenAI-compatible shims may reject it,
+// so it's gated by `sendFrequencyPenalty` (default true). When enabled, the
+// numeric value propagates verbatim — including fractional values.
+static void test_send_frequency_penalty_false_suppresses_field() {
+  auto p = defaultProvider();
+  p.sendFrequencyPenalty = false;
+  p.frequencyPenalty = 0.5f;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "frequency_penalty"));
+}
+
+static void test_frequency_penalty_value_propagates() {
+  auto p = defaultProvider();
+  p.frequencyPenalty = 0.75f;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(hasField(req, "frequency_penalty"));
+  // jsoncpp stores 0.75f with enough precision for asFloat round-trip.
+  CHECK_EQ(req["frequency_penalty"].asFloat(), 0.75f);
+}
+
+// seed is OpenAI-standard and GLM-5.2 supports it; some OpenAI-compatible
+// shims reject it. Default: NEVER emit seed. When sendSeed=true AND seed>=0
+// (the "let server pick" sentinel -1 still suppresses emission), emit it.
+static void test_send_seed_true_with_seed_set_emits_field() {
+  auto p = defaultProvider();
+  p.sendSeed = true;
+  p.seed = 42;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(hasField(req, "seed"));
+  CHECK_EQ(req["seed"].asInt(), 42);
+}
+
+static void test_send_seed_true_but_seed_neg1_suppresses_field() {
+  auto p = defaultProvider();
+  p.sendSeed = true;
+  p.seed = -1; // conventional "let server pick" sentinel
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "seed"));
+}
+
+static void test_max_tokens_param_completion_tokens() {
+  auto p = defaultProvider();
+  p.maxTokensParam = "max_completion_tokens";
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "max_tokens"));
+  CHECK(hasField(req, "max_completion_tokens"));
+  CHECK_EQ(req["max_completion_tokens"].asInt(), 8192);
+}
+
+static void test_max_tokens_param_output_tokens() {
+  auto p = defaultProvider();
+  p.maxTokensParam = "max_output_tokens";
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "max_tokens"));
+  CHECK(!hasField(req, "max_completion_tokens"));
+  CHECK(hasField(req, "max_output_tokens"));
+}
+
+static void test_empty_max_tokens_param_falls_back_to_max_tokens() {
+  auto p = defaultProvider();
+  p.maxTokensParam = ""; // degenerate but defensive
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(hasField(req, "max_tokens"));
+}
+
+static void test_send_response_format_false_suppresses_field_even_when_provided() {
+  auto p = defaultProvider();
+  p.sendResponseFormat = false;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "response_format"));
+}
+
+static void test_send_response_format_true_with_null_input_suppresses_field() {
+  auto p = defaultProvider();
+  p.sendResponseFormat = true;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "response_format"));
+}
+
+// Manual tool-call design: response_format is ALWAYS shipped when configured
+// and non-null, even when a non-empty `tools` array is passed in. The strict
+// envelope {messages, tool_calls} has room for both channels, so there is no
+// longer a need to suppress response_format on tool-capable turns.
+static void test_response_format_ships_when_tools_present() {
+  auto p = defaultProvider();
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/true);
+  // tools/tool_choice never emit, response_format always ships.
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+  CHECK(hasField(req, "response_format"));
+}
+
+// Same rule with sendToolChoice=false: the parameter is ignored entirely,
+// response_format still ships.
+static void test_response_format_ships_when_tools_present_choice_none() {
+  auto p = defaultProvider();
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+  CHECK(hasField(req, "response_format"));
+}
+
+// Plain-chat turn (no tools): response_format ships when configured. This is
+// the follow-up / nudge contract under the manual tool-call design.
+static void test_response_format_ships_when_no_tools_and_schema_active() {
+  auto p = defaultProvider();
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/false);
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+  CHECK(hasField(req, "response_format"));
+}
+
+// Empty `tools` array behaves the same as null tools or non-empty tools —
+// tools/tool_choice are never emitted regardless of input.
+static void test_response_format_ships_when_tools_array_is_empty() {
+  auto p = defaultProvider();
+  Json::Value emptyTools(Json::arrayValue);
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), emptyTools,
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/true);
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+  CHECK(hasField(req, "response_format"));
+}
+
+static void test_provider_model_propagates() {
+  auto p = defaultProvider();
+  p.model = "nim-llama-3-70b";
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK_EQ(req["model"].asString(), std::string("nim-llama-3-70b"));
+}
+
+// `stream` ships true only when BOTH the call-site asks (stream param) and
+// the provider gate allows (p.sendStream, default true). Streaming also
+// carries stream_options.include_usage=true so SSE senders include a usage
+// footer — without it the status bar gets no token count.
+static void test_stream_follows_param_and_provider_gate() {
+  auto p = defaultProvider();
+  // wire-time default: no streaming requested -> false even though provider allows it
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                            Json::Value{}, /*sendToolChoice=*/false,
+                                            /*stream=*/false);
+  CHECK_EQ(req["stream"].asBool(), false);
+  CHECK(!req.isMember("stream_options"));
+  // request it: gate allows (default true) -> true
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                Json::Value{}, /*sendToolChoice=*/false,
+                                /*stream=*/true);
+  CHECK_EQ(req["stream"].asBool(), true);
+  CHECK(req["stream_options"]["include_usage"].asBool());
+  // provider gate closed -> never streams even when requested
+  p.sendStream = false;
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                Json::Value{}, /*sendToolChoice=*/false,
+                                /*stream=*/true);
+  CHECK_EQ(req["stream"].asBool(), false);
+  CHECK(!req.isMember("stream_options"));
+}
+
+// Native tools: off by default (tools/tool_choice never ship); on -> they
+// ship alongside response_format when a tools array is present.
+static void test_native_tools_off_by_default_suppresses_fields() {
+  auto p = defaultProvider();
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                            sampleResponseFormat(),
+                                            /*sendToolChoice=*/true);
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+}
+
+static void test_native_tools_on_emits_tools_and_auto_choice() {
+  auto p = defaultProvider();
+  p.sendNativeTools = true;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                            sampleResponseFormat(),
+                                            /*sendToolChoice=*/true);
+  CHECK(hasField(req, "tools"));
+  CHECK_EQ(req["tools"].size(), 1u);
+  CHECK_EQ(req["tools"][0]["type"].asString(), std::string("function"));
+  CHECK_EQ(req["tool_choice"].asString(), std::string("auto"));
+  // response_format still ships alongside native tools (envelope replies).
+  CHECK(hasField(req, "response_format"));
+}
+
+static void test_native_tools_choice_false_means_none() {
+  auto p = defaultProvider();
+  p.sendNativeTools = true;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                            sampleResponseFormat(),
+                                            /*sendToolChoice=*/false);
+  CHECK_EQ(req["tool_choice"].asString(), std::string("none"));
+}
+
+static void test_native_tools_empty_tools_array_emits_nothing() {
+  auto p = defaultProvider();
+  p.sendNativeTools = true;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(),
+                                            Json::Value(Json::arrayValue),
+                                            sampleResponseFormat(),
+                                            /*sendToolChoice=*/true);
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+}
+
+// Regression (2026-08-22 OpenRouter/Stealth 400): knobs stored as float32
+// widened to double on serialization produced decimal artifacts like
+// top_p=0.949999988079071, which the upstream rejected with HTTP 400
+// "Provider returned error". Knobs are double now AND the wire serializer
+// pins 6 significant digits (jsoncpp's default 17 would render even a clean
+// double 0.95 as "0.94999999999999996"). Assert on the exact wire string via
+// serializeRequestBody — the artifact only appears at write time.
+static void test_knob_serialization_has_no_float_artifacts() {
+  auto p = defaultProvider();
+  p.temperature = 1.0;
+  p.topP = 0.95;
+  p.frequencyPenalty = 1.0;
+  p.repetitionPenalty = 0.8;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  std::string wire = nexus::serializeRequestBody(req);
+  CHECK(wire.find("\"top_p\":0.95") != std::string::npos);
+  CHECK(wire.find("\"repetition_penalty\":0.8") != std::string::npos);
+  CHECK(wire.find("0.94999") == std::string::npos);
+  CHECK(wire.find("9999") == std::string::npos);
+}
+
+// Thinking-mode control (VERIFIED live on NIM 2026-09-08): DeepSeek streams
+// reasoning_content ONLY when chat_template_kwargs.enable_thinking=true is
+// shipped. Default ON — the field must ship {"enable_thinking": true} by
+// default, and flip to false when disable_thinking is set.
+static void test_disable_thinking_ships_chat_template_kwargs() {
+  auto p = defaultProvider();
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(req.isMember("chat_template_kwargs"));  // default ON
+  CHECK_EQ(req["chat_template_kwargs"]["enable_thinking"].asBool(), true);
+
+  p.disableThinking = true;
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                              Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(req.isMember("chat_template_kwargs"));
+  CHECK(req["chat_template_kwargs"].isObject());
+  CHECK_EQ(req["chat_template_kwargs"]["enable_thinking"].asBool(), false);
+
+  p.disableThinking = false;
+  p.enableThinking = false;
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                              Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!req.isMember("chat_template_kwargs"));  // both off -> absent
+}
+
+// Reasoning knobs: reasoning_effort ships when set (free-form string), and
+// reasoning_budget ships as the flat NIM `reasoning_budget` field when >0.
+static void test_reasoning_knobs() {
+  auto p = defaultProvider();
+  pid_t orig = 0; (void)orig;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                          Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!req.isMember("reasoning_effort"));
+  CHECK(!req.isMember("reasoning_budget"));
+
+  p.reasoningEffort = "high";
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                Json::Value{}, false);
+  CHECK(req["reasoning_effort"].asString() == "high");
+
+  p.reasoningBudgetTokens = 16384;
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                Json::Value{}, false);
+  CHECK(req["reasoning_budget"] == 16384);
+}
+
+int main() {
+  test_default_provider_emits_all_fields();
+  test_send_tool_choice_ignored_no_field_emitted();
+  test_no_tools_array_implies_no_tool_choice_field();
+  test_send_top_k_false_suppresses_top_k();
+  test_send_repetition_penalty_false_suppresses_field();
+  test_send_presence_penalty_false_suppresses_field();
+  test_send_frequency_penalty_false_suppresses_field();
+  test_frequency_penalty_value_propagates();
+  test_send_seed_true_with_seed_set_emits_field();
+  test_send_seed_true_but_seed_neg1_suppresses_field();
+  test_max_tokens_param_completion_tokens();
+  test_max_tokens_param_output_tokens();
+  test_empty_max_tokens_param_falls_back_to_max_tokens();
+  test_send_response_format_false_suppresses_field_even_when_provided();
+  test_send_response_format_true_with_null_input_suppresses_field();
+  test_response_format_ships_when_tools_present();
+  test_response_format_ships_when_tools_present_choice_none();
+  test_response_format_ships_when_no_tools_and_schema_active();
+  test_response_format_ships_when_tools_array_is_empty();
+  test_provider_model_propagates();
+  test_stream_follows_param_and_provider_gate();
+  test_native_tools_off_by_default_suppresses_fields();
+  test_native_tools_on_emits_tools_and_auto_choice();
+  test_native_tools_choice_false_means_none();
+  test_native_tools_empty_tools_array_emits_nothing();
+  test_knob_serialization_has_no_float_artifacts();
+  test_disable_thinking_ships_chat_template_kwargs();
+  test_reasoning_knobs();
+
+  if (g_failures == 0) {
+    std::printf("ALL BUILD-REQUEST-BODY TESTS PASSED\n");
+    return 0;
+  }
+  std::fprintf(stderr, "%d build-request-body test(s) FAILED\n", g_failures);
+  return 1;
+}

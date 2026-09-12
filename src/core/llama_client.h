@@ -1,0 +1,565 @@
+#ifndef NEXUS_LLAMA_CLIENT_H
+#define NEXUS_LLAMA_CLIENT_H
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <string>
+#include <mutex>
+#include <memory>
+#include <vector>
+#include <map>
+#include <json/json.h>
+#include <curl/curl.h>
+#include "context_manager.h"
+#include "tool_manager.h"
+#include "llm_rate_limiter.h"
+#include "api_key_rotator.h"
+#include "provider.h"
+#include "messagequeue.hpp"  // concurrency::Tid, MessageQueue<PromptRequest>
+
+namespace nexus {
+
+// Forward declaration so processAsyncBatch's mailbox abstraction can name it
+// in its signature without pulling agent.h into every TU that includes
+// llama_client.h. Full definition lives in prompt_request.h as struct
+// PromptRequest.
+struct PromptRequest;
+class SkillManager;
+struct SseState;  // per-attempt SSE fold state; defined in llama_client.cpp
+
+struct LlamaConfig {
+  std::string apiUrl;
+  std::string apiKey;                 // primary/active key (back-compat single-key configs)
+  std::vector<std::string> apiKeys;   // legacy pool (one URL, multiple keys); superseded by `providers` when non-empty
+  std::vector<Provider> providers;    // multi-provider pool; when non-empty, used for 429 rotation across providers
+  std::string model;
+  // double, not float — see Provider's comment: floats widen to ugly
+  // decimal artifacts ("0.949999988079071") that upstreams reject.
+  double temperature = 0.2;
+  double topP = 0.7;
+  int topK = 20;
+  int maxTokens = 8192;
+  double presencePenalty = 0.0;
+  double frequencyPenalty = 0.0;
+  double repetitionPenalty = 1.0;
+  int seed = -1;                     // -1 = let server pick (only sent when sendSeed=true)
+  int contextWindow = 200;  // was 15; now a message-count backstop, not the
+                            // primary mechanism (see maxContextTokens below)
+  // Total model context budget in TOKENS (kimi-cli/pkimi-cli semantic). When
+  // > 0 this IS the context window: history is trimmed by TOKEN ESTIMATE
+  // (chars/4) — once the total crosses either trigger (85% of budget, or
+  // budget - reservedContextTokens), older overflow is LLM-summarized into
+  // one user-role message prepended to the verbatim recent span.
+  long long maxContextTokens = 128000;  // ~NIM 128k default
+  // Room to hold for the pending response before we bother compacting.
+  long long reservedContextTokens = 50000;
+  };
+
+class LlamaClient {
+public:
+  bool init(const LlamaConfig& config);
+  std::string generate(const std::string& prompt);
+  // Raw one-shot LLM call through the main provider pool. Bypasses the
+  // strict-envelope builder + tool-call loop, ships no response_format, and
+  // returns the raw assistant content. Used by context compaction to produce
+  // a plain-prose summary of overflowing history. Reuses performWithRotation
+  // so 429/5xx + provider rotation apply. Kept off the sync generate() path.
+  std::string generateRaw(const std::string& prompt);
+
+  void setSessionId(const std::string& sessionId) { currentSessionId_ = sessionId; }
+  void setContextManager(std::shared_ptr<ContextManager> mgr) { ctxManager_ = mgr; }
+  void setToolManager(std::shared_ptr<ToolManager> toolManager);
+  void reloadTools();
+  void setSystemPrompt(const std::string& prompt);
+  std::string getSystemPrompt() const;
+  bool loadSchema(const std::string& schemaPath);
+  void applySchema(const std::string& schemaName);
+  void clearSchema();
+  std::string listSchemas() const;
+
+  // === Reply sink ====================================================
+  // The dispatch loop delivers each enveloped reply line through this
+  // callback (200ms drip between lines). nexus-agent's UI registers a sink
+  // that appends to the transcript.
+  //
+  // Mutex-guarded; safe to call from any thread before/while
+  // processAsyncBatch runs — the loop snapshots it once at entry.
+  using ReplySink = std::function<void(const std::string& message)>;
+  void setReplySink(ReplySink hook);
+
+  // === Cancel (Esc) wiring ===
+  // Interrupt a running generate() (called from a UI keypress thread — sets
+  // the cancel flag; the in-flight curl progress callback sees it on its next
+  // dispatcher tick and aborts the transfer cleanly).
+  std::atomic<bool> cancelRequested_{false};
+  void cancelCurrent() { cancelRequested_.store(true); }
+  void resetCancel() { cancelRequested_.store(false); }
+  bool isCancelRequested() const { return cancelRequested_.load(); }
+
+  // === Streaming sink (SSE) ====================================================  // When a request streams (provider sendStream + call asks for it), each
+  // reasoning delta and envelope-content delta arrives here LIVE, on the
+  // generate() (worker) thread, as it lands from the wire. UI marshals via
+  // App::post. Empty hooks = no per-delta delivery (accumulation still runs).
+  struct StreamSink {
+    std::function<void(const std::string&)> onReasoning;  // delta.reasoning_content
+    std::function<void(const std::string&)> onText;       // delta.content
+  };
+  void setStreamSink(StreamSink sink);
+  StreamSink streamSinkSnapshot() const;
+
+  // Tool-activity sink: one line per tool-call start/finish, emitted from
+  // inside the tool-call loop on the generate()/worker thread. The UI turns
+  // each into a dim transcript line ("⛏ shell(…)" / "✔ shell — 12.4k chars").
+  using ToolEventSink = std::function<void(const std::string&)>;
+  void setToolEventSink(ToolEventSink sink);
+  ToolEventSink toolEventSinkSnapshot() const;
+
+  // Rate limiting
+  void setRateLimiterConfig(const LLMRateLimiter::Config& config);
+  LLMRateLimiter::Config getRateLimiterConfig() const;
+  LLMRateLimiter::RateLimitStatus getRateLimitStatus() const;
+  void resetRateLimiter();
+
+  // Inference settings getters/setters (runtime configurable).
+  //
+  // Each setter updates both the top-level `config_` field AND, when
+  // `config_.providers` is non-empty, the matching field on EVERY Provider
+  // in the pool, then atomically rebuilds the rotator pool — so the change
+  // takes effect on the very next request. Without that propagation, the
+  // multi-provider path (which reads from `Provider.<field>` per-attempt in
+  // buildRequestBody) would silently ignore @setmodel, @settemp, etc.
+  // getters return the top-level value (back-compat: the value the admin
+  // just set; also the value legacy single-key configs see).
+  void setTemperature(double temp);
+  double getTemperature() const { std::lock_guard<std::mutex> lock(mutex_); return config_.temperature; }
+  void setTopP(double topP);
+  double getTopP() const { std::lock_guard<std::mutex> lock(mutex_); return config_.topP; }
+  void setTopK(int topK);
+  int getTopK() const { std::lock_guard<std::mutex> lock(mutex_); return config_.topK; }
+  void setMaxTokens(int maxTokens);
+  int getMaxTokens() const { std::lock_guard<std::mutex> lock(mutex_); return config_.maxTokens; }
+  void setPresencePenalty(double penalty);
+  double getPresencePenalty() const { std::lock_guard<std::mutex> lock(mutex_); return config_.presencePenalty; }
+  void setRepetitionPenalty(double penalty);
+  double getRepetitionPenalty() const { std::lock_guard<std::mutex> lock(mutex_); return config_.repetitionPenalty; }
+  void setFrequencyPenalty(double penalty);
+  double getFrequencyPenalty() const { std::lock_guard<std::mutex> lock(mutex_); return config_.frequencyPenalty; }
+  void setSeed(int seed);
+  int getSeed() const { std::lock_guard<std::mutex> lock(mutex_); return config_.seed; }
+  void setContextWindow(int n);
+  int getContextWindow() const { std::lock_guard<std::mutex> lock(mutex_); return config_.contextWindow; }
+  // Resolved context window in tokens (auto-set from the model catalog in
+  // setModel/init). This is the value the status bar should divide against.
+  long long getMaxContextTokens() const { std::lock_guard<std::mutex> lock(mutex_); return config_.maxContextTokens; }
+  void setModel(const std::string& model);
+  std::string getModel() const { std::lock_guard<std::mutex> lock(mutex_); return config_.model; }
+
+  // One-shot synchronous GET <first-provider-apiUrl>/models, returning the
+  // catalog of model IDs the active pool exposes. Empty on failure; this is
+  // how the TUI populates the /model chooser (matches the rooms /models
+  // pattern used by kimi-cli and opencode).
+  std::vector<std::string> listModels();
+  void setApiUrl(const std::string& url);
+
+  // === Usage counters (for the status bar) =================================
+  // Uploaded each time an HTTP 200 response carries `usage`. Sync + async
+  // paths both accumulate here. Read-only accessors for the UI.
+  struct UsageTotals {
+    long long inputTokens = 0;   // cumulative prompt tokens, this session
+    long long outputTokens = 0;  // cumulative completion tokens
+    long long lastInputTokens = 0;   // of the most recent request (uncached)
+    long long lastOutputTokens = 0;  // of the most recent request
+    long long lastCacheReadTokens = 0;  // cached prefix re-read on the most
+    // recent request (already inside lastInputTokens's prompt_tokens; kept
+    // separate so callers can report cache-hit rate)
+  };
+  UsageTotals usageTotals() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return usageTotals_;
+  }
+  std::string getApiUrl() const { std::lock_guard<std::mutex> lock(mutex_); return config_.apiUrl; }
+  void setApiKey(const std::string& key);
+  std::string getApiKey() const { std::lock_guard<std::mutex> lock(mutex_); return config_.apiKey; }
+  LlamaConfig getConfig() const { std::lock_guard<std::mutex> lock(mutex_); return config_; }
+
+  // === Async multi-handle batch processor ============================
+  // Spec: docs/superpowers/specs/2026-08-07-async-prompts-via-libcurl-multi.md
+  //
+  // Replaces the single-threaded generate() loop
+  // with a curl_multi_perform-driven dispatch loop. N in-flight prompts
+  // share ONE application thread (inferenceTid_) — libcurl's internal
+  // poll drives overlapping HTTP transfers so a 30s LLM call on prompt
+  // #1 doesn't block prompt #2 from getting its request into the wire.
+  //
+  // Zero new application threads. Worker reaping on stop() is
+  // curl_multi_cleanup + curl_easy_cleanup, no std::thread joins (none
+  // were spawned). The synchronous generate() path is preserved unchanged
+  // for compaction summaries, tests, and the single-shot admin tools.
+  //
+  // `mailbox` is the inferenceTid_ MessageQueue<PromptRequest>; `running`
+  // is the caller-owned run flag — the loop exits when it flips false.
+  // `kMaxInflight` is the in-flight cap (see spec §8 Step 7); defaults
+  // to 4 when 0 is passed.
+  void processAsyncBatch(concurrency::Tid mailbox,
+                         const std::atomic<bool>& running,
+                         std::size_t kMaxInflight = 4);
+
+  // API key-pool management for 429 rotation. The pool is hot-swappable: a
+  // call rebuilds the rotator atomically. The active key (config_.apiKey)
+  // is always present in the pool; addApiKey/removeApiKey keep it in sync.
+  // Pool helpers are NOT thread-safe with respect to a concurrent generate()
+  // call — callers must serialize externally.
+  void addApiKey(const std::string& key);
+  bool removeApiKey(const std::string& keyOrLast4);
+  std::vector<std::string> listApiKeys() const;        // full values; caller masks
+  std::size_t apiKeyCount() const;
+  void clearApiKeys();
+
+  // Multi-provider pool management (preferred over addApiKey family). Each
+  // entry in config_.providers is one (url, key, model, knobs) triple, so the
+  // rotator can load-balance AND shape requests per-provider. Appending a
+  // Provider triggers rebuildKeyPool() hot; removing one by index/name does
+  // the same. listProviders returns the full Provider values (caller masks
+  // apiKey before display). Same thread-safety caveat as above.
+  void addProvider(const Provider& p);
+  bool removeProviderByIndex(std::size_t idx);
+  bool removeProviderByName(const std::string& name);
+  std::vector<Provider> listProviders() const;        // full values; caller masks
+  std::size_t providerCount() const;
+
+
+private:
+  LlamaConfig config_;
+  mutable std::mutex mutex_;
+
+  // === Context compaction summary cache (context_compaction.h) ==========
+  // Keyed by session id; an entry survives until the overflow it covers
+  // grows (newest summarized row id changes), then it is recomputed once
+  // and reused by every subsequent turn until that happens again. Guarded
+  // by compactionMutex_ — the sync generate() path and the async batch loop
+  // can both reach the summarizer.
+  struct CompactionCacheEntry {
+    std::string summary;
+    long long coversId = -1;  // newest db row id folded into `summary`
+  };
+  std::mutex compactionMutex_;
+  std::map<std::string, CompactionCacheEntry> compactionCache_;
+
+ public:
+  // Cached-or-fresh plain-text summary of `overflow` (oldest-first rows) for
+  // a session. Returns "" when summarization failed or produced nothing —
+  // the caller MUST fall back to the plain sliding window on "".
+  std::string compactedHistorySummary(const std::string& sessionId,
+                                      const std::vector<Message>& overflow);
+
+ private:
+  std::shared_ptr<ContextManager> ctxManager_;
+  std::string currentSessionId_;
+  std::shared_ptr<ToolManager> toolManager_;
+  std::string systemPrompt_;
+  std::string currentSchema_;
+  Json::Value responseFormat_;
+  std::map<std::string, Json::Value> schemas_;
+
+  // === Async dispatch wiring (Step 5) ============================
+  // See the public setter docs for the contract. These are read under
+  // mutex_ once at processAsyncBatch entry (the dispatch loop captures
+  // local copies before any curl multi work) so concurrent setter calls
+  // from the caller's admin-command path can't race with a
+  // mid-flight request reading stale values.
+  ReplySink replySink_;
+
+  // Streaming sink; snapshot at each generate()/performWithRotation entry so
+  // mid-flight setter swaps can't race the curl callback.
+  StreamSink streamSink_;
+  ToolEventSink toolEventSink_;
+
+  // Cancel flag is in the public block above.
+
+  // Rate limiter for LLM API
+  std::unique_ptr<LLMRateLimiter> rateLimiter_;
+
+  // Usage accounting (updated beside every rateLimiter_->recordUsage call).
+  UsageTotals usageTotals_;
+
+  // Feed one `usage` object into the rate limiter and the session counters
+  // (used by the UI status bar). Called from every completion that carries
+  // the usage field (sync loop, nudge loop, async batch).
+  void noteUsage_(const Json::Value& usage);
+
+  // Key pool for 429 rotation. Built in init() from config_.apiKey plus any
+  // config_.apiKeys; refreshed atomically by add/remove helpers.
+  ApiKeyRotator keyRotator_;
+
+  // Rebuild keyRotator_ from config_.apiKey + config_.apiKeys (de-duped,
+  // blanks dropped, active key first). Caller holds mutex_.
+  void rebuildKeyPool();
+
+  // Shared helper: one-shot raw LLM call over the main provider pool.
+  std::string doRawGenerate(const std::string& prompt);
+
+  // Perform one HTTP request through the rotator-driven 429/5xx retry
+  // policy. Unlike the old (curl, body) signature, this takes the request
+  // *ingredients* (messages, tools, responseFormat, sendToolChoice): on each
+  // attempt it asks the rotator for the current Provider, calls
+  // buildRequestBody() to shape the per-provider JSON body (top_k on/off,
+  // max_tokens_param, response_format toggle, etc.), sets CURLOPT_URL to
+  // that provider's apiUrl, sets Authorization from provider.apiKey, and
+  // issues the request. On a successful (200) response it calls
+  // rotator.advanceForNextRequest() so the next request round-robins to the
+  // next provider — free load balancing across non-429ing providers.
+  //
+  // `sendToolChoice`: true -> "auto", false -> "none". Pass true for the
+  // initial request; false for nudges/retries where we want a plain text
+  // reply, not another tool call.
+  //
+  // NOTE: must be called WITHOUT mutex_ held (it invokes curl_easy_perform
+  // which can block on network).
+  // `stream` — this logical request streams via SSE when the per-attempt
+  // provider allows it (provider.sendStream). The SSE body is folded into a
+  // synthesized non-streaming chat-completion body so the generate() parse/
+  // nudge/tool-loop paths are unchanged; each delta additionally reaches
+  // streamSink_ live.
+  struct RetryResult {
+    CURLcode curlRes = CURLE_OK;
+    long httpCode = 0;
+    std::string body;
+  };
+  RetryResult performWithRotation(CURL* curl,
+                                  const Json::Value& messages,
+                                  const Json::Value& tools,
+                                  const Json::Value& responseFormat,
+                                  bool sendToolChoice,
+                                  bool stream = false);
+
+  // === Async multi-handle state machine (spec §2.2, §3) ============
+  //
+  // One InflightRequest per concurrent PromptRequest. The inference
+  // thread holds a std::vector<InflightRequest> (or unique_ptr to
+  // them, if forward-declaring later) and drives each via
+  // stepInflight() on every curl_multi_info_read completion.
+  //
+  // Lifetime: created when a PromptRequest is dequeued from the
+  // mailbox (spec §2.3 step 1), destroyed when phase reaches Done
+  // (spec §2.3 step 4). The CURL* easy handle inside is owned by the
+  // InflightRequest (curl_easy_init at construction, curl_easy_cleanup
+  // at destruction). The multi handle (CURLM*) is owned by the loop,
+  // not by the InflightRequest — it's remove'd from multi at
+  // completion, never bound to the request's lifetime beyond that.
+  enum class InflightPhase {
+    BuildingBody,         // initial entry; about to construct first HTTP attempt
+    InflightHTTP,         // curl_easy added to multi, awaiting completion
+    ParsingReply,         // got a 200; parsing envelope + deciding next move
+    ToolCallPending,      // model returned tool_calls; will re-arm with tools results
+    NudgePending,         // malformed envelope; will re-arm with nudge message (1x only)
+    AwaitingRetryBackoff, // 429/5xx; sleeping until retryReadyAt
+    Done                  // final reply emitted (or fatal error); cleanup next
+  };
+
+  struct InflightRequest {
+    // The original PromptRequest, captured by value at construction.
+    std::string prompt;
+
+    // The full prompt after memory recall + skill-state injection
+    // (spec §3.7). Built once at construction under dbMutex_/SkillManager
+    // locks, then frozen for the lifetime of the request.
+    std::string fullPrompt;
+
+    // curl handles. easy is per-request (init/cleanup tied to this
+    // struct's lifetime). multi is borrowed from the loop — set by
+    // the loop on add, cleared on remove; we never init/cleanup multi
+    // from here.
+    CURL* easy = nullptr;
+    CURLM* multi = nullptr;  // borrowed, not owned
+
+    // Per-attempt HTTP response accumulators. Reset on each re-arm.
+    std::string responseBody;
+    std::string retryAfterThisAttempt;
+    long lastHttpCode = 0;
+    CURLcode lastCurlRes = CURLE_OK;
+
+    // Monotonic request ID assigned in processAsyncBatch's drain loop
+    // (atomic counter local to that call). Lets dispatch-loop log lines
+    // correlate which InflightRequest saw which HTTP failure — without
+    // this, under kMaxInflight=4 the operator can't tell whether two
+    // `[generate]` log entries belong to one mid-flight request or two
+    // concurrent ones. Printed in every InflightHTTP error + retry log.
+    uint64_t reqId = 0;
+
+    // Per-attempt header list anchor. setopts live on the easy handle
+    // (CURLOPT_HTTPHEADER), but the slist memory is owned by us — curl
+    // borrows the pointer until the request is sent (i.e. until
+    // curl_easy_perform returns, OR until curl finishes the in-flight
+    // transfer in the async case). The post-I/O cleanup path frees this
+    // list (curl_slist_free_all) and resets CURLOPT_HTTPHEADER to nullptr
+    // so a stale pointer can't survive the next attempt's fresh append.
+    // buildAndStartAttempt populates this; the I/O dispatch caller frees it.
+    struct curl_slist* attemptHeaders = nullptr;
+
+    // Per-attempt serialized request body. Set by buildAndStartAttempt;
+    // kept on the InflightRequest so curl's CURLOPT_POSTFIELDS pointer
+    // stays valid for the in-flight transfer (in the async path the body
+    // must outlive the buildAndStartAttempt call; in the sync path it
+    // lives at least until curl_easy_perform returns, matching the prior
+    // local-body lifetime).
+    std::string requestBody;
+
+    // Per-request rotation state. Spec §3.4: each InflightRequest
+    // has its OWN ApiKeyRotator, isolated from other in-flight
+    // requests' retry state. The global keyRotator_ is only bumped
+    // (via advanceForNextRequest) on success — no mutex held during
+    // HTTP flights.
+    //
+    // INLINE STORAGE IS INTENTIONALLY AVOIDED: ApiKeyRotator owns a
+    // mutable std::mutex (api_key_rotator.h:95), and std::mutex is
+    // non-copyable AND non-movable (its move ctor is explicitly
+    // deleted). The InflightRequest needs to live in a std::list so
+    // it can be erase'd + push_back'd without perlite relocation; a
+    // list node never moves, but constructing a new node STILL needs
+    // to materialize the InflightRequest value, and list's push_back
+    // forwards through allocator construct which requires move-or-
+    // copy of the element type. Wrapping as unique_ptr defers the
+    // mutex-stays-put invariant to heap storage: moving the
+    // InflightRequest just bumps the unique_ptr (8-byte move).
+    // Instantiation site: processAsyncBatch constructs the rotator
+    // from keyRotator_.keys() via make_unique per request (spec §3.4
+    // wiring — Step 5).
+    std::unique_ptr<ApiKeyRotator> perRequestRotator;
+
+    // Envelope + tool-call state. messages grows across iterations
+    // as tool results are appended (spec §3.1). One request may drive
+    // multiple curl_multi_add_handle/easy cycles through these phases.
+    Json::Value messages;             // system + conversation + user (and tool) messages
+    Json::Value responseFormatSnap;   // snapshot taken at request entry
+    // build_request_body.h keeps `tools` + `sendToolChoice` on its
+    // signature for caller API stability but ignores both under the
+    // manual tool-call design. We carry them on the InflightRequest so
+    // buildAndStartAttempt can mirror performWithRotation's args exactly
+    // — today they're a no-op carry, but if the design ever backslides
+    // to OpenAI native tool arrays the per-request snapshot is already
+    // plumbed.
+    Json::Value tools;
+    bool sendToolChoice = true;
+    int iteration = 0;                // 1..MAX_TOOL_ITERATIONS
+    // === Step 5 per-request snapshots ====================================
+    // The synchronous generate() reads these off the LlamaClient globals
+    // (config_, currentSessionId_, currentUser_) at the start of each
+    // call. Under N=4 concurrency
+    // each in-flight request would otherwise see whichever request was
+    // dequeued last (the drain loop's setCurrent* setters race with the
+    // curl multi dispatch). We freeze a snapshot at drain-time so the
+    // coroutine reads ONLY off `req.*` and is immune to concurrent setter
+    // calls from other PromptRequests being dequeued.
+    //
+    // Snapshots taken under mutex_ at drain-time, before the easy handle is
+    // ever added to multi. stepInflight and emitReplyAndLog never touch the
+    // LlamaClient globals directly — always `req.*Snap`.
+    LlamaConfig cfgSnap;
+    std::string systemPromptSnap;
+    std::string sessionIdSnap;         // currentSessionId_ at drain time
+
+    // === SSE streaming wiring (sync path only) ==============================
+    // Set by the sync performWithRotation when the caller asked this logical
+    // request to stream. buildAndStartAttempt swaps WriteCallback for
+    // SseWriteCallback iff (streamRequest && provider.sendStream &&
+    // sseState != nullptr). The state object is owned (stack) by
+    // performWithRotation; the async path never sets these (zero behavior
+    // change there).
+    SseState* sseState = nullptr;   // borrowed; never owned here
+    bool streamRequest = false;
+
+    // === Per-iteration envelope state (the coroutine's locals) ===========
+    // Under the synchronous generate() these were function-local variables
+    // that held their values across the multi-turn tool-call loop. The
+    // coroutine requires them to persist across dispatch-loop strides, so
+    // they live on the InflightRequest instead.
+    //
+    // `content`: the in-progress envelope string from the latest HTTP
+    //   completion. Set by ParsingReply; consumed by ToolCallPending (as
+    //   the assistant echo), by NudgePending (as the trigger to write a
+    //   nudge against), and by Done (becomes finalContent once validated).
+    std::string content;
+    // `firstTurnRaw`: the ORIGINAL model output on the final-reply turn,
+    //   captured BEFORE any nudge mutate the conversation. The synth
+    //   fallback's WARN log correlates "model honored response_format
+    //   originally, nudge re-broke it" vs "model has NEVER honored
+    //   response_format". Mirrors generate():1281.
+    std::string firstTurnRaw;
+    // `nudgeCount`: 0..maxRetries(=2). Incremented on each nudge attempt;
+    //   bounded so a chatty-non-compliant model can't loop forever.
+    int nudgeCount = 0;
+
+    bool nudged = false;              // set on first nudge; never re-nudge
+    std::string finalContent;         // set when phase == Done
+
+    // Step 4 back-compat: when the Step-4 synchronous-continuation seam
+    // fires (now removed in Step 5, but kept as a flag so emitReplyAndLog
+    // can skip ctxManager row writes — generate() logs them inline). Step
+    // 5 leaves this false; emitReplyAndLog writes the rows. See the
+    // emitReplyAndLog impl for the dual-write avoidance contract.
+    bool skipLLMInternalLog = false;
+
+    // Retry scheduling. Set when a 429/5xx decides to wait before
+    // the next attempt; the loop polls steady_clock and re-arms
+    // when retryReadyAt <= now (spec §3.2).
+    std::chrono::steady_clock::time_point retryReadyAt{};
+
+    // Per-request step counter for the 429-pool-exhausted fallback path
+    // (AwaitingRetryBackoff entries where the origin sent NO Retry-After).
+    // Mirrors driveHttpRetry's local fourXxPoolExhaustedRetries: each entry
+    // to AwaitingRetryBackoff with no hint calls backoffFor429(count++),
+    // producing 1s, 2s, 4s, 8s, 16s, 30s-cap with ±20% jitter — so a request
+    // that 429s through multiple cooldowns waits progressively longer, and
+    // 4 concurrent in-flight requests that 429 together wake at distinct
+    // jittered offsets (don't re-collide at the next sliding-window tick).
+    // Per-request (not per-rotator) so each new InflightRequest starts at
+    // step 0; rotator's currentIndex_ rotation is independent.
+    std::size_t rateLimitedAttempts = 0;
+
+    InflightPhase phase = InflightPhase::BuildingBody;
+  };
+
+  // Step the state machine for one InflightRequest. Called by
+  // processAsyncBatch on every curl_multi_info_read completion AND
+  // when retryReadyAt has elapsed (spec §2.3 step 4 and 5). Decides:
+  //   - Done -> emitReplyAndLog (caller-owned cleanup of InflightRequest)
+  //   - ToolCallPending -> re-arm easy with tool_result messages
+  //   - NudgePending -> re-arm easy with nudge message
+  //   - AwaitingRetryBackoff -> set retryReadyAt from Retry-After (or
+  //     kFallbackRetryAfter), rotate perRequestRotator, mark phase
+  //   - InflightHTTP -> curl_multi_add_handle, return
+  // Returns true if the request should be re-added to `multi` (loop
+  // re-adds on true). Returns false if the request is Done (loop
+  // removes and cleans up).
+  bool stepInflight(InflightRequest& req);
+
+  // Build the per-attempt curl_easy_setopt chain for one HTTP attempt
+  // against `provider`. This is the multi-handle lift of `performWithRotation`'s
+  // `perform` lambda body (llama_client.cpp:604-700): it sets URL, headers,
+  // POSTFIELDS, WRITEDATA, HEADERDATA, and the static setopts
+  // (WRITEFUNCTION, SSL, CONNECTTIMEOUT, TIMEOUT, MAXFILESIZE,
+  // HEADERFUNCTION, all of which are set inside performWithRotation
+  // today but can be safely re-set per attempt — they're idempotent).
+  //
+  // Caller holds the easy handle ready; this method does NOT call
+  // curl_easy_perform. Returns the built request body string (kept
+  // alive on the InflightRequest so curl's POSTFIELDS pointer remains
+  // valid for the duration of the in-flight transfer).
+  std::string buildAndStartAttempt(InflightRequest& req,
+                                   const Provider& provider);
+
+  // Emit the final reply (via a caller-supplied callback) + log the
+  // assistant row to ContextManager. Called by stepInflight when phase
+  // transitions to Done. The callback indirection keeps llama_client
+  // decoupled from the reply-sink implementation. For now, llama_client
+  // uses ctxManager_->logAssistantMessage (a ContextManager method) and
+  // a function<> for the reply emit. The caller (processAsyncBatch)
+  // wires the reply emit to a lambda that delivers the message.
+  void emitReplyAndLog(InflightRequest& req,
+                       std::function<void(const std::string& message)> emit);
+};
+
+} // namespace nexus
+
+#endif

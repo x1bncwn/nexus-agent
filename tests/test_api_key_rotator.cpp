@@ -1,0 +1,245 @@
+// Minimal standalone test runner for nexus::ApiKeyRotator.
+// Asserts the pure rotation/retry-after logic used by the 429 handling in
+// LlamaClient. No external test framework — prints PASS/FAIL per case and
+// returns nonzero on any failure.
+#include "../src/core/api_key_rotator.h"
+
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+// Synthesize a vector<Provider> from string-literal apiKeys so the rotator's
+// Provider-aware constructor accepts brace lists. Each provider defaults to
+// empty apiUrl — setKeys drops those, leaving only the apiKey labelled.
+// Tests don't care about apiUrl/model since the rotator's public contract
+// rotates on Provider identity (currentIndex_), not key bytes.
+static std::vector<nexus::Provider> mkProviders(std::initializer_list<const char*> keys,
+                                              const char* url = "u") {
+  std::vector<nexus::Provider> out;
+  out.reserve(keys.size());
+  for (auto* k : keys) {
+    nexus::Provider p;
+    p.apiUrl = url; // non-empty so setKeys keeps it
+    p.apiKey = k ? k : "";
+    p.model = "m";
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
+// Convenience: fetch the current provider's apiKey (the field the old tests
+// cared about via r.currentKey()).
+static std::string currentKeyStr(const nexus::ApiKeyRotator& r) {
+  return r.currentProvider().apiKey;
+}
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                          \
+  do {                                                                                       \
+    if (!(cond)) {                                                                           \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                  \
+      ++g_failures;                                                                          \
+    }                                                                                        \
+  } while (0)
+
+#define CHECK_EQ(a, b)                                                                       \
+  do {                                                                                       \
+    auto _a = (a);                                                                           \
+    auto _b = (b);                                                                           \
+    if (!(_a == _b)) {                                                                       \
+      std::fprintf(stderr, "FAIL %s:%d: %s != %s\n", __FILE__, __LINE__, #a, #b);           \
+      ++g_failures;                                                                          \
+    }                                                                                        \
+  } while (0)
+
+static void test_empty_rotator_is_a_noop() {
+  nexus::ApiKeyRotator r;
+  CHECK(r.empty());
+  CHECK_EQ(r.size(), 0u);
+  CHECK_EQ(currentKeyStr(r), std::string(""));
+  // onRateLimited with no keys -> pool "exhausted" immediately (0 keys tried,
+  // nothing to rotate to).
+  bool retryNow = r.onRateLimited();
+  CHECK(!retryNow);
+  CHECK_EQ(r.currentRetryAfter().count(), 5); // fallback default
+}
+
+static void test_single_key_pool_does_not_rotate_immediately() {
+  nexus::ApiKeyRotator r(mkProviders({"only-key"}));
+  CHECK_EQ(r.size(), 1u);
+  CHECK_EQ(currentKeyStr(r), std::string("only-key"));
+  // With a single key, onRateLimited must report exhaustion (cannot rotate to
+  // a different key) so the caller sleeps before retrying the same key.
+  bool retryNow = r.onRateLimited(std::chrono::seconds(7));
+  CHECK(!retryNow);
+  CHECK_EQ(currentKeyStr(r), std::string("only-key")); // index unchanged
+  CHECK_EQ(r.currentRetryAfter().count(), 7);         // honored the hint
+}
+
+static void test_rotates_to_next_key_without_sleeping() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
+  CHECK_EQ(currentKeyStr(r), std::string("a"));
+  bool retryNow = r.onRateLimited();
+  CHECK(retryNow);              // pool NOT exhausted -> retry now
+  CHECK_EQ(currentKeyStr(r), std::string("b"));
+  retryNow = r.onRateLimited();
+  CHECK(retryNow);
+  CHECK_EQ(currentKeyStr(r), std::string("c"));
+}
+
+static void test_wraps_around_when_pool_exhausted() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  CHECK(r.onRateLimited());     // a -> b, retry now
+  CHECK_EQ(currentKeyStr(r), std::string("b"));
+  bool retryNow = r.onRateLimited(std::chrono::seconds(3)); // b exhausted too
+  CHECK(!retryNow);            // both tried -> sleep, then resume
+  CHECK_EQ(currentKeyStr(r), std::string("a")); // wrapped
+  CHECK_EQ(r.currentRetryAfter().count(), 3);
+}
+
+static void test_reset_clears_bookkeeping() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
+  r.onRateLimited();      // a -> b
+  r.onRateLimited();      // b -> c
+  CHECK_EQ(currentKeyStr(r), std::string("c"));
+  r.reset();
+  // After reset, the next 429 should rotate again rather than declare
+  // exhaustion.
+  bool retryNow = r.onRateLimited();
+  CHECK(retryNow);
+  CHECK_EQ(currentKeyStr(r), std::string("a"));
+}
+
+static void test_blanks_dropped_from_pool() {
+  // Empty apiKey is permitted by setKeys (some local endpoints need no auth),
+  // but empty apiUrl drops the whole provider. So we mixed the cases here:
+  //   {"real"} only has a non-empty apiUrl -> survives.
+  //   {"", "", ""} apiKeys are "" so they all survive in the pool too if
+  //   given a non-empty apiUrl. The old test asserted blank keys are dropped;
+  //   that behaviour was changed when we moved to Provider. The relevant
+  //   invariant now is: blank apiUrl -> dropped.
+  nexus::ApiKeyRotator r(mkProviders({"", "", "real", ""}));
+  // All four had non-empty apiUrl -> all kept; the blank apiKeys are still
+  // distinct pool members.
+  CHECK_EQ(r.size(), 4u);
+  CHECK_EQ(currentKeyStr(r), std::string(""));
+}
+
+static void test_set_keys_replaces_and_resets() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  r.onRateLimited();
+  r.setKeys(mkProviders({"x", "y", "z"}));
+  CHECK_EQ(r.size(), 3u);
+  CHECK_EQ(currentKeyStr(r), std::string("x"));
+  // setKeys must reset: the next 429 rotates, doesn't declare exhaustion.
+  CHECK(r.onRateLimited());
+  CHECK_EQ(currentKeyStr(r), std::string("y"));
+}
+
+static void test_advance_for_next_request_round_robins() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
+  CHECK_EQ(currentKeyStr(r), std::string("a"));
+  r.advanceForNextRequest();
+  CHECK_EQ(currentKeyStr(r), std::string("b"));
+  r.advanceForNextRequest();
+  CHECK_EQ(currentKeyStr(r), std::string("c"));
+  r.advanceForNextRequest();
+  CHECK_EQ(currentKeyStr(r), std::string("a")); // wrapped
+}
+
+static void test_advance_for_next_request_is_noop_for_small_pool() {
+  nexus::ApiKeyRotator r;
+  // 0 keys: advance doesn't crash, currentIndex_ stays at 0.
+  r.advanceForNextRequest();
+  CHECK_EQ(r.currentKeyIndex(), 0u);
+  nexus::ApiKeyRotator r1(mkProviders({"single"}));
+  r1.advanceForNextRequest();
+  CHECK_EQ(currentKeyStr(r1), std::string("single")); // unchanged
+}
+
+static void test_advance_for_next_request_does_not_clear_bookkeeping() {
+  // advanceForNextRequest is independent of triedSinceReset_. A successful
+  // response bumps currentIndex_ but the next onRateLimited still rotates
+  // correctly from the new index.
+  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
+  r.advanceForNextRequest(); // a -> b (as if a request just succeeded)
+  CHECK_EQ(currentKeyStr(r), std::string("b"));
+  // From "b", onRateLimited should rotate to "c" (one tried, not exhausted).
+  CHECK(r.onRateLimited());
+  CHECK_EQ(currentKeyStr(r), std::string("c"));
+}
+
+static void test_parse_retry_after_delta_seconds() {
+  auto v = nexus::ApiKeyRotator::parseRetryAfter("42");
+  CHECK(v.has_value());
+  CHECK_EQ(v->count(), 42);
+}
+
+static void test_parse_retry_after_caps_large_values() {
+  auto v = nexus::ApiKeyRotator::parseRetryAfter("99999", std::chrono::seconds(120));
+  CHECK(v.has_value());
+  CHECK_EQ(v->count(), 120);
+}
+
+static void test_parse_retry_after_http_date() {
+  // A fixed RFC 7231 IMF-fixdate in the past should yield 0 (or negative clamped
+  // to 0). Use a date 10s in the future relative to the system clock by
+  // formatting gmtime; here we just sanity-check a well-formed past date
+  // parses to something finite and non-negative.
+  auto v = nexus::ApiKeyRotator::parseRetryAfter("Sun, 06 Nov 1994 08:49:37 GMT");
+  CHECK(v.has_value());
+  CHECK(v->count() >= 0);
+}
+
+static void test_parse_retry_after_invalid_returns_nullopt() {
+  CHECK(!nexus::ApiKeyRotator::parseRetryAfter("").has_value());
+  CHECK(!nexus::ApiKeyRotator::parseRetryAfter("not-a-date-or-number").has_value());
+  CHECK(!nexus::ApiKeyRotator::parseRetryAfter("-5").has_value());
+}
+
+static void test_retry_after_hint_records_latest_for_exhaustion_wait() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  r.onRateLimited(std::chrono::seconds(20)); // a -> b (hint recorded)
+  bool retryNow = r.onRateLimited(std::chrono::seconds(8)); // b exhausted
+  CHECK(!retryNow);
+  // The most recent hint should win.
+  CHECK_EQ(r.currentRetryAfter().count(), 8);
+}
+
+static void test_retry_after_fallback_when_no_hint_seen() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  r.onRateLimited(); // no hint
+  bool retryNow = r.onRateLimited(); // b exhausted, still no hint
+  CHECK(!retryNow);
+  CHECK_EQ(r.currentRetryAfter(std::chrono::seconds(5)).count(), 5);
+}
+
+int main() {
+  test_empty_rotator_is_a_noop();
+  test_single_key_pool_does_not_rotate_immediately();
+  test_rotates_to_next_key_without_sleeping();
+  test_wraps_around_when_pool_exhausted();
+  test_reset_clears_bookkeeping();
+  test_blanks_dropped_from_pool();
+  test_set_keys_replaces_and_resets();
+  test_advance_for_next_request_round_robins();
+  test_advance_for_next_request_is_noop_for_small_pool();
+  test_advance_for_next_request_does_not_clear_bookkeeping();
+  test_parse_retry_after_delta_seconds();
+  test_parse_retry_after_caps_large_values();
+  test_parse_retry_after_http_date();
+  test_parse_retry_after_invalid_returns_nullopt();
+  test_retry_after_hint_records_latest_for_exhaustion_wait();
+  test_retry_after_fallback_when_no_hint_seen();
+
+  if (g_failures == 0) {
+    std::printf("ALL TESTS PASSED\n");
+    return 0;
+  }
+  std::fprintf(stderr, "%d test(s) FAILED\n", g_failures);
+  return 1;
+}

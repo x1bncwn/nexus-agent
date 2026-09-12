@@ -1,0 +1,799 @@
+// Builtin native tools for nexus-agent: shell, read_file, write_file,
+// edit_file, glob, grep, web_search, think, ask_user, remember. Registered
+// via registerBuiltinTools(); the ask/remember instances are reachable
+// from the agent/agent-side wiring through ToolManager::getToolInstance.
+#include "core/tool_manager.h"
+#include "agent_tools.h"
+#include "native_tool.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <fstream>
+#include <regex>
+#include <sstream>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <filesystem>
+#include <functional>
+#include <optional>
+
+#include <curl/curl.h>
+
+#include <json/json.h>
+#include "core/logger.hpp"
+
+namespace fs = std::filesystem;
+using nexus::NativeTool;
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// helper: JSON schema builders
+Json::Value strSchema(const std::string& desc) {
+  Json::Value s;
+  s["type"] = "string";
+  s["description"] = desc;
+  return s;
+}
+
+Json::Value objSchema(Json::Value props, Json::Value required) {
+  Json::Value s;
+  s["type"] = "object";
+  s["properties"] = std::move(props);
+  s["required"] = std::move(required);
+  s["additionalProperties"] = false;
+  return s;
+}
+
+Json::Value arrOf(std::initializer_list<const char*> items) {
+  Json::Value a(Json::arrayValue);
+  for (const char* s : items) a.append(s);
+  return a;
+}
+
+// ---------------------------------------------------------------------------
+// shell — fork+execvp only (no bash -c / system(3)), argv-array input, 60s
+// wall-clock
+// SIGKILL timeout, stdout of the last pipeline stage + fan-in stderr captured,
+// JSON envelope result. See the original's design comments there; the
+// no-shell threat model carries over unchanged.
+constexpr int kShellTimeoutSeconds = 60;
+constexpr std::size_t kReadChunk = 16384;
+
+struct Stage { std::vector<std::string> argv; };
+struct RunResult {
+  std::string out, err;
+  int exit_code = -1;
+  // Per-stage exit codes, keyed by index, so the caller can see WHICH stage
+  // of a pipeline failed (the "how does the pipeline give feedback" gap).
+  std::vector<int> stageExitCodes;
+  bool timed_out = false;
+  std::string error;
+};
+
+RunResult runPipeline(const std::vector<Stage>& stages) {
+  RunResult r;
+  const std::size_t n = stages.size();
+  if (n == 0) { r.error = "empty pipeline"; return r; }
+  r.stageExitCodes.assign(n, -1);
+
+  std::vector<std::array<int, 2>> inter(n > 0 ? n - 1 : 0);
+  std::array<int, 2> cap{-1, -1}, errcap{-1, -1};
+  auto closeAll = [&]() {
+    for (auto& p : inter) { if (p[0] >= 0) close(p[0]); if (p[1] >= 0) close(p[1]); }
+    if (cap[0] >= 0) close(cap[0]);
+    if (cap[1] >= 0) close(cap[1]);
+    if (errcap[0] >= 0) close(errcap[0]);
+    if (errcap[1] >= 0) close(errcap[1]);
+  };
+  for (auto& p : inter)
+    if (pipe(p.data()) != 0) { r.error = "pipe() failed"; return r; }
+  if (pipe(cap.data()) != 0) { closeAll(); r.error = "capture pipe failed"; return r; }
+  if (pipe(errcap.data()) != 0) { closeAll(); r.error = "stderr capture pipe failed"; return r; }
+
+  std::vector<pid_t> children;
+  children.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    pid_t pid = fork();
+    if (pid < 0) {
+      r.error = "fork() failed";
+      closeAll();
+      for (pid_t ch : children) { kill(ch, SIGKILL); waitpid(ch, nullptr, 0); }
+      return r;
+    }
+    if (pid == 0) {
+      setpgid(0, 0);
+      if (i > 0) dup2(inter[i - 1][0], STDIN_FILENO);
+      if (i + 1 < n) dup2(inter[i][1], STDOUT_FILENO);
+      else dup2(cap[1], STDOUT_FILENO);
+      dup2(errcap[1], STDERR_FILENO);
+      for (auto& p : inter) { close(p[0]); close(p[1]); }
+      close(cap[0]); close(cap[1]); close(errcap[0]); close(errcap[1]);
+      std::vector<std::vector<char>> storage;
+      std::vector<char*> ptrs;
+      storage.reserve(stages[i].argv.size());
+      ptrs.reserve(stages[i].argv.size() + 1);
+      for (const auto& s : stages[i].argv) {
+        storage.emplace_back(s.begin(), s.end());
+        storage.back().push_back('\0');
+        ptrs.push_back(storage.back().data());
+      }
+      ptrs.push_back(nullptr);
+      execvp(stages[i].argv.front().c_str(), ptrs.data());
+      std::string e = "execvp failed: " + std::string(strerror(errno));
+      ssize_t w = write(STDERR_FILENO, e.data(), e.size());
+      (void)w;
+      _exit(127);
+    }
+    children.push_back(pid);
+  }
+
+  for (auto& p : inter) { close(p[0]); close(p[1]); }
+  close(cap[1]); close(errcap[1]);
+  int cf = fcntl(cap[0], F_GETFL, 0);   if (cf >= 0) fcntl(cap[0], F_SETFL, cf | O_NONBLOCK);
+  int ef = fcntl(errcap[0], F_GETFL, 0); if (ef >= 0) fcntl(errcap[0], F_SETFL, ef | O_NONBLOCK);
+
+  auto drainFd = [](int fd, std::string& out) -> bool {
+    std::array<char, kReadChunk> buf;
+    for (;;) {
+      ssize_t nrd = read(fd, buf.data(), buf.size());
+      if (nrd > 0) { out.append(buf.data(), (std::size_t)nrd); continue; }
+      if (nrd == 0) return true;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
+      return true;
+    }
+  };
+
+  auto start = std::chrono::steady_clock::now();
+  bool timed_out = false, all_reaped = false;
+  int last_status = 0;
+  while (!all_reaped) {
+    std::vector<struct pollfd> pfds;
+    if (cap[0] >= 0) pfds.push_back({cap[0], POLLIN, 0});
+    if (errcap[0] >= 0) pfds.push_back({errcap[0], POLLIN, 0});
+    if (!pfds.empty()) {
+      int pret = poll(pfds.data(), pfds.size(), 1000);
+      if (pret >= 0) {
+        for (const auto& pfd : pfds) {
+          if (pfd.revents == 0) continue;
+          if (pfd.fd == cap[0] && cap[0] >= 0 && drainFd(cap[0], r.out)) { close(cap[0]); cap[0] = -1; }
+          else if (pfd.fd == errcap[0] && errcap[0] >= 0 && drainFd(errcap[0], r.err)) { close(errcap[0]); errcap[0] = -1; }
+        }
+      }
+    } else {
+      struct timespec ts{0, 25 * 1000000}; nanosleep(&ts, nullptr);
+    }
+    bool progressed = false;
+    for (std::size_t i = 0; i < children.size(); ++i) {
+      if (children[i] <= 0) continue;
+      int status;
+      pid_t wr = waitpid(children[i], &status, WNOHANG);
+      if (wr == children[i]) {
+        if (WIFEXITED(status)) r.stageExitCodes[i] = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status)) r.stageExitCodes[i] = -WTERMSIG(status);
+        if (i == children.size() - 1) {
+          if (WIFEXITED(status)) last_status = WEXITSTATUS(status);
+          else if (WIFSIGNALED(status)) last_status = -WTERMSIG(status);
+        }
+        children[i] = -1; progressed = true;
+      } else if (wr < 0 && errno == ECHILD) { children[i] = -1; progressed = true; }
+    }
+    all_reaped = true;
+    for (pid_t cch : children) if (cch > 0) { all_reaped = false; break; }
+    if (all_reaped) break;
+    if (!timed_out && std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::steady_clock::now() - start).count() >=
+                          kShellTimeoutSeconds) {
+      timed_out = true;
+      for (pid_t cch : children) if (cch > 0) kill(cch, SIGKILL);
+    }
+    if (!progressed) { struct timespec ts{0, 25 * 1000000}; nanosleep(&ts, nullptr); }
+  }
+  if (cap[0] >= 0) drainFd(cap[0], r.out);
+  if (errcap[0] >= 0) drainFd(errcap[0], r.err);
+  if (cap[0] >= 0) close(cap[0]);
+  if (errcap[0] >= 0) close(errcap[0]);
+
+  if (timed_out) {
+    r.timed_out = true;
+    r.out = "(timeout after " + std::to_string(kShellTimeoutSeconds) +
+            "s; partial output follows)\n" + r.out;
+    return r;
+  }
+  r.exit_code = last_status;
+  return r;
+}
+
+class ShellTool : public NativeTool {
+public:
+  std::string name() const override { return "shell"; }
+  std::string description() const override {
+    return "Run a command binary directly via execvp (NO shell). Accepts "
+           "{\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]} or "
+           "{\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",...]]}. A free-form "
+           "`command` string is rejected by design.";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["bin"] = strSchema("binary to exec (resolved via $PATH)");
+    Json::Value arr;
+    arr["type"] = "array";
+    arr["items"] = strSchema("argv element");
+    props["args"] = arr;
+    props["pipeline"] = []{
+      Json::Value p;
+      p["type"] = "array";
+      Json::Value stage;
+      stage["type"] = "array";
+      stage["items"] = strSchema("argv element");
+      p["items"] = stage;
+      return p;
+    }();
+    return objSchema(std::move(props), Json::Value(Json::arrayValue));
+  }
+  std::string execute(const Json::Value& args) override {
+    // Legacy single-string shell form is REJECTED — that rejection IS the
+    // no-shell security model.
+    if (args.isMember("command")) {
+      return "Error: shell tool does not accept a free-form `command` string "
+             "(no shell). Emit {\"bin\":...,\"args\":[...]} or {\"pipeline\":[[...]]}";
+    }
+    std::vector<Stage> stages;
+    if (args.isMember("pipeline")) {
+      if (!args["pipeline"].isArray() || args["pipeline"].empty())
+        return "Error: `pipeline` must be a non-empty JSON array of arrays";
+      for (const auto& stg : args["pipeline"]) {
+        Stage s;
+        if (!stg.isArray() || stg.empty())
+          return "Error: each pipeline stage must be a non-empty JSON array";
+        for (const auto& e : stg) {
+          if (!e.isString()) return "Error: each argv element must be a string";
+          s.argv.push_back(e.asString());
+        }
+        stages.push_back(std::move(s));
+      }
+    } else if (args.isMember("bin")) {
+      if (!args["bin"].isString() || args["bin"].asString().empty())
+        return "Error: `bin` must be a non-empty string";
+      Stage s;
+      s.argv.push_back(args["bin"].asString());
+      if (args.isMember("args") && args["args"].isArray())
+        for (const auto& a : args["args"]) {
+          if (!a.isString()) return "Error: each `args` element must be a string";
+          s.argv.push_back(a.asString());
+        }
+      stages.push_back(std::move(s));
+    } else {
+      return "Error: shell tool requires either `bin`+`args` or `pipeline`";
+    }
+
+    auto res = runPipeline(stages);
+    if (!res.error.empty()) return "Error: " + res.error;
+    Json::StreamWriterBuilder wb;
+    wb["indentation"] = "";
+    Json::Value out(Json::objectValue);
+    out["exit_code"] = res.exit_code;
+    // Per-stage codes: index i -> stage i's exit. The model can then tell
+    // which stage of a pipeline failed/succeeded rather than inferring from
+    // the final stage only (the no-feedback gap).
+    Json::Value stageCodes(Json::arrayValue);
+    for (int code : res.stageExitCodes) stageCodes.append(code);
+    out["stage_exit_codes"] = std::move(stageCodes);
+    out["stdout"] = res.out;
+    out["stderr"] = res.err;
+    out["timed_out"] = res.timed_out;
+    return Json::writeString(wb, out);
+  }
+};
+
+}  // namespace
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// read_file — path + optional line range (1-based). Hard byte cap so a huge
+// file can't blow the request body (mirrors the original's cap rationale).
+class ReadFileTool : public NativeTool {
+public:
+  std::string name() const override { return "read_file"; }
+  std::string description() const override {
+    return "Read a text file. Args: {\"path\": string, \"offset_line\"?: int (1-based), \"max_lines\"?: int}. Returns numbered lines.";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["path"] = strSchema("absolute or cwd-relative file path");
+    Json::Value num; num["type"] = "integer";
+    props["offset_line"] = num;
+    props["max_lines"] = num;
+    return objSchema(std::move(props), arrOf({"path"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    if (!args.isMember("path") || !args["path"].isString())
+      return "Error: `path` required";
+    const std::string path = args["path"].asString();
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return "Error: cannot open " + path;
+    int offset = args.get("offset_line", 1).asInt();
+    if (offset < 1) offset = 1;
+    int maxLines = args.get("max_lines", 1000).asInt();
+    if (maxLines < 1) maxLines = 1000;
+    constexpr std::size_t kMaxBytes = 512 * 1024;
+    std::string out;
+    std::string line;
+    int lineno = 0, emitted = 0;
+    while (emitted < maxLines && std::getline(f, line)) {
+      ++lineno;
+      if (lineno < offset) continue;
+      out += std::to_string(lineno) + "\t" + line + "\n";
+      if (out.size() > kMaxBytes) { out += "...(truncated at 512KB)\n"; break; }
+      ++emitted;
+    }
+    if (emitted == 0 && lineno == 0) return "(empty file)";
+    if (emitted == 0) return "(offset beyond end of file)";
+    return out;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// write_file — full-content write. Overwrites existing files.
+class WriteFileTool : public NativeTool {
+public:
+  std::string name() const override { return "write_file"; }
+  std::string description() const override {
+    return "Write content to a file (overwrites). Args: {\"path\": string, \"content\": string}";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["path"] = strSchema("file path");
+    props["content"] = strSchema("full file content to write");
+    return objSchema(std::move(props), arrOf({"content", "path"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    if (!args.isMember("path") || !args["path"].isString() ||
+        !args.isMember("content") || !args["content"].isString())
+      return "Error: `path` and `content` required";
+    const std::string path = args["path"].asString();
+    std::error_code ec;
+    fs::create_directories(fs::path(path).parent_path(), ec);
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return "Error: cannot open " + path + " for writing";
+    const std::string content = args["content"].asString();
+    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    if (!f.good()) return "Error: write failed for " + path;
+    return "Wrote " + std::to_string(content.size()) + " bytes to " + path;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// edit_file — exact old_string -> new_string replacement (Edit-tool contract:
+// old must match exactly and uniquely unless replace_all).
+class EditFileTool : public NativeTool {
+public:
+  std::string name() const override { return "edit_file"; }
+  std::string description() const override {
+    return "Exact string replacement in an existing file. Args: {\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\"?: bool}. Fails unless old_string matches exactly (and uniquely, unless replace_all).";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["path"] = strSchema("existing file path");
+    props["old_string"] = strSchema("exact text to find");
+    props["new_string"] = strSchema("replacement text");
+    Json::Value b; b["type"] = "boolean";
+    props["replace_all"] = b;
+    return objSchema(std::move(props),
+                     arrOf({"old_string", "new_string", "path"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    if (!args.isMember("path") || !args["path"].isString() ||
+        !args.isMember("old_string") || !args["old_string"].isString() ||
+        !args.isMember("new_string") || !args["new_string"].isString())
+      return "Error: `path`, `old_string`, `new_string` required";
+    const std::string path = args["path"].asString();
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return "Error: cannot open " + path;
+    std::string content((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>());
+    f.close();
+
+    const std::string& oldS = args["old_string"].asString();
+    const std::string& newS = args["new_string"].asString();
+    if (oldS.empty()) return "Error: `old_string` must not be empty";
+
+    std::size_t pos = 0;
+    int hits = 0;
+    std::size_t first = std::string::npos;
+    while ((pos = content.find(oldS, pos)) != std::string::npos) {
+      if (hits == 0) first = pos;
+      ++hits;
+      pos += oldS.size();
+    }
+    if (hits == 0)
+      return "Error: old_string not found in " + path +
+             " (must match exactly, including whitespace)";
+    const bool replaceAll =
+        args.isMember("replace_all") && args["replace_all"].asBool();
+    if (hits > 1 && !replaceAll)
+      return "Error: old_string matched " + std::to_string(hits) +
+             " times; provide more surrounding context or set replace_all=true";
+
+    std::string out;
+    if (replaceAll) {
+      out.reserve(content.size());
+      pos = 0;
+      std::size_t next;
+      while ((next = content.find(oldS, pos)) != std::string::npos) {
+        out.append(content, pos, next - pos);
+        out.append(newS);
+        pos = next + oldS.size();
+      }
+      out.append(content, pos, std::string::npos);
+    } else {
+      out = content;
+      out.replace(first, oldS.size(), newS);
+    }
+
+    std::ofstream w(path, std::ios::binary | std::ios::trunc);
+    if (!w.is_open()) return "Error: cannot reopen " + path + " for writing";
+    w.write(out.data(), static_cast<std::streamsize>(out.size()));
+    if (!w.good()) return "Error: write failed for " + path;
+    return "Edited " + path + " (" + std::to_string(hits) +
+           (replaceAll ? " occurrence(s) replaced)" : " occurrence replaced)");
+  }
+};
+
+// ---------------------------------------------------------------------------
+// glob / grep — std::filesystem walk with gitignore-free simplicity (v1):
+// glob matches a shell pattern against paths under `pattern`'s directory;
+// grep regex-searches file contents.
+std::vector<fs::path> walkFiles(const fs::path& root, int depthCap = 12) {
+  std::vector<fs::path> out;
+  std::error_code ec;
+  if (!fs::exists(root, ec)) return out;
+  if (fs::is_regular_file(root, ec)) { out.push_back(root); return out; }
+  std::function<void(const fs::path&, int)> walk =
+      [&](const fs::path& dir, int depth) {
+        if (depth > depthCap) return;
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+          if (ec) return;
+          // Skip VCS metadata + build dirs — noise for both tools.
+          const std::string fn = e.path().filename().string();
+          if (fn == ".git" || fn == "node_modules" || fn == "build") continue;
+          if (e.is_directory(ec)) walk(e.path(), depth + 1);
+          else if (e.is_regular_file(ec)) out.push_back(e.path());
+        }
+      };
+  walk(root, 0);
+  return out;
+}
+
+class GlobTool : public NativeTool {
+public:
+  std::string name() const override { return "glob"; }
+  std::string description() const override {
+    return "Find files by shell wildcard pattern (fnmatch-style, e.g. \"src/**/*.h\", \"*.cpp\"). Args: {\"pattern\": string, \"root\"?: string (default .)}";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["pattern"] = strSchema("wildcard pattern (* ? [abc] ** for recursive)");
+    props["root"] = strSchema("search root directory (default: cwd)");
+    return objSchema(std::move(props), arrOf({"pattern"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    if (!args.isMember("pattern") || !args["pattern"].isString())
+      return "Error: `pattern` required";
+    const std::string pattern = args["pattern"].asString();
+    fs::path root = args.isMember("root") && args["root"].isString()
+                        ? fs::path(args["root"].asString())
+                        : fs::path(".");
+    auto files = walkFiles(root);
+
+    // Translate shell pattern to regex: ** -> .* (crosses '/'), * -> [^/]*,
+    // ? -> [^/], escape everything else.
+    std::string rx = "^";
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+      char ch = pattern[i];
+      if (ch == '*') {
+        if (i + 1 < pattern.size() && pattern[i + 1] == '*') {
+          rx += ".*";
+          ++i;
+          if (i + 1 < pattern.size() && pattern[i + 1] == '/') ++i;  // fold **/
+        } else {
+          rx += "[^/]*";
+        }
+      } else if (ch == '?') rx += "[^/]";
+      else if (std::string(".+(){}|^$\\[]").find(ch) != std::string::npos) {
+        rx += '\\'; rx += ch;
+      } else rx += ch;
+    }
+    rx += '$';
+    std::regex re(rx);
+
+    int count = 0;
+    std::string out;
+    for (const auto& p : files) {
+      std::string rel = fs::relative(p, root).generic_string();
+      if (rel.empty()) rel = p.generic_string();
+      if (std::regex_match(rel, re) ||
+          std::regex_match(p.generic_string(), re)) {
+        out += rel + "\n";
+        if (++count >= 200) { out += "...(capped at 200)\n"; break; }
+      }
+    }
+    return count ? out : "No matches for pattern: " + pattern;
+  }
+};
+
+class GrepTool : public NativeTool {
+public:
+  std::string name() const override { return "grep"; }
+  std::string description() const override {
+    return "Regex search over file contents under a directory. Args: {\"pattern\": string (ECMAScript regex), \"root\"?: string, \"glob\"?: string (file filter like *.h)}. Returns path:line:text matches (capped).";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["pattern"] = strSchema("ECMAScript regex");
+    props["root"] = strSchema("search root (default: cwd)");
+    props["glob"] = strSchema("optional filename filter, e.g. *.cpp");
+    return objSchema(std::move(props), arrOf({"pattern"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    if (!args.isMember("pattern") || !args["pattern"].isString())
+      return "Error: `pattern` required";
+    std::regex re;
+    try {
+      re.assign(args["pattern"].asString());
+    } catch (const std::regex_error& e) {
+      return std::string("Error: bad regex: ") + e.what();
+    }
+    fs::path root = args.isMember("root") && args["root"].isString()
+                        ? fs::path(args["root"].asString())
+                        : fs::path(".");
+    std::optional<std::regex> fileFilter;
+    if (args.isMember("glob") && args["glob"].isString()) {
+      // Reuse glob translation via GlobTool's approach on basenames only.
+      std::string g = args["glob"].asString();
+      std::string rx = "^";
+      for (char ch : g) {
+        if (ch == '*') rx += "[^/]*";
+        else if (ch == '?') rx += "[^/]";
+        else if (std::string(".+(){}|^$\\[]").find(ch) != std::string::npos) {
+          rx += '\\'; rx += ch;
+        } else rx += ch;
+      }
+      rx += '$';
+      fileFilter.emplace(rx);
+    }
+
+    auto files = walkFiles(root);
+    int matches = 0;
+    std::string out;
+    for (const auto& p : files) {
+      if (fileFilter &&
+          !std::regex_match(p.filename().generic_string(), *fileFilter))
+        continue;
+      std::ifstream f(p, std::ios::binary);
+      if (!f.is_open()) continue;
+      std::string line;
+      int lineno = 0;
+      while (std::getline(f, line)) {
+        ++lineno;
+        if (std::regex_search(line, re)) {
+          out += p.generic_string() + ":" + std::to_string(lineno) + ":" +
+                 line + "\n";
+          if (++matches >= 200) {
+            out += "...(capped at 200 matches)\n";
+            return out;
+          }
+        }
+      }
+    }
+    return matches ? out : "No matches for pattern: " + args["pattern"].asString();
+  }
+};
+
+// ---------------------------------------------------------------------------
+// web_search — Serper.dev. NO hardcoded fallback API key; requires
+// SERPER_API_KEY in env.
+size_t serperWriteCb(void* contents, size_t sz, size_t nm, void* up) {
+  static_cast<std::string*>(up)->append(static_cast<char*>(contents), sz * nm);
+  return sz * nm;
+}
+
+class WebSearchTool : public NativeTool {
+public:
+  std::string name() const override { return "web_search"; }
+  std::string description() const override {
+    return "Web search via serper.dev (Google results). Args: {\"query\": string}. Requires SERPER_API_KEY env var.";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["query"] = strSchema("search query");
+    return objSchema(std::move(props), arrOf({"query"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    if (!args.isMember("query") || !args["query"].isString())
+      return "Error: query parameter required";
+    const char* api_key = std::getenv("SERPER_API_KEY");
+    if (!api_key || std::strlen(api_key) == 0)
+      return "Error: SERPER_API_KEY not set in environment";
+
+    CURL* curl = curl_easy_init();
+    if (!curl) return "Error: Failed to initialize curl";
+    char* encoded = curl_easy_escape(curl, args["query"].asCString(), -1);
+    if (!encoded) { curl_easy_cleanup(curl); return "Error: encode failed"; }
+    std::string url = "https://google.serper.dev/search?q=" + std::string(encoded);
+    curl_free(encoded);
+
+    std::string response;
+    struct curl_slist* headers = nullptr;
+    std::string auth = "X-API-KEY: " + std::string(api_key);
+    headers = curl_slist_append(headers, auth.c_str());
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, serperWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    CURLcode res = curl_easy_perform(curl);
+    curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
+    if (res != CURLE_OK) return "Error: Search request failed";
+
+    Json::Value data;
+    Json::CharReaderBuilder reader;
+    std::string errs;
+    std::istringstream iss(response);
+    if (!Json::parseFromStream(reader, iss, &data, &errs))
+      return "Error: Failed to parse search results";
+    std::stringstream result;
+    result << "Search results for \"" << args["query"].asString() << "\":\n";
+    if (data.isMember("answerBox") && data["answerBox"].isMember("answer"))
+      result << "Answer: " << data["answerBox"]["answer"].asString() << "\n\n";
+    if (data.isMember("organic") && data["organic"].isArray()) {
+      int count = 0;
+      for (const auto& item : data["organic"]) {
+        if (count >= 5) break;
+        std::string title = item.get("title", "").asString();
+        if (!title.empty()) {
+          result << (count + 1) << ". " << title << "\n   "
+                 << item.get("link", "").asString() << "\n   "
+                 << item.get("snippet", "").asString() << "\n\n";
+          ++count;
+        }
+      }
+      if (count == 0) result << "No detailed results found";
+    } else {
+      result << "No results found";
+    }
+    return result.str();
+  }
+};
+
+
+// ---------------------------------------------------------------------------
+// todo — minimal task-list for multi-step work, ported from pkimi-cli
+// Tools.pmod's tool_todo (conversation-scoped, no disk persistence).
+// Slightly richer than the original: items carry a pending/done flag.
+class TodoTool : public NativeTool {
+public:
+  std::string name() const override { return "todo"; }
+  std::string description() const override {
+    return "Track multi-step tasks. Args: {\"action\": \"add\"|\"done\"|\"remove\"|\"clear\"|\"list\", \"item\"?: string}. Conversation-scoped; returns the current list as JSON.";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["action"] = []{
+      Json::Value s; s["type"] = "string";
+      Json::Value e(Json::arrayValue);
+      e.append("add"); e.append("done"); e.append("remove");
+      e.append("clear"); e.append("list");
+      s["enum"] = e;
+      s["description"] = "operation on the task list";
+      return s;
+    }();
+    props["item"] = strSchema("task text (required for add/done/remove)");
+    return objSchema(std::move(props), arrOf({"action"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    const std::string action =
+        args.isMember("action") && args["action"].isString()
+            ? args["action"].asString() : "list";
+    const std::string item =
+        args.isMember("item") && args["item"].isString()
+            ? args["item"].asString() : "";
+
+    if (action == "add") {
+      if (item.empty()) return "Error: `item` required for add";
+      // Re-adding an existing open task is a no-op (idempotent, like pkimi).
+      bool exists = false;
+      for (auto& [text, done] : items_)
+        if (text == item && !done) { exists = true; break; }
+      if (!exists) items_.push_back({item, false});
+    } else if (action == "done" || action == "remove") {
+      if (item.empty()) return "Error: `item` required for " + action;
+      bool found = false;
+      if (action == "done") {
+        for (auto& [text, done] : items_)
+          if (text == item && !done) { done = true; found = true; break; }
+      } else {
+        for (auto it = items_.begin(); it != items_.end(); ++it)
+          if (it->first == item) { items_.erase(it); found = true; break; }
+      }
+      if (!found) return "Error: item not found: " + item +
+                         " | current: " + execute(Json::Value{});
+    } else if (action == "clear") {
+      items_.clear();
+    } else if (action != "list") {
+      return "Error: unknown action '" + action + "'";
+    }
+
+    Json::Value out(Json::objectValue);
+    Json::Value arr(Json::arrayValue);
+    for (const auto& [text, done] : items_) {
+      Json::Value t;
+      t["text"] = text;
+      t["done"] = done;
+      arr.append(t);
+    }
+    out["todos"] = arr;
+    Json::StreamWriterBuilder wb;
+    wb["indentation"] = "";
+    return Json::writeString(wb, out);
+  }
+private:
+  std::vector<std::pair<std::string, bool>> items_;  // (text, done)
+};
+
+// ---------------------------------------------------------------------------
+// think — reasoning scratchpad. The model "notes to itself"; no side effects
+// beyond transcript history (kimi's reasoning pattern ported from tool_use).
+class ThinkTool : public NativeTool {
+ public:
+  std::string name() const override { return "think"; }
+  std::string description() const override {
+    return "Scratchpad for working through a problem before acting. Arg: "
+           "{\"thought\": string}. No side effects; the note enters the "
+           "transcript so the next turn sees it.";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["thought"] = strSchema(
+        "the reasoning note to record (multi-line OK, plain text)");
+    return objSchema(std::move(props), arrOf({"thought"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    const std::string t =
+        args.isMember("thought") && args["thought"].isString()
+            ? args["thought"].asString() : "";
+    if (t.empty()) return "Error: empty thought";
+    Logger::log("[think] len=" + std::to_string(t.size()), Logger::DEBUG,
+                "tools");
+    return "noted.";
+  }
+};
+
+}  // namespace
+
+namespace nexus {
+
+void registerBuiltinTools(ToolManager& tm) {
+  tm.registerTool(std::make_unique<TodoTool>());
+  tm.registerTool(std::make_unique<ShellTool>());
+  tm.registerTool(std::make_unique<ReadFileTool>());
+  tm.registerTool(std::make_unique<WriteFileTool>());
+  tm.registerTool(std::make_unique<EditFileTool>());
+  tm.registerTool(std::make_unique<GlobTool>());
+  tm.registerTool(std::make_unique<GrepTool>());
+  tm.registerTool(std::make_unique<WebSearchTool>());
+  tm.registerTool(std::make_unique<ThinkTool>());
+  tm.registerTool(std::make_unique<AskUserTool>());
+  tm.registerTool(std::make_unique<RememberTool>());
+}
+
+}  // namespace nexus

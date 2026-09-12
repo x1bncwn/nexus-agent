@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.16)
+project(nexus-agent LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(CURL REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(jsoncpp REQUIRED)
+find_package(SQLite3 REQUIRED)
+
+# valijson is optional (JSON Schema validation of tool args / config).
+find_package(valijson QUIET)
+if(valijson_FOUND)
+  set(HAVE_VALIJSON ON)
+  message(STATUS "valijson found — schema validation enabled")
+else()
+  message(STATUS "valijson NOT found — building without schema validation")
+endif()
+
+# cpp-tui (single-header TUI) — pinned commit, never track main.
+include(FetchContent)
+FetchContent_Declare(
+  cpptui
+  GIT_REPOSITORY https://github.com/jonoton/cpp-tui.git
+  GIT_TAG        9543ee3c056583eea1fc44491c6c240f0df0b570
+)
+FetchContent_MakeAvailable(cpptui)
+
+add_executable(nexus-agent
+  src/main.cpp
+  src/core/api_key_rotator.cpp
+  src/core/http_retry.cpp
+  src/core/llm_rate_limiter.cpp
+  src/core/build_request_body.cpp
+  src/core/context_manager.cpp
+  src/core/tool_validator.cpp
+  src/core/tool_manager.cpp
+  src/core/sse_adapter.cpp
+  src/core/llama_client.cpp
+  src/tools/builtin_tools.cpp
+  src/config.cpp
+  src/agent.cpp
+  src/tui/file_tree_sidebar.cpp
+)
+target_include_directories(nexus-agent PRIVATE src)
+target_link_libraries(nexus-agent PRIVATE
+  CURL::libcurl OpenSSL::SSL OpenSSL::Crypto
+  jsoncpp_lib SQLite::SQLite3 cpptui::cpptui)
+if(HAVE_VALIJSON)
+  target_compile_definitions(nexus-agent PRIVATE HAVE_VALIJSON)
+endif()
+
+enable_testing()
+add_subdirectory(tests)
+

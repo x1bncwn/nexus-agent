@@ -1,0 +1,285 @@
+#include "config.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include <json/json.h>
+
+#include "core/logger.hpp"
+
+#ifdef HAVE_VALIJSON
+#include <valijson/schema.hpp>
+#include <valijson/schema_parser.hpp>
+#include <valijson/adapters/jsoncpp_adapter.hpp>
+#include <valijson/validation_results.hpp>
+#include <valijson/validator.hpp>
+#endif
+
+namespace agent {
+
+namespace {
+
+bool readJsonFile(const std::string& path, Json::Value& out, std::string& err) {
+  std::ifstream f(path);
+  if (!f.is_open()) {
+    err = "cannot open " + path;
+    return false;
+  }
+  Json::CharReaderBuilder rb;
+  return Json::parseFromStream(rb, f, &out, &err);
+}
+
+// Field names mirror clients.json provider entries verbatim so existing
+// blocks paste straight over. Unset per-provider fields inherit from the
+// top-level inference block (the qt-irc-test collectProviders contract): a
+// provider that only carries name+api_key still lands with a working
+// apiUrl/model/knobs instead of being dropped by the rotator for an empty
+// apiUrl.
+void applyProviderBlock(const Json::Value& p, nexus::Provider& prov,
+                        const nexus::LlamaConfig& tld) {
+  prov.name = p.get("name", prov.name).asString();
+  prov.role = p.get("role", prov.role).asString();
+  prov.apiUrl = p.get("api_url", p.get("url", tld.apiUrl.empty() ? prov.apiUrl
+                                                                 : tld.apiUrl))
+                    .asString();
+  prov.apiKey = p.get("api_key", p.get("key", prov.apiKey)).asString();
+  prov.model = p.get("model", tld.model.empty() ? prov.model : tld.model)
+                   .asString();
+  if (p.isMember("temperature")) prov.temperature = p["temperature"].asDouble();
+  else prov.temperature = tld.temperature;
+  if (p.isMember("top_p")) prov.topP = p["top_p"].asDouble();
+  else prov.topP = tld.topP;
+  if (p.isMember("top_k")) prov.topK = p["top_k"].asInt();
+  else prov.topK = tld.topK;
+  if (p.isMember("max_tokens")) prov.maxTokens = p["max_tokens"].asInt();
+  else prov.maxTokens = tld.maxTokens;
+  if (p.isMember("presence_penalty")) prov.presencePenalty = p["presence_penalty"].asDouble();
+  else prov.presencePenalty = tld.presencePenalty;
+  if (p.isMember("frequency_penalty")) prov.frequencyPenalty = p["frequency_penalty"].asDouble();
+  else prov.frequencyPenalty = tld.frequencyPenalty;
+  if (p.isMember("repetition_penalty")) prov.repetitionPenalty = p["repetition_penalty"].asDouble();
+  else prov.repetitionPenalty = tld.repetitionPenalty;
+  if (p.isMember("seed")) prov.seed = p["seed"].asInt();  // default -1 = server picks
+  if (p.isMember("max_tokens_param")) prov.maxTokensParam = p["max_tokens_param"].asString();
+  if (p.isMember("disable_thinking")) prov.disableThinking = p["disable_thinking"].asBool();
+  if (p.isMember("enable_thinking")) prov.enableThinking = p["enable_thinking"].asBool();
+  if (p.isMember("reasoning_effort")) prov.reasoningEffort = p["reasoning_effort"].asString();
+  if (p.isMember("reasoning_budget_tokens")) prov.reasoningBudgetTokens = p["reasoning_budget_tokens"].asInt64();
+  if (p.isMember("send_stream")) prov.sendStream = p["send_stream"].asBool();
+  if (p.isMember("send_native_tools")) prov.sendNativeTools = p["send_native_tools"].asBool();
+  if (p.isMember("sse_adapter")) prov.sseAdapter = p["sse_adapter"].asString();
+  if (p.isMember("send_top_k")) prov.sendTopK = p["send_top_k"].asBool();
+  if (p.isMember("send_repetition_penalty")) prov.sendRepetitionPenalty = p["send_repetition_penalty"].asBool();
+  if (p.isMember("send_presence_penalty")) prov.sendPresencePenalty = p["send_presence_penalty"].asBool();
+  if (p.isMember("send_frequency_penalty")) prov.sendFrequencyPenalty = p["send_frequency_penalty"].asBool();
+  if (p.isMember("send_seed")) prov.sendSeed = p["send_seed"].asBool();
+  if (p.isMember("send_response_format")) prov.sendResponseFormat = p["send_response_format"].asBool();
+}
+
+// Apply the `inference` object onto cfg. Called for base file and overlay;
+// later writes win, per-field. Top-level knobs are read FIRST so provider
+// entries below inherit them (collectProviders semantics).
+void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
+  if (!inf.isObject()) return;
+  cfg.apiUrl = inf.get("api_url", inf.get("url", cfg.apiUrl)).asString();
+  cfg.apiKey = inf.get("api_key", cfg.apiKey).asString();
+  cfg.model = inf.get("model", cfg.model).asString();
+  if (inf.isMember("temperature")) cfg.temperature = inf["temperature"].asDouble();
+  if (inf.isMember("top_p")) cfg.topP = inf["top_p"].asDouble();
+  if (inf.isMember("top_k")) cfg.topK = inf["top_k"].asInt();
+  if (inf.isMember("max_tokens")) cfg.maxTokens = inf["max_tokens"].asInt();
+  if (inf.isMember("presence_penalty")) cfg.presencePenalty = inf["presence_penalty"].asDouble();
+  if (inf.isMember("frequency_penalty")) cfg.frequencyPenalty = inf["frequency_penalty"].asDouble();
+  if (inf.isMember("repetition_penalty")) cfg.repetitionPenalty = inf["repetition_penalty"].asDouble();
+  if (inf.isMember("max_context_tokens")) cfg.maxContextTokens = inf["max_context_tokens"].asInt();
+  // context_window is a token budget (see planCompaction), matching
+  // kimi-cli/pkimi-cli. Message-count backstop lives in cfg.contextWindow.
+  if (inf.isMember("context_window")) cfg.contextWindow = inf["context_window"].asInt();
+  if (inf.isMember("providers") && inf["providers"].isArray()) {
+    cfg.providers.clear();
+    for (const auto& p : inf["providers"]) {
+      nexus::Provider prov;  // defaults; per-provider overrides win
+      applyProviderBlock(p, prov, cfg);
+      cfg.providers.push_back(prov);
+    }
+    if (cfg.model.empty() && !cfg.providers.empty() &&
+        !cfg.providers.front().model.empty()) {
+      cfg.model = cfg.providers.front().model;
+    }
+  }
+}
+
+#ifdef HAVE_VALIJSON
+// Validate the merged config against schemas/config.schema.json. A missing
+// schema file degrades to structural-only validation (parse already ran);
+// a schema that EXISTS but rejects the config is fatal — bad knobs must not
+// reach LlamaClient.
+bool validateAgainstSchema(const Json::Value& merged) {
+  std::ifstream sf("schemas/config.schema.json");
+  if (!sf.is_open()) {
+    Logger::log("config schema file not found; skipping valijson check", Logger::WARN, "config");
+    return true;
+  }
+  Json::Value schemaJson;
+  Json::CharReaderBuilder rb;
+  std::string errs;
+  if (!Json::parseFromStream(rb, sf, &schemaJson, &errs)) {
+    Logger::log("config schema parse error: " + errs, Logger::ERROR, "config");
+    return false;
+  }
+  try {
+    valijson::Schema schema;
+    valijson::SchemaParser parser;
+    valijson::adapters::JsonCppAdapter schemaAdapter(schemaJson);
+    parser.populateSchema(schemaAdapter, schema);
+
+    valijson::Validator validator;
+    valijson::ValidationResults results;
+    valijson::adapters::JsonCppAdapter configAdapter(merged);
+    if (!validator.validate(schema, configAdapter, &results)) {
+      for (const auto& e : results) {
+        std::string pointer;
+        for (const auto& c : e.context) {
+          pointer += "/" + c;
+        }
+        Logger::log("config schema violation at '" + pointer +
+                        "': " + e.description,
+                    Logger::ERROR, "config");
+      }
+      return false;
+    }
+  } catch (const std::exception& e) {
+    Logger::log(std::string("valijson threw while validating config: ") + e.what(), Logger::ERROR, "config");
+    return false;
+  }
+  return true;
+}
+#else
+bool validateAgainstSchema(const Json::Value&) { return true; }
+#endif
+
+// Substitute ${NEXUS_*} placeholders in a system prompt template. Mirrors
+// kimi-code's system.md rendering (Jinja `${name}` placeholders) but with a
+// tiny fixed substitution set — no template engine dependency. Unknown
+// placeholders are left verbatim so a typo doesn't silently blank a section.
+std::string substituteOne(const std::string& s, const std::string& key, const std::string& value) {
+  std::string out;
+  out.reserve(s.size());
+  const std::string token = "${" + key + "}";
+  std::size_t pos = 0;
+  while (true) {
+    std::size_t found = s.find(token, pos);
+    if (found == std::string::npos) {
+      out.append(s, pos, std::string::npos);
+      break;
+    }
+    out.append(s, pos, found - pos);
+    out += value;
+    pos = found + token.size();
+  }
+  return out;
+}
+
+std::string renderSystemPrompt(const std::string& path) {
+  std::ifstream f(path);
+  if (!f.is_open()) {
+    Logger::log("system prompt file not found: " + path, Logger::ERROR, "config");
+    return "";
+  }
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  std::string tpl = ss.str();
+
+  // Working directory — project root (std::filesystem gives an absolute path).
+  std::string workDir;
+  std::error_code ec;
+  workDir = std::filesystem::current_path(ec).string();
+  if (ec) workDir = ".";
+
+  // OS / shell — best-effort; degrade gracefully when the env is unset.
+  std::string os;
+#ifdef __linux__
+  os = "Linux";
+#elif defined(_WIN32)
+  os = "Windows";
+#elif defined(__APPLE__)
+  os = "macOS";
+#else
+  os = "Unknown";
+#endif
+  const char* shellEnv = std::getenv("SHELL");
+  const std::string shell = shellEnv && *shellEnv ? shellEnv : "/bin/sh";
+
+  // ISO timestamp.
+  std::time_t now = std::time(nullptr);
+  char buf[64];
+  std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S%z", std::localtime(&now));
+  const std::string iso = buf;
+
+  // AGENTS.md — merged roots. nexus-agent reads AGENTS.md (and .claude/
+  // variants) if present; empty string when absent (the prompt section keeps
+  // its fallback prose).
+  std::string agentsMd;
+  for (const char* cand : {"AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"}) {
+    std::ifstream af(cand);
+    if (af.is_open()) {
+      std::ostringstream as;
+      as << af.rdbuf();
+      agentsMd += as.str();
+      if (!agentsMd.empty() && agentsMd.back() != '\n') agentsMd += '\n';
+    }
+  }
+
+  tpl = substituteOne(tpl, "NEXUS_OS", os);
+  tpl = substituteOne(tpl, "NEXUS_SHELL", shell);
+  tpl = substituteOne(tpl, "NEXUS_NOW", iso);
+  tpl = substituteOne(tpl, "NEXUS_WORK_DIR", workDir);
+  tpl = substituteOne(tpl, "NEXUS_AGENTS_MD", agentsMd);
+  return tpl;
+}
+
+}  // namespace
+
+bool loadConfig(const std::string& path, const std::string& overlayPath, Config& out) {
+  Json::Value base(Json::objectValue), overlay(Json::objectValue);
+  std::string err;
+  if (!readJsonFile(path, base, err)) {
+    Logger::log("config load failed: " + err, Logger::ERROR, "config");
+    return false;
+  }
+  bool haveOverlay = false;
+  if (!overlayPath.empty()) {
+    std::ifstream probe(overlayPath);
+    if (probe.good()) {
+      probe.close();
+      if (!readJsonFile(overlayPath, overlay, err)) {
+        Logger::log("overlay load failed: " + err, Logger::ERROR, "config");
+        return false;
+      }
+      haveOverlay = true;
+    }
+  }
+
+  // Merge shallowly: overlay wins field-by-field; providers replace.
+  Json::Value merged = base;
+  if (haveOverlay) {
+    for (const auto& k : overlay.getMemberNames()) merged[k] = overlay[k];
+  }
+
+  if (!validateAgainstSchema(merged)) return false;
+
+  // System prompt comes from a .md template file (kimi-code style), not an
+  // inline config string. Absent/missing path degrades to an empty prompt —
+  // no fallback persona lives in code.
+  out.systemPrompt =
+      renderSystemPrompt(merged.get("system_prompt_path", "").asString());
+  out.dbPath = merged.get("db_path", out.dbPath).asString();
+  applyInference(merged.get("inference", Json::Value()), out.llama);
+  return true;
+}
+
+}  // namespace agent

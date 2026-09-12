@@ -1,0 +1,79 @@
+# Unit tests — dependency-light, EXCLUDE_FROM_ALL, registered via add_test.
+# Pure-logic tests only, no network, no TUI.
+# Build all with: cmake --build build --target tests
+
+enable_testing()
+
+add_executable(test_context_manager test_context_manager.cpp
+  ../src/core/context_manager.cpp)
+target_include_directories(test_context_manager PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_context_manager PRIVATE SQLite::SQLite3)
+
+add_test(NAME context_manager COMMAND test_context_manager)
+
+# Convenience aggregate: cmake --build build --target tests
+
+add_executable(test_tools test_tools.cpp
+  ../src/core/context_manager.cpp
+  ../src/core/tool_validator.cpp
+  ../src/core/tool_manager.cpp
+  ../src/tools/builtin_tools.cpp)
+target_include_directories(test_tools PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_tools PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_tools PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME tools COMMAND test_tools)
+
+# ---- Pure-logic ports from qt-irc-test (safe: header-only or small TU) --------
+
+# Header-only parse gate for tool_calls entries.
+add_executable(test_tool_call_parse test_tool_call_parse.cpp)
+target_include_directories(test_tool_call_parse PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_tool_call_parse PRIVATE jsoncpp_lib)
+add_test(NAME tool_call_parse COMMAND test_tool_call_parse)
+
+# Header-only compaction planner.
+add_executable(test_context_compaction test_context_compaction.cpp)
+target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+add_test(NAME context_compaction COMMAND test_context_compaction)
+
+# Header-only model context catalog.
+add_executable(test_model_catalog test_model_catalog.cpp)
+target_include_directories(test_model_catalog PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+add_test(NAME model_catalog COMMAND test_model_catalog)
+
+# Header-only token accounting (uncached input = prompt_tokens - cached_tokens).
+add_executable(test_token_accounting test_token_accounting.cpp)
+target_include_directories(test_token_accounting PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_token_accounting PRIVATE jsoncpp_lib)
+add_test(NAME token_accounting COMMAND test_token_accounting)
+
+add_executable(test_api_key_rotator test_api_key_rotator.cpp
+  ../src/core/api_key_rotator.cpp)
+target_include_directories(test_api_key_rotator PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_api_key_rotator PRIVATE jsoncpp_lib)
+add_test(NAME api_key_rotator COMMAND test_api_key_rotator)
+
+add_executable(test_build_request_body test_build_request_body.cpp
+  ../src/core/build_request_body.cpp)
+target_include_directories(test_build_request_body PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_build_request_body PRIVATE jsoncpp_lib)
+add_test(NAME build_request_body COMMAND test_build_request_body)
+
+add_executable(test_http_retry test_http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/http_retry.cpp)
+target_include_directories(test_http_retry PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_http_retry PRIVATE jsoncpp_lib)
+add_test(NAME http_retry COMMAND test_http_retry)
+
+add_executable(test_sse_adapter test_sse_adapter.cpp
+  ../src/core/sse_adapter.cpp)
+target_include_directories(test_sse_adapter PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_sse_adapter PRIVATE jsoncpp_lib)
+add_test(NAME sse_adapter COMMAND test_sse_adapter)
+
+add_custom_target(tests DEPENDS test_context_manager test_tools
+  test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
+  test_build_request_body test_sse_adapter test_token_accounting)
