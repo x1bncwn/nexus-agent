@@ -10,3 +10,4 @@ nexus-agent.log
 *.db-wal
 *.db.*
 /tmp/
+.claudex-profile.json

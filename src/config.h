@@ -14,6 +14,7 @@ struct Config {
   nexus::LlamaConfig llama;
   std::string systemPrompt;
   std::string dbPath = "nexus-agent.db";
+  std::string theme = "claude";  // friendly name → nexus::themeFromName
 };
 
 // Load `path`, then apply `overlayPath` on top when it exists (overlay is

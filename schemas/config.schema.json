@@ -5,6 +5,7 @@
   "properties": {
     "system_prompt_path": { "type": "string" },
     "db_path": { "type": "string" },
+    "theme": { "type": "string" },
     "inference": {
       "type": "object",
       "properties": {

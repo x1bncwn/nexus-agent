@@ -278,6 +278,7 @@ bool loadConfig(const std::string& path, const std::string& overlayPath, Config&
   out.systemPrompt =
       renderSystemPrompt(merged.get("system_prompt_path", "").asString());
   out.dbPath = merged.get("db_path", out.dbPath).asString();
+  out.theme = merged.get("theme", out.theme).asString();
   applyInference(merged.get("inference", Json::Value()), out.llama);
   return true;
 }

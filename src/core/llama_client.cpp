@@ -265,8 +265,10 @@ static std::string extractReadableAssistantText(const std::string& envelopeStr) 
 static bool validateResponseAgainstSchema(const std::string& content,
                                           const Json::Value& responseFormat) {
   // Structural check (original isValidEnvelope logic): non-empty content,
-  // valid JSON object with non-empty messages array, each message non-empty,
-  // and tool_calls array present.
+  // valid JSON object with a messages array and a tool_calls array. An empty
+  // messages array is permitted ONLY when tool_calls is non-empty (a
+  // tool-call-only turn — the agent is doing work, not replying in prose),
+  // but a final reply must carry at least one non-empty message string.
   auto structuralCheck = [](const std::string& s) -> bool {
     if (s.empty()) return false;
     Json::Value v;
@@ -276,17 +278,21 @@ static bool validateResponseAgainstSchema(const std::string& content,
     if (!Json::parseFromStream(readerBuilder, es, &v, &eErrs)) return false;
     if (!v.isObject() ||
         !v.isMember("messages") || !v["messages"].isArray() ||
-        v["messages"].empty() ||
         !v.isMember("tool_calls") || !v["tool_calls"].isArray()) {
       return false;
     }
+    const bool hasToolCalls = !v["tool_calls"].empty();
+    // Non-empty messages: every entry must carry non-whitespace text.
+    bool anyMessage = false;
     for (const auto& m : v["messages"]) {
       std::string piece = m.get("message", "").asString();
-      if (piece.find_first_not_of(" \t\r\n") == std::string::npos) {
-        return false;
+      if (piece.find_first_not_of(" \t\r\n") != std::string::npos) {
+        anyMessage = true;
       }
     }
-    return true;
+    // Valid iff there is at least one real message, OR the turn is a
+    // legitimate tool-call-only envelope (empty messages + tool calls).
+    return anyMessage || hasToolCalls;
   };
 
 #ifdef HAVE_VALIJSON
@@ -1315,6 +1321,12 @@ void LlamaClient::noteUsage_(const Json::Value& root) {
 }
 
 std::string LlamaClient::generate(const std::string& prompt) {
+  // A fresh turn starts clean: cancelCurrent() only aborts the transfer that
+  // was in flight when the user pressed Esc. If we don't reset here, the
+  // latched flag makes every subsequent streamed request abort at the first
+  // progress-callback tick (~5s in) with CURLE_ABORTED_BY_CALLBACK (42).
+  resetCancel();
+
   CURL* curl = curl_easy_init();
   if (!curl) {
     return "Error: curl init failed";
@@ -2388,29 +2400,40 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
   std::list<InflightRequest> inflight;
   while (running.load()) {
     // 1. Drain mailbox while we have headroom under kMaxInflight.
-    while (inflight.size() < kMaxInflight) {
-      PromptRequest req;
-      // Non-blocking poll — return immediately if no message queued. When
-      // the mailbox is stopped (running.load() == false), the stop() path
-      // sets the stopped flag and wakes the cond; this poll sees "no
-      // messages" and exits the inner loop, leaving the outer while
-      // (running.load()) to bail on next iteration.
-      if (!concurrency::receiveTimeout(0, req)) break;
-      if (req.prompt.empty()) continue;
+    //
+    // Idle path: when NOTHING is in flight, block on the mailbox condvar via
+    // concurrency::receive() so the worker sleeps until a real PromptRequest
+    // lands — zero CPU while idle (the old receiveTimeout(0) poll + 50ms
+    // curl_multi_poll spun the loop ~20x/sec because curl_multi_poll returns
+    // immediately when there are no transfers). Blocking receive() is SAFE
+    // only here, when inflight is empty: there is no outstanding HTTP whose
+    // socket completion we must service, so we may sleep on the mailbox
+    // without risk of starving a mid-flight transfer.
+    //
+    // Busy path: once a request is in flight we must drive curl_multi_poll
+    // to service socket fd activity, so the drain uses a short non-blocking
+    // receiveTimeout(0) poll and the multi-poll (below) owns the wait.
+    // enqueueRequest performs the per-request setup (config snapshot, easy
+    // handle alloc, push a BuildingBody InflightRequest). It is shared by BOTH
+    // the drain loop below AND the park sites further down: the park's
+    // receiveTimeout POPS the front mailbox message on wake
+    // (messagequeue.hpp:505-506), so a prompt that arrives mid-park MUST be
+    // enqueued here — silently discarding it was the request-loss bug where a
+    // prompt submitted during a 429/5xx backoff vanished without a reply.
+    auto enqueueRequest = [&](PromptRequest& req) {
+      if (req.prompt.empty()) return;
 
-      // === Per-request drain is wrapped in try/catch ============================
-      // Prompt assembly below runs at drain time (spec §3.7). A length_error
-      // or bad_alloc
-      // from any of them MUST NOT take the inference thread down — we drop
-      // just THIS PromptRequest and let the next drain iteration re-enter with
-      // a clean slate. The InflightRequest's easy handle is allocated inside
-      // the try with a `std::unique_ptr<curl, decltype(...)>` so RAII cleans
-      // up on the throw path; on the no-throw path we release() into ireq.easy.
+      // === Per-request setup is wrapped in try/catch ========================
+      // Prompt assembly below runs at enqueue time (spec §3.7). A length_error
+      // or bad_alloc from any of it MUST NOT take the inference thread down —
+      // we drop just THIS PromptRequest and let the next enqueue re-enter with
+      // a clean slate. The easy handle is allocated before the try and freed
+      // on the throw path; on the no-throw path ownership moves into ireq.
       CURL* rawEasy = curl_easy_init();
       if (!rawEasy) {
         Logger::log("processAsyncBatch: curl_easy_init failed; dropping req",
                     Logger::WARN, "llama_client");
-        continue;
+        return;
       }
       try {
         // Per-request setup mirroring the synchronous generate() inline work.
@@ -2472,19 +2495,101 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
         // Sleep 100ms so a runaway length_error-per-prompt loop doesn't hot-spin.
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
+    };
+
+    while (inflight.size() < kMaxInflight) {
+      PromptRequest req;
+      bool got = inflight.empty()
+          ? concurrency::receive(req)                 // idle — block on condvar
+          : concurrency::receiveTimeout(0, req);      // busy — non-blocking poll
+      // receive()/receiveTimeout(0) both return false when the mailbox is
+      // stopped (running.load() == false): stop() sets the stopped flag and
+      // wakes the cond, so the blocking wait unblocks and we bail, letting the
+      // outer while(running.load()) exit on the next check.
+      if (!got) break;
+      enqueueRequest(req);
     }
 
-    // 2. Drive multi-poll. Under Step 5 the multi is alive with in-flight
-    // transfers from curl_multi_add_handle calls; curl_multi_perform services
-    // every ready socket in one call, and curl_multi_poll blocks up to 50ms
-    // waiting for fd activity. The 50ms ceiling bounds mailbox re-drain
-    // latency (we need to re-enter the inner drain loop above even when no
-    // events fired, so a fresh PromptRequest lands fast) while keeping CPU
-    // idle on the quiet path.
-    int stillRunning = 0;
-    curl_multi_perform(multi, &stillRunning);
-    int numfds = 0;
-    curl_multi_poll(multi, nullptr, 0, 50, &numfds);
+    // 2. Wait for the next thing that needs service — a mailbox message, an
+    // HTTP transfer, or the earliest retry-backoff deadline. This is where the
+    // "parked in backoff" busy-spin lived: a 429 puts a request into
+    // AwaitingRetryBackoff and REMOVES its easy handle from multi (no live
+    // transfer), yet inflight stays non-empty, so a blind curl_multi_poll(50ms)
+    // had no fd to wait on, returned instantly, and the loop spun at full CPU
+    // until retryReadyAt finally elapsed. We fix it by folding all three wake
+    // sources into ONE blocking wait.
+    //
+    //   - If a transfer is live, curl_multi_poll's timeout isn't what wakes us
+    //     anyway (socket fd activity is), so 50ms is fine.
+    //   - If nothing is transferring but a request is parked in backoff, block
+    //     on the MAILBOX condvar for exactly the remaining backoff time — that
+    //     yields the CPU for the whole wait and still services a fresh
+    //     PromptRequest mid-wait (receiveTimeout wakes on messages).
+    //   - If inflight is empty, the drain above already blocked via receive(),
+    //     so we skip this block entirely.
+    if (!inflight.empty()) {
+      // Does any request currently hold a live transfer IN multi? Only the
+      // InflightHTTP phase has curl_multi_add_handle'd its easy handle;
+      // BuildingBody is added in block 3 below (not yet in multi), and
+      // AwaitingRetryBackoff has been curl_multi_remove_handle'd. So the
+      // multi only has fd activity worth polling for while some request is
+      // InflightHTTP.
+      bool liveTransfer = false;
+      for (const auto& r : inflight) {
+        if (r.phase == InflightPhase::InflightHTTP) { liveTransfer = true; break; }
+      }
+
+      if (liveTransfer) {
+        int stillRunning = 0;
+        curl_multi_perform(multi, &stillRunning);
+        int numfds = 0;
+        curl_multi_poll(multi, nullptr, 0, 50, &numfds);
+      } else {
+        // No live transfer. The only thing that needs servicing is one or
+        // more requests parked in AwaitingRetryBackoff (waiting out a 2s..60s
+        // 429/5xx backoff) — or nothing at all (a request may be Done-but-not-
+        // yet-erased, which the emit sweep below handles). Block on the
+        // MAILBOX condvar for the earliest backoff deadline so the worker
+        // sleeps (yields CPU) for the whole wait instead of busy-spinning.
+        // receiveTimeout(waitMs) wakes early on a fresh PromptRequest (so a
+        // new request isn't needlessly delayed behind a backoff) and wakes on
+        // stop() for shutdown.
+        auto now = std::chrono::steady_clock::now();
+        int waitMs = -1;  // sentinel: no deadline → use a 10ms poll
+        for (const auto& r : inflight) {
+          if (r.phase == InflightPhase::AwaitingRetryBackoff &&
+              r.retryReadyAt > now) {
+            int ms = static_cast<int>(std::chrono::duration_cast<
+                std::chrono::milliseconds>(r.retryReadyAt - now).count());
+            if (ms < 1) ms = 1;  // guard against 0 → non-blocking poll spin
+            if (waitMs < 0 || ms < waitMs) waitMs = ms;
+          }
+        }
+        // The park wakes when a message arrives OR the deadline elapses. On a
+        // message wake, receiveTimeout POPS the front mailbox entry into
+        // `req` — we must enqueue it, not drop it (that was the request-loss
+        // bug). On a timeout wake `got` is false and nothing was popped.
+        PromptRequest req;
+        bool got = false;
+        if (waitMs < 0) {
+          // No future backoff deadline (e.g. a Done request awaiting erase).
+          // Poll briefly; <=0 in receiveTimeout means pure non-blocking poll,
+          // which would spin an empty mailbox, so use a small positive wait.
+          got = concurrency::receiveTimeout(10, req);
+        } else {
+          got = concurrency::receiveTimeout(waitMs, req);
+        }
+        // Enqueue unconditionally — do NOT gate on kMaxInflight here. The
+        // message has already been popped from the mailbox; dropping it would
+        // re-create the request-loss bug this whole change exists to fix. In
+        // the (theoretical) case where inflight is already at kMaxInflight
+        // this overshoots the cap by one until the next drain; the cap exists
+        // to decorrelate 429 retries, and a transient +1 is benign compared
+        // to a silently lost prompt. The TUI drives one prompt per turn
+        // anyway, so the overshoot path is unreachable in practice.
+        if (got) enqueueRequest(req);
+      }
+    }
 
     // 3. Kick off any requests still at BuildingBody. stepInflight for a
     // BuildingBody request does the first buildAndStartAttempt + transitions

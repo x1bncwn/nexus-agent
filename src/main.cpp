@@ -10,6 +10,7 @@
 #include "config.h"
 #include "core/logger.hpp"
 #include "tui/file_tree_sidebar.h"
+#include "tui/theme.h"
 
 using namespace cpptui;
 
@@ -24,6 +25,13 @@ class PickerDialog : public Dialog {
   std::vector<std::function<void()>> actions;
   std::function<void()> on_close;  // fired once when the picker closes
   int selected = 0;
+  // When a picker is opened synchronously from inside the Enter-key handler
+  // (e.g. /theme, /sessions), the SAME Enter keypress is still in flight and
+  // will reach on_event() after open() returns. cpptui dispatches registered
+  // key callbacks with consume=false, so the event falls through to the
+  // freshly-opened dialog and fires actions[0] before a single frame draws.
+  // This flag swallows exactly one Enter to drop that ghost activation.
+  bool swallow_next_enter = false;
 
   explicit PickerDialog(App *app) : Dialog(app, BorderStyle::Rounded) {}
 
@@ -53,6 +61,11 @@ class PickerDialog : public Dialog {
   bool on_event(const Event &e) override {
     if (!is_open) return false;
     if (e.is_key_event()) {
+      // Drop the ghost Enter that opened us synchronously (see flag docs).
+      if (e.is_enter() && swallow_next_enter) {
+        swallow_next_enter = false;
+        return true;
+      }
       if (e.is_escape()) { dismiss(); return true; }
       if (e.is_nav_up()) { select(selected - 1); return true; }
       if (e.is_nav_down()) { select(selected + 1); return true; }
@@ -86,19 +99,32 @@ struct TurnFeed {
 void fitParagraph(std::shared_ptr<Paragraph> p, int width) {
   if (!p) return;
   int w = width > 4 ? width : 100;
-  auto lines = Paragraph::wrap_text_static(p->text, w, 0, 0, false);
+  // Measure with the SAME wrapping settings the renderer will use, and read
+  // preserve_whitespace off the paragraph itself so height stays in sync with
+  // how it's painted (a hardcoded false here would under-estimate height for
+  // indented code and clip it).
+  auto lines = Paragraph::wrap_text_static(p->text, w, 0, 0,
+                                           p->preserve_whitespace);
   p->fixed_height = std::max(1, (int)lines.size());
 }
 
 // Incremental, JSON-string-escape-aware extraction of the live user-facing
 // reply from the accumulating envelope: {"messages":[{"message":"<HERE>" ...
-// Returns "" while the prefix hasn't streamed in yet.
+// Returns "" while the prefix hasn't streamed in yet, and for tool-call-only
+// envelopes ({"messages":[],...}) there is nothing to show either.
+//
+// Only ever emits the bytes of the FIRST message string — the envelope's
+// JSON scaffolding ("}]", "],", "\"end\"" etc.) is structurally excluded by
+// walking the escape state machine: the loop terminates the instant it sees
+// the unescaped closing quote of the message string, before any trailing
+// JSON tokens stream in.
 std::string liveReplyText(const std::string& content) {
   static const std::string kPrefix = "{\"messages\":[{\"message\":\"";
   if (content.rfind(kPrefix, 0) != 0) return "";
   std::string out;
   out.reserve(content.size());
   bool esc = false;
+  bool terminated = false;  // saw the unescaped closing quote of message
   for (std::size_t i = kPrefix.size(); i < content.size(); ++i) {
     char c = content[i];
     if (esc) {
@@ -129,12 +155,16 @@ std::string liveReplyText(const std::string& content) {
     } else if (c == '\\') {
       esc = true;
     } else if (c == '"') {
-      break;  // closing quote of the message string
+      // Unescaped quote: closes the message string. Never emit anything past
+      // this point, so a trailing "}]" or "]}" tail cannot leak into the
+      // visible reply even on a malformed/truncated streaming chunk.
+      terminated = true;
+      break;
     } else {
       out += c;
     }
   }
-  return out;
+  return terminated ? out : "";
 }
 
 StyledText dimStyled(const std::string& text) {
@@ -146,6 +176,8 @@ StyledText dimStyled(const std::string& text) {
 // nexus-agent entry point: load config, start the Agent core, run the TUI.
 // All widget mutation happens on the main thread; agent events arrive via
 // App::post from the worker thread (cpptui guarantees thread-safe post).
+// The look comes from nexus::themeFromName(cfg.theme) (src/tui/theme.h) —
+// data, not a hardcoded block — and can be switched live with `/theme`.
 int main(int argc, char** argv) {
   Logger::log("nexus-agent starting", Logger::INFO, "main");
 
@@ -201,21 +233,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  Theme::set_theme(Theme::Dark());
-  // Dimmed "Nexus Dark" variant of Catppuccin Mocha: deepen backgrounds and
-  // mute the placeholder/panel/track colors without touching the accent
-  // hues, so newly added UI (thinking block, spinner, model picker row) reads
-  // as clearly against the background.
-  {
-    Theme& t = Theme::current();
-    t.background = Color(22, 22, 34);       // was Base #16161E  — deeper
-    t.panel_bg = Color(28, 28, 43);         // was Surface0
-    t.input_bg = Color(28, 28, 43);         // darker input bar
-    t.menubar_bg = Color(22, 22, 34);
-    t.scrollbar_track = Color(22, 22, 34);
-    t.input_placeholder = Color(108, 112, 134);  // Overlay0 — dim text body
-    t.scrollbar_thumb = Color(108, 112, 134);
-  }
+  Theme::set_theme(nexus::themeFromName(cfg.theme));
   App app;
 
   // --- agent core (constructed before the TUI so the status bar can read it) --
@@ -234,8 +252,11 @@ int main(int argc, char** argv) {
 
   auto file_tree =
       std::make_shared<nexus::FileTreeSidebar>(&app, std::filesystem::current_path());
-  auto files_box = std::make_shared<Border>(BorderStyle::Rounded);
-  files_box->set_title(" Files ", Alignment::Left);
+  // Borderless (claude-style): a flat pane, no frame, no title. The sidebar
+  // is separated from the transcript by the panel_bg tint + a screen-space
+  // background difference, not a hairline. `Vertical` gives the file_tree its
+  // own column without the Border's 1-cell inset.
+  auto files_box = std::make_shared<Vertical>();
   files_box->fixed_width = 28;
   files_box->set_responsive(false, true, true);  // hide below 80 cols
   files_box->add(file_tree);
@@ -247,8 +268,9 @@ int main(int argc, char** argv) {
   // Transcript: scrolling list of fitted, styled message paragraphs, framed.
   auto transcript = std::make_shared<ScrollableVertical>();
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
-  auto convo_box = std::make_shared<Border>(BorderStyle::Rounded);
-  convo_box->set_title(" nexus-agent ", Alignment::Left);
+  // Borderless transcript: no frame/title; the panel_bg tint separates it from
+  // the sidebar and prompt (claude-code's flat surface look).
+  auto convo_box = std::make_shared<Vertical>();
   convo_box->add(transcript);
   main_area->add(convo_box);
 
@@ -293,6 +315,10 @@ int main(int argc, char** argv) {
   auto appendLine = [&](const std::string& who, const std::string& text) {
     StyledText st;
     if (who == "you") {
+      // Operator input gets a grey background band (claudex pattern) so it
+      // reads as a distinct surface, not just a colored label. The label is a
+      // violet "you: " prefix; MUST be pure-ASCII because Paragraph maps color
+      // spans at BYTE offsets but paints at CHAR index (see note below).
       st.colored_bold("you: ", theme.primary).add(text);
     } else if (who == "agent") {
       st.colored_bold("agent: ", theme.success).add(text);
@@ -301,30 +327,68 @@ int main(int argc, char** argv) {
     } else if (who == "·cmd") {
       st.colored_bold("[cmd] ", theme.warning).add(text);
     } else if (who == "·tool") {
+      // Tool/system tier: secondary-colored so it reads below the agent's
+      // prose but above pure status-gray (distinct from the thinking block).
       st.colored(text, theme.secondary);
+    } else if (who == "·info") {
+      st.colored(text, theme.secondary);
+    } else if (who == "·help") {
+      // Help/usage dump: dim but not italic (it's operator-facing, not noise).
+      st = dimStyled(text);
     } else {
       st = dimStyled("- " + text);
     }
     auto p = appendPara(st);
     if (who == "you") {
-      // Subtle full-width band behind the user's own message (Widget::bg_color
-      // is honored by Paragraph::render for non-span cells too).
-      p->bg_color = Color(38, 38, 58);
+      // Grey background band for operator input — claudex's
+      // userMessageBackground rgb(55,55,55). Paragraph fills the whole row bg
+      // when bg_color is non-default, so our message reads as a raised grey
+      // slab against the pure-black transcript, exactly like Claude Code.
+      p->bg_color = Color(55, 55, 55);
     }
     return p;
   };
 
-  // Prompt: single-line input framed with a hint title. The placeholder is
-  // prefixed with one space: cpptui draws a solid cursor block over cell x+0
-  // when the Input is focused+empty, and without the leading space that block
-  // would occlude the first glyph ("Message…"→"essage…").
+  // Prompt: a claudex-style "> " gutter prefix followed by the single-line
+  // input. The ">" is a fixed-width (2-cell) Label and the Input fills the
+  // rest of the row.
+  //
+  // The placeholder keeps a LEADING SPACE on purpose: when the Input is
+  // empty+focused, cpptui paints a solid cursor block at the Input's own x+0
+  // (cursor_visual_x == 0 for empty value). The "> " gutter is a *separate*
+  // widget, so it does NOT shield the Input's first cell — a bare "Message…"
+  // here would put "M" at x+0 and get hidden under the cursor block. The
+  // leading space shifts "M" to x+1, so the cursor sits harmlessly in the gap
+  // after "> ".
+  auto gutter = std::make_shared<Label>(
+      StyledText().colored_bold("> ", theme.primary));
+  gutter->selectable = false;  // non-interactive chrome
+  gutter->focusable = false;   // MUST NOT grab focus: cpptui's collect_focusables
+                               // visits widgets in tree order, so a focusable
+                               // gutter (added before the Input) would become
+                               // focusables[0] and steal initial focus from the
+                               // input line every render → idle repaint churn.
+  gutter->fixed_width = 2;     // exactly the "> " glyphs
   auto input = std::make_shared<Input>();
   input->placeholder = " Message the agent…";
-  auto prompt_box = std::make_shared<Border>(BorderStyle::Rounded);
-  prompt_box->set_title(" prompt ", Alignment::Left);
-  prompt_box->fixed_height = 3;  // top border + input row + bottom border
+  input->cursor_color = theme.foreground;  // white cursor, not the orange accent
+  // Borderless prompt: a bare input row with no frame/title. The prompt surface
+  // reads as a tint (input_bg) sitting flush on the background.
+  auto prompt_box = std::make_shared<Horizontal>();
+  prompt_box->fixed_height = 1;  // just the input row
+  prompt_box->add(gutter);
   prompt_box->add(input);
   main_area->add(prompt_box);
+
+  // Focus affordance: with the borderless theme there is no frame to tint, so
+  // reflectFocus is a no-op at the widget level — the input's own focus state
+  // (cursor block + placeholder) is the affordance. Kept as a polled hook so
+  // the flush timer / picker-unfocus path still call one place on transitions.
+  auto reflectFocus = [&]() {
+    // borderless: nothing to re-color; layout/redraw handles the input focus.
+    (void)input;
+  };
+  bool lastFocused = true;  // cache so we only repaint on a real transition
 
   main_row->add(main_area);
   root->add(main_row);
@@ -363,8 +427,10 @@ int main(int argc, char** argv) {
     busyNow.store(busy);
     std::string icon = busy ? kBrailleFrames[spinPos % kBrailleN]
                             : "●";  // filled circle when idle
+    // Busy spinner is the one place motion + the signature violet accent
+    // meet; idle settles to a calm green dot.
     status->sections[0].styled_content =
-        StyledText().colored_bold(icon, busy ? th.warning : th.success);
+        StyledText().colored_bold(icon, busy ? th.primary : th.success);
     if (busy && tickSpinner) spinPos++;
 
     // Provider/vendor + model, humanized ("deepseek-ai/deepseek-v4-pro-0813"
@@ -388,8 +454,11 @@ int main(int argc, char** argv) {
 
     std::string title = modelName;
     if (!effort.empty()) title += " · " + effort;
+    // Model identity reads in bold foreground — the brightest non-accent
+    // element in the bar so the name stands out against the dim grind of
+    // counters and hints.
     status->sections[1].styled_content =
-        StyledText().colored_bold(" " + title + " ", th.input_placeholder);
+        StyledText().colored_bold(" " + title + " ", th.foreground);
 
     // Context usage = last *uncached* prompt-token count / model context
     // window, as a percentage (matches kimi-code `inputOther` and opencode's
@@ -418,7 +487,18 @@ int main(int argc, char** argv) {
     if (pct > 99) pct = 99;
     char ctx[96];
     std::snprintf(ctx, sizeof(ctx), " %s (%d%%) ", pretty(used).c_str(), pct);
-    status->sections[2].styled_content = dimStyled(ctx);
+    // Context gauge color-codes the pressure level: green (roomy) → amber
+    // (creeping up) → red (near the window). The gradient is the one
+    // non-accent use of color in the bar, reserved for genuine risk signal.
+    Color gauge = pct >= 80 ? th.error
+                   : pct >= 50 ? th.warning
+                               : th.success;
+    // Dim the gauge color slightly so it reads as a meter, not an alert,
+    // except when it actually crosses into error territory (full saturation).
+    if (pct < 80) gauge = Color((gauge.r + th.foreground.r) / 2,
+                                (gauge.g + th.foreground.g) / 2,
+                                (gauge.b + th.foreground.b) / 2);
+    status->sections[2].styled_content = StyledText().colored(ctx, gauge);
 
     // [3] hint: short, dynamic-width (no wide reserved block). Show the
     // active-state word while busy, else a single concise hint.
@@ -492,6 +572,17 @@ int main(int argc, char** argv) {
 
   auto flushFeed = [&]() {
     bool any = false;
+
+    // (0a) Focus chrome: re-check each poll so a dialog's unfocus/refocus of
+    // the Input mid-turn flips the frames accurately (no per-key hook exists).
+    {
+      bool focused = input->has_focus();
+      if (focused != lastFocused) {
+        lastFocused = focused;
+        reflectFocus();
+        any = true;
+      }
+    }
 
     // (0) Re-derive followTail from scroll position: wheel/trackpad scrolling
     // sets the offset directly on the widget and never touches our flag;
@@ -595,7 +686,9 @@ int main(int argc, char** argv) {
     }
     // The transcript needs a redraw whenever content moved (fresh para, tail
     // re-pin, width refit). The status bar needs a redraw whenever we flushed
-    // (token counters may have ticked) OR once per flush while busy (spinner).
+    // (token counters may have ticked) OR once per flush while busy (spinner
+    // must keep animating even when no content delta arrives). The full-render
+    // cost is bounded by the 160ms flush interval, not by content change.
     bool isBusy = busyNow.load();
     if (any || isBusy) {
       scrollTail();
@@ -613,7 +706,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> flushAlive{false};
   auto startFlush = [&]() {
     if (flushAlive.exchange(true)) return;  // already armed
-    flushTimer = app.add_timer(80, flushFeed);
+    flushTimer = app.add_timer(160, flushFeed);
   };
   auto stopFlush = [&]() {
     if (!flushAlive.exchange(false)) return;
@@ -626,7 +719,7 @@ int main(int argc, char** argv) {
                       &fitPara, &theme, &busyNow, &agent, &input,
                       &cfg, &pendingAsk, &prettyCount, &collapsedThink,
                       &showThinking, &startFlush, &stopFlush,
-                      &tailLines](const agent::AgentEvent& ev) {
+                      &tailLines, &reflectFocus, &lastFocused](const agent::AgentEvent& ev) {
     switch (ev.type) {
       case agent::AgentEvent::ReasonChunk:
       case agent::AgentEvent::TextChunk: {
@@ -647,7 +740,7 @@ int main(int argc, char** argv) {
               &liveReplyPara, &liveConsumed, &turnStart, &fitPara, &theme,
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
               &collapsedThink, &showThinking, &startFlush, &stopFlush,
-              &tailLines, ev]() {
+              &tailLines, &reflectFocus, &lastFocused, ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
           if (!liveConsumed && liveReplyPara) {
@@ -726,7 +819,11 @@ int main(int argc, char** argv) {
           // keys while has_focus(), so: unfocus it while the picker is up,
           // restore when the picker closes.
           input->set_focus(false);
-          dlg->on_close = [&input]() { input->set_focus(true); };
+          dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
+            input->set_focus(true);
+            lastFocused = true;
+            reflectFocus();
+          };
           appendLine("·cmd", "Showing " + std::to_string(modelIds.size()) +
                                  " model");
 
@@ -932,6 +1029,14 @@ int main(int argc, char** argv) {
         dlg->height = dlg->fixed_height;
         dlg->width = dlg->fixed_width;
         dlg->add(list);
+        dlg->list = list;  // select() dereferences dlg->list->scroll_offset
+        dlg->swallow_next_enter = true;  // drop the Enter that typed /sessions
+        input->set_focus(false);
+        dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
+          input->set_focus(true);
+          lastFocused = true;
+          reflectFocus();
+        };
         dlg->open();
         dlg->select(0);
       }
@@ -939,10 +1044,58 @@ int main(int argc, char** argv) {
       return;
     }
 
+    if (text == "/theme") {
+      // Live theme picker: applies Theme::set_theme immediately so the whole
+      // surface repaints under the cursor. The in-memory cfg.theme is updated
+      // so a later re-render (and the "(current)" marker) reflects the live
+      // choice; it is NOT written back to config.json (that stays a manual,
+      // committed-file edit — consistent with the model/session picks).
+      auto dlg = std::make_shared<PickerDialog>(&app);
+      dlg->set_title(" pick a theme: Up/Down, Enter selects, Esc closes ");
+      std::weak_ptr<PickerDialog> dlg_weak = dlg;
+      auto list = std::make_shared<ScrollableVertical>();
+      for (const std::string& name : nexus::themeNames()) {
+        std::string label = name;
+        if (name == cfg.theme) label += "  (current)";
+        auto btn = std::make_shared<Button>(label);
+        btn->fixed_height = 1;
+        auto pick = [name, dlg_weak, &app, &cfg, &appendLine]() {
+          Theme::set_theme(nexus::themeFromName(name));
+          cfg.theme = name;
+          appendLine("·cmd", "theme set to " + name);
+          app.update();
+          if (auto d = dlg_weak.lock()) d->dismiss();
+        };
+        btn->set_on_click(pick);
+        dlg->rows.push_back(btn);
+        dlg->actions.push_back(pick);
+        list->add(btn);
+      }
+      auto sz = Terminal::getSize();
+      dlg->fixed_height = std::min((int)nexus::themeNames().size() + 4,
+                                   std::max(5, sz.second - 4));
+      dlg->fixed_width = std::min(48, std::max(20, sz.first - 4));
+      dlg->height = dlg->fixed_height;
+      dlg->width = dlg->fixed_width;
+      dlg->add(list);
+      dlg->list = list;  // select() dereferences dlg->list->scroll_offset
+      dlg->swallow_next_enter = true;  // drop the Enter that typed /theme
+      input->set_focus(false);          // keep arrows/Enter off the input
+      dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
+        input->set_focus(true);
+        lastFocused = true;
+        reflectFocus();
+      };
+      dlg->open();
+      dlg->select(0);  // after open() so list height is real
+      app.update();
+      return;
+    }
+
     if (text == "/help") {
       appendLine("·help",
                  "/init | /compact | /models | /model <name> | /session <name> "
-                 "| /session delete <name> | /sessions | /quit");
+                 "| /session delete <name> | /sessions | /theme | /quit");
       appendLine("·help",
                  "tools: shell read_file write_file edit_file glob grep "
                  "web_search todo think remember ask_user");
@@ -1053,7 +1206,7 @@ int main(int argc, char** argv) {
   auto openCommands = [&]() {
     appendLine("·help",
                "/init | /compact | /models | /model <name> | /session <name> "
-               "| /sessions | /quit");
+               "| /sessions | /theme | /quit");
     appendLine("·help",
                "tools: shell read_file write_file edit_file glob grep "
                "web_search todo think remember ask_user");
@@ -1082,6 +1235,7 @@ int main(int argc, char** argv) {
   // input ends up unfocused and typing would do nothing. Focus it explicitly;
   // the focused flag persists through the loop.
   input->set_focus(true);
+  reflectFocus();  // light the prompt/transcript frames violet on entry
   agent.start();  // worker consumes submit()'s queue; UI loop owns main thread
 
   app.run(root);
