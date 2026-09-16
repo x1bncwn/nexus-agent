@@ -18,14 +18,13 @@ else()
   message(STATUS "valijson NOT found — building without schema validation")
 endif()
 
-# cpp-tui (single-header TUI) — pinned commit, never track main.
-include(FetchContent)
-FetchContent_Declare(
-  cpptui
-  GIT_REPOSITORY https://github.com/jonoton/cpp-tui.git
-  GIT_TAG        9543ee3c056583eea1fc44491c6c240f0df0b570
-)
-FetchContent_MakeAvailable(cpptui)
+# cpp-tui (single-header TUI) — VENDORED at third_party/cpptui/ since
+# 2026-09-14 (upstream pinned commit 9543ee3c056583eea1fc44491c6c240f0df0b570,
+# see third_party/cpptui/README for our local patches). Do NOT reintroduce
+# FetchContent for this library; patches would be wiped on a clean build.
+add_library(cpptui INTERFACE)
+add_library(cpptui::cpptui ALIAS cpptui)
+target_include_directories(cpptui INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpptui)
 
 add_executable(nexus-agent
   src/main.cpp
@@ -33,6 +32,7 @@ add_executable(nexus-agent
   src/core/http_retry.cpp
   src/core/llm_rate_limiter.cpp
   src/core/build_request_body.cpp
+  src/core/model_catalog.cpp
   src/core/context_manager.cpp
   src/core/tool_validator.cpp
   src/core/tool_manager.cpp

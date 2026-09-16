@@ -6,9 +6,10 @@
     "temperature": 0.2,
     "top_p": 0.9,
     "max_tokens": 8192,
-    "context_window": 200,
     "max_context_tokens": 128000,
-    "reserved_context_tokens": 50000,
+    "reserved_context_tokens": 16384,
+    "comment_stream": "stream:true requests + live SSE deltas (thinking/reply) in the UI; default false. Also requires per-provider send_stream.",
+    "stream": true,
     "providers": [
       {
         "name": "nim-main",

@@ -6,7 +6,7 @@
 **Blueprint:** `qt-irc-test` design `docs/superpowers/specs/2026-07-22-llm-reasoning-vis-streaming-design.md` and plan `docs/superpowers/plans/2026-07-23-llm-reasoning-vis-streaming-implementation.md` (written for the bot, never shipped — we port the design here, adapted: IRC routing → TUI display).
 **Standing constraints:**
 - No distill/condense; the only extra LLM call is the context-compaction summarizer (uses `generateRaw`, main pool, plain prose).
-- cpptui pinned at `9543ee3`; widget mutation only on the UI thread via `App::post`.
+- cpptui VENDORED in-tree at `third_party/cpptui/` (upstream pinned commit `9543ee3` + local patches, logged in `third_party/cpptui/README`; INTERFACE target, no FetchContent); widget mutation only on the UI thread via `App::post`.
 - Live-verified NIM facts (pkimi-cli `Chat.pmod`): `stream:true`+`response_format` keeps the model schema-bound per-delta and reassembles into the strict envelope; `delta.reasoning_content` arrives when thinking is enabled.
 - Operator directive: tool-call wire shape should mirror **OpenAI native** tool calls so providers with native support are seamless (`getToolsJson` already emits exact native shape: `[{type:"function", function:{name,description,parameters}}]`).
 
@@ -72,7 +72,7 @@ Port the qt-irc-test blueprint nearly verbatim:
 - [x] **P4 agent/UI**: `ReasonChunk`/`TextChunk` events, thinking panel (live dim block → collapses to a one-line "thought for Ns — M chars" when the turn ends), live reply paragraph (incremental JSON-string extraction), tool-activity lines (`· tool:`), 80ms flush coalescing, per-paragraph wrapped-height `fixed_height` (fixes ScrollableVertical flex clipping)
 - [x] **P5 native tool calls**: `getToolsJson` native array ships when `send_native_tools:true`; native batches echo with assistant `tool_calls` + one `role:"tool"` message per call keyed by `tool_call_id`
 - [x] **P6 small screen**: sidebar moved into a `Horizontal` container with `set_responsive(false,true,true)` — auto-hides below 80 cols
-- [ ] **P7 full build + ctest + manual verify**
+- [ ] **P7 full build + ctest + manual verify** (build + 10/10 ctest green as of 2026-09-16; the interactive manual matrix — streaming live, thinking collapse, narrow-terminal sidebar, native-tools toggle — is still outstanding)
 
 ## 6. Phase 2 (added 2026-09-02): model picker, tools, sessions, memory
 

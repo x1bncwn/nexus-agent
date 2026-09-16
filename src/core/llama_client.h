@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <string>
 #include <mutex>
@@ -44,16 +45,32 @@ struct LlamaConfig {
   double frequencyPenalty = 0.0;
   double repetitionPenalty = 1.0;
   int seed = -1;                     // -1 = let server pick (only sent when sendSeed=true)
-  int contextWindow = 200;  // was 15; now a message-count backstop, not the
-                            // primary mechanism (see maxContextTokens below)
-  // Total model context budget in TOKENS (kimi-cli/pkimi-cli semantic). When
-  // > 0 this IS the context window: history is trimmed by TOKEN ESTIMATE
-  // (chars/4) — once the total crosses either trigger (85% of budget, or
-  // budget - reservedContextTokens), older overflow is LLM-summarized into
-  // one user-role message prepended to the verbatim recent span.
-  long long maxContextTokens = 128000;  // ~NIM 128k default
+  // The context window IS the model's context length, in TOKENS — there is
+  // no message-count knob (the qt-irc-test "context_window" was removed).
+  // 0 = UNRESOLVED: populated at init/setModel time from the model catalog
+  // (model_catalog.h) — the model is authoritative. An explicit
+  // `inference.max_context_tokens` config value (see maxContextTokensSet)
+  // is the only override and exists for models the catalog doesn't know.
+  // With 0/unresolved, history is shipped as fetched with NO trimming and
+  // NO compaction; an Info note tells the operator to set the knob.
+  long long maxContextTokens = 0;
+  // true iff the operator set inference.max_context_tokens explicitly —
+  // catalog resolution still wins for a known model, but this flags that an
+  // override exists to fall back on for unknown models (no silent defaults).
+  bool maxContextTokensSet = false;
   // Room to hold for the pending response before we bother compacting.
-  long long reservedContextTokens = 50000;
+  // Reserve for the PENDING reply (see context_compaction.h): enough for a
+  // full max_tokens reply on the default 128k window. The planner floors the
+  // effective trigger at 60% of the budget, so an oversized value can never
+  // compact away a mostly-empty context.
+  long long reservedContextTokens = 16384;
+  // Stream the main tool-loop requests over SSE (deltas → the UI's live
+  // thinking/reply blocks). Requests carry stream:true ONLY when this is set
+  // — operators opt in per config (`inference.stream`), so providers without
+  // SSE support get plain completions. The per-provider `sendStream` knob
+  // still applies as a capability gate (either false ⇒ non-streaming).
+  // Nudge/compaction calls always stay non-streaming.
+  bool stream = false;
   };
 
 class LlamaClient {
@@ -97,6 +114,18 @@ public:
   void resetCancel() { cancelRequested_.store(false); }
   bool isCancelRequested() const { return cancelRequested_.load(); }
 
+  // === Steer (operator mid-turn injection) ===================================
+  // Ctrl+S while a turn is running (kimi-code `steer`): text lands in this
+  // queue and the generate() tool loop appends each entry as a user-role
+  // message at the NEXT STEP BOUNDARY — i.e. after the results of the tool
+  // batch that just finished, before the next request is built. A steer
+  // arriving while the model is mid-stream with no pending tools waits in
+  // the queue; if the turn finishes without consuming it, the NEXT generate()
+  // drains it at its first step boundary, which makes it behave just like a
+  // queued prompt.
+  void steer(const std::string& text);
+  size_t steerPending() const;
+
   // === Streaming sink (SSE) ====================================================  // When a request streams (provider sendStream + call asks for it), each
   // reasoning delta and envelope-content delta arrives here LIVE, on the
   // generate() (worker) thread, as it lands from the wire. UI marshals via
@@ -108,12 +137,35 @@ public:
   void setStreamSink(StreamSink sink);
   StreamSink streamSinkSnapshot() const;
 
-  // Tool-activity sink: one line per tool-call start/finish, emitted from
-  // inside the tool-call loop on the generate()/worker thread. The UI turns
-  // each into a dim transcript line ("⛏ shell(…)" / "✔ shell — 12.4k chars").
-  using ToolEventSink = std::function<void(const std::string&)>;
+  // Tool-activity sink: one STRUCTURED event per tool-call start/finish,
+  // emitted from inside the tool-call loop on the generate()/worker thread.
+  // The UI renders these as gutter-bullet transcript rows (claudex pattern):
+  // start  → "● name(args-preview)" with a pending dot; finish recolors the
+  // dot green/red and adds the indented "  ⎿  result" row. Never free-form
+  // text — formatting is the UI's job, payload is the core's.
+  struct ToolEvent {
+    bool start = true;             // true = call about to run, false = done
+    std::string name;              // tool name ("read_file", "shell", ...)
+    // start only: compact JSON of the args (up to ~64KiB; enough for the UI
+    // to format a per-tool marquee). May be cut mid-JSON, so UI must fall
+    // back to a raw capped dump if it doesn't parse.
+    std::string argPreview;
+    // finish only: raw result string, truncated at ~8KiB.
+    std::string resultPreview;
+    std::size_t resultBytes = 0;   // finish only: full result size
+    int resultMoreLines = 0;       // finish only: lines past the truncation
+    bool isError = false;          // finish only: result begins with "Error:"
+  };
+  using ToolEventSink = std::function<void(const ToolEvent&)>;
   void setToolEventSink(ToolEventSink sink);
   ToolEventSink toolEventSinkSnapshot() const;
+
+  // Operator-visible status notes that happen INSIDE the engine and merit
+  // UI feedback (automatic context compaction firing, unresolved context
+  // windows, …). Forwarded to the transcript as dim "✻ " lines.
+  using InfoSink = std::function<void(const std::string&)>;
+  void setInfoSink(InfoSink sink);
+  InfoSink infoSinkSnapshot() const;
 
   // Rate limiting
   void setRateLimiterConfig(const LLMRateLimiter::Config& config);
@@ -147,11 +199,12 @@ public:
   double getFrequencyPenalty() const { std::lock_guard<std::mutex> lock(mutex_); return config_.frequencyPenalty; }
   void setSeed(int seed);
   int getSeed() const { std::lock_guard<std::mutex> lock(mutex_); return config_.seed; }
-  void setContextWindow(int n);
-  int getContextWindow() const { std::lock_guard<std::mutex> lock(mutex_); return config_.contextWindow; }
-  // Resolved context window in tokens (auto-set from the model catalog in
-  // setModel/init). This is the value the status bar should divide against.
+  // Resolved context window in tokens (the MODEL's context length, from the
+  // catalog in setModel/init; model is authoritative). This is the value the
+  // status bar divides against. 0 = unresolved (unknown model, no explicit
+  // config} — UI must surface that, not silently guess.
   long long getMaxContextTokens() const { std::lock_guard<std::mutex> lock(mutex_); return config_.maxContextTokens; }
+  long long getReservedContextTokens() const;
   void setModel(const std::string& model);
   std::string getModel() const { std::lock_guard<std::mutex> lock(mutex_); return config_.model; }
 
@@ -177,6 +230,20 @@ public:
   UsageTotals usageTotals() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return usageTotals_;
+  }
+  // Seed the counters from a persisted snapshot (see the usage-update site
+  // in llama_client.cpp and agent.cpp setSession) so a resumed session's
+  // status-bar gauge shows the last-known real context occupancy instead of
+  // 0 until the first request completes. `promptTokens` is the FULL prompt
+  // of the last recorded request (uncached + cache-read); stored as
+  // lastInputTokens with cacheRead=0.
+  void seedUsageTotals(long long promptTokens, long long inputTokens,
+                       long long outputTokens) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    usageTotals_.lastInputTokens = promptTokens;
+    usageTotals_.lastCacheReadTokens = 0;
+    usageTotals_.inputTokens = inputTokens;
+    usageTotals_.outputTokens = outputTokens;
   }
   std::string getApiUrl() const { std::lock_guard<std::mutex> lock(mutex_); return config_.apiUrl; }
   void setApiKey(const std::string& key);
@@ -274,6 +341,12 @@ private:
   // mid-flight setter swaps can't race the curl callback.
   StreamSink streamSink_;
   ToolEventSink toolEventSink_;
+  InfoSink infoSink_;
+
+  // Steer queue (see steer() above) — own mutex; the generate() loop drains
+  // it without touching mutex_, so no interaction with config locks.
+  mutable std::mutex steerMutex_;
+  std::deque<std::string> steerQueue_;
 
   // Cancel flag is in the public block above.
 

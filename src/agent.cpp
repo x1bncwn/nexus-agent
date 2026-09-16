@@ -4,6 +4,7 @@
 
 #include "core/context_compaction.h"
 #include "core/logger.hpp"
+#include "core/model_catalog.h"
 #include "tools/agent_tools.h"
 
 #include <fstream>
@@ -13,6 +14,15 @@ namespace agent {
 
 Agent::Agent(const Config& cfg) : cfg_(cfg) {
   sessionId_ = kDefaultSessionId;
+  // Model catalog (context windows) lives on disk beside the database,
+  // refreshed from models.dev on miss/staleness — nothing is hardcoded.
+  nexus::catalogLoad(cfg_.dbPath + ".models.json");
+  // A first run has no cache: pay ONE small fetch here (LLM-later paths all
+  // resolve through the catalog and would otherwise all be dead).
+  if (nexus::catalogIsStale()) {
+    std::string err;
+    nexus::catalogRefresh(cfg_.dbPath + ".models.json", &err);  // best-effort
+  }
   ctx_ = std::make_shared<nexus::ContextManager>(cfg_.dbPath);
   tools_ = std::make_shared<nexus::ToolManager>();
   nexus::registerBuiltinTools(*tools_);
@@ -30,14 +40,22 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   llama_->setToolManager(tools_);
   llama_->setSessionId(sessionId_);
 
+  // Register the default session in the sessions registry. Without this, a
+  // run that never leaves "main" never lands in the sessions table — and
+  // listSessions() selects FROM that table, so --resume and /sessions would
+  // skip the very session the user just /quit out of.
+  ctx_->touchSession(sessionId_);
+
   // Load the session's remembered memories into the system prompt preamble.
   // (At construction the worker isn't running; this is the one-time reload
   // for both the default "main" session and any session the CLI later picks.)
   refreshMemorySystemBlock();
+  seedUsageFromSnapshot();
 
   // Live streaming (SSE): reasoning + envelope-content deltas arrive on the
   // worker thread from the curl callback; the UI marshals via App::post on
-  // its side of the sink. Tool activity surfaces as Info events.
+  // its side of the sink. Tool activity surfaces as structured
+  // ToolCallStart/ToolCallEnd events (below).
   llama_->setStreamSink(
       {[this](const std::string& d) {  // reasoning
          if (sink_) sink_({AgentEvent::ReasonChunk, d});
@@ -45,8 +63,24 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
        [this](const std::string& d) {  // content
          if (sink_) sink_({AgentEvent::TextChunk, d});
        }});
-  llama_->setToolEventSink([this](const std::string& s) {
+  // Engine-level status notes (compaction firing, unresolved context
+  // window): plain Info lines, dim "✻ " rows in the transcript.
+  llama_->setInfoSink([this](const std::string& s) {
     if (sink_) sink_({AgentEvent::Info, s});
+  });
+  // Structured tool events: the UI paints gutter-bullet rows directly from
+  // these (see main.cpp ToolRow); they do NOT round-trip through Info text.
+  llama_->setToolEventSink([this](const nexus::LlamaClient::ToolEvent& te) {
+    if (!sink_) return;
+    AgentEvent ev;
+    ev.type = te.start ? AgentEvent::ToolCallStart : AgentEvent::ToolCallEnd;
+    ev.toolName = te.name;
+    ev.toolArg = te.argPreview;
+    ev.toolResult = te.resultPreview;
+    ev.resultBytes = te.resultBytes;
+    ev.resultMoreLines = te.resultMoreLines;
+    ev.isError = te.isError;
+    sink_(ev);
   });
 
   // Wire the ask_user tool's question callback: it emits the question to the
@@ -87,6 +121,29 @@ void Agent::answerAsk(const std::string& answer) {
 
 void Agent::resumeSession(const std::string& name) { setSession(name); }
 
+void Agent::seedUsageFromSnapshot() {
+  nexus::ContextManager::MemoryEntry e;
+  long long prompt = 0, inTok = 0, outTok = 0;
+  bool any = false;
+  try {
+    if (ctx_->getMemory(sessionId_, "usage.prompt_tokens", &e)) {
+      prompt = std::stoll(e.value);
+      any = true;
+    }
+    if (ctx_->getMemory(sessionId_, "usage.input_tokens", &e)) {
+      inTok = std::stoll(e.value);
+      any = true;
+    }
+    if (ctx_->getMemory(sessionId_, "usage.output_tokens", &e)) {
+      outTok = std::stoll(e.value);
+      any = true;
+    }
+  } catch (const std::exception&) {
+    any = false;  // corrupt snapshot — start the counters clean
+  }
+  if (any) llama_->seedUsageTotals(prompt, inTok, outTok);
+}
+
 void Agent::setSession(const std::string& name) {
   const std::string finalName =
       name.empty() ? std::string(kDefaultSessionId) : name;
@@ -94,6 +151,11 @@ void Agent::setSession(const std::string& name) {
   sessionId_ = finalName;
   ctx_->touchSession(sessionId_);
   llama_->setSessionId(sessionId_);
+  // Seed the status-bar usage counters from this session's persisted
+  // snapshot (written by LlamaClient::noteUsage_) so a resumed session
+  // shows its last-known real context occupancy instead of 0 until the
+  // first request completes. Missing/corrupt keys leave counters at 0.
+  seedUsageFromSnapshot();
   if (auto* r = nexus::getRememberTool(*tools_))
     r->setSessionScope(sessionId_);
   // Rebuild the system prompt with this session's memory block — before
@@ -111,6 +173,7 @@ void Agent::startWithSession(const std::string& name) {
   if (auto* r = nexus::getRememberTool(*tools_))
     r->setSessionScope(sessionId_);
   refreshMemorySystemBlock();
+  seedUsageFromSnapshot();  // same 0-gauge fix as setSession
 }
 
 std::string Agent::sessionName() const { return sessionId_; }
@@ -200,6 +263,19 @@ void Agent::run() {
     switch (msg.kind) {
       case AgentInboxMsg::Kind::FetchModels: {
         auto ids = llama_->listModels();
+        // Opportunity to refresh the context-window catalog while we're
+        // already on the network: staleness is time-based (7d), so this is
+        // normally free. Errors fold into the same Info line.
+        if (nexus::catalogIsStale()) {
+          std::string cerr;
+          if (nexus::catalogRefresh("", &cerr)) {
+            if (sink_)
+              sink_({AgentEvent::Info, "model catalog refreshed"});
+          } else {
+            Logger::log("[catalog] refresh failed at /models: " + cerr,
+                        Logger::WARN, "agent");
+          }
+        }
         if (sink_) {
           sink_({AgentEvent::Info,
                  "models: fetched " + std::to_string(ids.size())});
@@ -247,7 +323,7 @@ void Agent::run() {
           // summarizer, then rewrite the conversation as summary-plus-
           // recent. This is the "fresh context after /compact" shape, same
           // as kimi-cli.
-          auto history = ctx_->getHistory(sessionId_, 1000);
+          auto history = ctx_->getHistory(sessionId_, nexus::kHistoryFetchRows);
           if (history.empty()) {
             if (sink_) sink_({AgentEvent::Info, "nothing to compact yet"});
           } else {
@@ -255,33 +331,59 @@ void Agent::run() {
             cmsgs.reserve(history.size());
             for (const auto& m : history)
               cmsgs.push_back({m.id, m.role, m.content});
-            auto plan = nexus::planCompaction(
-                cmsgs, cfg_.llama.maxContextTokens,
-                cfg_.llama.reservedContextTokens, cfg_.llama.contextWindow);
-            int summarized = (int)plan.toSummarize.size();
-            int kept = (int)plan.recent.size();
-            // Convert CompactionMsg → Message for the existing API
-            std::vector<nexus::Message> overflowMsgs;
-            overflowMsgs.reserve(plan.toSummarize.size());
-            for (const auto& cm : plan.toSummarize) {
-              nexus::Message m;
-              m.id = cm.id;
-              m.role = cm.role;
-              m.content = cm.content;
-              overflowMsgs.push_back(std::move(m));
-            }
-            std::string summary =
-                llama_->compactedHistorySummary(sessionId_,
-                                                overflowMsgs);
-            if (!summary.empty()) {
+            // Use the RESOLVED model window from the llama client (catalog-
+            // resolved at init/setModel), NOT the raw config value — the
+            // config may pre-date catalog resolution, and unconfigured is 0.
+            const long long window = llama_->getMaxContextTokens();
+            if (window <= 0) {
               if (sink_)
                 sink_({AgentEvent::Info,
-                       "compacted " + std::to_string(summarized) +
-                           " older turns into one summary; keeping " +
-                           std::to_string(kept) + " verbatim"});
+                       "context window unresolved for model '" +
+                           llama_->getModel() +
+                           "' — set inference.max_context_tokens; refusing the "
+                           "compaction call rather than guessing a window"});
+            } else {
+            auto plan = nexus::planCompaction(
+                cmsgs, window, llama_->getReservedContextTokens(),
+                nexus::kKeepRecentVerbatim);
+            if (!plan.needed) {
+              if (sink_)
+                sink_({AgentEvent::Info,
+                       "context is within the " +
+                           std::to_string(window / 1000) +
+                           "K token window — nothing to compact"});
             } else {
               if (sink_)
-                sink_({AgentEvent::Info, "summary was empty (still ok)"});
+                sink_({AgentEvent::Info,
+                       "compact: summarizing " +
+                           std::to_string(plan.toSummarize.size()) +
+                           " older message(s)…"});
+              int summarized = (int)plan.toSummarize.size();
+              int kept = (int)plan.recent.size();
+              // Convert CompactionMsg → Message for the existing API
+              std::vector<nexus::Message> overflowMsgs;
+              overflowMsgs.reserve(plan.toSummarize.size());
+              for (const auto& cm : plan.toSummarize) {
+                nexus::Message m;
+                m.id = cm.id;
+                m.role = cm.role;
+                m.content = cm.content;
+                overflowMsgs.push_back(std::move(m));
+              }
+              std::string summary =
+                  llama_->compactedHistorySummary(sessionId_,
+                                                  overflowMsgs);
+              if (!summary.empty()) {
+                if (sink_)
+                  sink_({AgentEvent::Info,
+                         "compacted " + std::to_string(summarized) +
+                             " older turns into one summary; keeping " +
+                             std::to_string(kept) + " verbatim"});
+              } else {
+                if (sink_)
+                  sink_({AgentEvent::Info, "summary was empty (still ok)"});
+              }
+            }
             }
           }
         } catch (const std::exception& e) {

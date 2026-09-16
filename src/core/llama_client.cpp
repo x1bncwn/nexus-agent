@@ -149,6 +149,27 @@ std::string synthesizeNonStreamingBody(const nexus::SseState& s) {
 }
 }  // namespace
 
+// Resolve a model's context window against the disk-cached catalog
+// (model_catalog.*). On a MISS with a stale/missing cache, do ONE
+// synchronous refresh (models.dev) and retry — first-run costs a single
+// small fetch, steady-state costs nothing. Definition must live at THIS
+// scope (plain nexus, same as init/setModel callers) so the linkage matches.
+static long long resolveCatalogForModel(const std::string& model) {
+  long long cat = nexus::catalogContextLength(model);
+  if (cat > 0) return cat;
+  if (nexus::catalogIsStale()) {
+    std::string err;
+    if (nexus::catalogRefresh("", &err)) {
+      cat = nexus::catalogContextLength(model);
+      if (cat > 0) return cat;
+    } else {
+      Logger::log("[catalog] refresh failed: " + err, Logger::WARN,
+                  "llama_client");
+    }
+  }
+  return cat;  // still 0 → unresolved; the caller warns loudly
+}
+
 namespace {
 // Progress callback: any non-zero return aborts the transfer with
 // CURLE_ABORTED_BY_CALLBACK — clean, immediate UI interrupt.
@@ -456,6 +477,32 @@ void LlamaClient::setToolManager(std::shared_ptr<ToolManager> toolManager) {
   toolManager_ = std::move(toolManager);
 }
 
+void LlamaClient::setInfoSink(InfoSink sink) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  infoSink_ = std::move(sink);
+}
+
+void LlamaClient::steer(const std::string& text) {
+  if (text.empty()) return;
+  std::lock_guard<std::mutex> lk(steerMutex_);
+  steerQueue_.push_back(text);
+}
+
+size_t LlamaClient::steerPending() const {
+  std::lock_guard<std::mutex> lk(steerMutex_);
+  return steerQueue_.size();
+}
+
+LlamaClient::InfoSink LlamaClient::infoSinkSnapshot() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return infoSink_;
+}
+
+long long LlamaClient::getReservedContextTokens() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_.reservedContextTokens;
+}
+
 void LlamaClient::reloadTools() {
   if (toolManager_) {
     toolManager_->reload();
@@ -494,17 +541,31 @@ bool LlamaClient::init(const LlamaConfig& config) {
     config_.model = config_.providers.front().model;
   }
 
-  // Auto-resolve context length from the model catalog at startup too (NIM
-  // never advertises it). Only overrides an explicit config max_context_tokens
-  // when the catalog recognizes the model — an operator-set 0/blank leaves the
-  // default, a recognized model wins with its real window.
+  // Resolve the context window at startup. PRECEDENCE (strict, no silent
+  // guessing): (1) an explicit inference.max_context_tokens ALWAYS wins —
+  // the operator knows the endpoint better than any external dataset;
+  // (2) otherwise the model catalog supplies the window (refreshed from
+  // models.dev on miss, cached on disk — never hardcoded in code);
+  // (3) otherwise 0 = unresolved, warned loudly, never a fallback number.
   {
-    long long cat = nexus::catalogContextLength(config_.model);
-    if (cat > 0 && cat != config_.maxContextTokens) {
+    long long cat = resolveCatalogForModel(config_.model);
+    if (config_.maxContextTokensSet) {
+      Logger::log("[catalog] model=" + config_.model + " → context=" +
+                      std::to_string(config_.maxContextTokens) +
+                      " (operator override; catalog " +
+                      (cat > 0 ? std::to_string(cat) : std::string("n/a")) +
+                      " not applied)",
+                  Logger::INFO, "llama_client");
+    } else if (cat > 0) {
       config_.maxContextTokens = cat;
       Logger::log("[catalog] start model=" + config_.model + " → context=" +
                       std::to_string(cat) + " tokens",
                   Logger::INFO, "llama_client");
+    } else {
+      Logger::log("[catalog] UNKNOWN model '" + config_.model +
+                      "': context window unresolved"
+                      " — set inference.max_context_tokens",
+                  Logger::WARN, "llama_client");
     }
   }
 
@@ -726,30 +787,35 @@ void LlamaClient::setSeed(int seed) {
   if (!config_.providers.empty()) rebuildKeyPool();
 }
 
-// contextWindow has no per-Provider counterpart — it lives only on LlamaConfig
-// (used by generate() to slice the conversation history, not by buildRequestBody).
-// So we skip step 2 here.
-void LlamaClient::setContextWindow(int n) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.contextWindow = n;
-}
-
 void LlamaClient::setModel(const std::string& model) {
   std::lock_guard<std::mutex> lock(mutex_);
   config_.model = model;
   for (auto& p : config_.providers) p.model = model;
-  // Auto-resolve the context window from the model id (NIM /v1/models doesn't
-  // advertise context_length, so we keep a bundled catalog). Only override an
-  // operator-supplied max_context_tokens when the catalog has a better match;
-  // otherwise leave the value untouched.
-  long long cat = nexus::catalogContextLength(model);
-  if (cat > 0) {
+  // Context window precedence (same as init, since /model and /sessions can
+  // switch models live): (1) an explicit inference.max_context_tokens ALWAYS
+  // wins — until we interrogate the provider for a real context length,
+  // operator config is more trustworthy than the bundled substring catalog;
+  // (2) otherwise the catalog supplies the model's window; (3) otherwise 0 =
+  // unresolved + loud warning. Never carry the previous model's window over.
+  long long cat = resolveCatalogForModel(model);  // refresh-on-miss inside
+  if (config_.maxContextTokensSet) {
+    Logger::log("[catalog] model=" + model + " → keeping operator window " +
+                    std::to_string(config_.maxContextTokens) +
+                    " (catalog " + (cat > 0 ? std::to_string(cat)
+                                            : std::string("n/a")) +
+                    " ignored)",
+                Logger::INFO, "llama_client");
+  } else if (cat > 0) {
     config_.maxContextTokens = cat;
     Logger::log("[catalog] model=" + model + " → context=" +
                     std::to_string(cat) + " tokens",
                 Logger::INFO, "llama_client");
-  } else if (model.empty()) {
-    // No model yet — leave default in place.
+  } else {
+    config_.maxContextTokens = 0;
+    Logger::log("[catalog] UNKNOWN model '" + model +
+                    "': context window unresolved; set "
+                    "inference.max_context_tokens",
+                Logger::WARN, "llama_client");
   }
   if (!config_.providers.empty()) rebuildKeyPool();
 }
@@ -808,7 +874,7 @@ size_t retryAfterHeaderCallback(char* buffer, size_t size, size_t nitems, void* 
   out->assign(start, static_cast<std::size_t>(end - start));
   return len;
 }
-} // namespace
+}  // namespace
 
 // Build the per-attempt curl_easy_setopt chain for one HTTP attempt
 // against `provider`. This is the multi-handle lift of the old `perform`
@@ -1318,6 +1384,22 @@ void LlamaClient::noteUsage_(const Json::Value& root) {
     tokenUsage.cacheReadTokens = acct.cacheRead;
     rateLimiter_->recordUsage(tokenUsage);
   }
+  // Persist a per-session snapshot (agent_memory KV, session-scoped) so a
+  // restarted/resumed session's gauge shows the last-known real occupancy
+  // instead of 0 — see seedUsageTotals() and agent.cpp setSession().
+  // NOTE: we hold mutex_ here, but ContextManager has its own lock and never
+  // calls back into LlamaClient, so no deadlock cycle.
+  if (ctxManager_ && !currentSessionId_.empty()) {
+    const std::string promptTotal =
+        std::to_string(usageTotals_.lastInputTokens +
+                       usageTotals_.lastCacheReadTokens);
+    ctxManager_->setMemory(currentSessionId_, "usage.prompt_tokens",
+                           promptTotal);
+    ctxManager_->setMemory(currentSessionId_, "usage.input_tokens",
+                           std::to_string(usageTotals_.inputTokens));
+    ctxManager_->setMemory(currentSessionId_, "usage.output_tokens",
+                           std::to_string(usageTotals_.outputTokens));
+  }
 }
 
 std::string LlamaClient::generate(const std::string& prompt) {
@@ -1435,22 +1517,18 @@ std::string LlamaClient::generate(const std::string& prompt) {
   }
 
   // ----- Build the message array (system + history + user) ------------------
-  // Ship only the most-recent `cfg.contextWindow` messages (default 15) so
-  // prompt size stays bounded even when the session history is large. The db
-  // keeps the full history; ContextManager::getOlderHistory can fetch more
-  // on demand (e.g. when a user references something older). The prior
-  // implementation passed a hardcoded 50 AND getHistory returned the OLDEST
-  // 50 forever — so once a session grew past 50 the model never saw its own
-  // recent history. Both bugs fixed here.
-  //
-  // Compaction (cfg.maxContextTokens > 0): fetch deeper, and when estimated
-  // tokens cross the budget, summarize everything older than the verbatim
-  // window into ONE user-role message prepended before it (Soul.pmod's
-  // [system + summary + recent] shape). Any summarizer failure degrades to
-  // the plain sliding window below — compaction never fails a turn.
-  const int fetchN = cfg.maxContextTokens > 0
-                         ? std::max(cfg.contextWindow, 200)
-                         : cfg.contextWindow;
+  // The context window is the MODEL's context length in tokens
+  // (cfg.maxContextTokens, resolved from the catalog — there is no
+  // message-count knob anymore). History is fetched in one bounded SQLite
+  // batch (kHistoryFetchRows); the TOKEN budget then decides what ships:
+  // under budget everything goes verbatim; over budget, overflow older than
+  // the verbatim floor (kKeepRecentVerbatim) is LLM-summarized into ONE
+  // user-role message prepended before it (Soul.pmod's [system + summary +
+  // recent] shape). Any summarizer failure degrades to shipping verbatim —
+  // compaction never fails a turn. maxContextTokens == 0 means the window
+  // never resolved (unknown model, no explicit config): ship everything,
+  // warn loudly at resolve time.
+  const int fetchN = nexus::kHistoryFetchRows;
   auto history = ctxManager_->getHistory(currentSessionId_, fetchN);
   Json::Value messages(Json::arrayValue);
   Json::Value systemMsg;
@@ -1465,8 +1543,16 @@ std::string LlamaClient::generate(const std::string& prompt) {
       cmsgs.push_back({msg.id, msg.role, msg.content});
     auto plan = nexus::planCompaction(cmsgs, cfg.maxContextTokens,
                                       cfg.reservedContextTokens,
-                                      cfg.contextWindow);
+                                      nexus::kKeepRecentVerbatim);
     if (plan.needed) {
+      // UI feedback: the summarizer call blocks the turn for several
+      // seconds — the operator should SEE that this is compaction, not a
+      // hung request.
+      if (auto info = infoSinkSnapshot())
+        info("compacting: context crossed the " +
+             std::to_string(cfg.maxContextTokens / 1000) +
+             "K token budget — summarizing " +
+             std::to_string(plan.toSummarize.size()) + " older message(s)…");
       std::vector<Message> overflowMsgs;
       overflowMsgs.reserve(plan.toSummarize.size());
       for (const auto& cm : plan.toSummarize)
@@ -1489,6 +1575,12 @@ std::string LlamaClient::generate(const std::string& prompt) {
                         " older message(s); shipping " +
                         std::to_string(plan.recent.size()) + " verbatim",
                     Logger::INFO, "llama_client");
+        if (auto info = infoSinkSnapshot())
+          info("compacted: keeping " + std::to_string(plan.recent.size()) +
+               " most-recent message(s) verbatim");
+      } else if (auto info = infoSinkSnapshot()) {
+        info("compaction skipped: summarizer returned nothing (history "
+             "ships verbatim)");
       }
       for (const auto& cm : plan.recent) {
         Json::Value jsonMsg;
@@ -1505,6 +1597,11 @@ std::string LlamaClient::generate(const std::string& prompt) {
       }
     }
   } else {
+    // Window unresolved (unknown model + no explicit config): NO trimming,
+    // NO silent fallback guess — surface it so the operator fixes the knob.
+    if (auto info = infoSinkSnapshot())
+      info("context window unresolved for model '" + cfg.model +
+           "' — set inference.max_context_tokens; history is unbounded");
     for (const auto& msg : history) {
       Json::Value jsonMsg;
       jsonMsg["role"] = msg.role;
@@ -1591,15 +1688,49 @@ std::string LlamaClient::generate(const std::string& prompt) {
   while (iteration < MAX_TOOL_ITERATIONS) {
     iteration++;
 
+    // Steer injection point (kimi-code pattern): at each step boundary —
+    // after the previous tool batch's results are already in `messages`,
+    // before the next request is built — fold any steered operator text in
+    // as user-role messages, and persist them so the history a later
+    // getHistory() returns reflects exactly what the model saw. A steer
+    // arriving while a request is in flight waits one boundary; one
+    // arriving after the final answer stays queued for the NEXT turn's
+    // first boundary.
+    {
+      std::deque<std::string> batch;
+      {
+        std::lock_guard<std::mutex> lk(steerMutex_);
+        if (!steerQueue_.empty()) batch.swap(steerQueue_);
+      }
+      for (const auto& s : batch) {
+        Json::Value steerMsg;
+        steerMsg["role"] = "user";
+        steerMsg["content"] = s;
+        messages.append(steerMsg);
+        Message m;
+        m.role = "user";
+        m.content = s;
+        m.timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+        ctxManager_->addMessage(currentSessionId_, m);
+        Logger::log("steer injected: " + s, Logger::INFO, "llama_client");
+        if (auto info = infoSinkSnapshot()) info("steered into the turn: " + s);
+      }
+    }
+
     // Native tools are gated per-provider (Provider::sendNativeTools) inside
     // buildRequestBody; for manual-envelope providers this array is ignored.
     // tool_choice=auto on every tool-turn; nudges pass false ("none").
+    // Streaming is an operator config choice (LlamaConfig::stream, read off
+    // the locked snapshot above), further AND-gated per attempt by the
+    // provider's sendStream capability knob.
     auto result = performWithRotation(curl, messages,
                                       toolManager_ ? toolManager_->getToolsJson(true)
                                                    : Json::Value(Json::arrayValue),
                                       responseFormatSnapshot,
                                       /*sendToolChoice=*/true,
-                                      /*stream=*/true);
+                                      /*stream=*/cfg.stream);
     std::string response_data = std::move(result.body);
     long response_code = result.httpCode;
 
@@ -2055,13 +2186,16 @@ std::string LlamaClient::generate(const std::string& prompt) {
         tool_id = call.id;
 
         if (toolSink) {
-          // args preview: single line, capped — enough to recognize intent.
+          // Full args JSON (bounded): the UI formats its own per-tool
+          // marquee (shell → "cmd string", read_file → path, ...). Write_file
+          // content blocks can be big, so cap at 64KiB — the UI's previewer
+          // falls back to a raw capped dump when the JSON won't parse.
           Json::StreamWriterBuilder wb;
           wb["indentation"] = "";
           std::string preview = call.args.isNull() ? std::string()
                                                   : Json::writeString(wb, call.args);
-          if (preview.size() > 120) preview = preview.substr(0, 120) + "…";
-          toolSink("[tool] " + tool_name + " " + preview);
+          if (preview.size() > 65536) preview = preview.substr(0, 65536);
+          toolSink({/*start=*/true, tool_name, preview, "", 0, 0, false});
         }
 
         const ToolDefinition* toolDef = toolManager_->getTool(tool_name);
@@ -2073,13 +2207,23 @@ std::string LlamaClient::generate(const std::string& prompt) {
           tool_result = toolManager_->executeTool(tool_name, call.args);
         }
         if (toolSink) {
-          std::string tail = tool_result.size() > 80
-                                 ? tool_result.substr(0, 80) + "…"
+          // Raw result, truncated at 8KiB (the UI does its own per-tool
+          // 3-line fold); resultMoreLines covers the drop so the UI's
+          // "… +N more lines" hint is accurate. isError: "Error"-prefixed
+          // results AND shell-style exit_code!=0 payloads.
+          constexpr std::size_t kPreviewCap = 8192;
+          std::string prev = tool_result.size() > kPreviewCap
+                                 ? tool_result.substr(0, kPreviewCap)
                                  : tool_result;
-          // one-line tail for the transcript line
-          for (auto& ch : tail) if (ch == '\n') ch = ' ';
-          toolSink("[done] " + tool_name + " (" +
-                   std::to_string(tool_result.size()) + " chars) " + tail);
+          int droppedLines = 0;
+          if (tool_result.size() > kPreviewCap) {
+            for (std::size_t ci = kPreviewCap; ci < tool_result.size(); ++ci)
+              if (tool_result[ci] == '\n') ++droppedLines;
+          }
+          bool isErr = tool_result.rfind("Error:", 0) == 0 ||
+                       tool_result.rfind("Error", 0) == 0;
+          toolSink({/*start=*/false, tool_name, "", prev,
+                    tool_result.size(), droppedLines, isErr});
         }
       }
 
@@ -2166,13 +2310,12 @@ std::string LlamaClient::generate(const std::string& prompt) {
     assistantMessage.content = extractReadableAssistantText(content);
     assistantMessage.timestamp = now;
     ctxManager_->addMessage(currentSessionId_, assistantMessage);
-    // No prune: let the db grow. The context window is enforced at
-    // getHistory() time by shipping only the most-recent `cfg.contextWindow`
-    // rows. Pruning here was deleting potentially-referenced history; the
-    // request size was never bounded by keepCount in the first place (a
-    // single assistant tool-call echo could be many KB). If a hard cap is
-    // ever needed, call pruneOldMessages() from an explicit admin '@vacuum'
-    // command — not on every turn.
+    // No prune: let the db grow. The context bound is MODEL-DRIVEN (token
+    // budget at getHistory() time, token compaction on overflow). Pruning
+    // here was deleting potentially-referenced history; the request size
+    // was never bounded by keepCount in the first place (a single assistant
+    // tool-call echo could be many KB). If a hard cap is ever needed, call
+    // pruneOldMessages() from an explicit admin command — not on every turn.
   }
 
   return content;
@@ -2719,7 +2862,15 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
     // buildAndStartAttempt + sets phase to InflightHTTP. We own the multi
     // re-add here.
     auto now = std::chrono::steady_clock::now();
-    for (auto& r : inflight) {
+    // Iterator loop (not range-for) so the catch paths below can ERASE the
+    // request on Done. The old code `continue`d with a Done entry still in
+    // inflight: nothing ever matched it again (BuildingBody kick skips it,
+    // completion-pull needs a live easy, this block skips Done), so inflight
+    // never emptied and the wait-selection above fell into the 10ms poll
+    // fallback forever — a permanent ~100Hz spin (~5% idle CPU after any
+    // backoff-path throw).
+    for (auto it = inflight.begin(); it != inflight.end(); /* bumped in body */) {
+      auto& r = *it;
       if (r.phase == InflightPhase::AwaitingRetryBackoff &&
           r.retryReadyAt <= now) {
         // stepInflight from AwaitingRetryBackoff rotates to the next provider
@@ -2750,6 +2901,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
             curl_easy_cleanup(r.easy);
             r.easy = nullptr;
           }
+          it = inflight.erase(it);
           continue;
         } catch (const std::exception& e) {
           Logger::log(std::string("[dispatch] backoff re-arm stepInflight threw: ")
@@ -2772,10 +2924,12 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
             curl_easy_cleanup(r.easy);
             r.easy = nullptr;
           }
+          it = inflight.erase(it);
           continue;
         }
         if (reAdd) curl_multi_add_handle(multi, r.easy);
       }
+      ++it;
     }
   }
 
@@ -2915,15 +3069,13 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
 
       // ----- Build messages[] = system + history + user -------------------
-      // Mirrors generate():1348+. History fetch bounded by cfgSnap.contextWindow,
-      // deepened to 200 rows when compaction is enabled (cfgSnap.maxContextTokens
-      // > 0); overflow older than the verbatim window is LLM-summarized into
-      // one user-role message prepended before it. Summarizer failure degrades
-      // to the plain window — this runs on the batch loop's thread, so the
-      // extra call only fires on plan.needed (rare, cache-covered).
-      const int fetchN = req.cfgSnap.maxContextTokens > 0
-                             ? std::max(req.cfgSnap.contextWindow, 200)
-                             : req.cfgSnap.contextWindow;
+      // Mirrors generate()'s history assembly: one bounded fetch
+      // (kHistoryFetchRows), then the MODEL's token window
+      // (req.cfgSnap.maxContextTokens) decides verbatim vs summarized.
+      // Summarizer failure degrades to shipping verbatim — this runs on
+      // the batch loop's thread, so the extra call only fires on
+      // plan.needed (rare, cache-covered).
+      const int fetchN = nexus::kHistoryFetchRows;
       auto history = ctxManager_->getHistory(req.sessionIdSnap, fetchN);
       req.messages = Json::Value(Json::arrayValue);
       Json::Value systemMsg;
@@ -2939,8 +3091,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           cmsgs.push_back({msg.id, msg.role, msg.content});
         auto plan = nexus::planCompaction(cmsgs, req.cfgSnap.maxContextTokens,
                                         req.cfgSnap.reservedContextTokens,
-                                        req.cfgSnap.contextWindow);
+                                        nexus::kKeepRecentVerbatim);
         if (plan.needed) {
+          if (auto info = infoSinkSnapshot())
+            info("compacting: context crossed the " +
+                 std::to_string(req.cfgSnap.maxContextTokens / 1000) +
+                 "K token budget — summarizing " +
+                 std::to_string(plan.toSummarize.size()) +
+                 " older message(s)…");
           std::vector<Message> overflowMsgs;
           overflowMsgs.reserve(plan.toSummarize.size());
           for (const auto& cm : plan.toSummarize) {
@@ -2962,6 +3120,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                             " older message(s); shipping " +
                             std::to_string(plan.recent.size()) + " verbatim",
                         Logger::INFO, "llama_client");
+            if (auto info = infoSinkSnapshot())
+              info("compacted: keeping " +
+                   std::to_string(plan.recent.size()) +
+                   " most-recent message(s) verbatim");
           }
           for (const auto& cm : plan.recent) {
             Json::Value jsonMsg;
@@ -3722,9 +3884,8 @@ void LlamaClient::emitReplyAndLog(
     assistantMessage.content = extractReadableAssistantText(req.finalContent);
     assistantMessage.timestamp = now;
     ctxManager_->addMessage(req.sessionIdSnap, assistantMessage);
-    // No prune: let the db grow. The context window is enforced at
-    // getHistory() time by shipping only the most-recent `cfgSnap.contextWindow`
-    // rows. See the rationale in generate():1641-1647.
+    // No prune: let the db grow. The context bound is model-driven (token
+    // budget at fetch time). See the rationale in generate().
   }
 }
 

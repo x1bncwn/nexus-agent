@@ -95,10 +95,21 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
   if (inf.isMember("presence_penalty")) cfg.presencePenalty = inf["presence_penalty"].asDouble();
   if (inf.isMember("frequency_penalty")) cfg.frequencyPenalty = inf["frequency_penalty"].asDouble();
   if (inf.isMember("repetition_penalty")) cfg.repetitionPenalty = inf["repetition_penalty"].asDouble();
-  if (inf.isMember("max_context_tokens")) cfg.maxContextTokens = inf["max_context_tokens"].asInt();
-  // context_window is a token budget (see planCompaction), matching
-  // kimi-cli/pkimi-cli. Message-count backstop lives in cfg.contextWindow.
-  if (inf.isMember("context_window")) cfg.contextWindow = inf["context_window"].asInt();
+  if (inf.isMember("max_context_tokens")) {
+    cfg.maxContextTokens = inf["max_context_tokens"].asInt64();
+    cfg.maxContextTokensSet = true;  // explicit override (not a silent default)
+  }
+  // REMOVED knob: "context_window" (message count). The window is the
+  // MODEL's context length — resolved from the model catalog, override via
+  // max_context_tokens. A stale "context_window" in config warns loudly.
+  if (inf.isMember("context_window"))
+    Logger::log("config: 'inference.context_window' was removed — the "
+                "context window is the model's context length "
+                "(model catalog / max_context_tokens); key ignored",
+                Logger::WARN, "config");
+  if (inf.isMember("reserved_context_tokens")) cfg.reservedContextTokens = inf["reserved_context_tokens"].asInt64();
+  // Requests ship stream:true ONLY when streaming is explicitly enabled.
+  if (inf.isMember("stream")) cfg.stream = inf["stream"].asBool();
   if (inf.isMember("providers") && inf["providers"].isArray()) {
     cfg.providers.clear();
     for (const auto& p : inf["providers"]) {

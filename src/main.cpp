@@ -1,10 +1,14 @@
 #include <atomic>
 #include <chrono>
 #include <cpptui.hpp>
+#include <json/json.h>
 #include <filesystem>
+#include <functional>
+#include <tuple>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "agent.h"
 #include "config.h"
@@ -276,8 +280,37 @@ int main(int argc, char** argv) {
 
   auto& theme = Theme::current();
 
-  auto fitPara = [&transcript](std::shared_ptr<Paragraph> p) {
-    fitParagraph(p, transcript->width);
+  auto fitPara = [&transcript](std::shared_ptr<Paragraph> p, int w = -1) {
+    fitParagraph(p, w > 0 ? w : transcript->width);
+  };
+  // Horizontal gutter row (claudex Box pattern): [gutter Label][body
+  // Paragraph]. Multibyte glyphs (●, ∴, ⎿) live in the gutter widget, ISOLATED
+  // from colored body spans — Paragraph's span-boundary math stays simple and
+  // the glyph never sits inside a styled span. The row is one transcript
+  // child; its fixed_height mirrors the body's wrapped line count.
+  struct GutterRow {
+    std::shared_ptr<Horizontal> row;
+    std::shared_ptr<Label> gutter;
+    std::shared_ptr<Paragraph> body;
+  };
+  auto makeGutterRow = [&](const std::string& glyph, Color glyphColor,
+                           int gutterWidth, const StyledText& bodyText) {
+    auto g = std::make_shared<Label>(StyledText(glyph));
+    g->fg_color = glyphColor;
+    g->fixed_width = gutterWidth;
+    g->fixed_height = 1;
+    g->focusable = false;  // chrome only; rows must not enter the Tab cycle
+    g->tab_stop = false;
+    g->selectable = false;
+    auto p = std::make_shared<Paragraph>(bodyText);
+    p->tab_stop = false;  // matches appendPara: content stays mouse-selectable
+    // Fit against the post-gutter width (fallback before first layout).
+    auto row = std::make_shared<Horizontal>();
+    row->add(g);
+    row->add(p);
+    row->tab_stop = false;
+    row->focusable = false;
+    return GutterRow{row, g, p};
   };
   // Follow tail: ScrollableVertical NEVER clamps scroll_offset itself, so the
   // viewport must be pinned to (content_height - height). Setting it to the
@@ -305,33 +338,58 @@ int main(int argc, char** argv) {
     scrollTail();
     return p;
   };
-  // Styled transcript line: role-colored label + text. "you" rows get a
-  // background band (kimi/claudex pattern) so operator input is visually
-  // distinct from agent output beyond just the label color.
-  // NOTE (labels must stay pure-ASCII): Paragraph maps color spans by BYTE
-  // offset but paints by CHAR index; a multi-byte glyph in a colored label
-  // leaks the label color into the following text. ASCII labels keep bytes
-  // == chars so the boundary stays exact.
+  // Add a gutter row to the transcript: fits the body, pins the row height,
+  // appends, follows tail. Glyph convention (claudex):
+  //   "● "   — agent text / tool calls (dot color = state)
+  //   "  ⎿  " — tool result (dim; indented continuation)
+  //   "✻ "   — system/info note (dim)
+  // The glyph lives in its own Label widget, so the gap between glyph and
+  // text is a widget boundary — it can never collapse or be eaten by
+  // wrapping/whitespace normalization the way a leading multibyte span can.
+  auto addGutterRow = [&](const std::string& glyph, Color glyphColor,
+                          const StyledText& bodyText) {
+    // Gutter width in CELLS (glyph strings are UTF-8: bytes != cells).
+    int gw = 0;
+    for (const auto& ci : prepare_text_for_render(glyph))
+      gw += std::max(1, ci.display_width);
+    auto gr = makeGutterRow(glyph, glyphColor, gw > 0 ? gw : 2, bodyText);
+    int rowW = transcript->width > 0
+                   ? transcript->width - gr.gutter->fixed_width
+                   : transcript->width;
+    fitPara(gr.body, rowW);
+    gr.row->fixed_height = gr.body->fixed_height;
+    transcript->add(gr.row);
+    scrollTail();
+    return gr;
+  };
+  // Agent prose row: white dot + body text.
+  auto addAgentRow = [&](const std::string& text) {
+    return addGutterRow("● ", theme.foreground,
+                        StyledText().colored(text, theme.foreground));
+  };
+
+  // Styled transcript line (claudex roles, no "role: " labels):
+  //   "you"    — grey background band, bare text (claudex user row)
+  //   "agent"  — plain body via the ● gutter row
+  //   "!error" — red "✗ " gutter row
+  //   "·info"  — dim "✻ " gutter system-note row
+  //   "·cmd"   — amber "[cmd] " (operator-visible command feedback)
+  //   "·help"  — dim operator dump
   auto appendLine = [&](const std::string& who, const std::string& text) {
+    if (who == "·info")
+      return addGutterRow("✻  ", theme.secondary,
+                          StyledText().colored(text, theme.secondary)).body;
+    if (who == "!error")
+      return addGutterRow("✗ ", theme.error,
+                          StyledText().colored(text, theme.error)).body;
     StyledText st;
     if (who == "you") {
-      // Operator input gets a grey background band (claudex pattern) so it
-      // reads as a distinct surface, not just a colored label. The label is a
-      // violet "you: " prefix; MUST be pure-ASCII because Paragraph maps color
-      // spans at BYTE offsets but paints at CHAR index (see note below).
-      st.colored_bold("you: ", theme.primary).add(text);
+      // claudex user message: no label, the row IS the surface (bg band).
+      st.colored(" " + text, theme.foreground);
     } else if (who == "agent") {
-      st.colored_bold("agent: ", theme.success).add(text);
-    } else if (who == "!error") {
-      st.colored_bold("error: ", theme.error).add(text);
+      st.colored(text, theme.foreground);
     } else if (who == "·cmd") {
       st.colored_bold("[cmd] ", theme.warning).add(text);
-    } else if (who == "·tool") {
-      // Tool/system tier: secondary-colored so it reads below the agent's
-      // prose but above pure status-gray (distinct from the thinking block).
-      st.colored(text, theme.secondary);
-    } else if (who == "·info") {
-      st.colored(text, theme.secondary);
     } else if (who == "·help") {
       // Help/usage dump: dim but not italic (it's operator-facing, not noise).
       st = dimStyled(text);
@@ -348,6 +406,7 @@ int main(int argc, char** argv) {
     }
     return p;
   };
+
 
   // Prompt: a claudex-style "> " gutter prefix followed by the single-line
   // input. The ">" is a fixed-width (2-cell) Label and the Input fills the
@@ -460,33 +519,42 @@ int main(int argc, char** argv) {
     status->sections[1].styled_content =
         StyledText().colored_bold(" " + title + " ", th.foreground);
 
-    // Context usage = last *uncached* prompt-token count / model context
-    // window, as a percentage (matches kimi-code `inputOther` and opencode's
-    // usage%). `u.lastInputTokens` is already `prompt_tokens - cached_tokens`
-    // (computed in LlamaClient::noteUsage_), so a tool loop that re-sends a
-    // growing mostly-cached history no longer inflates the gauge — the number
-    // reflects real per-turn conversation growth only.
+    // Context gauge = TOTAL prompt tokens of the most recent request / model
+    // context window (prompt_tokens = uncached + cache-read). The total is the
+    // real window occupancy: grows monotonically within a turn, DROPS on
+    // compaction. Compact form only: "44.5K/1M 22%" — in/out breakdown lives
+    // in logs, not chrome. Window unresolved (0) shows "?" instead of a fake %.
     auto u = agent.usageTotals();
     // Compact token counter: one decimal, no trailing ".0", no fp garbage
-    // (21.500000K → 21.5K). Rounds to nearest 0.1K.
+    // (21.500000K → 21.5K). Rounds to nearest 0.1K. 1M+ → "1.5M".
     auto pretty = [](long long n) {
+      if (n >= 1000000) {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "%.1fM", n / 1000000.0);
+        std::string s = buf;
+        auto dot = s.find('.');
+        if (s.substr(dot) == ".0M") s = s.substr(0, dot) + "M";
+        return s;
+      }
       if (n < 1000) return std::to_string(n);
       double k = n / 1000.0;
       char buf[24];
       std::snprintf(buf, sizeof(buf), "%.1fK", k);
-      // strip trailing ".0"
       std::string s = buf;
       auto dot = s.find('.');
-      if (dot != std::string::npos && s.substr(dot) == ".0K")
-        s = s.substr(0, dot) + "K";
+      if (s.substr(dot) == ".0K") s = s.substr(0, dot) + "K";
       return s;
     };
-    long long used = u.lastInputTokens;  // uncached input (prompt_tokens - cached_tokens)
+    const long long used = u.lastInputTokens + u.lastCacheReadTokens;
     long long maxTok = agent.maxContextTokens();
     int pct = maxTok > 0 ? (int)(used * 100 / maxTok) : 0;
     if (pct > 99) pct = 99;
     char ctx[96];
-    std::snprintf(ctx, sizeof(ctx), " %s (%d%%) ", pretty(used).c_str(), pct);
+    if (maxTok > 0)
+      std::snprintf(ctx, sizeof(ctx), " %s/%s %d%% ", pretty(used).c_str(),
+                    pretty(maxTok).c_str(), pct);
+    else
+      std::snprintf(ctx, sizeof(ctx), " %s/? ", pretty(used).c_str());
     // Context gauge color-codes the pressure level: green (roomy) → amber
     // (creeping up) → red (near the window). The gradient is the one
     // non-accent use of color in the bar, reserved for genuine risk signal.
@@ -500,12 +568,10 @@ int main(int argc, char** argv) {
                                 (gauge.b + th.foreground.b) / 2);
     status->sections[2].styled_content = StyledText().colored(ctx, gauge);
 
-    // [3] hint: short, dynamic-width (no wide reserved block). Show the
-    // active-state word while busy, else a single concise hint.
-    status->sections[3].styled_content =
-        dimStyled(busy ? " working " : " ctrl+p commands ");
+    // [3] hint: one binding only. No "working" text — the spinner section
+    // already shows activity, so this keeps just the ctrl-p affordance.
+    status->sections[3].styled_content = dimStyled(" ctrl+p commands");
   };
-  status->sections[3].styled_content = dimStyled(" ctrl+p commands ");
   status->tab_stop = false;
   root->add(status);
   setStatus(false, /*tickSpinner=*/false);
@@ -522,39 +588,208 @@ int main(int argc, char** argv) {
 
   // === per-turn live widgets + stream buffers ================================
   TurnFeed feed;
-  std::shared_ptr<Paragraph> thinkingPara;  // live "thinking" block
-  std::shared_ptr<Paragraph> liveReplyPara; // live reply block
+  std::shared_ptr<Paragraph> thinkingPara;    // live "thinking" header para
+  std::shared_ptr<Paragraph> liveReplyPara;   // live reply body (text only)
+  std::shared_ptr<Horizontal> liveReplyRow;   // its "● " gutter row container
   std::chrono::steady_clock::time_point turnStart;
   bool liveConsumed = false;  // final ReplyChunk overwrote the live block
   int seenWidth = 0;          // last refitted transcript width
 
-  // Collapsible thinking blocks (kimi-cli pattern: live preview while the
-  // model thinks, then a one-line "Thought for Xs · N tokens" summary PLUS a
-  // 2-line dimmed preview tail (not fully collapsed) — Ctrl+T swaps to the
-  // full body. The tail is captured at collapse time so the permutation
-  // doesn't recompute against another turn's state.
+  // Collapsible thinking blocks (claudex pattern): while the model thinks the
+  // block is a live header only; on turn end it collapses to a one-line
+  // "Thought for Xs · N tokens (Ctrl+T toggles)" summary with NO tail
+  // preview. Ctrl+T swaps that to the full body (expanded state is italic —
+  // the italic rendering is the only thing that marks the body as thought
+  // output, since the header and body share the dim placeholder tint).
   bool showThinking = false;
   struct ThinkBlock {
     std::shared_ptr<Paragraph> para;
-    std::string full;      // full reasoning text (for the expanded view)
-    std::string summary;   // "Thought for Xs · N tokens" (timing preserved)
-    std::string tail;      // last-K-lines preview (dimmed, below summary)
+    std::string full;     // full reasoning text (for the expanded view)
+    std::string summary;  // "Thought for Xs · N tokens" (timing preserved)
   };
   std::vector<ThinkBlock> collapsedThink;
 
-  // Reader: last N non-empty lines of `s`, joined with \n.
-  auto tailLines = [](const std::string& s, size_t n) {
+  // Mid-turn Info/tool events are DEFERRED here instead of appended
+  // immediately. Worker events race the 160ms flush timer: a tool row can
+  // land before flushFeed has painted the thinking header, sitting ABOVE
+  // "∴ Thinking…" in the final transcript — the "output is all over the
+  // place" interleave bug. Whole events queue (type preserved); draining
+  // happens (a) in flushFeed directly after the thinking block paints and
+  // (b) at turn end before the timer stops — so transcript order is
+  // deterministic: thinking header first, then tool/Info rows in arrival
+  // order, every time.
+  std::vector<agent::AgentEvent> pendingRows;
+
+  // Live tool rows this turn: ToolCallStart appends a "● name(args)" row
+  // with a dim pending dot; ToolCallEnd recolors its dot (green/red) and
+  // appends the indented result row. Sequential single-threaded tool loop,
+  // so name+order matching is exact.
+  struct ToolRowLive {
+    std::shared_ptr<Label> dot;
+    std::string name;
+    bool resolved = false;
+  };
+  std::vector<ToolRowLive> liveToolRows;
+
+  // ---- tool marquee + result formatting (claudex per-tool style) ---------
+  // Args arrive as compact JSON; reduce to the ONE identifying field per
+  // tool (shell → command line, read/write/edit → path, glob/grep →
+  // pattern, …). Unknown tools / unparseable args (truncated write_file
+  // blobs) fall back to a single-line capped dump.
+  auto toolArgMarquee = [](const std::string& name,
+                           const std::string& argsJson) {
+    auto oneLine = [](std::string s, size_t cap) {
+      for (auto& ch : s)
+        if (ch == '\n') ch = ' ';
+      return s.size() > cap ? s.substr(0, cap) + "…" : s;
+    };
+    Json::Value a;
+    {
+      Json::CharReaderBuilder rb;
+      std::istringstream is(argsJson);
+      std::string errs;
+      if (!Json::parseFromStream(rb, is, &a, nullptr)) {
+        return oneLine(argsJson, 100);
+      }
+    }
+    if (name == "shell") {
+      std::string cmd = a.get("bin", "").asString();
+      if (a.isMember("args") && a["args"].isArray())
+        for (const auto& av : a["args"]) cmd += " " + av.asString();
+      return oneLine(cmd, 100);
+    }
+    if (name == "read_file" || name == "write_file" || name == "edit_file") {
+      std::string s = a.get("path", "").asString();
+      if (name == "write_file" && a.isMember("content"))
+        s += " (" + std::to_string(a["content"].asString().size()) + " bytes)";
+      if (name == "edit_file") {
+        s += " (" + std::to_string(a.isMember("edits") &&
+                                           a["edits"].isArray()
+                                       ? a["edits"].size()
+                                       : 1) +
+             " edit(s))";
+      }
+      return s;
+    }
+    if (name == "glob" || name == "grep")
+      return oneLine(a.get("pattern", "").asString(), 100);
+    if (name == "web_search")
+      return oneLine(a.get("query", "").asString(), 100);
+    if (name == "remember")
+      return oneLine(a.get("key", "").asString(), 60);
+    if (name == "ask_user")
+      return oneLine(a.get("question", "").asString(), 100);
+    if (name == "think" || name == "todo") return std::string();
+    // Unknown tool: compact single-line dump.
+    return oneLine(argsJson, 100);
+  };
+
+  // Result preview: shell-shaped JSONs render stdout-first with an exit
+  // marker; every other tool gets its first 3 lines as-is. Long lines are
+  // hard-capped so a minified JSON blob can't flatten the transcript.
+  auto toolResultPreview = [](const agent::AgentEvent& ev) {
+    const size_t kLines = 3;
+    const size_t kLineCap = 200;
+    std::string body = ev.toolResult;
+    std::string note;
+    bool err = ev.isError;
+    Json::Value r;
+    bool parsed = false;
+    {
+      Json::CharReaderBuilder rb;
+      std::istringstream is(ev.toolResult);
+      if (Json::parseFromStream(rb, is, &r, nullptr)) parsed = r.isObject();
+    }
+    if (parsed && r.isMember("stdout")) {
+      // shell shape: {exit_code, stdout, stderr, ...}
+      long long exitCode = r.get("exit_code", 0).asInt64();
+      if (exitCode != 0) err = true;
+      std::string out = r.get("stdout", "").asString();
+      std::string serr = r.get("stderr", "").asString();
+      body = out.empty() ? std::string() : out;
+      while (!body.empty() && body.back() == '\n') body.pop_back();
+      if (!serr.empty()) {
+        std::string flat = serr;
+        for (auto& ch : flat)
+          if (ch == '\n') ch = ' ';
+        if (flat.size() > 120) flat = flat.substr(0, 120) + "…";
+        note = "stderr: " + flat;
+      }
+      if (exitCode != 0)
+        note = "exit " + std::to_string(exitCode) +
+               (note.empty() ? "" : " · " + note);
+    }
     std::vector<std::string> lines;
-    std::istringstream is(s);
+    std::istringstream is(body);
     std::string ln;
-    while (std::getline(is, ln))
-      if (!ln.empty()) lines.push_back(ln);
-    if (lines.empty()) return std::string();
-    size_t start = lines.size() > n ? lines.size() - n : 0;
-    std::string out;
-    for (size_t i = start; i < lines.size(); ++i)
-      out += lines[i] + "\n";
-    return out;
+    while (std::getline(is, ln)) lines.push_back(ln);
+    std::string preview;
+    size_t shown = 0;
+    for (; shown < lines.size() && shown < kLines; ++shown) {
+      if (shown) preview += "\n";
+      preview += lines[shown].size() > kLineCap
+                     ? lines[shown].substr(0, kLineCap) + "…"
+                     : lines[shown];
+    }
+    int hidden = (int)lines.size() - (int)shown + ev.resultMoreLines;
+    if (body.empty() && !note.empty()) {
+      preview = note;
+      note.clear();
+    }
+    return std::tuple<std::string, int, std::string, bool>{preview, hidden,
+                                                           note, err};
+  };
+
+  // Render a structured tool event into transcript rows (claudex tool style):
+  //   start  → "● name(args-preview)"   — dim dot (pending)
+  //   end    → matching row's dot turns green (red on error), plus the
+  //            child result row "  ⎿  <first 3 lines> … +N more lines"
+  auto renderToolEvent = [&](const agent::AgentEvent& ev) {
+    if (ev.type == agent::AgentEvent::ToolCallStart) {
+      StyledText st;
+      st.bold(ev.toolName);
+      const std::string marquee = toolArgMarquee(ev.toolName, ev.toolArg);
+      if (!marquee.empty())
+        st.colored("(" + marquee + ")", theme.secondary);
+      auto gr = addGutterRow("● ", theme.secondary, st);
+      liveToolRows.push_back({gr.gutter, ev.toolName, false});
+    } else if (ev.type == agent::AgentEvent::ToolCallEnd) {
+      // Resolve the matching start row (FIFO by name: the tool loop is
+      // strictly sequential on the worker thread).
+      auto [preview, hidden, note, isErr] = toolResultPreview(ev);
+      bool matched = false;
+      for (auto& tr : liveToolRows) {
+        if (tr.resolved || tr.name != ev.toolName) continue;
+        tr.resolved = true;
+        tr.dot->fg_color = isErr ? theme.error : theme.success;
+        matched = true;
+        break;
+      }
+      // Result row: claudex's indented "  ⎿  " continuation. Up to 3 lines
+      // of preview; a faint "… +N" keeps the fold honest.
+      StyledText st;
+      const Color bodyC = isErr ? theme.error : theme.secondary;
+      if (preview.empty() && note.empty())
+        st.colored(isErr ? "(error)" : "(no output)", theme.input_placeholder);
+      if (!preview.empty()) st.colored(preview, bodyC);
+      if (!note.empty())
+        st.colored(std::string(preview.empty() ? "" : "\n  ") + note,
+                   isErr ? theme.error : theme.input_placeholder);
+      if (hidden > 0)
+        st.colored("\n  … +" + std::to_string(hidden) + " more lines",
+                   theme.input_placeholder);
+      if (matched || !liveToolRows.empty()) {
+        // Normal case: hang under its call row via the ⎿ gutter.
+        addGutterRow("  ⎿  ", theme.input_placeholder, st);
+      } else {
+        // Orphan finish (start event missed, e.g. mid-turn collapse): show
+        // the result with the tool name so it isn't free-floating.
+        StyledText named;
+        named.bold(ev.toolName).add(": ");
+        named.colored(preview, isErr ? theme.error : theme.secondary);
+        addGutterRow("● ", isErr ? theme.error : theme.success, named);
+      }
+    }
   };
 
   // Compact token counter display ("1.2K" for >=1000, plain otherwise).
@@ -608,7 +843,20 @@ int main(int argc, char** argv) {
     if (transcript->width > 0 && transcript->width != seenWidth) {
       seenWidth = transcript->width;
       for (const auto& ch : transcript->get_children()) {
-        if (auto p = std::dynamic_pointer_cast<Paragraph>(ch)) fitPara(p);
+        if (auto p = std::dynamic_pointer_cast<Paragraph>(ch)) {
+          fitPara(p);
+        } else if (auto row = std::dynamic_pointer_cast<Horizontal>(ch)) {
+          // Gutter row: refit the body paragraph against the post-gutter
+          // width and re-pin the row height to match.
+          const auto& kids = row->get_children();
+          if (kids.size() == 2) {
+            if (auto bp = std::dynamic_pointer_cast<Paragraph>(kids[1])) {
+              const int gw = kids[0]->fixed_width;
+              fitPara(bp, transcript->width - gw);
+              row->fixed_height = bp->fixed_height;
+            }
+          }
+        }
       }
       scrollTail();
       any = true;
@@ -630,59 +878,64 @@ int main(int argc, char** argv) {
       if (!thinkingPara) {
         thinkingPara = appendPara(StyledText());
       }
-      // Kimi-style collapsed thinking: header line says
-      // "Thinking… Ns · M chars" (live count); if showThinking is off the body
-      // is a 6-line tail-preview (scrolls by); otherwise body shows in full.
-      auto dimColor = theme.input_placeholder;
-      auto& currReasoning = feed.reasoning;
+      // Fully-collapsed live thinking (claudex pattern): when showThinking is
+      // off the block is a HEADER ONLY — "∴ Thinking… Ns · M tok (Ctrl+T to
+      // expand)". No tail preview: the preview had to rewrap/refit on every
+      // flush (re-render churn) and its interleave with live tool rows read
+      // as corruption. Ctrl+T expands to the full dim-italic body. All spans
+      // share the one dim tint, so the paint is uniform.
+      const Color dimColor = theme.input_placeholder;
       std::string rt;
       {
         std::lock_guard<std::mutex> lk(feed.m);
         rt = feed.reasoning;
       }
-      // Elapsed + char count on the header line.
+      // Elapsed + token estimate on the header line.
       float elapsed = std::chrono::duration<float>(
                           std::chrono::steady_clock::now() - turnStart)
                           .count();
-      size_t estTokens = (currReasoning.size() + 3) / 4;
+      size_t estTokens = (rt.size() + 3) / 4;
       std::string header =
-          "Thinking… " + std::to_string((int)elapsed) + "s · " +
+          "∴ Thinking… " + std::to_string((int)elapsed) + "s · " +
           prettyCount(estTokens) + " tok" +
           (showThinking ? "" : " (Ctrl+T to expand)");
       StyledText st;
       st.colored(header + "\n", dimColor);
-      if (showThinking) {
-        st.italic(rt);  // full body if expanded — dimmed via clear chunk
-      } else {
-        // Last 6 lines of the reasoning tail; italic dim like kimi-cli.
-        std::vector<std::string> lines;
-        std::istringstream is(rt);
-        std::string ln;
-        while (std::getline(is, ln)) lines.push_back(ln);
-        const size_t N = 6;
-        size_t start = lines.size() > N ? lines.size() - N : 0;
-        if (start > 0) st.colored("…\n", dimColor);
-        for (size_t i = start; i < lines.size(); ++i)
-          st.colored(lines[i] + (i + 1 < lines.size() ? "\n" : ""),
-                     dimColor);
-      }
+      if (showThinking) st.colored_italic(rt, dimColor);
       thinkingPara->set_styled(st);
       fitPara(thinkingPara);
       any = true;
     }
     if (dirty && !liveReply.empty()) {
       if (!liveReplyPara) {
-        liveReplyPara = appendPara(StyledText());
+        // Live reply stream paints inside a "● " gutter row; only the body
+        // paragraph updates per flush.
+        auto gr = addGutterRow("● ", theme.foreground, StyledText());
+        liveReplyRow = gr.row;
+        liveReplyPara = gr.body;
       }
       StyledText st;
-      st.colored_bold("agent: ", theme.success).add(liveReply);
+      st.colored(liveReply, theme.foreground);
       liveReplyPara->set_styled(st);
-      fitPara(liveReplyPara);
+      fitPara(liveReplyPara, transcript->width - 2);
+      if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
       any = true;
     }
     if (dirty) {
       std::lock_guard<std::mutex> lk(feed.m);
       feed.dirty = false;
+    }
+    // Drain queued tool/Info rows AFTER the thinking block painted this
+    // tick, so they always sit below the thinking header (see pendingRows).
+    if (!pendingRows.empty()) {
+      for (const auto& rowEv : pendingRows) {
+        if (rowEv.type == agent::AgentEvent::Info)
+          appendLine("·info", rowEv.text);
+        else
+          renderToolEvent(rowEv);
+      }
+      pendingRows.clear();
+      any = true;
     }
     // The transcript needs a redraw whenever content moved (fresh para, tail
     // re-pin, width refit). The status bar needs a redraw whenever we flushed
@@ -715,11 +968,14 @@ int main(int argc, char** argv) {
 
   // --- agent event wiring -----------------------------------------------------
   agent.setEventSink([&app, &appendLine, &setStatus, &feed,
-                      &thinkingPara, &liveReplyPara, &liveConsumed, &turnStart,
-                      &fitPara, &theme, &busyNow, &agent, &input,
+                      &thinkingPara, &liveReplyPara, &liveReplyRow,
+                      &liveConsumed, &turnStart,
+                      &fitPara, &theme, &transcript, &busyNow, &agent, &input,
                       &cfg, &pendingAsk, &prettyCount, &collapsedThink,
                       &showThinking, &startFlush, &stopFlush,
-                      &tailLines, &reflectFocus, &lastFocused](const agent::AgentEvent& ev) {
+                      &pendingRows, &renderToolEvent, &addAgentRow,
+                      &liveToolRows,
+                      &reflectFocus, &lastFocused](const agent::AgentEvent& ev) {
     switch (ev.type) {
       case agent::AgentEvent::ReasonChunk:
       case agent::AgentEvent::TextChunk: {
@@ -737,24 +993,26 @@ int main(int argc, char** argv) {
         break;
     }
     app.post([&app, &appendLine, &setStatus, &feed, &thinkingPara,
-              &liveReplyPara, &liveConsumed, &turnStart, &fitPara, &theme,
+              &liveReplyPara, &liveReplyRow, &liveConsumed, &turnStart,
+              &fitPara, &theme, &transcript,
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
               &collapsedThink, &showThinking, &startFlush, &stopFlush,
-              &tailLines, &reflectFocus, &lastFocused, ev]() {
+              &pendingRows, &renderToolEvent, &addAgentRow, &liveToolRows,
+              &reflectFocus, &lastFocused, ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
           if (!liveConsumed && liveReplyPara) {
-            // The live-styled paragraph already holds streamed text; the
-            // first final chunk overwrites it (accurate final text), the
-            // rest append as new lines. This gives unbroken stream→final.
-            StyledText st;
-            st.colored_bold("agent: ", Theme::current().success)
-                .add(ev.text);
-            liveReplyPara->set_styled(st);
-            fitPara(liveReplyPara);
+            // The live-streamed row already painted; the first final chunk
+            // overwrites its body (accurate final text), the rest append as
+            // new "● " rows. This gives unbroken stream→final.
+            liveReplyPara->set_styled(
+                StyledText().colored(ev.text, theme.foreground));
+            fitPara(liveReplyPara, transcript->width - 2);
+            if (liveReplyRow)
+              liveReplyRow->fixed_height = liveReplyPara->fixed_height;
             liveConsumed = true;
           } else {
-            appendLine("agent", ev.text);
+            addAgentRow(ev.text);
           }
           break;
         }
@@ -762,7 +1020,22 @@ int main(int argc, char** argv) {
           appendLine("!error", ev.text);
           break;
         case agent::AgentEvent::Info:
-          appendLine("·info", ev.text);
+          // Mid-turn Info lines queue (see pendingRows) so they always land
+          // below the thinking header; off-turn lines (e.g. /models's
+          // "fetching models …") print immediately.
+          if (busyNow.load())
+            pendingRows.push_back(ev);
+          else
+            appendLine("·info", ev.text);
+          break;
+        case agent::AgentEvent::ToolCallStart:
+        case agent::AgentEvent::ToolCallEnd:
+          // Same deferral as Info: tool rows must never out-rank the live
+          // thinking header (see pendingRows).
+          if (busyNow.load())
+            pendingRows.push_back(ev);
+          else
+            renderToolEvent(ev);
           break;
         case agent::AgentEvent::ModelsFetched: {
           std::istringstream ss(ev.text);
@@ -854,14 +1127,15 @@ int main(int argc, char** argv) {
             feed.dirty = false;
             thinkingPara.reset();
             liveReplyPara.reset();
+            liveReplyRow.reset();
+            liveToolRows.clear();
+            pendingRows.clear();
             liveConsumed = false;
             turnStart = std::chrono::steady_clock::now();
           } else {
-            // Turn complete: collapse the live thinking block to (header
-            // with "Thought for Xs · N tokens") + a 2-line dimmed tail of the
-            // reasoning (NOT fully collapsed — mimics kimi-cli and shows
-            // preview so the operator can see at a glance what was thought,
-            // without having to Ctrl+T to open).
+            // Turn complete: collapse the live thinking block to the header
+            // line ONLY — "∴ Thought for Xs · N tokens (Ctrl+T toggles)".
+            // No tail preview (claudex pattern; see the flushFeed comment).
             if (thinkingPara) {
               std::string rt;
               { std::lock_guard<std::mutex> lk(feed.m); rt = feed.reasoning; }
@@ -870,24 +1144,26 @@ int main(int argc, char** argv) {
                               .count();
               size_t estTok = (rt.size() + 3) / 4;
               std::ostringstream summary;
-              summary << "Thought for " << (int)sec << "s · "
+              summary << "∴ Thought for " << (int)sec << "s · "
                       << prettyCount((long long)estTok)
                       << " tokens";
               StyledText st;
-              st.colored(summary.str(), theme.input_placeholder);
-              st.colored("\n", theme.input_placeholder);
-              // Tail preview (last 2 non-empty lines) dimmed so it stays
-              // glanceable; Ctrl+T expands to the full body.
-              const std::string tail = tailLines(rt, 2);
-              if (!tail.empty())
-                st.colored("…\n" + tail, theme.input_placeholder);
-              st.colored("(Ctrl+T toggles)", theme.input_placeholder);
+              st.colored(summary.str() + " (Ctrl+T toggles)",
+                         theme.input_placeholder);
               thinkingPara->set_styled(st);
               fitPara(thinkingPara);
-              collapsedThink.push_back(
-                  {thinkingPara, rt, summary.str(), tail});
+              collapsedThink.push_back({thinkingPara, rt, summary.str()});
               thinkingPara.reset();
             }
+            // Drain rows still queued (the last flush may have fired before
+            // busy flipped) — always below the collapsed header, then stop.
+            for (const auto& rowEv : pendingRows) {
+              if (rowEv.type == agent::AgentEvent::Info)
+                appendLine("·info", rowEv.text);
+              else
+                renderToolEvent(rowEv);
+            }
+            pendingRows.clear();
             // Turn finished → stop the flush timer (which would otherwise
             // force full-screen render 12.5x/s even in idle, the hot-loop bug).
             stopFlush();
@@ -903,7 +1179,206 @@ int main(int argc, char** argv) {
 
   // Enter submits (Input has no built-in submit callback; a global binding
   // keeps chat behavior uniform regardless of focus). Raw mode delivers CR.
-  auto onEnter = [&]() {
+  // Slash-command dispatch table (P1). One entry per command; handlers
+  // receive the argument text after "<name> " ("" when the command was typed
+  // bare). /help is GENERATED from this table so the help text can never
+  // drift from behavior. Matching: exact name/alias, or name/alias followed
+  // by a space (the rest of the line becomes the argument).
+  struct SlashCommand {
+    std::string name;    // e.g. "/model"
+    std::string alias;   // optional second name, "" when none
+    std::string usage;   // shown by /help
+    std::function<void(const std::string&)> run;
+  };
+  const std::vector<SlashCommand> kSlashCommands = {
+      {"/init", "", "/init",
+       [&](const std::string&) {
+         agent.initProject();
+         appendLine("·cmd", "writing AGENTS.md…");
+       }},
+      {"/compact", "", "/compact",
+       [&](const std::string&) {
+         agent.compactNow();
+         appendLine("·cmd", "compacting conversation context…");
+       }},
+      {"/models", "", "/models",
+       [&](const std::string&) {
+         // Fire-and-forget (mailbox-based): replies land back as
+         // Info/ModelsFetched on the worker thread; appended below by the
+         // post marshaling.
+         appendLine("·info", "fetching models …");
+         agent.fetchModels();
+       }},
+      {"/model", "", "/model <name>",
+       [&](const std::string& arg) {
+         if (arg.empty()) {
+           appendLine("·cmd", "usage: /model <name>");
+           return;
+         }
+         agent.setModel(arg);
+         cfg.llama.model = arg;
+         setStatus(busyNow.load(), /*tickSpinner=*/false);
+         appendLine("·cmd", "model set to " + arg);
+       }},
+      {"/session", "", "/session <name|new> | /session delete <name>",
+       [&](const std::string& arg) {
+         if (arg.empty() || arg == "delete") {
+           appendLine("·cmd", "usage: /session <name> | new | delete <name>");
+           return;
+         }
+         if (arg.rfind("delete ", 0) == 0) {
+           // Delete a named session and its history. eraseSession() refuses
+           // to erase the session passed as its protectedSessionId — pass
+           // the active session so the live agent state is never orphaned
+           // by deleting the history out from under it.
+           std::string name = arg.substr(7);
+           nexus::ContextManager reader(cfg.dbPath, agent.sessionName());
+           bool ok = reader.eraseSession(name);
+           appendLine(ok ? "·cmd" : "·error",
+                      ok ? "session deleted: " + name
+                         : "session not found: " + name);
+           return;
+         }
+         // Direct session switch: /session NAME (or "/session new" for a
+         // fresh timestamped session).
+         std::string name = arg;
+         if (name == "new") {
+           name = "ses-" + std::to_string(std::chrono::duration_cast<
+                                               std::chrono::milliseconds>(
+                                               std::chrono::system_clock::now()
+                                                   .time_since_epoch())
+                                               .count());
+         }
+         agent.setSession(name);
+         appendLine("·cmd", "session → " + name);
+         setStatus(busyNow.load(), /*tickSpinner=*/false);
+       }},
+      {"/sessions", "", "/sessions",
+       [&](const std::string&) {
+         // Open a picker with all sessions of this DB, newest first. Uses a
+         // short-lived reader on cfg.dbPath (same file the Agent holds open).
+         auto sessions = agent.sessionName();
+         nexus::ContextManager reader(cfg.dbPath);
+         auto all = reader.listSessions();
+         if (all.empty()) {
+           appendLine("·info", "no sessions in DB yet");
+           return;
+         }
+         auto dlg = std::make_shared<PickerDialog>(&app);
+         dlg->set_title(" current: " + sessions + " — Enter switches ");
+
+         auto list = std::make_shared<ScrollableVertical>();
+         for (const auto& entry : all) {
+           const std::string& id = entry.first;
+           auto btn = std::make_shared<Button>(id);
+           btn->fixed_height = 1;
+           // One pick action shared by click, Enter (dlg->actions), and the
+           // Up/Down row highlight (dlg->rows) so the picker works by keyboard.
+           auto pick = [id, dlg_weak = std::weak_ptr<PickerDialog>(dlg),
+                        &agent, &app, &appendLine]() {
+             agent.setSession(id);
+             appendLine("·cmd", "session → " + id);
+             app.update();
+             if (auto d = dlg_weak.lock()) d->dismiss();
+           };
+           btn->set_on_click(pick);
+           dlg->rows.push_back(btn);
+           dlg->actions.push_back(pick);
+           list->add(btn);
+         }
+         auto sz = Terminal::getSize();
+         dlg->fixed_height = std::min((int)all.size() + 4,
+                                      std::max(5, sz.second - 4));
+         dlg->fixed_width = std::min(64, std::max(20, sz.first - 4));
+         dlg->height = dlg->fixed_height;
+         dlg->width = dlg->fixed_width;
+         dlg->add(list);
+         dlg->list = list;  // select() dereferences dlg->list->scroll_offset
+         dlg->swallow_next_enter = true;  // drop the Enter that typed /sessions
+         input->set_focus(false);
+         dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
+           input->set_focus(true);
+           lastFocused = true;
+           reflectFocus();
+         };
+         dlg->open();
+         dlg->select(0);
+       }},
+      {"/theme", "", "/theme",
+       [&](const std::string&) {
+         // Live theme picker: applies Theme::set_theme immediately so the
+         // whole surface repaints under the cursor. The in-memory cfg.theme
+         // is updated so a later re-render (and the "(current)" marker)
+         // reflects the live choice; it is NOT written back to config.json
+         // (that stays a manual, committed-file edit — consistent with the
+         // model/session picks).
+         auto dlg = std::make_shared<PickerDialog>(&app);
+         dlg->set_title(" pick a theme: Up/Down, Enter selects, Esc closes ");
+         std::weak_ptr<PickerDialog> dlg_weak = dlg;
+         auto list = std::make_shared<ScrollableVertical>();
+         for (const std::string& name : nexus::themeNames()) {
+           std::string label = name;
+           if (name == cfg.theme) label += "  (current)";
+           auto btn = std::make_shared<Button>(label);
+           btn->fixed_height = 1;
+           auto pick = [name, dlg_weak, &app, &cfg, &appendLine]() {
+             Theme::set_theme(nexus::themeFromName(name));
+             cfg.theme = name;
+             appendLine("·cmd", "theme set to " + name);
+             app.update();
+             if (auto d = dlg_weak.lock()) d->dismiss();
+           };
+           btn->set_on_click(pick);
+           dlg->rows.push_back(btn);
+           dlg->actions.push_back(pick);
+           list->add(btn);
+         }
+         auto sz = Terminal::getSize();
+         dlg->fixed_height = std::min((int)nexus::themeNames().size() + 4,
+                                      std::max(5, sz.second - 4));
+         dlg->fixed_width = std::min(48, std::max(20, sz.first - 4));
+         dlg->height = dlg->fixed_height;
+         dlg->width = dlg->fixed_width;
+         dlg->add(list);
+         dlg->list = list;  // select() dereferences dlg->list->scroll_offset
+         dlg->swallow_next_enter = true;  // drop the Enter that typed /theme
+         input->set_focus(false);          // keep arrows/Enter off the input
+         dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
+           input->set_focus(true);
+           lastFocused = true;
+           reflectFocus();
+         };
+         dlg->open();
+         dlg->select(0);  // after open() so list height is real
+       }},
+      {"/help", "", "/help",
+       [&](const std::string&) {
+         // Generated from the table above — never hand-maintained.
+         std::string line;
+         for (size_t i = 0; i < kSlashCommands.size(); ++i) {
+           if (i) line += " | ";
+           line += kSlashCommands[i].usage;
+         }
+         appendLine("·help", line);
+         appendLine("·help",
+                    "tools: shell read_file write_file edit_file glob grep "
+                    "web_search todo think remember ask_user");
+          appendLine("·help",
+                     "keys: Up/Dn/PgUp/PgDn scroll · Home/End jump · "
+                     "Ctrl+T toggle thinking · Enter send (queues if busy) · "
+                     "Ctrl+S steer into running turn · Esc/Ctrl+G interrupt");
+        }},
+      {"/quit", "/q", "/quit",
+       [&](const std::string&) { app.quit(); }},
+  };
+
+  // Submission pipeline shared by Enter and Ctrl+S (kimi-code semantics):
+  //   steer=false (Enter)  → new prompt; queued FIFO when a turn is running
+  //   steer=true  (Ctrl+S) → while a turn runs, INJECT the text into the
+  //                          current turn (model sees it after the current
+  //                          tool batch); while idle it's a normal prompt.
+  // Slash commands and ask_user answers are neither queued nor steered.
+  auto submitInput = [&](bool steer) {
     // Dialogs (model picker) own Enter while open — registered keys fire
     // before dialog dispatch, so bail out here when one is on screen.
     for (auto &d : app.dialog_stack)
@@ -920,218 +1395,51 @@ int main(int argc, char** argv) {
       app.update();
       return;
     }
-    if (text == "/quit" || text == "/q") {
-      app.quit();
-      return;
-    }
-    if (text.rfind("/model ", 0) == 0) {
-      std::string m = text.substr(7);
-      agent.setModel(m);
-      cfg.llama.model = m;
-      setStatus(busyNow.load(), /*tickSpinner=*/false);
-      appendLine("·cmd", "model set to " + m);
-      app.update();
-      return;
-    }
-    if (text == "/models") {
-      // Fire-and-forget (mailbox-based): replies land back as
-      // Info/ModelsFetched on the worker thread; appended below by the
-      // post marshaling.
-      appendLine("·info", "fetching models …");
-      agent.fetchModels();
-      app.update();
-      return;
-    }
-    if (text.rfind("/session ", 0) == 0) {
-      // Direct session switch: /session NAME (or "/session new" for a fresh
-      // timestamped session).
-      std::string name = text.substr(9);
-      if (name.empty()) {
-        appendLine("·cmd", "usage: /session <name> | new");
-        app.update();
-        return;
-      }
-      if (name == "new") {
-        name = "ses-" + std::to_string(std::chrono::duration_cast<
-                                           std::chrono::milliseconds>(
-                                           std::chrono::system_clock::now()
-                                               .time_since_epoch())
-                                           .count());
-      }
-      agent.setSession(name);
-      appendLine("·cmd", "session → " + name);
-      setStatus(busyNow.load(), /*tickSpinner=*/false);
-      app.update();
-      return;
-    }
-    if (text.rfind("/session delete ", 0) == 0) {
-      // Delete a named session and its history. The active session cannot be
-      // deleted — the agent keeps running with its in-memory sessionId_, so
-      // erasing it underneath would orphan the live state. Guard against it
-      // here (ContextManager::eraseSession does not).
-      std::string name = text.substr(16);
-      if (name.empty()) {
-        appendLine("·cmd", "usage: /session delete <name>");
-        app.update();
-        return;
-      }
-      {
-        // eraseSession() refuses to erase the session passed as its
-        // protectedSessionId — pass the active session so the live agent
-        // state is never orphaned by deleting the history out from under it.
-        nexus::ContextManager reader(cfg.dbPath, agent.sessionName());
-        bool ok = reader.eraseSession(name);
-        appendLine(ok ? "·cmd" : "·error",
-                   ok ? "session deleted: " + name
-                      : "session not found: " + name);
-      }
-      app.update();
-      return;
-    }
-    if (text == "/sessions") {
-      // Open a picker with all sessions of this DB, newest first. Uses a
-      // short-lived reader on cfg.dbPath (same file the Agent holds open).
-      auto sessions = agent.sessionName();
-      {
-        nexus::ContextManager reader(cfg.dbPath);
-        auto all = reader.listSessions();
-        if (all.empty()) {
-          appendLine("·info", "no sessions in DB yet");
+
+    // Slash commands dispatch through the table above. A line matches a
+    // command when it equals a name/alias, or begins with "<name> " (the
+    // rest of the line is passed to the handler as its argument).
+    for (const auto& cmd : kSlashCommands) {
+      for (const std::string* nm : {&cmd.name, &cmd.alias}) {
+        if (nm->empty()) continue;
+        if (text == *nm) {
+          cmd.run("");
           app.update();
           return;
         }
-        auto dlg = std::make_shared<PickerDialog>(&app);
-        dlg->set_title(" current: " + sessions + " — Enter switches ");
-
-        auto list = std::make_shared<ScrollableVertical>();
-        for (const auto& entry : all) {
-          const std::string& id = entry.first;
-          auto btn = std::make_shared<Button>(id);
-          btn->fixed_height = 1;
-          // One pick action shared by click, Enter (dlg->actions), and the
-          // Up/Down row highlight (dlg->rows) so the picker works by keyboard.
-          auto pick = [id, dlg_weak = std::weak_ptr<PickerDialog>(dlg),
-                       &agent, &app, &appendLine]() {
-            agent.setSession(id);
-            appendLine("·cmd", "session → " + id);
-            app.update();
-            if (auto d = dlg_weak.lock()) d->dismiss();
-          };
-          btn->set_on_click(pick);
-          dlg->rows.push_back(btn);
-          dlg->actions.push_back(pick);
-          list->add(btn);
-        }
-        auto sz = Terminal::getSize();
-        dlg->fixed_height = std::min((int)all.size() + 4,
-                                     std::max(5, sz.second - 4));
-        dlg->fixed_width = std::min(64, std::max(20, sz.first - 4));
-        dlg->height = dlg->fixed_height;
-        dlg->width = dlg->fixed_width;
-        dlg->add(list);
-        dlg->list = list;  // select() dereferences dlg->list->scroll_offset
-        dlg->swallow_next_enter = true;  // drop the Enter that typed /sessions
-        input->set_focus(false);
-        dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
-          input->set_focus(true);
-          lastFocused = true;
-          reflectFocus();
-        };
-        dlg->open();
-        dlg->select(0);
-      }
-      app.update();
-      return;
-    }
-
-    if (text == "/theme") {
-      // Live theme picker: applies Theme::set_theme immediately so the whole
-      // surface repaints under the cursor. The in-memory cfg.theme is updated
-      // so a later re-render (and the "(current)" marker) reflects the live
-      // choice; it is NOT written back to config.json (that stays a manual,
-      // committed-file edit — consistent with the model/session picks).
-      auto dlg = std::make_shared<PickerDialog>(&app);
-      dlg->set_title(" pick a theme: Up/Down, Enter selects, Esc closes ");
-      std::weak_ptr<PickerDialog> dlg_weak = dlg;
-      auto list = std::make_shared<ScrollableVertical>();
-      for (const std::string& name : nexus::themeNames()) {
-        std::string label = name;
-        if (name == cfg.theme) label += "  (current)";
-        auto btn = std::make_shared<Button>(label);
-        btn->fixed_height = 1;
-        auto pick = [name, dlg_weak, &app, &cfg, &appendLine]() {
-          Theme::set_theme(nexus::themeFromName(name));
-          cfg.theme = name;
-          appendLine("·cmd", "theme set to " + name);
+        if (text.rfind(*nm + " ", 0) == 0) {
+          cmd.run(text.substr(nm->size() + 1));
           app.update();
-          if (auto d = dlg_weak.lock()) d->dismiss();
-        };
-        btn->set_on_click(pick);
-        dlg->rows.push_back(btn);
-        dlg->actions.push_back(pick);
-        list->add(btn);
+          return;
+        }
       }
-      auto sz = Terminal::getSize();
-      dlg->fixed_height = std::min((int)nexus::themeNames().size() + 4,
-                                   std::max(5, sz.second - 4));
-      dlg->fixed_width = std::min(48, std::max(20, sz.first - 4));
-      dlg->height = dlg->fixed_height;
-      dlg->width = dlg->fixed_width;
-      dlg->add(list);
-      dlg->list = list;  // select() dereferences dlg->list->scroll_offset
-      dlg->swallow_next_enter = true;  // drop the Enter that typed /theme
-      input->set_focus(false);          // keep arrows/Enter off the input
-      dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
-        input->set_focus(true);
-        lastFocused = true;
-        reflectFocus();
-      };
-      dlg->open();
-      dlg->select(0);  // after open() so list height is real
-      app.update();
-      return;
     }
 
-    if (text == "/help") {
-      appendLine("·help",
-                 "/init | /compact | /models | /model <name> | /session <name> "
-                 "| /session delete <name> | /sessions | /theme | /quit");
-      appendLine("·help",
-                 "tools: shell read_file write_file edit_file glob grep "
-                 "web_search todo think remember ask_user");
-      appendLine("·help",
-                 "keys: PgUp/PgDn scroll · Ctrl+T toggle thinking · Esc/Ctrl+G "
-                 "interrupt · Ctrl+S send");
-      app.update();
-      return;
-    }
-    if (text == "/init") {
-      agent.initProject();
-      appendLine("·cmd", "writing AGENTS.md…");
-      app.update();
-      return;
-    }
-    if (text == "/compact") {
-      agent.compactNow();
-      appendLine("·cmd", "compacting conversation context…");
-      app.update();
-      return;
-    }
-
-    // Any leading-"/" that reached here matched no command above — reject it
-    // rather than silently sending a typo'd slash command to the model.
-    if (!text.empty() && text[0] == '/') {
+    // Any leading-"/" that reached here matched no command above — reject
+    // it rather than silently sending a typo'd slash command to the model.
+    if (text[0] == '/') {
       appendLine("·error", "unknown command: " + text + " (try /help)");
       app.update();
       return;
     }
 
     appendLine("you", text);
-    if (!agent.submit(text)) {
-      appendLine("!error", "agent is shutting down");
+    if (steer && busyNow.load()) {
+      // Mid-turn steer: inject into the running turn (kimi-code Ctrl+S).
+      agent.steer(text);
+      appendLine("·info", "steering the current turn…");
+    } else {
+      if (!agent.submit(text)) {
+        appendLine("!error", "agent is shutting down");
+      } else if (busyNow.load()) {
+        // Enter while busy → mailbox FIFO; say so out loud.
+        appendLine("·info", "queued — sends after this turn (Ctrl+S "
+                            "steers it in now)");
+      }
     }
     app.update();
   };
+  auto onEnter = [&]() { submitInput(false); };
   app.register_key(13, onEnter, false, false, false, /*consume=*/false);
   app.register_key(10, onEnter, false, false, false, /*consume=*/false);
   // Allow both ESC (kbd-aware terminals send bare ESC) and Ctrl+G (a more
@@ -1151,11 +1459,9 @@ int main(int argc, char** argv) {
   app.register_key(27, cancel, false, false, false, /*consume=*/false);
   app.register_key('g', cancel, /*ctrl=*/true);  // Ctrl+G always works
 
-  // Ctrl+S = "send now": submit the current input. Delegates to onEnter so it
-  // shares the same dialog guard, pendingAsk answer routing, slash-command
-  // dispatch, and submission path (avoids a divergent duplicate that bypassed
-  // ask_user answers and swallowed commands).
-  auto sendNow = [&]() { onEnter(); };
+  // Ctrl+S = steer: mid-turn it injects the text into the running turn;
+  // idle it submits like Enter (so the binding never does nothing).
+  auto sendNow = [&]() { submitInput(true); };
   app.register_key('s', sendNow, /*ctrl=*/true);
 
   // Scroll keys: page-up / page-down scroll the transcript viewport *without*
@@ -1175,6 +1481,22 @@ int main(int argc, char** argv) {
   };
   app.register_key(1001, [&] { scrollBy(-transcript->height); }, /*ctrl=*/false);
   app.register_key(1002, [&] { scrollBy(+transcript->height); }, /*ctrl=*/false);
+  // Up/Down arrows scroll line-wise (cpptui key 1065/1066). consume=true so
+  // the Input (which would otherwise swallow every key while focused) never
+  // sees them — arrows are scrollback keys here, not editing keys.
+  app.register_key(1065, [&] { scrollBy(-3); }, /*ctrl=*/false);
+  app.register_key(1066, [&] { scrollBy(+3); }, /*ctrl=*/false);
+  // Home/End: jump to the top / re-pin to the tail (End re-arms followTail).
+  app.register_key(1003, [&] {
+    followTail = false;
+    transcript->scroll_offset = 0;
+    app.update();
+  }, /*ctrl=*/false);
+  app.register_key(1004, [&] {
+    followTail = true;
+    scrollTail();
+    app.update();
+  }, /*ctrl=*/false);
 
   // Toggle "show thinking" (Ctrl+T): delegates to a parallel lambda that
   // redoes the same paragraphs — call it so we land on a consistent state.
@@ -1183,15 +1505,16 @@ int main(int argc, char** argv) {
     for (auto& blk : collapsedThink) {
       if (!blk.para) continue;
       StyledText st;
-      st.colored(blk.summary + "\n", theme.input_placeholder);
+      st.colored(blk.summary, theme.input_placeholder);
       if (showThinking) {
-        // expanded: full reasoning body, dimmed
-        st.colored(blk.full, theme.input_placeholder);
+        // Expanded: full reasoning body in dim+italic (same style as the
+        // live thinking block's expanded path — the whole block shares one
+        // dim tint; italic marks the thought content itself).
+        st.colored("\n(Ctrl+T to collapse)\n", theme.input_placeholder);
+        st.colored_italic(blk.full, theme.input_placeholder);
       } else {
-        // collapsed: 2-line dimmed tail preview + toggle hint
-        if (!blk.tail.empty()) st.colored("…" + blk.tail,
-                                          theme.input_placeholder);
-        st.colored("(Ctrl+T toggles)", theme.input_placeholder);
+        // Collapsed: header only.
+        st.colored(" (Ctrl+T toggles)", theme.input_placeholder);
       }
       blk.para->set_styled(st);
       fitPara(blk.para);
@@ -1211,8 +1534,9 @@ int main(int argc, char** argv) {
                "tools: shell read_file write_file edit_file glob grep "
                "web_search todo think remember ask_user");
     appendLine("·help",
-               "keys: PgUp/PgDn scroll · Ctrl+T think · Esc/Ctrl+G interrupt "
-               "· Ctrl+S send · Ctrl+P commands");
+               "keys: Up/Dn/PgUp/PgDn scroll · Home/End jump · Ctrl+T think · "
+               "Enter send/queue · Ctrl+S steer · Esc/Ctrl+G interrupt · "
+               "Ctrl+P commands");
     app.update();
   };
   app.register_key('p', openCommands, /*ctrl=*/true);
@@ -1227,7 +1551,7 @@ int main(int argc, char** argv) {
   // tail is folled after each scroll via appendPara — scrolling away with
   // PgUp disables followTail until the user scrolls back to the bottom or
   // presses End.
-  appendLine("agent", "nexus-agent ready. " +
+  appendLine("·info", "nexus-agent ready — " +
                           std::to_string(cfg.llama.providers.size()) +
                           " provider(s) configured.");
   // cpptui's App::run assigns initial focus BEFORE its first layout pass (all

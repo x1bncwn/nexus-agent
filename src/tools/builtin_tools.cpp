@@ -302,7 +302,7 @@ class ReadFileTool : public NativeTool {
 public:
   std::string name() const override { return "read_file"; }
   std::string description() const override {
-    return "Read a text file. Args: {\"path\": string, \"offset_line\"?: int (1-based), \"max_lines\"?: int}. Returns numbered lines.";
+    return "Read a text file. Args: {\"path\": string, \"offset_line\"?: int (1-based), \"max_lines\"?: int}. Aliases \"offset\" and \"limit\" are accepted. Returns numbered lines.";
   }
   Json::Value parametersSchema() const override {
     Json::Value props;
@@ -310,6 +310,10 @@ public:
     Json::Value num; num["type"] = "integer";
     props["offset_line"] = num;
     props["max_lines"] = num;
+    // Aliases claudex-trained models emit reflexively (Read tool uses
+    // offset/limit). extra props stay rejected; these are FIRST-CLASS.
+    props["offset"] = num;   // alias of offset_line
+    props["limit"] = num;    // alias of max_lines
     return objSchema(std::move(props), arrOf({"path"}));
   }
   std::string execute(const Json::Value& args) override {
@@ -318,9 +322,10 @@ public:
     const std::string path = args["path"].asString();
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return "Error: cannot open " + path;
-    int offset = args.get("offset_line", 1).asInt();
+    // Canonical first, then aliases (claudex naming).
+    int offset = args.get("offset_line", args.get("offset", 1)).asInt();
     if (offset < 1) offset = 1;
-    int maxLines = args.get("max_lines", 1000).asInt();
+    int maxLines = args.get("max_lines", args.get("limit", 1000)).asInt();
     if (maxLines < 1) maxLines = 1000;
     constexpr std::size_t kMaxBytes = 512 * 1024;
     std::string out;

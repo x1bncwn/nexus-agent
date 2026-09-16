@@ -37,14 +37,24 @@ struct AgentEvent {
     ReplyChunk,      // one reply line (envelope messages[] entry)
     BusyChanged,     // arg: "1" processing / "0" idle
     Error,
-    Info,            // status notes (tool activity etc.)
+    Info,            // status notes (non-tool; compaction notes etc.)
     ReasonChunk,     // one streamed reasoning_content delta
     TextChunk,       // one streamed envelope-content delta
     ModelsFetched,   // arg: newline-separated model IDs from GET {base}/models
     AskQuestion,     // model asked the user a question (ask_user); UI answers
+    ToolCallStart,   // toolName/toolArg set; UI paints the "● name(args)" row
+    ToolCallEnd,     // toolName/toolResult/resultBytes/resultMoreLines/isError
   };
   Type type;
   std::string text;
+
+  // ToolCallStart / ToolCallEnd payload (ignored by every other type).
+  std::string toolName;
+  std::string toolArg;        // start: 1-line args preview
+  std::string toolResult;     // end: first-N-lines preview
+  std::size_t resultBytes = 0;
+  int resultMoreLines = 0;
+  bool isError = false;       // end: result is an error
 };
 
 using EventSink = std::function<void(const AgentEvent&)>;
@@ -105,6 +115,13 @@ class Agent {
   // model's world-view.
   void refreshMemorySystemBlock();
 
+  // Seed llama_'s usage counters from the current session's persisted
+  // snapshot (agent_memory KV written by LlamaClient::noteUsage_). Called
+  // at construction, startWithSession, and setSession so the status-bar
+  // gauge shows last-known occupancy instead of 0 until the first request.
+  // Missing/corrupt keys leave the counters at 0.
+  void seedUsageFromSnapshot();
+
   // Kick a fetch of the provider's `/models` catalog; results land on the
   // event sink as ModelsFetched / Info. Cheap; OK to call from the UI any
   // time. (No-op when the agent is stopped.)
@@ -127,6 +144,14 @@ class Agent {
   // Interrupt the currently-running LLM turn (ESC/Ctrl+G in the TUI). Sets
   // the cancel flag read by the curl progress callback; generate() unwinds.
   void interrupt() { llama_->cancelCurrent(); }
+  // Steer operator text into the CURRENTLY RUNNING turn (kimi-code's Ctrl+S
+  // "steer"). The text bypasses the mailbox (the worker may be deep inside
+  // generate()) and lands in LlamaClient's steer queue: the tool loop drains
+  // it at the next step boundary and appends it as a user message after the
+  // just-finished tool batch's results. If no turn is running the caller
+  // should submit() instead — an orphaned steer would wait for the NEXT
+  // turn's first boundary.
+  void steer(const std::string& text) { llama_->steer(text); }
 
  private:
   void run();

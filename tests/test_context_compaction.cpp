@@ -91,24 +91,49 @@ void test_keep_recent_covers_everything_no_compaction() {
   CHECK(plan.recent.size() == 10);
 }
 
-// The reserved-room trigger fires before the 85% ratio trigger: budget 1000
-// and reserved 200 means crossing 800 tokens is enough — the pending reply
-// still fits inside the open 200.
+// The reserved-room trigger fires before the 85% ratio trigger: budget 10000
+// and reserved 2000 means crossing 8000 tokens is enough — the pending reply
+// still fits inside the open 2000. (8000 >= the 60% floor, so no flooring.)
 void test_reserved_trigger_fires_before_ratio() {
   std::vector<nexus::CompactionMsg> h;
-  // ~810 tokens total: 3 rows x ~270 tokens.
-  for (int i = 0; i < 3; ++i) h.push_back(row(i, "user", std::string(1080, 'r')));
-  auto plan = nexus::planCompaction(h, 1000, /*reserved=*/200, /*keepRecent=*/1);
-  CHECK(plan.needed);                // total > budget - reserved (800 < 850 ratio-only)
+  // ~8100 tokens total: 3 rows x ~2700 tokens. Sized so the overflow past
+  // keepRecent clears kMinSummarizeTokens, otherwise the plan stays verbatim.
+  for (int i = 0; i < 3; ++i) h.push_back(row(i, "user", std::string(10800, 'r')));
+  auto plan = nexus::planCompaction(h, 10000, /*reserved=*/2000, /*keepRecent=*/1);
+  CHECK(plan.needed);  // total > budget - reserved (8000 < 8500 ratio-only)
   CHECK(plan.toSummarize.size() == 2);
   CHECK(plan.recent.size() == 1);
   CHECK(plan.recent.front().id == 2);  // newest survives verbatim
 
   // The exact same budget but no reserved padding → ratio-only, doesn't fire.
-  // 810 < 850(LL 850-token ratio trigger), so nothing happens.
-  auto planRatioOnly = nexus::planCompaction(h, 1000, /*reserved=*/0, /*keepRecent=*/1);
+  // ~8100 < 8500 (the ratio trigger), so nothing happens.
+  auto planRatioOnly = nexus::planCompaction(h, 10000, /*reserved=*/0, /*keepRecent=*/1);
   CHECK(!planRatioOnly.needed);
   CHECK(planRatioOnly.recent.size() == 3);
+}
+
+// An oversized reserve (like the legacy 50000-on-128000 default) must NOT
+// fire the reserve trigger while most of the context is still empty: the
+// effective trigger floors at 60% of the budget, so history persists until
+// real occupancy approaches capacity.
+void test_oversized_reserve_floored_at_sixty_percent() {
+  // Budget 1000, reserve 600: raw reserve trigger 400, floored to 600.
+  // 10 rows x 200 chars = ~550 tokens: above 400 (would have fired before
+  // the fix) but below the 600 floor -> verbatim.
+  std::vector<nexus::CompactionMsg> h;
+  for (int i = 0; i < 10; ++i) h.push_back(row(i, "user", std::string(200, 'f')));
+  auto plan = nexus::planCompaction(h, 1000, /*reserved=*/600, /*keepRecent=*/2);
+  CHECK(!plan.needed);
+  CHECK(plan.recent.size() == h.size());
+
+  // Push past the floor: 22 rows = ~1144 tokens, above the 600 floor. The
+  // overflow past keepRecent=2 is 20 rows x ~50 tokens = 1000, exactly at
+  // kMinSummarizeTokens, so the plan engages.
+  for (int i = 10; i < 22; ++i) h.push_back(row(i, "user", std::string(200, 'f')));
+  auto plan2 = nexus::planCompaction(h, 1000, /*reserved=*/600, /*keepRecent=*/2);
+  CHECK(plan2.needed);
+  CHECK(plan2.recent.size() == 2);
+  CHECK(plan2.toSummarize.size() == 20);
 }
 
 void test_prompt_carries_rows_and_prose_contract() {
@@ -133,6 +158,8 @@ int main() {
   test_over_budget_splits_oldest_overflow();
   test_tiny_overflow_not_worth_a_call();
   test_keep_recent_covers_everything_no_compaction();
+  test_reserved_trigger_fires_before_ratio();  // was defined but never run
+  test_oversized_reserve_floored_at_sixty_percent();
   test_prompt_carries_rows_and_prose_contract();
 
   if (g_failures > 0) {
@@ -140,6 +167,6 @@ int main() {
                  g_failures);
     return 1;
   }
-  std::printf("PASS: test_context_compaction (7 cases)\n");
+  std::printf("PASS: test_context_compaction (9 cases)\n");
   return 0;
 }

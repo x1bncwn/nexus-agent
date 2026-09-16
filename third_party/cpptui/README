@@ -1,0 +1,13 @@
+Vendored copy of cpp-tui (single-header TUI) from
+https://github.com/jonoton/cpp-tui at pinned commit
+9543ee3c056583eea1fc44491c6c240f0df0b570
+(fetched 2026-08; vendored 2026-09-14).
+
+Local patches (deltas over upstream):
+1. Paragraph::render + TextList span-map: accumulate CHAR counts
+   (TextHelper::prepare_text_for_render(span.text).size()) instead of byte
+   lengths, so styled-span boundaries stay correct when text contains
+   multibyte UTF-8 glyphs (was: byte counts vs char-indexed paint loop →
+   color attributes bled across span boundaries).
+2. StyledText::colored_italic(text, color) added — combined color+style
+   setter upstream lacks (reasoning blocks are dim+italic in one span).

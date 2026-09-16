@@ -11,3 +11,6 @@ nexus-agent.log
 *.db.*
 /tmp/
 .claudex-profile.json
+
+# models.dev context catalog cache (fetched at runtime)
+nexus-agent.db.models.json

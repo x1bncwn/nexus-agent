@@ -24,7 +24,7 @@
 ## Phases
 
 ### P1 — Command infrastructure
-- [ ] Extract slash-command dispatch out of `onEnter` into a table: `{name, aliases, usage, handler}`; `/help` renders from the table (single source of truth).
+- [x] Extract slash-command dispatch out of `onEnter` into a table: `{name, aliases, usage, handler}` — shipped as `kSlashCommands` (main.cpp:1194); dispatch loop at 1403; `/help` renders from the table (1359-1361).
 - [ ] Tab-completion for `/` commands in the input (cpptui Input has a completion hook; complete command names and `/model <name>` args).
 - [x] Unknown-command feedback — shipped (main.cpp 972–978): leading-`/` text matching no command is rejected with `·error unknown command: <text> (try /help)` instead of silently going to the model as a prompt. Closest-match suggestion remains a nice-to-have.
 
@@ -37,8 +37,7 @@
 - [ ] Resume UX: when `--resume` is used, print which session was picked on startup.
 
 ### P3 — Turn feedback
-- [x] **Status-bar token meter (P1 carryover)** — gauge now reports *uncached input* (`prompt_tokens - cached_tokens`) over the window as a percentage. `LlamaClient::noteUsage_` delegates to `token_accounting.h` (`accountUsage`), which honours both top-level `cached_tokens` and `prompt_tokens_details.cached_tokens` and clamps to non-negative; `UsageTotals` gained `lastCacheReadTokens`. Mirrors kimi-code `extractUsage` (`inputOther`) + opencode `usage%`. Test: `tests/test_token_accounting.cpp`.
-- [ ] Interrupt robustness: after Esc/Ctrl+G, distinguish "cancelled" from "error" in the transcript (dedicated `·cmd interrupted` line instead of an error envelope).
+- [x] **Status-bar token meter (P1 carryover)** — SUPERSEDED 2026-09-16: the gauge now reports *total prompt occupancy* (`lastInputTokens + lastCacheReadTokens`, main.cpp:548) over the model's catalog-resolved window — stable within a turn, no cache-hit oscillation — plus cumulative session `in <X> out <Y>` counters restored to the bar. A per-session usage snapshot persists in `agent_memory` KV and seeds the gauge on resume (no more `0 (0%)` on a continued session). `token_accounting.h` still honours both top-level and `prompt_tokens_details.cached_tokens`. Test: `tests/test_token_accounting.cpp`.
 - [ ] Interrupt robustness: after Esc/Ctrl+G, distinguish "cancelled" from "error" in the transcript (dedicated `·cmd interrupted` line instead of an error envelope).
 - [ ] Tool activity detail: `· tool: edit_file(path)` lines currently show the tool; add one-line result summary (ok/fail + duration) so long tool runs aren't silent.
 - [ ] Ask-question affordance: when `pendingAsk` is set, change the prompt border title to ` answer ` and status-bar section to `awaiting answer` so the user knows the input is an answer, not a prompt.

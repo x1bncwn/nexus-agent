@@ -21,9 +21,9 @@
         "frequency_penalty": { "type": "number" },
         "repetition_penalty": { "type": "number" },
         "seed": { "type": "integer" },
-        "context_window": { "type": "integer", "minimum": 0 },
         "max_context_tokens": { "type": "integer", "minimum": 0 },
         "reserved_context_tokens": { "type": "integer", "minimum": 0 },
+        "stream": { "type": "boolean" },
         "providers": {
           "type": "array",
           "items": {

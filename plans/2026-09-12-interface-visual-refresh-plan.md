@@ -1,7 +1,9 @@
 # Interface Visual Refresh — "Nexus Elegant" Plan
 
-**Status:** DRAFT
+**Status:** LARGELY IMPLEMENTED (updated 2026-09-16)
 **Started:** 2026-09-12
+
+**Shipped since drafting:** theme registry `src/tui/theme.h` (NexusElegant + ClaudeDark + the 5 cpptui built-ins behind `themeNames()`/`themeFromName()`), config `theme` knob (default `claude`) wired through config + schema, `/theme` live PickerDialog; borderless visual refresh (flat Vertical/Horizontal containers with panel_bg separation and a `> ` prompt gutter — supersedes the Border-frame focus work in P1); status-bar color-coding (violet busy spinner, bold model name, green→amber→red context gauge). Companion transcript work: `plans/2026-09-14-transcript-redesign.md`.
 **Scope:** `src/main.cpp` (theme block + role/styling lambdas + status bar) and `src/tui/*` only. No transport/LLM/schema changes.
 **Builds on:** `plans/2026-09-03-interface-improvements-plan.md` (which closed status-bar P1).
 **Reference:** claudex is the primary interface/featureset lead (`~/claude/Claudex`). Its theming vocabulary — semantic named roles (`claude`, `success`, `userMessageBackground`, `briefLabelYou`/`briefLabelClaude`, `selectionBg`, `fastMode`) — is the model for this refresh, mapped onto cpptui's fixed `Theme` struct.

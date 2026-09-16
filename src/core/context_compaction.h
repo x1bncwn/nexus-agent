@@ -3,11 +3,12 @@
 
 // Token-budget-driven context compaction, ported from pkimi-cli's
 // src/Soul.pmod Context/SimpleCompaction (which itself mirrors
-// kimi_cli/soul/compaction.py). Motivation: a plain sliding window ships only
-// the most recent `contextWindow` messages and drops everything older — the
-// model has NO mid-session memory of anything said earlier. With compaction
-// enabled, older overflow is LLM-summarized into one user-role message that
-// is prepended to the verbatim recent window: [system + summary + recent].
+// kimi_cli/soul/compaction.py). This is nexus-agent's ONLY context-size
+// mechanism — the legacy message-count "context_window" knob is gone: the
+// window IS the model's context length in tokens, resolved from the model
+// catalog (model_catalog.h) with an explicit config override. Older overflow
+// is LLM-summarized into one user-role message prepended to the verbatim
+// recent window: [system + summary + recent].
 //
 // Design rules carried over from Soul.pmod's hard-won lessons:
 //   - Compaction is gated on TOKEN BUDGET, never message count, and never
@@ -17,8 +18,6 @@
 //     window. Compaction must NEVER fail a user-facing turn.
 //   - The summary rides as PLAIN TEXT in a user-role message — never JSON —
 //     so the model doesn't learn to mimic envelope shapes from its history.
-//   - `contextWindow` (messages) is a BACKSTOP, not the trigger — it only
-//     matters when `maxContextTokens` is 0/off. The trigger is tokens.
 //   - `reservedContextTokens` is room held back for the PENDING reply: a
 //     session that crosses (budget - reserved) compacts early so the reply
 //     doesn't get squeezed out. Mirrors kimi-cli's reserved_context_size=50000.
@@ -26,10 +25,22 @@
 // This header is pure logic (no curl / sqlite / Qt): the same testability
 // seam as reconnect_logic.h and tool_call_parse.h.
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
 namespace nexus {
+
+// Internal engine constants (NOT operator knobs — the operator sets only the
+// token budget, which comes from the model's context length):
+//   - kHistoryFetchRows: how far back SQLite is asked to read per turn. A
+//     batched fetch bound, not a context policy — the token budget decides
+//     what actually ships.
+//   - kKeepRecentVerbatim: floor on how many of the NEWEST rows stay
+//     verbatim when compaction fires (so the tail of the live task is never
+//     shredded), see planCompaction().
+inline constexpr int kHistoryFetchRows = 4096;
+inline constexpr int kKeepRecentVerbatim = 32;
 
 // Lightweight row shape the planner works on; converted from
 // ContextManager::Message at the call sites (id must be the db rowid so the
@@ -61,7 +72,10 @@ struct CompactionPlan {
 //                           then behave exactly as before this feature existed.
 //   reservedContextTokens — space held for the NEXT response. Fires when the
 //                           current history crosses it (i.e. tokens + reserved
-//                           >= budget), even if 85% of budget isn't reached.
+//                           >= budget), but never earlier than 60% of the
+//                           budget: an oversized reserve must not shred the
+//                           verbatim window while most of the context is
+//                           still empty.
 //   keepRecent            — how many NEWEST messages stay verbatim (the
 //                           context_window backstop count). Treat as a floor:
 //                           these stay even if the token trigger fires early.
@@ -84,9 +98,20 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
     total += estimateTokens(m.content) +
              static_cast<int>(m.role.size()) / 4 + 1;
 
+  // When the caller reserves no room for the pending reply, use the 85%-of-
+  // budget ratio trigger alone. A positive reserve fires EARLIER than the
+  // ratio only when it clears a 60%-of-budget floor — a reserve bigger than
+  // ~40% of the window (e.g. the legacy 50000-on-128000 default) would start
+  // throwing away verbatim history while 60% of the context was still empty,
+  // which is the "context length must persist until ~80%" regression.
   const long long ratioTrigger = (maxContextTokens * 85) / 100;
-  const long long reserveTrigger = maxContextTokens - reservedContextTokens;
-  const bool triggered = total >= ratioTrigger || total >= reserveTrigger;
+  long long trigger = ratioTrigger;
+  if (reservedContextTokens > 0) {
+    const long long floor = (maxContextTokens * 60) / 100;
+    const long long reserveTrigger = maxContextTokens - reservedContextTokens;
+    trigger = std::max(reserveTrigger, floor);
+  }
+  const bool triggered = total >= trigger;
   if (!triggered) return plan;
 
   if (keepRecent < 0) keepRecent = 0;

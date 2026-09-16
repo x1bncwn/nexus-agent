@@ -1,8 +1,14 @@
 # Async-loop request-loss + flush-path CPU plan (2026-09-13)
 
-Status: approved direction, Phase 1 in progress.
+Status: updated 2026-09-16. Phase 1 COMPLETE — park-site routing landed
+(llama_client.cpp:2711 `if (got) enqueueRequest(req)`). Fix D APPLIED
+(block-5 iterator loop + erase-on-Done, build + 10/10 ctest green).
+Fix E still open. NOTE: streaming is now opt-in config
+(`inference.stream`, default false) — Fix B/C only bite when streaming is
+enabled.
 Scope: src/core/llama_client.cpp (worker loop), src/core/messagequeue.hpp
-(optionally), src/main.cpp (flush path). No protocol/schema changes.
+(optionally), src/main.cpp (flush path), src/agent.cpp (busy pairing).
+No protocol/schema changes.
 
 ## Verified findings
 
@@ -31,6 +37,31 @@ main.cpp:686-689 `app.update()` fires every flush tick while busy —
 12.5Hz full-screen repaints for the entire turn even when nothing
 changed.
 
+### Fix D — block-5 backoff re-arm catch leaks an inflight entry (idle CPU)
+In `processAsyncBatch` block 5 (backoff re-arm, ~llama_client.cpp
+2731-2776): when stepInflight throws, both catch blocks set Done, emit,
+clean up the easy handle — then `continue` WITHOUT erasing the entry from
+inflight. The entry sits in inflight forever (phase Done, easy=nullptr):
+block 3's BuildingBody kick skips it, block 4's completion-pull can't match
+(nullptr easy), block 5 skips it (phase Done). inflight never empties ->
+the loop never returns to the blocking idle `receive()` and falls into the
+permanent `receiveTimeout(10)` fallback (~100Hz spin) — matches the
+observed symptom: ~1% CPU at first start, ~5% idle after activity.
+Fix: convert block 5's range-for to an explicit iterator and erase the
+entry on Done (mirroring the erase pattern at ~2641). Only triggers on a
+429/5xx backoff re-arm that then throws — an error path, but a leak.
+APPLIED 2026-09-16: block 5 is an iterator loop; both catch paths do
+`it = inflight.erase(it); continue;` and the loop tail bumps `++it`.
+Build + 10/10 ctest green.
+
+### Fix E — InitProject busy=1 without busy=0 (flush timer leak) [STILL OPEN]
+agent.cpp InitProject handler (267-292): if prompts/init.md is missing
+or empty, emits busy=1 (line 268) then `break`s at line 275, skipping
+the busy=0 at line 291. main.cpp's
+stopFlush is not ref-counted, so one stray busy=1 leaves the 12.5Hz flush
+timer armed forever -> permanent repaint spin. Fix: emit busy=0 before the
+early break (or restructure like the other cases).
+
 ### Ruled out (verified, no action)
 - Worker-loop phases: every stepInflight case recurses in-stride,
   re-arms BuildingBody, parks in AwaitingRetryBackoff with a deadline,
@@ -43,11 +74,15 @@ changed.
 
 ## Phases
 
-### Phase 1 — Fix A (correctness first)
-- Extract the drain-loop per-request setup block (~llama_client.cpp
-  2430-2495) into a local lambda `enqueueRequest(PromptRequest&)`.
-- In both park branches: if `receiveTimeout` returns true, pass the
+### Phase 1 — Fix A (correctness first) [PARTIALLY DONE 2026-09-15]
+- [x] Extract the drain-loop per-request setup block (~llama_client.cpp
+  2430-2495) into a local lambda `enqueueRequest(PromptRequest&)` —
+  landed; drain loop now uses it.
+- [x] In both park branches: if `receiveTimeout` returns true, pass the
   popped message through `enqueueRequest` instead of dropping it.
+  (landed 2026-09-16: llama_client.cpp:2697-2711 — `got` is checked and
+  `if (got) enqueueRequest(req)` routes the popped message; comments
+  document the consume-and-enqueue semantics.)
 - Optional 1b: add a non-popping `concurrency::waitFor(ms)` primitive
   to messagequeue.hpp (documented non-consuming contract) so parks wait
   without touching the queue — eliminates the bug class.
@@ -72,10 +107,30 @@ changed.
   animates during a busy turn.
 - Verify: build + ctest.
 
-### Phase 4 — validate under load
-- Reproduce the original high-CPU-under-load scenario and confirm CPU
-  drops. If anything stays hot, `perf top -p <pid>` on the live binary
-  rather than more static analysis.
+### Phase 4 — load-test harness + validation
+No real LLM endpoint needed — stress the local hot paths with a fake one:
+- `scripts/loadtest/` (manual harness, NOT the unit suite — tests stay
+  pure-logic per AGENTS.md):
+  (a) fast-flood fake SSE server (canned chat/completions, chunks with no
+      delay) — stresses curl-multi -> SSE parse -> envelope extract ->
+      flush -> render at max rate (Fix B/C).
+  (b) slow-drip server — validates idle behavior between chunks.
+  (c) 429-always server — exercises backoff parks; doubles as the Fix A
+      verification (submit a prompt while parked; confirm it is processed
+      after the park, not eaten) and reproduces the Fix D leak path.
+  Point config at http://127.0.0.1:<port> with a dummy key.
+- Measurement (perf is NOT installed on this box):
+  - `/proc/<pid>/stat` utime deltas over a fixed window (primary metric),
+    or `top -b -n 5 -p <pid>`.
+  - `gdb -p <pid>` repeated `thread apply all bt` snapshots (poor-man's
+    profiler — 10-20 samples locate the hot thread).
+  - `strace -c -p <pid>` syscall counts (a spin loop shows as thousands
+    of poll/wake syscalls per second).
+- Acceptance: idle CPU after a completed turn returns to the ~1%
+  first-start baseline; sustained load shows no phase stuck hot.
+- Baseline note: idle was ~1% at first start vs ~5% after completion
+  (Fix D/E territory); load symptoms were high CPU during streaming turns
+  (Fix B/C territory).
 
 ## Constraints
 - mailbox-only work submission; no new threads.

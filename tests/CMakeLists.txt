@@ -38,9 +38,12 @@ add_executable(test_context_compaction test_context_compaction.cpp)
 target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME context_compaction COMMAND test_context_compaction)
 
-# Header-only model context catalog.
-add_executable(test_model_catalog test_model_catalog.cpp)
+# model catalog (cache/load/normalized-lookup; refresh itself is not
+# exercised — it needs the network).
+add_executable(test_model_catalog test_model_catalog.cpp
+  ../src/core/model_catalog.cpp)
 target_include_directories(test_model_catalog PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_model_catalog PRIVATE jsoncpp_lib CURL::libcurl)
 add_test(NAME model_catalog COMMAND test_model_catalog)
 
 # Header-only token accounting (uncached input = prompt_tokens - cached_tokens).
@@ -76,4 +79,4 @@ add_test(NAME sse_adapter COMMAND test_sse_adapter)
 
 add_custom_target(tests DEPENDS test_context_manager test_tools
   test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
-  test_build_request_body test_sse_adapter test_token_accounting)
+  test_build_request_body test_sse_adapter test_token_accounting test_model_catalog)
