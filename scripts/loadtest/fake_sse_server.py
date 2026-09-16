@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+# Fake OpenAI-compatible server for nexus-agent load testing (manual
+# harness, NOT part of ctest - tests stay pure-logic per AGENTS.md).
+# Modes via env MODE or ?mode= query param (default: flood):
+#   flood - ~200KB streamed reply, no inter-chunk delay (flush stress)
+#   drip  - 50ms between chunks (idle behavior)
+#   429   - always HTTP 429 (backoff-park path; Fix A verification)
+#   ok    - small non-streaming completion (baseline)
+# Self-test: python3 fake_sse_server.py --self-test
+import json
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get('PORT', '8077'))
+MODEL = 'loadtest/fake'
+NL = chr(10)
+CRLF = chr(13) + chr(10)
+
+
+def envelope(text):
+    return json.dumps({'messages': [{'message': text}], 'tool_calls': []})
+
+
+def sse_chunk(content=None, finish=None, usage=None):
+    delta = {}
+    if content is not None:
+        delta['content'] = content
+    chunk = {'id': 'chatcmpl-loadtest', 'object': 'chat.completion.chunk',
+             'created': int(time.time()), 'model': MODEL,
+             'choices': [{'index': 0, 'delta': delta,
+                          'finish_reason': finish}]}
+    if usage is not None:
+        chunk['usage'] = usage
+    return 'data: ' + json.dumps(chunk) + NL + NL
+
+
+def usage_payload():
+    return {'prompt_tokens': 1200, 'completion_tokens': 300,
+            'total_tokens': 1500,
+            'prompt_tokens_details': {'cached_tokens': 0}}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _mode(self):
+        if 'mode=' in self.path:
+            return self.path.split('mode=')[1].split('&')[0]
+        return os.environ.get('MODE', 'flood')
+
+    def _send(self, data):
+        self.wfile.write(('%x' % len(data)).encode() + CRLF.encode()
+                         + data + CRLF.encode())
+
+    def do_POST(self):
+        mode = self._mode()
+        if mode == '429':
+            body = json.dumps({'error': {
+                'message': 'rate limited (loadtest)',
+                'type': 'rate_limit_error'}}).encode()
+            self.send_response(429)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Retry-After', '1')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        length = int(self.headers.get('Content-Length', '0'))
+        raw = self.rfile.read(length) if length else b''
+        try:
+            want_stream = bool(json.loads(raw).get('stream'))
+        except ValueError:
+            want_stream = False
+        if mode == 'ok' or not want_stream:
+            payload = json.dumps({
+                'id': 'chatcmpl-loadtest',
+                'object': 'chat.completion',
+                'created': int(time.time()),
+                'model': MODEL,
+                'choices': [{'index': 0,
+                             'message': {'role': 'assistant',
+                                         'content': envelope('loadtest ok')},
+                             'finish_reason': 'stop'}],
+                'usage': usage_payload()}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        delay = 0.05 if mode == 'drip' else 0.0
+        total = 200 * 1024 if mode == 'flood' else 2048
+        frag = 2048
+        text = ('lorem ipsum loadtest ' * (total // 19 + 1))[:total]
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Transfer-Encoding', 'chunked')
+        self.end_headers()
+        try:
+            self._send(sse_chunk(content='').encode())
+            full = envelope(text)
+            for i in range(0, len(full), frag):
+                self._send(sse_chunk(content=full[i:i + frag]).encode())
+                if delay:
+                    time.sleep(delay)
+            self._send(sse_chunk(finish='stop',
+                                 usage=usage_payload()).encode())
+            self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def run_server(port=PORT):
+    srv = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def self_test():
+    import urllib.error
+    import urllib.request
+    srv = run_server()
+    ok = True
+
+    def post(mode, stream):
+        body = json.dumps({'stream': stream}).encode()
+        return urllib.request.Request(
+            'http://127.0.0.1:%d/v1/chat/completions?mode=%s' % (PORT, mode),
+            data=body, headers={'Content-Type': 'application/json'})
+
+    with urllib.request.urlopen(post('ok', False)) as r:
+        data = json.loads(r.read())
+        good = (r.status == 200
+                and 'messages' in data['choices'][0]['message']['content']
+                and data['usage']['prompt_tokens'] == 1200)
+        print('ok mode: ' + ('PASS' if good else 'FAIL'))
+        ok = ok and good
+
+    try:
+        urllib.request.urlopen(post('429', False))
+        print('429 mode: FAIL (expected HTTPError)')
+        ok = False
+    except urllib.error.HTTPError as e:
+        good = e.code == 429
+        print('429 mode: ' + ('PASS' if good else 'FAIL'))
+        ok = ok and good
+
+    with urllib.request.urlopen(post('flood', True)) as r:
+        raw = r.read().decode()
+        good = r.status == 200 and raw.count('data: ') > 50
+        print('flood mode: %s (%d chunks)' % ('PASS' if good else 'FAIL',
+                                              raw.count('data: ')))
+        ok = ok and good
+
+    with urllib.request.urlopen(post('drip', True)) as r:
+        raw = r.read().decode()
+        good = r.status == 200 and raw.count('data: ') >= 2
+        print('drip mode: ' + ('PASS' if good else 'FAIL'))
+        ok = ok and good
+
+    srv.shutdown()
+    print('SELF-TEST ' + ('PASS' if ok else 'FAIL'))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    if '--self-test' in sys.argv:
+        self_test()
+    else:
+        print('loadtest server on 127.0.0.1:%d (MODE=%s)'
+              % (PORT, os.environ.get('MODE', 'flood')))
+        run_server()
+        threading.Event().wait()

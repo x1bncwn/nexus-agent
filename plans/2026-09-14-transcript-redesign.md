@@ -39,7 +39,7 @@ Key files: `src/components/Messages.tsx` (pipeline), `Message.tsx`
 - Tool call row: 2-col gutter with `●` bullet — blinking dim while running,
   green on success, red on error — then bold tool name + `(args preview)`
   truncated (≤160 chars / 2 lines).
-- Tool result row: dim gutter `"  ⎿  "` + content; max 3 wrapped lines then
+- Tool result row: dim gutter `"  ↳  "` + content; max 3 wrapped lines then
   dim `… +N lines (ctrl+o to expand)`. Errors colored `error`.
 - User message: full-row background rgb(55,55,55), no glyph.
 - Assistant text: `●` white/colored dot + markdown body.
@@ -73,7 +73,7 @@ Key files: `src/components/Messages.tsx` (pipeline), `Message.tsx`
    before a color boundary (belt & suspenders vs. the bug in (2)).
    - assistant text: `● ` (white) + normal body
    - tool call: `● ` (dim→green/red) + bold name + dim `(args)`
-   - tool result: `  ⎿  ` dim + up to 3 lines, then `… +N more`
+   - tool result: `  ↳  ` dim + up to 3 lines, then `… +N more`
    - thinking: single Paragraph, ALL spans uniformly dim (header has the
      glyph AND body in one paragraph; uniform color makes any residual
      boundary shift invisible). Body italic. Header-only when collapsed.

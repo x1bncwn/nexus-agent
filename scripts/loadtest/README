@@ -1,0 +1,42 @@
+scripts/loadtest — manual load-test harness
+=============================================
+NOT part of the ctest suite (tests stay pure-logic per AGENTS.md).
+This harness exists to validate the async-loop CPU fixes (Fix A/D/E)
+and the flush path (Fix B) under load, per Phase 4 of
+plans/2026-09-13-async-loop-and-flush-fix-plan.md.
+
+Components
+----------
+fake_sse_server.py  Fake OpenAI-compatible server. Modes via env MODE or
+                    ?mode= query param:
+                      flood - ~200KB reply, zero inter-chunk delay (max
+                              flush-rate stress; exercises Fix B)
+                      drip  - 50ms between chunks (idle behavior)
+                      429   - always HTTP 429 (backoff-park path;
+                              Fix A verification)
+                      ok    - small non-streaming reply (baseline)
+measure.sh          /proc/<pid>/stat sampler -> % of one core. No perf
+                    required (perf is not installed on this box).
+config.loadtest.json  Config pointing at the local server. Copy over
+                    config.local.json (the gitignored overlay) or pass
+                    as the config path.
+
+Usage
+-----
+1. Self-test the server (no TUI needed):
+     python3 scripts/loadtest/fake_sse_server.py --self-test
+
+2. Run a mode and the TUI against it (two terminals):
+     MODE=flood python3 scripts/loadtest/fake_sse_server.py
+     ./build/nexus-agent   (with the loadtest config)
+
+3. Measure CPU while idle and mid-turn:
+     scripts/loadtest/measure.sh <tui-pid> 5
+
+Acceptance criteria (from the plan)
+-----------------------------------
+- Idle BEFORE first request: ~1% of one core (baseline).
+- Idle AFTER a completed turn: back to ~1% (Fix D/E — was ~5%).
+- During a flood turn: bounded, proportional to stream rate.
+- 429 mode: submit a prompt while parked in backoff, confirm it is
+  processed after the park (Fix A — was silently dropped).

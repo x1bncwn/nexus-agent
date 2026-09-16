@@ -295,6 +295,10 @@ void Agent::run() {
           if (initPrompt.empty()) {
             if (sink_) sink_({AgentEvent::Error,
                               "prompts/init.md not found"});
+            // Fix E: pair the BusyChanged(1) above — without this the early
+            // break skips the busy=0 at the case tail and the 12.5Hz flush
+            // timer stays armed forever (idle CPU after a failed /init).
+            if (sink_) sink_({AgentEvent::BusyChanged, "0"});
             break;
           }
           std::string envelope = llama_->generate(initPrompt);

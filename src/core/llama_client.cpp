@@ -2148,6 +2148,44 @@ std::string LlamaClient::generate(const std::string& prompt) {
         synth["tool_calls"] = Json::Value(Json::arrayValue);
         content = Json::writeString(writerBuilder, synth);
       }
+      // Steer-before-break: a Ctrl+S that arrived while THIS last request
+      // was in flight can never be consumed by a later step boundary — the
+      // queue must never strand operator input after the turn "ends".
+      // kimi-code semantics: a live steer keeps the turn open; the reply we
+      // just got is echoed into messages[] followed by the steered user
+      // text, and we take another loop iteration instead of returning.
+      {
+        std::deque<std::string> pending;
+        {
+          std::lock_guard<std::mutex> lk(steerMutex_);
+          if (!steerQueue_.empty()) pending.swap(steerQueue_);
+        }
+        if (!pending.empty()) {
+          Json::Value assistantEcho;
+          assistantEcho["role"] = "assistant";
+          assistantEcho["content"] = content;  // the reply we're mid-folding
+          messages.append(assistantEcho);
+          for (const auto& s : pending) {
+            Json::Value steerMsg;
+            steerMsg["role"] = "user";
+            steerMsg["content"] = s;
+            messages.append(steerMsg);
+            Message m;
+            m.role = "user";
+            m.content = s;
+            m.timestamp =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+            ctxManager_->addMessage(currentSessionId_, m);
+            Logger::log("steer injected at turn-close: " + s, Logger::INFO,
+                        "llama_client");
+            if (auto info = infoSinkSnapshot())
+              info("steered into the turn: " + s);
+          }
+          continue;  // the model now answers the steer; turn stays open
+        }
+      }
       break; // exit the tool-call loop; we have an envelope compliant final reply
     }
 

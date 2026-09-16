@@ -284,7 +284,7 @@ int main(int argc, char** argv) {
     fitParagraph(p, w > 0 ? w : transcript->width);
   };
   // Horizontal gutter row (claudex Box pattern): [gutter Label][body
-  // Paragraph]. Multibyte glyphs (●, ∴, ⎿) live in the gutter widget, ISOLATED
+  // Paragraph]. Multibyte glyphs (●, ∴, ↳) live in the gutter widget, ISOLATED
   // from colored body spans — Paragraph's span-boundary math stays simple and
   // the glyph never sits inside a styled span. The row is one transcript
   // child; its fixed_height mirrors the body's wrapped line count.
@@ -341,7 +341,7 @@ int main(int argc, char** argv) {
   // Add a gutter row to the transcript: fits the body, pins the row height,
   // appends, follows tail. Glyph convention (claudex):
   //   "● "   — agent text / tool calls (dot color = state)
-  //   "  ⎿  " — tool result (dim; indented continuation)
+  //   "  ↳  " — tool result (dim; indented continuation)
   //   "✻ "   — system/info note (dim)
   // The glyph lives in its own Label widget, so the gap between glyph and
   // text is a widget boundary — it can never collapse or be eaten by
@@ -610,7 +610,7 @@ int main(int argc, char** argv) {
   std::vector<ThinkBlock> collapsedThink;
 
   // Mid-turn Info/tool events are DEFERRED here instead of appended
-  // immediately. Worker events race the 160ms flush timer: a tool row can
+  // immediately. Worker events race the 80ms flush timer: a tool row can
   // land before flushFeed has painted the thinking header, sitting ABOVE
   // "∴ Thinking…" in the final transcript — the "output is all over the
   // place" interleave bug. Whole events queue (type preserved); draining
@@ -743,7 +743,7 @@ int main(int argc, char** argv) {
   // Render a structured tool event into transcript rows (claudex tool style):
   //   start  → "● name(args-preview)"   — dim dot (pending)
   //   end    → matching row's dot turns green (red on error), plus the
-  //            child result row "  ⎿  <first 3 lines> … +N more lines"
+  //            child result row "  ↳  <first 3 lines> … +N more lines"
   auto renderToolEvent = [&](const agent::AgentEvent& ev) {
     if (ev.type == agent::AgentEvent::ToolCallStart) {
       StyledText st;
@@ -765,7 +765,7 @@ int main(int argc, char** argv) {
         matched = true;
         break;
       }
-      // Result row: claudex's indented "  ⎿  " continuation. Up to 3 lines
+      // Result row: claudex's indented "  ↳  " continuation. Up to 3 lines
       // of preview; a faint "… +N" keeps the fold honest.
       StyledText st;
       const Color bodyC = isErr ? theme.error : theme.secondary;
@@ -779,8 +779,8 @@ int main(int argc, char** argv) {
         st.colored("\n  … +" + std::to_string(hidden) + " more lines",
                    theme.input_placeholder);
       if (matched || !liveToolRows.empty()) {
-        // Normal case: hang under its call row via the ⎿ gutter.
-        addGutterRow("  ⎿  ", theme.input_placeholder, st);
+        // Normal case: hang under its call row via the ↳ gutter.
+        addGutterRow("  ↳  ", theme.input_placeholder, st);
       } else {
         // Orphan finish (start event missed, e.g. mid-turn collapse): show
         // the result with the tool name so it isn't free-floating.
@@ -941,7 +941,7 @@ int main(int argc, char** argv) {
     // re-pin, width refit). The status bar needs a redraw whenever we flushed
     // (token counters may have ticked) OR once per flush while busy (spinner
     // must keep animating even when no content delta arrives). The full-render
-    // cost is bounded by the 160ms flush interval, not by content change.
+    // cost is bounded by the 80ms flush interval, not by content change.
     bool isBusy = busyNow.load();
     if (any || isBusy) {
       scrollTail();
@@ -959,7 +959,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> flushAlive{false};
   auto startFlush = [&]() {
     if (flushAlive.exchange(true)) return;  // already armed
-    flushTimer = app.add_timer(160, flushFeed);
+    flushTimer = app.add_timer(80, flushFeed);
   };
   auto stopFlush = [&]() {
     if (!flushAlive.exchange(false)) return;

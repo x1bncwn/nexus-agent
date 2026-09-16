@@ -1,9 +1,12 @@
 # Async-loop request-loss + flush-path CPU plan (2026-09-13)
 
-Status: updated 2026-09-16. Phase 1 COMPLETE — park-site routing landed
-(llama_client.cpp:2711 `if (got) enqueueRequest(req)`). Fix D APPLIED
-(block-5 iterator loop + erase-on-Done, build + 10/10 ctest green).
-Fix E still open. NOTE: streaming is now opt-in config
+Status: updated 2026-09-16 (post transcript-redesign sync). Phase 1
+COMPLETE — park-site routing landed (llama_client.cpp:2711
+`if (got) enqueueRequest(req)`). Fix D APPLIED (block-5 iterator loop +
+erase-on-Done, build + 10/10 ctest green). Fix E APPLIED (agent.cpp
+298-301: busy=0 emitted before the early break; verified in code
+2026-09-16). Fix B PARTIALLY SUPERSEDED and Fix C PARTIALLY ADDRESSED by
+the transcript redesign (see below). NOTE: streaming is opt-in config
 (`inference.stream`, default false) — Fix B/C only bite when streaming is
 enabled.
 Scope: src/core/llama_client.cpp (worker loop), src/core/messagequeue.hpp
@@ -54,13 +57,37 @@ APPLIED 2026-09-16: block 5 is an iterator loop; both catch paths do
 `it = inflight.erase(it); continue;` and the loop tail bumps `++it`.
 Build + 10/10 ctest green.
 
-### Fix E — InitProject busy=1 without busy=0 (flush timer leak) [STILL OPEN]
+### Fix E — InitProject busy=1 without busy=0 (flush timer leak) [APPLIED 2026-09-16]
 agent.cpp InitProject handler (267-292): if prompts/init.md is missing
 or empty, emits busy=1 (line 268) then `break`s at line 275, skipping
 the busy=0 at line 291. main.cpp's
 stopFlush is not ref-counted, so one stray busy=1 leaves the 12.5Hz flush
 timer armed forever -> permanent repaint spin. Fix: emit busy=0 before the
 early break (or restructure like the other cases).
+APPLIED 2026-09-16: busy=0 is emitted before the early break
+(agent.cpp:298-301, comment marks it Fix E). Verified in code.
+
+### Fix B status after the transcript redesign (2026-09-16 sync)
+The transcript redesign changed the flush path substantially:
+- The reasoning tail re-split (old main.cpp:653-662) is GONE — thinking is
+  now a collapsed header-only block (Thinking… Ns + M tok), no tail
+  preview, so the per-flush reasoning re-split no longer exists. The full
+  body only renders when showThinking is on (Ctrl+T).
+- liveReplyText (main.cpp:125-172) still rescans the full accumulated
+  envelope per dirty flush — the O(n^2) scan-cursor item REMAINS OPEN.
+- The paragraph refit per flush also REMAINS: set_styled + fitPara run
+  on every dirty flush for the live reply body (main.cpp:919-920) and the
+  thinking header (main.cpp:905-906). Gating these on actual text change
+  remains open.
+
+### Fix C status after the transcript redesign (2026-09-16 sync)
+- The flush timer is now 160ms (was 80ms) and armed only while busy
+  (main.cpp:953-967) — the idle repaint spin is fixed by design.
+- main.cpp:945-949 still calls app.update() on every busy tick even when
+  no content delta arrived (spinner must animate), which is intentional;
+  the residual cost is bounded by the 160ms interval. Considered ADDRESSED
+  for the idle-CPU purpose; further gating (spinner-frame-only repaint) is
+  optional polish, not a fix.
 
 ### Ruled out (verified, no action)
 - Worker-loop phases: every stepInflight case recurses in-stride,
@@ -91,21 +118,31 @@ early break (or restructure like the other cases).
   while a request is parked in backoff; confirm it is processed after
   the park instead of lost.
 
-### Phase 2 — Fix B (incremental streaming)
+### Phase 2 — Fix B (incremental streaming) [UPDATED 2026-09-16]
 - Add a scan cursor + extracted-text cache (TurnFeed or alongside):
   `liveReplyText` only scans bytes appended since the last flush. Keep
   the terminated-quote truncation-safety check intact.
-- Reasoning tail: track a line-start index instead of re-splitting the
-  full string per flush.
+- [x] Reasoning tail: track a line-start index instead of re-splitting the
+  full string per flush. — SUPERSEDED by the transcript redesign: the
+  thinking block is now a collapsed header (no tail preview, no re-split).
+  The full body renders only when showThinking is on (Ctrl+T).
 - Paragraph refit: only `set_styled`/`fitPara` when the extracted text
-  actually changed since the last flush.
+  actually changed since the last flush. (Still open: main.cpp:905-906,
+  919-920 run on every dirty flush.)
 - Verify: build + ctest; manual long streamed reply.
+- NOTE: only relevant when `inference.stream` is enabled (opt-in, default
+  false).
 
-### Phase 3 — Fix C (repaint gating)
-- In the flush timer, call `app.update()` only when `any` is true or
-  the spinner frame index actually advanced. Confirm the spinner still
-  animates during a busy turn.
-- Verify: build + ctest.
+### Phase 3 — Fix C (repaint gating) [ADDRESSED 2026-09-16]
+- [x] The idle repaint spin is fixed by design: the flush timer is armed
+  only while busy (startFlush/stopFlush on BusyChanged, main.cpp:953-967)
+  and the interval is now 160ms. cpptui marks needs_render after every
+  timer callback, so an always-armed timer was the idle-CPU bug — gone.
+- Residual (optional polish, NOT a fix): main.cpp:945-949 still repaints
+  on every busy tick so the spinner animates; cost is bounded by the 160ms
+  interval. Spinner-frame-only gating could shave it further if profiling
+  ever justifies it.
+- Verify: build + ctest (done at application time).
 
 ### Phase 4 — load-test harness + validation
 No real LLM endpoint needed — stress the local hot paths with a fake one:
