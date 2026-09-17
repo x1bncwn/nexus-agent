@@ -1,6 +1,10 @@
 #ifndef AGENT_INBOX_H
 #define AGENT_INBOX_H
 
+// DEPRECATED 2026-09-16: superseded by nexus::PromptRequest (kind + text in
+// core/prompt_request.h) now that the worker loop IS the curl-multi dispatch
+// loop. Kept for tests/QA archeology only; do not use in new code.
+
 // The one message type the Agent's worker mailbox carries. Mailbox
 // message types are identity-tagged by std::any/type_index, so ALL kinds
 // flow through this single struct (a `kind` enum) to keep the queue ordered

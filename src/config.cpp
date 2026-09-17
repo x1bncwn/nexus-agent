@@ -72,6 +72,14 @@ void applyProviderBlock(const Json::Value& p, nexus::Provider& prov,
   if (p.isMember("send_stream")) prov.sendStream = p["send_stream"].asBool();
   if (p.isMember("send_native_tools")) prov.sendNativeTools = p["send_native_tools"].asBool();
   if (p.isMember("sse_adapter")) prov.sseAdapter = p["sse_adapter"].asString();
+  if (p.isMember("insecure_skip_tls_verify")) {
+    prov.insecureSkipTlsVerify = p["insecure_skip_tls_verify"].asBool();
+    if (prov.insecureSkipTlsVerify)
+      Logger::log("provider '" + prov.name + "' has insecure_skip_tls_verify "
+                  "— TLS verification DISABLED for this endpoint (docs say "
+                  "dev-only; anything sent to it can be intercepted)",
+                  Logger::WARN, "config");
+  }
   if (p.isMember("send_top_k")) prov.sendTopK = p["send_top_k"].asBool();
   if (p.isMember("send_repetition_penalty")) prov.sendRepetitionPenalty = p["send_repetition_penalty"].asBool();
   if (p.isMember("send_presence_penalty")) prov.sendPresencePenalty = p["send_presence_penalty"].asBool();

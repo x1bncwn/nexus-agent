@@ -268,9 +268,27 @@ public:
   // is the caller-owned run flag — the loop exits when it flips false.
   // `kMaxInflight` is the in-flight cap (see spec §8 Step 7); defaults
   // to 4 when 0 is passed.
+  //
+  // `controlSink`: invoked SYNCHRONOUSLY on the dispatch thread for every
+  // PromptRequest{Control, verb} popped — used for engine-adjacent
+  // one-shots that should run in mailbox order but never become turns
+  // (e.g. "fetchModels", "compact"). May be null (then Control messages
+  // are dropped with a WARN).
+  //
+  // `turnSink(true/false)`: fired when a Prompt turn is admitted to the
+  // inflight list (busy start) and when the inflight list drains to empty
+  // (busy end) — i.e. precisely the UI's BusyChanged pairing. Optional.
   void processAsyncBatch(concurrency::Tid mailbox,
                          const std::atomic<bool>& running,
-                         std::size_t kMaxInflight = 4);
+                         std::size_t kMaxInflight = 4) {
+    processAsyncBatch(mailbox, running, kMaxInflight, {}, {});
+  }
+  using ControlSink = std::function<void(const std::string&)>;
+  using TurnSink = std::function<void(bool)>;
+  void processAsyncBatch(concurrency::Tid mailbox,
+                         const std::atomic<bool>& running,
+                         std::size_t kMaxInflight,
+                         ControlSink controlSink, TurnSink turnSink);
 
   // API key-pool management for 429 rotation. The pool is hot-swappable: a
   // call rebuilds the rotator atomically. The active key (config_.apiKey)
@@ -532,15 +550,26 @@ private:
     std::string systemPromptSnap;
     std::string sessionIdSnap;         // currentSessionId_ at drain time
 
-    // === SSE streaming wiring (sync path only) ==============================
-    // Set by the sync performWithRotation when the caller asked this logical
-    // request to stream. buildAndStartAttempt swaps WriteCallback for
-    // SseWriteCallback iff (streamRequest && provider.sendStream &&
-    // sseState != nullptr). The state object is owned (stack) by
-    // performWithRotation; the async path never sets these (zero behavior
-    // change there).
-    SseState* sseState = nullptr;   // borrowed; never owned here
+    // === SSE streaming wiring ==============================================
+    // buildAndStartAttempt swaps WriteCallback for SseWriteCallback iff
+    // (streamRequest && provider.sendStream && sseState != nullptr). The
+    // state object is OWNED by the request via sseOwner (InflightRequests
+    // live in std::list — address-stable), created at BuildingBody when
+    // cfgSnap.stream is on; sseState points at the owned object (or stays
+    // null when streaming is off entirely).
+    //
+    // The sink binding points at streamSinkSnap — a per-request copy of the
+    // StreamSink, snapshotted at drain time like the other *Snap fields so
+    // a UI re-wire mid-flight can't flap the delta feed.
+    std::unique_ptr<SseState> sseOwner;
+    SseState* sseState = nullptr;   // == sseOwner.get() when streaming
     bool streamRequest = false;
+    StreamSink streamSinkSnap;
+    // One-shot latch: after a failed SSE attempt for THIS request we retry
+    // once in plain mode and then keep plain for the rest of the request
+    // (the sync path re-streams every iteration; per-request lockout is
+    // strictly less chatty and provably can't loop).
+    bool sseFallbackDone = false;
 
     // === Per-iteration envelope state (the coroutine's locals) ===========
     // Under the synchronous generate() these were function-local variables

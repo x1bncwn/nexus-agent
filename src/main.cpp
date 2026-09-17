@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cpptui.hpp>
 #include <json/json.h>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <tuple>
@@ -620,6 +621,12 @@ int main(int argc, char** argv) {
   // order, every time.
   std::vector<agent::AgentEvent> pendingRows;
 
+  // UI-side prompt queue (kimi-code queue semantics): Enter while a turn is
+  // busy parks the text here — NOT on the worker mailbox, so Ctrl+S can
+  // scoop it up into a steer. Turn-end (BusyChanged "0") dispatches the FIFO
+  // head as a fresh prompt automatically. UI-thread only.
+  std::deque<std::string> queuedPrompts;
+
   // Live tool rows this turn: ToolCallStart appends a "● name(args)" row
   // with a dim pending dot; ToolCallEnd recolors its dot (green/red) and
   // appends the indented result row. Sequential single-threaded tool loop,
@@ -973,8 +980,8 @@ int main(int argc, char** argv) {
                       &fitPara, &theme, &transcript, &busyNow, &agent, &input,
                       &cfg, &pendingAsk, &prettyCount, &collapsedThink,
                       &showThinking, &startFlush, &stopFlush,
-                      &pendingRows, &renderToolEvent, &addAgentRow,
-                      &liveToolRows,
+                      &pendingRows, &queuedPrompts, &renderToolEvent,
+                      &addAgentRow, &liveToolRows,
                       &reflectFocus, &lastFocused](const agent::AgentEvent& ev) {
     switch (ev.type) {
       case agent::AgentEvent::ReasonChunk:
@@ -997,7 +1004,8 @@ int main(int argc, char** argv) {
               &fitPara, &theme, &transcript,
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
               &collapsedThink, &showThinking, &startFlush, &stopFlush,
-              &pendingRows, &renderToolEvent, &addAgentRow, &liveToolRows,
+              &pendingRows, &queuedPrompts, &renderToolEvent, &addAgentRow,
+              &liveToolRows,
               &reflectFocus, &lastFocused, ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
@@ -1032,10 +1040,11 @@ int main(int argc, char** argv) {
         case agent::AgentEvent::ToolCallEnd:
           // Same deferral as Info: tool rows must never out-rank the live
           // thinking header (see pendingRows).
-          if (busyNow.load())
+          if (busyNow.load()) {
             pendingRows.push_back(ev);
-          else
+          } else {
             renderToolEvent(ev);
+          }
           break;
         case agent::AgentEvent::ModelsFetched: {
           std::istringstream ss(ev.text);
@@ -1167,6 +1176,14 @@ int main(int argc, char** argv) {
             // Turn finished → stop the flush timer (which would otherwise
             // force full-screen render 12.5x/s even in idle, the hot-loop bug).
             stopFlush();
+            // Dispatch the oldest queued prompt (if any): kimi's turn-ended
+            // drain. The queue head was already painted as a "you" row when
+            // it was queued — don't repaint it now.
+            if (!queuedPrompts.empty()) {
+              const std::string next = queuedPrompts.front();
+              queuedPrompts.pop_front();
+              agent.submit(next);
+            }
           }
           break;
         }
@@ -1384,16 +1401,39 @@ int main(int argc, char** argv) {
     for (auto &d : app.dialog_stack)
       if (d->is_open) return;
     std::string text = input->get_value();
-    if (text.empty()) return;
+    // Empty input + Ctrl+S + a non-empty queue = "steer the queued text in"
+    // (kimi-code folds editor-draft INTO the queued window for Ctrl+S).
+    if (text.empty()) {
+      if (steer && busyNow.load() && !queuedPrompts.empty()) {
+        std::string merged;
+        for (const auto& q : queuedPrompts) {
+          if (!merged.empty()) merged += "\n";
+          merged += q;
+        }
+        queuedPrompts.clear();
+        agent.steer(merged);
+        appendLine("·info", "steering the queued prompt(s) into the turn…");
+        app.update();
+      }
+      return;
+    }
     input->set_value("");
 
     // Pending ask_user question — the input is the ANSWER, not a new prompt.
-    if (pendingAsk.load()) {
+    // EXCEPT for /quit (/q): the operator must always be able to leave
+    // mid-question (the old routing made /quit answer the question and stay).
+    if (pendingAsk.load() && text != "/quit" && text != "/q") {
       pendingAsk.store(false);
       appendLine("you", text);
       agent.answerAsk(text);
       app.update();
       return;
+    }
+    if (pendingAsk.load()) {
+      // Falling through with /quit: resolve the pending ask empty so the
+      // worker unwinds, then let command dispatch below do its thing.
+      pendingAsk.store(false);
+      agent.answerAsk("");
     }
 
     // Slash commands dispatch through the table above. A line matches a
@@ -1424,18 +1464,34 @@ int main(int argc, char** argv) {
     }
 
     appendLine("you", text);
-    if (steer && busyNow.load()) {
-      // Mid-turn steer: inject into the running turn (kimi-code Ctrl+S).
-      agent.steer(text);
-      appendLine("·info", "steering the current turn…");
-    } else {
-      if (!agent.submit(text)) {
+    const bool busy = busyNow.load();
+    if (steer) {
+      // Ctrl+S — kimi-code steer: while a turn runs, MOVE the queued
+      // prompts + this line into the live turn (model sees them at the next
+      // step boundary); idle, it's a plain prompt.
+      if (busy) {
+        std::string merged;
+        for (const auto& q : queuedPrompts) {
+          if (!merged.empty()) merged += "\n";
+          merged += q;
+        }
+        queuedPrompts.clear();
+        if (!merged.empty()) merged += "\n";
+        merged += text;
+        agent.steer(merged);
+        appendLine("·info", "steering the current turn…");
+      } else if (!agent.submit(text)) {
         appendLine("!error", "agent is shutting down");
-      } else if (busyNow.load()) {
-        // Enter while busy → mailbox FIFO; say so out loud.
-        appendLine("·info", "queued — sends after this turn (Ctrl+S "
-                            "steers it in now)");
       }
+    } else if (busy) {
+      // Enter while busy: park the line in the UI-side queue (FIFO). Turn
+      // end dispatches it; Ctrl+S pre-emptively folds it into the turn.
+      queuedPrompts.push_back(text);
+      appendLine("·info", "queued (" +
+                              std::to_string(queuedPrompts.size()) +
+                              ") — Ctrl+S steers it into this turn");
+    } else {
+      if (!agent.submit(text)) appendLine("!error", "agent is shutting down");
     }
     app.update();
   };

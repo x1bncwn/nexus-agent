@@ -63,5 +63,7 @@
 - cpptui event order (registered keys → focused widget → dialogs → root) — every new key binding must opt out when a dialog is open (`consume=false` + bail), per AGENTS.md.
 - All widget mutation on the UI thread via `App::post`; worker-thread events must never touch widgets directly.
 - `ScrollableVertical` never clamps `scroll_offset`; tail-follow must be re-derived on every flush (current pattern works — don't break it).
-- Keep slash handlers mailbox-based (fire-and-forget into `AgentInboxMsg`); no new threads.
+- Keep slash handlers mailbox-based (fire-and-forget into the worker
+  mailbox — `nexus::PromptRequest` since the 2026-09-17 curl-multi M1
+  refactor; the old `AgentInboxMsg` is deprecated); no new threads.
 - Keep it stupidly simple: no new dependencies, no config-schema changes except the P5 multi-line flag.

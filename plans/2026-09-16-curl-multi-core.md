@@ -1,6 +1,22 @@
 # curl-multi async core — design (2026-09-16)
 
-Status: DESIGN (user-approved direction; implementation gated on sign-off).
+Status: M1 IMPLEMENTED 2026-09-17 (build + 10/10 ctest green). The agent worker loop IS the curl-multi
+dispatch loop: `Agent::run()` now calls `processAsyncBatch(inferenceTid_,
+running_, kMaxInflight=1, ctrlSink, turnSink)` directly — no adapter, no
+second loop. `PromptRequest` gained `Kind::{Prompt,Control}`; all worker
+traffic (fetchModels/init/compact verbs) flows as Control-kind messages
+handled inline by `Agent::onControlPayload`. `AgentInboxMsg` is DEPRECATED
+(agent_inbox.h header kept for tests/QA archeology only). BusyChanged now
+comes exclusively from turn admission/drain edges (turnSink) — the
+hand-emitted busy=1/0 pairs, including Fix E's InitProject pairing, are gone
+by construction. `/init` is now a normal prompt turn (init.md text enqueued
+as Kind::Prompt); `/compact` runs the planner + `compactedHistorySummary`
+inline on the dispatch thread. The sync `generate()` tool-loop is gone from
+the interactive path; `generateRaw` remains for one-shots (compaction
+summary). Remaining for M1 sign-off: manual smoke with real provider,
+robustness-parity review (M2: nudge retries, envelope synth fallback, rate
+limiter, 429 rotation — verify each exists in the async path), then delete
+any dead sync-path remnants. M3 (subagent turn lanes) unchanged — future.
 References: qt-irc-test spec
 `docs/superpowers/specs/2026-08-07-async-prompts-via-libcurl-multi.md`
 (already mirrored into our llama_client), kimi-code `agent-core-v2`

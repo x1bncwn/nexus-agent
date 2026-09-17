@@ -93,7 +93,8 @@ namespace {
 Message mapRow(sqlite3_stmt* stmt) {
   Message m;
   m.id = sqlite3_column_int64(stmt, 0);
-  m.role = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+  const unsigned char* role = sqlite3_column_text(stmt, 1);
+  if (role) m.role = reinterpret_cast<const char*>(role);  // NULL role → ""
   if (sqlite3_column_text(stmt, 2))
     m.content = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
   if (sqlite3_column_text(stmt, 3))

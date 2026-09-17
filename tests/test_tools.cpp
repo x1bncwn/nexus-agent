@@ -48,6 +48,68 @@ int main() {
   shellArgs["command"] = "echo hi";
   CHECK(tm.executeTool("shell", shellArgs).find("Error:") == 0);
 
+  // shell: bin+args is the single-command shape.
+  {
+    Json::Value a;
+    a["bin"] = "echo";
+    a["args"] = Json::Value(Json::arrayValue);
+    a["args"].append("hello");
+    std::string r = tm.executeTool("shell", a);
+    CHECK(r.find("\"stdout\":\"hello") != std::string::npos);
+    CHECK(r.find("\"exit_code\":0") != std::string::npos);
+  }
+
+  // shell: pipeline = unix `|` — stage output feeds the next stage.
+  {
+    Json::Value a;
+    a["pipeline"] = Json::Value(Json::arrayValue);
+    Json::Value s1(Json::arrayValue); s1.append("printf"); s1.append("a\nb\na\n");
+    Json::Value s2(Json::arrayValue); s2.append("grep"); s2.append("a");
+    a["pipeline"].append(s1);
+    a["pipeline"].append(s2);
+    std::string r = tm.executeTool("shell", a);
+    // Result JSON escapes newlines: bytes "a\na\n" arrive as `a\na\n`.
+    CHECK(r.find("a\\na") != std::string::npos);
+  }
+
+  // shell: sequence = unix `&&` — runs in order, stops on first failure.
+  {
+    Json::Value a;
+    a["sequence"] = Json::Value(Json::arrayValue);
+    Json::Value ok1(Json::arrayValue); ok1.append("true");
+    Json::Value bad(Json::arrayValue); bad.append("false");
+    Json::Value never(Json::arrayValue); never.append("sh"); never.append("-n");
+    a["sequence"].append(ok1); a["sequence"].append(bad); a["sequence"].append(never);
+    std::string r = tm.executeTool("shell", a);
+    // two stages ran, the third never did
+    CHECK(r.find("\"stage_exit_codes\":[0,1]") != std::string::npos);
+    CHECK(r.find("\"exit_code\":1") != std::string::npos);
+  }
+  // sequence happy-path: all succeed.
+  {
+    Json::Value a;
+    a["sequence"] = Json::Value(Json::arrayValue);
+    Json::Value s1(Json::arrayValue); s1.append("echo"); s1.append("x");
+    Json::Value s2(Json::arrayValue); s2.append("echo"); s2.append("y");
+    a["sequence"].append(s1); a["sequence"].append(s2);
+    std::string r = tm.executeTool("shell", a);
+    CHECK(r.find("\"exit_code\":0") != std::string::npos);
+    CHECK(r.find("x") != std::string::npos);
+    CHECK(r.find("y") != std::string::npos);
+  }
+
+  // shell: mixing shapes (bin + pipeline, or anything+sequence) errors
+  // LOUDLY rather than silently picking one.
+  {
+    Json::Value a;
+    a["bin"] = "echo";
+    Json::Value pl(Json::arrayValue);
+    Json::Value st(Json::arrayValue); st.append("echo");
+    pl.append(st);
+    a["pipeline"] = pl;
+    CHECK(tm.executeTool("shell", a).find("exactly one") != std::string::npos);
+  }
+
   // --- write_file / read_file round-trip ----------------------------------
   Json::Value w;
   w["path"] = dirStr + "sub/dir/file.txt";

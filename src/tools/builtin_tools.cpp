@@ -190,7 +190,10 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
                           std::chrono::steady_clock::now() - start).count() >=
                           kShellTimeoutSeconds) {
       timed_out = true;
-      for (pid_t cch : children) if (cch > 0) kill(cch, SIGKILL);
+      // Kill the process GROUP, not just the direct child: a timed-out
+      // `cmake --build` leaves compilers alive under the old per-pid kill.
+      // Each child did setpgid(0,0), so pgid == child's own pid.
+      for (pid_t cch : children) if (cch > 0) kill(-cch, SIGKILL);
     }
     if (!progressed) { struct timespec ts{0, 25 * 1000000}; nanosleep(&ts, nullptr); }
   }
@@ -213,10 +216,15 @@ class ShellTool : public NativeTool {
 public:
   std::string name() const override { return "shell"; }
   std::string description() const override {
-    return "Run a command binary directly via execvp (NO shell). Accepts "
-           "{\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]} or "
-           "{\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",...]]}. A free-form "
-           "`command` string is rejected by design.";
+    return "Run commands directly via execvp (NO shell). Shapes — send "
+           "EXACTLY ONE: {\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]} (one "
+           "command); {\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",\"x\"]]} "
+           "(unix |: each stage's stdout feeds the next's stdin); "
+           "{\"sequence\":[[\"cmake\",\"--build\",\"build\"],[\"ctest\",\"--test-dir\","
+           "\"build\"]]} (unix &&: stages run one after another, stop on first "
+           "failure, outputs concatenate). A free-form `command` string is "
+           "rejected by design (no shell). Anything with `||`, `&&`, `;`, "
+           "redirects, or globbing must be decomposed into these shapes first.";
   }
   Json::Value parametersSchema() const override {
     Json::Value props;
@@ -234,6 +242,15 @@ public:
       p["items"] = stage;
       return p;
     }();
+    Json::Value seq;
+    seq["type"] = "array";
+    {
+      Json::Value stage;
+      stage["type"] = "array";
+      stage["items"] = strSchema("argv element");
+      seq["items"] = stage;
+    }
+    props["sequence"] = seq;
     return objSchema(std::move(props), Json::Value(Json::arrayValue));
   }
   std::string execute(const Json::Value& args) override {
@@ -242,6 +259,18 @@ public:
     if (args.isMember("command")) {
       return "Error: shell tool does not accept a free-form `command` string "
              "(no shell). Emit {\"bin\":...,\"args\":[...]} or {\"pipeline\":[[...]]}";
+    }
+    // Exactly one of the three shapes may be set — models kept emitting
+    // TWO (e.g. bin+args AND pipeline both in one call) which either
+    // silently dropped half or double-ran parts of the command; now it
+    // fails loudly instead of guessing.
+    const bool hasBin = args.isMember("bin");
+    const bool hasPipeline = args.isMember("pipeline");
+    const bool hasSequence = args.isMember("sequence");
+    if ((int)hasBin + (int)hasPipeline + (int)hasSequence > 1) {
+      return "Error: shell tool takes exactly one of `bin`(+`args`), "
+             "`pipeline`, or `sequence` — multiple shapes were sent; split "
+             "them into separate tool calls.";
     }
     std::vector<Stage> stages;
     if (args.isMember("pipeline")) {
@@ -268,8 +297,56 @@ public:
           s.argv.push_back(a.asString());
         }
       stages.push_back(std::move(s));
-    } else {
-      return "Error: shell tool requires either `bin`+`args` or `pipeline`";
+    } else if (!hasSequence) {
+      return "Error: shell tool requires one of `bin`+`args`, `pipeline`, "
+             "or `sequence`";
+    }
+
+    // unix `&&`: run each stage to completion, in order, and stop at the
+    // first non-zero exit — each stage runs independently (no pipes between
+    // them). Output concatenates with a dim-ish per-stage banner.
+    Json::Value seqCodes(Json::arrayValue);
+    std::string aggOut, aggErr;
+    bool timedOut = false;
+    int finalCode = 0;
+    if (hasSequence) {
+      for (const auto& stg : args["sequence"]) {
+        Stage s;
+        if (!stg.isArray() || stg.empty())
+          return "Error: each `sequence` stage must be a non-empty JSON array";
+        for (const auto& e : stg) {
+          if (!e.isString())
+            return "Error: each `sequence` argv element must be a string";
+          s.argv.push_back(e.asString());
+        }
+        auto res = runPipeline({s});
+        int code = (res.stageExitCodes.empty() ? res.exit_code
+                                               : res.stageExitCodes.front());
+        seqCodes.append(code);
+        if (!res.out.empty()) { aggOut += res.out; if (aggOut.back() != '\n') aggOut += "\n"; }
+        if (!res.err.empty()) {
+          // Prefix stderr with a stage marker so the model can tell WHICH
+          // sub-command talked (no silent interleave).
+          aggErr += res.err;
+          if (aggErr.back() != '\n') aggErr += "\n";
+        }
+        timedOut = timedOut || res.timed_out;
+        if (code != 0) { finalCode = code; break; }          // && semantics
+        if (res.timed_out) { finalCode = code; break; }
+      }
+      if (hasSequence) {
+        Json::StreamWriterBuilder wb;
+        wb["indentation"] = "";
+        Json::Value out(Json::objectValue);
+        out["exit_code"] = finalCode;
+        out["stage_exit_codes"] = Json::Value(Json::arrayValue);
+        for (const auto& c : seqCodes) out["stage_exit_codes"].append(c);
+        out["stdout"] = aggOut;
+        out["stderr"] = aggErr;
+        out["timed_out"] = timedOut;
+        out["shape"] = "sequence (&&-like: stages stop at first failure)";
+        return Json::writeString(wb, out);
+      }
     }
 
     auto res = runPipeline(stages);

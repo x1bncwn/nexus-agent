@@ -1,14 +1,16 @@
 # Async-loop request-loss + flush-path CPU plan (2026-09-13)
 
-Status: updated 2026-09-16 (post transcript-redesign sync). Phase 1
-COMPLETE — park-site routing landed (llama_client.cpp:2711
-`if (got) enqueueRequest(req)`). Fix D APPLIED (block-5 iterator loop +
-erase-on-Done, build + 10/10 ctest green). Fix E APPLIED (agent.cpp
-298-301: busy=0 emitted before the early break; verified in code
-2026-09-16). Fix B PARTIALLY SUPERSEDED and Fix C PARTIALLY ADDRESSED by
-the transcript redesign (see below). NOTE: streaming is opt-in config
-(`inference.stream`, default false) — Fix B/C only bite when streaming is
-enabled.
+Status: updated 2026-09-17 (curl-multi M1 sync). Phase 1 COMPLETE —
+park-site routing landed (llama_client.cpp `if (got) enqueueRequest(req)`).
+Fix D APPLIED (block-5 iterator loop + erase-on-Done, build + 10/10 ctest
+green). Fix E SUPERSEDED 2026-09-17 by the curl-multi M1 refactor: the
+hand-emitted busy=1/0 pairs in Agent::run are gone — BusyChanged now comes
+exclusively from turn admission/drain edges (turnSink wired by
+processAsyncBatch), so the InitProject busy-leak class is dead by
+construction (see plans/2026-09-16-curl-multi-core.md). Fix B PARTIALLY
+SUPERSEDED and Fix C PARTIALLY ADDRESSED by the transcript redesign (see
+below). NOTE: streaming is opt-in config (`inference.stream`, default
+false) — Fix B/C only bite when streaming is enabled.
 Scope: src/core/llama_client.cpp (worker loop), src/core/messagequeue.hpp
 (optionally), src/main.cpp (flush path), src/agent.cpp (busy pairing).
 No protocol/schema changes.
@@ -57,15 +59,18 @@ APPLIED 2026-09-16: block 5 is an iterator loop; both catch paths do
 `it = inflight.erase(it); continue;` and the loop tail bumps `++it`.
 Build + 10/10 ctest green.
 
-### Fix E — InitProject busy=1 without busy=0 (flush timer leak) [APPLIED 2026-09-16]
+### Fix E — InitProject busy=1 without busy=0 (flush timer leak) [SUPERSEDED 2026-09-17]
 agent.cpp InitProject handler (267-292): if prompts/init.md is missing
 or empty, emits busy=1 (line 268) then `break`s at line 275, skipping
 the busy=0 at line 291. main.cpp's
 stopFlush is not ref-counted, so one stray busy=1 leaves the 12.5Hz flush
 timer armed forever -> permanent repaint spin. Fix: emit busy=0 before the
 early break (or restructure like the other cases).
-APPLIED 2026-09-16: busy=0 is emitted before the early break
-(agent.cpp:298-301, comment marks it Fix E). Verified in code.
+SUPERSEDED 2026-09-17 by the curl-multi M1 refactor (see the status header):
+Agent::run no longer hand-emits busy pairs; BusyChanged comes exclusively
+from turn admission/drain (turnSink), so this leak class is dead by
+construction. The Fix E code (busy=0 before the early break) was removed
+along with the whole InitProject case when it became a Control verb.
 
 ### Fix B status after the transcript redesign (2026-09-16 sync)
 The transcript redesign changed the flush path substantially:

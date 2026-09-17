@@ -27,6 +27,12 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   tools_ = std::make_shared<nexus::ToolManager>();
   nexus::registerBuiltinTools(*tools_);
   tools_->setContextManager(ctx_);
+  if (!ctx_->ok()) {
+    // DB failed to open (read-only fs, bad path, corruption): without the
+    // guard, conversation history silently drops for the whole session.
+    Logger::log("context store failed to open: " + cfg_.dbPath,
+                Logger::ERROR, "agent");
+  }
 
   llama_ = std::make_unique<nexus::LlamaClient>();
   llama_->init(cfg_.llama);
@@ -63,6 +69,11 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
        [this](const std::string& d) {  // content
          if (sink_) sink_({AgentEvent::TextChunk, d});
        }});
+  // Final reply chunks (one per envelope messages[] entry) — the multi
+  // engine's emitReplyAndLog fires these at turn Done.
+  llama_->setReplySink([this](const std::string& s) {
+    if (sink_) sink_({AgentEvent::ReplyChunk, s});
+  });
   // Engine-level status notes (compaction firing, unresolved context
   // window): plain Info lines, dim "✻ " rows in the transcript.
   llama_->setInfoSink([this](const std::string& s) {
@@ -210,6 +221,20 @@ void Agent::start() {
 
 void Agent::stop() {
   if (running_.exchange(false)) {
+    // A3: if ask_user parked the worker on a question, RESOLVE it before
+    // joining — otherwise the join waits on a promise only the UI could
+    // answer, and the app never exits.
+    {
+      std::lock_guard<std::mutex> lk(askMutex_);
+      if (pendingAsk_) {
+        pendingAsk_->set_value("");  // empty = unanswered; worker unwinds
+        pendingAsk_ = nullptr;
+        askPending_ = false;
+      }
+    }
+    // Abort any in-flight HTTP so an active transfer doesn't outlive the
+    // 30-minute request timeout inside the shutdown path.
+    llama_->cancelCurrent();
     if (inferenceTid_.id != std::thread::id()) {
       // Wake blocking receive() in the worker.
       concurrency::stop(inferenceTid_);
@@ -221,14 +246,16 @@ void Agent::stop() {
 
 bool Agent::submit(const std::string& text) {
   if (!running_.load()) return false;
-  return concurrency::send(inferenceTid_,
-                             AgentInboxMsg{AgentInboxMsg::Kind::Prompt, text});
+  return concurrency::send(
+      inferenceTid_,
+      nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt, text});
 }
 
 void Agent::fetchModels() {
   if (!running_.load()) return;
   concurrency::send(inferenceTid_,
-                    AgentInboxMsg{AgentInboxMsg::Kind::FetchModels, {}});
+                    nexus::PromptRequest{nexus::PromptRequest::Kind::Control,
+                                         "fetchModels"});
 }
 
 namespace {
@@ -245,189 +272,133 @@ std::string readPromptFile(const std::string& path) {
 void Agent::initProject() {
   if (!running_.load()) return;
   concurrency::send(inferenceTid_,
-                    AgentInboxMsg{AgentInboxMsg::Kind::InitProject, {}});
+                    nexus::PromptRequest{nexus::PromptRequest::Kind::Control,
+                                         "init"});
 }
 
 void Agent::compactNow() {
   if (!running_.load()) return;
   concurrency::send(inferenceTid_,
-                    AgentInboxMsg{AgentInboxMsg::Kind::CompactNow, {}});
+                    nexus::PromptRequest{nexus::PromptRequest::Kind::Control,
+                                         "compact"});
 }
 
-// Worker's main loop. Blocks on receive(); the mailbox being stopped (via
-// concurrency::stop() in Agent::stop()) is what ends receive() and so this
-// loop; the queue is drained first.
-void Agent::run() {
-  AgentInboxMsg msg;
-  while (concurrency::receive(msg)) {
-    switch (msg.kind) {
-      case AgentInboxMsg::Kind::FetchModels: {
-        auto ids = llama_->listModels();
-        // Opportunity to refresh the context-window catalog while we're
-        // already on the network: staleness is time-based (7d), so this is
-        // normally free. Errors fold into the same Info line.
-        if (nexus::catalogIsStale()) {
-          std::string cerr;
-          if (nexus::catalogRefresh("", &cerr)) {
-            if (sink_)
-              sink_({AgentEvent::Info, "model catalog refreshed"});
-          } else {
-            Logger::log("[catalog] refresh failed at /models: " + cerr,
-                        Logger::WARN, "agent");
-          }
-        }
-        if (sink_) {
-          sink_({AgentEvent::Info,
-                 "models: fetched " + std::to_string(ids.size())});
-        }
-        if (sink_) {
-          std::string packed;
-          for (const auto& id : ids) { packed += id; packed += '\n'; }
-          sink_({AgentEvent::ModelsFetched, std::move(packed)});
-        }
-        break;
-      }
-      case AgentInboxMsg::Kind::InitProject: {
-        if (sink_) sink_({AgentEvent::BusyChanged, "1"});
-        if (sink_) sink_({AgentEvent::Info, "initializing project…"});
-        try {
-          std::string initPrompt = readPromptFile("prompts/init.md");
-          if (initPrompt.empty()) {
-            if (sink_) sink_({AgentEvent::Error,
-                              "prompts/init.md not found"});
-            // Fix E: pair the BusyChanged(1) above — without this the early
-            // break skips the busy=0 at the case tail and the 12.5Hz flush
-            // timer stays armed forever (idle CPU after a failed /init).
-            if (sink_) sink_({AgentEvent::BusyChanged, "0"});
-            break;
-          }
-          std::string envelope = llama_->generate(initPrompt);
-          Json::Value root;
-          Json::CharReaderBuilder rb;
-          std::string errs;
-          std::istringstream iss(envelope);
-          if (Json::parseFromStream(rb, iss, &root, &errs)) {
-            for (const auto& m : root["messages"]) {
-              const std::string line = m.get("message", "").asString();
-              if (!line.empty() && sink_) sink_({AgentEvent::ReplyChunk, line});
-            }
-          }
-        } catch (const std::exception& e) {
-          if (sink_) sink_({AgentEvent::Error, e.what()});
-        }
-        if (sink_) sink_({AgentEvent::BusyChanged, "0"});
-        break;
-      }
-      case AgentInboxMsg::Kind::CompactNow: {
-        if (sink_) sink_({AgentEvent::BusyChanged, "1"});
-        if (sink_) sink_({AgentEvent::Info,
-                          "compact: requesting summary of context…"});
-        try {
-          // Pull the pending high-watermark compaction set, run the
-          // summarizer, then rewrite the conversation as summary-plus-
-          // recent. This is the "fresh context after /compact" shape, same
-          // as kimi-cli.
-          auto history = ctx_->getHistory(sessionId_, nexus::kHistoryFetchRows);
-          if (history.empty()) {
-            if (sink_) sink_({AgentEvent::Info, "nothing to compact yet"});
-          } else {
-            std::vector<nexus::CompactionMsg> cmsgs;
-            cmsgs.reserve(history.size());
-            for (const auto& m : history)
-              cmsgs.push_back({m.id, m.role, m.content});
-            // Use the RESOLVED model window from the llama client (catalog-
-            // resolved at init/setModel), NOT the raw config value — the
-            // config may pre-date catalog resolution, and unconfigured is 0.
-            const long long window = llama_->getMaxContextTokens();
-            if (window <= 0) {
-              if (sink_)
-                sink_({AgentEvent::Info,
-                       "context window unresolved for model '" +
-                           llama_->getModel() +
-                           "' — set inference.max_context_tokens; refusing the "
-                           "compaction call rather than guessing a window"});
-            } else {
-            auto plan = nexus::planCompaction(
-                cmsgs, window, llama_->getReservedContextTokens(),
-                nexus::kKeepRecentVerbatim);
-            if (!plan.needed) {
-              if (sink_)
-                sink_({AgentEvent::Info,
-                       "context is within the " +
-                           std::to_string(window / 1000) +
-                           "K token window — nothing to compact"});
-            } else {
-              if (sink_)
-                sink_({AgentEvent::Info,
-                       "compact: summarizing " +
-                           std::to_string(plan.toSummarize.size()) +
-                           " older message(s)…"});
-              int summarized = (int)plan.toSummarize.size();
-              int kept = (int)plan.recent.size();
-              // Convert CompactionMsg → Message for the existing API
-              std::vector<nexus::Message> overflowMsgs;
-              overflowMsgs.reserve(plan.toSummarize.size());
-              for (const auto& cm : plan.toSummarize) {
-                nexus::Message m;
-                m.id = cm.id;
-                m.role = cm.role;
-                m.content = cm.content;
-                overflowMsgs.push_back(std::move(m));
-              }
-              std::string summary =
-                  llama_->compactedHistorySummary(sessionId_,
-                                                  overflowMsgs);
-              if (!summary.empty()) {
-                if (sink_)
-                  sink_({AgentEvent::Info,
-                         "compacted " + std::to_string(summarized) +
-                             " older turns into one summary; keeping " +
-                             std::to_string(kept) + " verbatim"});
-              } else {
-                if (sink_)
-                  sink_({AgentEvent::Info, "summary was empty (still ok)"});
-              }
-            }
-            }
-          }
-        } catch (const std::exception& e) {
-          if (sink_) sink_({AgentEvent::Error, e.what()});
-        }
-        if (sink_) sink_({AgentEvent::BusyChanged, "0"});
-        break;
-      }
-      case AgentInboxMsg::Kind::Prompt: {
-        if (msg.text.empty()) break;
-        if (sink_) sink_({AgentEvent::BusyChanged, "1"});
-        try {
-          // generate() persists BOTH the user row and the final assistant
-          // row itself (llama_client.cpp sync path) and runs the full
-          // bounded tool-call loop. Returns the strict envelope JSON; we
-          // surface each messages[] entry as one reply chunk.
-          std::string envelope = llama_->generate(msg.text);
-          Json::Value root;
-          Json::CharReaderBuilder rb;
-          std::string errs;
-          std::istringstream iss(envelope);
-          if (!Json::parseFromStream(rb, iss, &root, &errs)) {
-            if (sink_) sink_({AgentEvent::Error,
-                              "invalid response envelope: " + errs});
-          } else {
-            for (const auto& m : root["messages"]) {
-              const std::string line = m.get("message", "").asString();
-              if (!line.empty() && sink_) sink_({AgentEvent::ReplyChunk, line});
-            }
-          }
-        } catch (const std::exception& e) {
-          if (sink_) sink_({AgentEvent::Error, e.what()});
-        }
-        if (sink_) sink_({AgentEvent::BusyChanged, "0"});
-        break;
-      }
-      case AgentInboxMsg::Kind::ShutdownHint:
-        break;
+// Control-plane verbs (Control-kind PromptRequests): run synchronously on
+// the dispatch thread, in mailbox order, never as inflight turns. Busy
+// changes come EXCLUSIVELY from turn admission/drain (turnSink) — /compact
+// and /init no longer hand-emit BusyChanged at all (that was Fix E's
+// failure domain; the pairing is now structural).
+void Agent::onControlPayload(const std::string& verb) {
+  if (verb == "fetchModels") {
+    auto ids = llama_->listModels();
+    if (sink_) sink_({AgentEvent::Info,
+                      "models: fetched " + std::to_string(ids.size())});
+    if (sink_) {
+      std::string packed;
+      for (const auto& id : ids) { packed += id; packed += '\n'; }
+      sink_({AgentEvent::ModelsFetched, std::move(packed)});
     }
+    return;
   }
+
+  if (verb == "init") {
+    if (sink_) sink_({AgentEvent::Info, "initializing project…"});
+    std::string initPrompt = readPromptFile("prompts/init.md");
+    if (initPrompt.empty()) {
+      if (sink_) sink_({AgentEvent::Error, "prompts/init.md not found"});
+      return;
+    }
+    // Init is just a normal prompt turn — enqueue it; the engine's turn
+    // machinery covers busy + reply surface.
+    concurrency::send(inferenceTid_,
+                      nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt,
+                                           std::move(initPrompt)});
+    return;
+  }
+
+  if (verb == "compact") {
+    if (sink_) sink_({AgentEvent::Info, "compact: requesting summary of context…"});
+    try {
+      // Pull the pending high-watermark compaction set, run the summarizer.
+      auto history = ctx_->getHistory(sessionId_, nexus::kHistoryFetchRows);
+      if (history.empty()) {
+        if (sink_) sink_({AgentEvent::Info, "nothing to compact yet"});
+        return;
+      }
+      std::vector<nexus::CompactionMsg> cmsgs;
+      cmsgs.reserve(history.size());
+      for (const auto& m : history)
+        cmsgs.push_back({m.id, m.role, m.content});
+      // Use the RESOLVED model window from the llama client (catalog-config
+      // resolved at init); explicit operator overrides win.
+      const long long window = llama_->getMaxContextTokens();
+      if (window <= 0) {
+        if (sink_)
+          sink_({AgentEvent::Info,
+                 "context window unresolved for model '" + llama_->getModel() +
+                     "' — set inference.max_context_tokens; refusing to "
+                     "compact on a guessed window"});
+        return;
+      }
+      auto plan = nexus::planCompaction(cmsgs, window,
+                                        llama_->getReservedContextTokens(),
+                                        nexus::kKeepRecentVerbatim);
+      if (!plan.needed) {
+        if (sink_)
+          sink_({AgentEvent::Info,
+                 "context is within the " + std::to_string(window / 1000) +
+                     "K token window — nothing to compact"});
+        return;
+      }
+      if (sink_)
+        sink_({AgentEvent::Info, "compact: summarizing " +
+                                     std::to_string(plan.toSummarize.size()) +
+                                     " older message(s)…"});
+      int summarized = (int)plan.toSummarize.size();
+      int kept = (int)plan.recent.size();
+      std::vector<nexus::Message> overflowMsgs;
+      overflowMsgs.reserve(plan.toSummarize.size());
+      for (const auto& cm : plan.toSummarize) {
+        nexus::Message m;
+        m.id = cm.id;
+        m.role = cm.role;
+        m.content = cm.content;
+        overflowMsgs.push_back(std::move(m));
+      }
+      std::string summary =
+          llama_->compactedHistorySummary(sessionId_, overflowMsgs);
+      if (!summary.empty()) {
+        if (sink_)
+          sink_({AgentEvent::Info,
+                 "compacted " + std::to_string(summarized) +
+                     " older turns into one summary; keeping " +
+                     std::to_string(kept) + " verbatim"});
+      } else {
+        if (sink_) sink_({AgentEvent::Info,
+                          "summary was empty (still ok)"});
+      }
+    } catch (const std::exception& e) {
+      if (sink_) sink_({AgentEvent::Error, e.what()});
+    }
+    return;
+  }
+
+  if (verb == "shutdownHint") return;  // legacy no-op message
+  if (sink_) sink_({AgentEvent::Error, "unknown control verb: " + verb});
+}
+
+// Worker's main loop: the agent worker IS the libcurl-multi dispatch loop
+// (M1 of plans/2026-09-16-curl-multi-core.md). Mailbox entries that are
+// Prompt-kind become InflightRequests in the engine; Control-kind run
+// through onControlPayload inline. Turn admission/drain edges map exactly
+// to BusyChanged events.
+void Agent::run() {
+  auto ctrl = [this](const std::string& verb) { onControlPayload(verb); };
+  auto turn = [this](bool busy) {
+    if (sink_) sink_({AgentEvent::BusyChanged, busy ? "1" : "0"});
+  };
+  llama_->processAsyncBatch(inferenceTid_, running_, /*kMaxInflight=*/1,
+                            ctrl, turn);
   Logger::log("worker inbox done", Logger::INFO, "agent");
 }
 

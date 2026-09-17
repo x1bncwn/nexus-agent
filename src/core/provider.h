@@ -91,6 +91,13 @@ struct Provider {
   // (forwards to openai today — drift isolation), "anthropic" (stub).
   std::string sseAdapter = "openai";
 
+  // DANGER ZONE: skip TLS certificate verification for this provider
+  // (`insecure_skip_tls_verify: true` in config). Default false = curl's
+  // normal verification. Exists for self-signed dev endpoints ONLY; every
+  // request to this provider — including ones carrying the API key — becomes
+  // MITM-able. The loader logs a loud WARN when this flips on.
+  bool insecureSkipTlsVerify = false;
+
   // Thinking-mode control (NVIDIA NIM). DeepSeek reasoning models stream
   // nothing into `reasoning_content` unless the request carries
   // `chat_template_kwargs: {"enable_thinking": true}` — VERIFIED live (curl,

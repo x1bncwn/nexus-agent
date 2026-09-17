@@ -906,8 +906,12 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   // curl_easy_perform, but curl_multi_remove_handle + curl_easy_setopt
   // chain on re-arm is the documented safe reset path).
   curl_easy_setopt(req.easy, CURLOPT_WRITEFUNCTION, WriteCallback);
-  curl_easy_setopt(req.easy, CURLOPT_SSL_VERIFYPEER, 0L);
-  curl_easy_setopt(req.easy, CURLOPT_SSL_VERIFYHOST, 0L);
+  // TLS verification ON by default; a provider must explicitly opt out via
+  // `insecure_skip_tls_verify` (self-signed dev endpoints only).
+  curl_easy_setopt(req.easy, CURLOPT_SSL_VERIFYPEER,
+                   provider.insecureSkipTlsVerify ? 0L : 1L);
+  curl_easy_setopt(req.easy, CURLOPT_SSL_VERIFYHOST,
+                   provider.insecureSkipTlsVerify ? 0L : 2L);
       curl_easy_setopt(req.easy, CURLOPT_CONNECTTIMEOUT, 15L);
   curl_easy_setopt(req.easy, CURLOPT_TIMEOUT, kSyncRequestTimeoutSeconds);
   // Body size ceiling — caps runaway responses (large file content routed
@@ -1063,8 +1067,8 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   // helper re-applies them defensively (matches its async-call contract
   // where the same easy handle may be recycled across iterations).
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);  // explicit: curl default
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);  // explicit: curl default
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 300L);
   curl_easy_setopt(curl, CURLOPT_MAXFILESIZE, 10L * 1024L * 1024L);
@@ -1319,8 +1323,8 @@ std::vector<std::string> LlamaClient::listModels() {
   curl_easy_setopt(curl, CURLOPT_URL, modelsUrl.c_str());
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);  // explicit: curl default
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);  // explicit: curl default
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, nullptr);
@@ -1622,8 +1626,8 @@ std::string LlamaClient::generate(const std::string& prompt) {
   // is currently selected. Do NOT pin CURLOPT_URL here either; the per-attempt
   // lambda inside performWithRotation sets CURLOPT_URL to provider.apiUrl.
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);  // explicit: curl default
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);  // explicit: curl default
 
   std::string content;
 
@@ -2447,8 +2451,8 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt) {
   messages.append(userMsg);
 
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);  // explicit: curl default
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);  // explicit: curl default
 
   // No response_format: a summary is prose. Ship an empty format block so
   // buildRequestBody omits response_format entirely.
@@ -2535,7 +2539,9 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt) {
 
 void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
                                     const std::atomic<bool>& running,
-                                    std::size_t kMaxInflight) {
+                                    std::size_t kMaxInflight,
+                                    ControlSink controlSink,
+                                    TurnSink turnSink) {
   // Spec §8 Step 7: 0 → default of 4. Operators may bump or shrink the cap
   // via the call site (a future LlamaConfig knob can route through here).
   if (kMaxInflight == 0) kMaxInflight = 4;
@@ -2602,6 +2608,20 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
     // enqueued here — silently discarding it was the request-loss bug where a
     // prompt submitted during a 429/5xx backoff vanished without a reply.
     auto enqueueRequest = [&](PromptRequest& req) {
+      // Control messages (kind=Control) are control-plane verbs — route them
+      // to the caller's ControlSink in mailbox order (synchronous, in-line;
+      // they never become inflight HTTP turns). Prompts proceed to the
+      // turn admission below.
+      if (req.kind == PromptRequest::Kind::Control) {
+        if (controlSink) {
+          controlSink(req.prompt);
+        } else {
+          Logger::log("[async-batch] control message dropped (no controlSink): " +
+                          req.prompt,
+                      Logger::WARN, "llama_client");
+        }
+        return;
+      }
       if (req.prompt.empty()) return;
 
       // === Per-request setup is wrapped in try/catch ========================
@@ -2645,16 +2665,23 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
           ireq.cfgSnap = config_;
           ireq.systemPromptSnap = systemPrompt_;
           ireq.responseFormatSnap = responseFormat_;
+          // StreamSink snapshot: the SseState's sink pointer must survive the
+          // whole turn, so it's frozen onto the request (like cfgSnap) rather
+          // than reading this->streamSink_ at delta-arrival time.
+          ireq.streamSinkSnap = streamSink_;
         }
 
-        // The prompt is just the user turn.
-        ireq.fullPrompt = "User: " + req.prompt;
+        // A prompt turn carries the user's text AS-IS (the qt-irc-test
+        // "User: <nick>" envelope sidebar was IRC-specific; the model should
+        // see the operator's raw text in this role).
+        ireq.fullPrompt = req.prompt;
 
         ireq.phase = InflightPhase::BuildingBody;
         inflight.push_back(std::move(ireq));
         Logger::log("[async-batch] inflight add size=" +
                         std::to_string(inflight.size()),
                     Logger::DEBUG, "llama_client");
+        if (turnSink) turnSink(true);  // turn admitted → UI busy
 
         // Step 5: the request is now in `inflight` at phase BuildingBody. The
         // completion-pull loop below calls stepInflight for it on the very next
@@ -2820,6 +2847,8 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
         }
         if (it->easy) { curl_easy_cleanup(it->easy); it->easy = nullptr; }
         it = inflight.erase(it);
+        // Turn-end edge: busy=0 only when the lane actually drained.
+        if (inflight.empty() && turnSink) turnSink(false);
       } else {
         if (reAdd) curl_multi_add_handle(multi, it->easy);
         ++it;
@@ -2889,6 +2918,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
         curl_easy_cleanup(it->easy);
         it->easy = nullptr;
         inflight.erase(it);
+        if (inflight.empty() && turnSink) turnSink(false);  // lane drained
       } else if (reAdd) {
         curl_multi_add_handle(multi, easy);
       }
@@ -2940,6 +2970,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
             r.easy = nullptr;
           }
           it = inflight.erase(it);
+          if (inflight.empty() && turnSink) turnSink(false);
           continue;
         } catch (const std::exception& e) {
           Logger::log(std::string("[dispatch] backoff re-arm stepInflight threw: ")
@@ -2963,6 +2994,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
             r.easy = nullptr;
           }
           it = inflight.erase(it);
+          if (inflight.empty() && turnSink) turnSink(false);
           continue;
         }
         if (reAdd) curl_multi_add_handle(multi, r.easy);
@@ -3032,6 +3064,34 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // The responseFormatSnap was captured at drain-time under mutex.
   auto isValidEnvelope = [&](const std::string& s) -> bool {
     return validateResponseAgainstSchema(s, req.responseFormatSnap);
+  };
+
+  // Steer drain (kimi-code semantics, sync-path parity): each steered line
+  // becomes a user-role message on req.messages AND is persisted to the
+  // conversation db; the InfoSink echo tells the UI it landed.
+  auto drainSteers = [&](Json::Value& msgs) -> int {
+    std::deque<std::string> batch;
+    {
+      std::lock_guard<std::mutex> lk(steerMutex_);
+      if (!steerQueue_.empty()) batch.swap(steerQueue_);
+    }
+    for (const auto& s : batch) {
+      Json::Value um;
+      um["role"] = "user";
+      um["content"] = s;
+      msgs.append(um);
+      Message stm;
+      stm.role = "user";
+      stm.content = s;
+      stm.timestamp =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count();
+      if (ctxManager_) ctxManager_->addMessage(req.sessionIdSnap, stm);
+      Logger::log("steer injected: " + s, Logger::INFO, "llama_client");
+      if (auto info = infoSinkSnapshot()) info("steered into the turn: " + s);
+    }
+    return (int)batch.size();
   };
 
   switch (req.phase) {
@@ -3192,6 +3252,20 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       req.nudged = false;
       req.content.clear();
       req.firstTurnRaw.clear();
+
+      // SSE streaming on the async path: owning SseState lives on the
+      // InflightRequest (list-address-stable). streamRequest+sendStream gate
+      // happens per-attempt inside buildAndStartAttempt; when the operator's
+      // inference.stream is off this block leaves sseState null and the
+      // attempt ships non-streaming (and the UI streams nothing).
+      if (req.cfgSnap.stream) {
+        if (!req.sseOwner) {
+          req.sseOwner = std::make_unique<SseState>();
+          req.sseOwner->sink = &req.streamSinkSnap;
+        }
+        req.sseState = req.sseOwner.get();
+        req.streamRequest = true;
+      }
     }  // end first-entry setup
 
     // Arm the next HTTP attempt on the CURRENTLY-selected provider.
@@ -3309,6 +3383,41 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       return false;
     }
 
+    // 200 OK — if this attempt streamed over SSE, fold the adapter's
+    // trailing frame and synthesize the non-streaming-shaped body so the
+    // ParsingReply path is byte-identical either way. On shape rejection
+    // (the "stream:true didn't actually stream" case, §5d of the streaming
+    // spec) retry ONCE in plain mode; after that this request stays plain
+    // (sseFallbackDone), because the sync path's per-iteration re-stream
+    // only re-pays a known-bad endpoint.
+    if (req.streamRequest) {
+      SseState* s = req.sseState;
+      const bool sseEngaged = s && s->adapter;
+      if (sseEngaged) {
+        for (const auto& e : s->adapter->finish()) foldSseEvent(*s, e);
+        char* ct = nullptr;
+        curl_easy_getinfo(req.easy, CURLINFO_CONTENT_TYPE, &ct);
+        const bool usable = !s->hardFail &&
+                            s->adapter->accepts((int)code, ct ? ct : "");
+        if (usable) {
+          req.responseBody = synthesizeNonStreamingBody(*s);
+        } else if (!req.sseFallbackDone) {
+          Logger::log("[sse] async stream attempt unusable (req=" +
+                          std::to_string(req.reqId) + " http=" +
+                          std::to_string(code) + ") — non-streaming retry",
+                      Logger::WARN, "llama_client");
+          req.streamRequest = false;
+          req.sseFallbackDone = true;
+          req.phase = InflightPhase::BuildingBody;  // re-arms plain attempt
+          return false;  // BuildingBody kick re-arms + re-adds to multi
+        } else {
+          Logger::log("[sse] async stream unusable AGAIN (req=" +
+                          std::to_string(req.reqId) + ") — accepting plain body",
+                      Logger::WARN, "llama_client");
+          req.streamRequest = false;
+        }
+      }
+    }
     // 200 OK — record rate-limiter usage, then parse the envelope.
     {
       Json::Value root;
@@ -3453,6 +3562,21 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
 
       if (isValidEnvelope(req.content)) {
+        // Steer-at-turn-close: a Ctrl+S that arrived while the FINAL request
+        // was in flight must NOT strand the text until the next turn (kimi
+        // holds the turn open instead). Echo the just-finished reply into
+        // messages + persist the steers, then keep going.
+        if (steerPending() > 0) {
+          Json::Value echo;
+          echo["role"] = "assistant";
+          echo["content"] = req.content;  // the envelope the model just sent
+          req.messages.append(echo);
+          const int n = drainSteers(req.messages);
+          if (n > 0) {
+            req.phase = InflightPhase::BuildingBody;
+            return false;  // BuildingBody kick re-arms a fresh attempt
+          }
+        }
         // Clean envelope — ship it.
         req.phase = InflightPhase::Done;
         req.finalContent = req.content;
@@ -3531,6 +3655,18 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         tool_name = call.name;
         tool_id = call.id;
 
+        // Structured ToolEvents for the UI — same payload shape the sync
+        // path emits (gutter rows: ● start / ↳ result on end).
+        auto toolSink = toolEventSinkSnapshot();
+        if (toolSink) {
+          Json::StreamWriterBuilder wb;
+          wb["indentation"] = "";
+          std::string preview = call.args.isNull() ? std::string()
+                                                  : Json::writeString(wb, call.args);
+          if (preview.size() > 65536) preview = preview.substr(0, 65536);
+          toolSink({/*start=*/true, tool_name, preview, "", 0, 0, false});
+        }
+
         const ToolDefinition* toolDef = toolManager_->getTool(tool_name);
         if (!toolDef) {
           tool_result = "Error: Unknown tool: " + tool_name;
@@ -3539,6 +3675,22 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           tool_result = "Error: tool unavailable";
         } else {
           tool_result = toolManager_->executeTool(tool_name, call.args);
+        }
+
+        if (toolSink) {
+          constexpr std::size_t kPreviewCap = 8192;
+          std::string prev = tool_result.size() > kPreviewCap
+                                 ? tool_result.substr(0, kPreviewCap)
+                                 : tool_result;
+          int droppedLines = 0;
+          if (tool_result.size() > kPreviewCap) {
+            for (std::size_t ci = kPreviewCap; ci < tool_result.size(); ++ci)
+              if (tool_result[ci] == '\n') ++droppedLines;
+          }
+          const bool isErr = tool_result.rfind("Error:", 0) == 0 ||
+                             tool_result.rfind("Error", 0) == 0;
+          toolSink({/*start=*/false, tool_name, "", prev,
+                    tool_result.size(), droppedLines, isErr});
         }
       }
 
@@ -3623,6 +3775,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         "Tool results:\n" + resultsBody +
         "\nPlease use these results to answer the user.";
     req.messages.append(resultsMsg);
+
+    // Steer step-boundary: Ctrl+S that arrived during tool execution lands
+    // HERE — after the tool-batch results are in `messages`, before the next
+    // HTTP attempt is built. (kimi-code's drain-at-step boundary.)
+    drainSteers(req.messages);
 
     // Estimate serialized size cheaply via Json::writeString on a throwaway
     // writer. NB: this is O(body-size) per iteration but the loop is bounded
@@ -3859,7 +4016,8 @@ void LlamaClient::emitReplyAndLog(
   }
 
   // Parse the envelope; send each messages[].message to the reply sink.
-  // The 200ms drip keeps a multi-line reply from flooding the transcript.
+  // (The qt-irc-test 200ms drip between lines was IRC flood protection — a
+  // TUI wants the reply immediately; removed 2026-09-16.)
   // If no sink is registered, skip the emit but still persist the row.
   Json::CharReaderBuilder reader;
   Json::Value root;
@@ -3873,7 +4031,6 @@ void LlamaClient::emitReplyAndLog(
         if (msg.empty()) continue;
         if (emit) {
           emit(msg);
-          std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
       }
     } else {

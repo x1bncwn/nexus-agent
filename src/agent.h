@@ -24,7 +24,7 @@
 #include <thread>
 
 #include "config.h"
-#include "core/agent_inbox.h"
+#include "core/prompt_request.h"
 #include "core/context_manager.h"
 #include "core/llama_client.h"
 #include "core/messagequeue.hpp"
@@ -155,6 +155,9 @@ class Agent {
 
  private:
   void run();
+  // Control-kind mailbox handling (fetchModels / init / compact verbs).
+  // Prompt-kind prompts never reach here — they become engine turns.
+  void onControlPayload(const std::string& verb);
 
   Config cfg_;
   std::shared_ptr<nexus::ContextManager> ctx_;

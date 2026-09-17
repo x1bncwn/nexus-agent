@@ -41,6 +41,12 @@ public:
 
   const std::string& dbPath() const { return dbPath_; }
 
+  // Did the database actually open? When false, EVERYTHING below silently
+  // no-ops — the ctor prints to stderr but callers should surface it
+  // themselves (Agent::Agent emits an Error event on !ok()). No silent
+  // history loss.
+  bool ok() const { return db_ != nullptr; }
+
   // Insert one turn. Sets msg.timestamp to now (ms) when it is 0.
   void addMessage(const std::string& sessionId, Message msg);
 
