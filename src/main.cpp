@@ -812,6 +812,16 @@ int main(int argc, char** argv) {
     return s;
   };
 
+  // Flush-loop repaint dedup state (CPU discipline 2026-09-17): skip
+  // set_styled+fitPara (the expensive wrap) when the painted content is
+  // byte-identical to the last flush. Reset per turn in BusyChanged(1).
+  std::string lastThinkHeader;
+  size_t lastReasoningLen = 0;
+  std::string lastLiveReplyPaint;
+  // Spinner cadence state (see flushFeed tail).
+  std::chrono::steady_clock::time_point lastSpinnerTick =
+      std::chrono::steady_clock::now();
+
   auto flushFeed = [&]() {
     bool any = false;
 
@@ -891,27 +901,44 @@ int main(int argc, char** argv) {
       // flush (re-render churn) and its interleave with live tool rows read
       // as corruption. Ctrl+T expands to the full dim-italic body. All spans
       // share the one dim tint, so the paint is uniform.
+      //
+      // CPU discipline (2026-09-17): the header only changes once a second
+      // (elapsed) or when tokens tick — re-styling + re-wrapping it every
+      // flush was pure waste at 6+Hz. Read the SIZE under the lock (no copy)
+      // and rebuild the paint only when the header text or the expanded-body
+      // length actually changed.
       const Color dimColor = theme.input_placeholder;
-      std::string rt;
+      size_t rlen = 0;
       {
         std::lock_guard<std::mutex> lk(feed.m);
-        rt = feed.reasoning;
+        rlen = feed.reasoning.size();
       }
-      // Elapsed + token estimate on the header line.
       float elapsed = std::chrono::duration<float>(
                           std::chrono::steady_clock::now() - turnStart)
                           .count();
-      size_t estTokens = (rt.size() + 3) / 4;
+      size_t estTokens = (rlen + 3) / 4;
       std::string header =
           "∴ Thinking… " + std::to_string((int)elapsed) + "s · " +
           prettyCount(estTokens) + " tok" +
           (showThinking ? "" : " (Ctrl+T to expand)");
-      StyledText st;
-      st.colored(header + "\n", dimColor);
-      if (showThinking) st.colored_italic(rt, dimColor);
-      thinkingPara->set_styled(st);
-      fitPara(thinkingPara);
-      any = true;
+      const bool bodyChanged = rlen != lastReasoningLen;
+      if (header != lastThinkHeader || bodyChanged) {
+        lastThinkHeader = header;
+        lastReasoningLen = rlen;
+        StyledText st;
+        st.colored(header + "\n", dimColor);
+        if (showThinking) {
+          std::string rt;
+          {
+            std::lock_guard<std::mutex> lk(feed.m);
+            rt = feed.reasoning;
+          }
+          st.colored_italic(rt, dimColor);
+        }
+        thinkingPara->set_styled(st);
+        fitPara(thinkingPara);
+        any = true;
+      }
     }
     if (dirty && !liveReply.empty()) {
       if (!liveReplyPara) {
@@ -921,12 +948,18 @@ int main(int argc, char** argv) {
         liveReplyRow = gr.row;
         liveReplyPara = gr.body;
       }
-      StyledText st;
-      st.colored(liveReply, theme.foreground);
-      liveReplyPara->set_styled(st);
-      fitPara(liveReplyPara, transcript->width - 2);
-      if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
-      any = true;
+      // Same dedup discipline: re-styling + re-wrapping an unchanged body
+      // every flush is the dominant in-turn CPU cost after the full repaint.
+      if (liveReply != lastLiveReplyPaint) {
+        lastLiveReplyPaint = liveReply;
+        StyledText st;
+        st.colored(liveReply, theme.foreground);
+        liveReplyPara->set_styled(st);
+        fitPara(liveReplyPara, transcript->width - 2);
+        if (liveReplyRow)
+          liveReplyRow->fixed_height = liveReplyPara->fixed_height;
+        any = true;
+      }
     }
     if (dirty) {
       std::lock_guard<std::mutex> lk(feed.m);
@@ -949,15 +982,28 @@ int main(int argc, char** argv) {
     // (token counters may have ticked) OR once per flush while busy (spinner
     // must keep animating even when no content delta arrives). The full-render
     // cost is bounded by the 80ms flush interval, not by content change.
+    // CPU discipline: full app.update() only when content actually moved
+    // (any) OR the spinner frame is due (~5Hz — the spinner is the only
+    // thing that must animate during silent waits; token-gauge refreshes
+    // ride the same cadence). The old "any || isBusy" repainted the whole
+    // screen 12.5x/s for a two-glyph spinner.
     bool isBusy = busyNow.load();
-    if (any || isBusy) {
+    bool spinnerDue = false;
+    if (isBusy) {
+      auto now = std::chrono::steady_clock::now();
+      if (now - lastSpinnerTick >= std::chrono::milliseconds(200)) {
+        lastSpinnerTick = now;
+        spinnerDue = true;
+      }
+    }
+    if (any || spinnerDue) {
       scrollTail();
-      setStatus(isBusy, /*tickSpinner=*/isBusy);
+      setStatus(isBusy, /*tickSpinner=*/spinnerDue);
       app.update();
     }
   };
 
-  // Coalescing flush timer: redraws ≤~12.5Hz ONLY while the agent is busy —
+  // Coalescing flush timer: redraws ≤~6.25Hz ONLY while the agent is busy —
   // cpptui unconditionally marks needs_render=true after every timer callback,
   // so leaving an 80ms timer armed forever spins the loop with full-screen
   // paints on idle terminals (the 10%-CPU bug). Track the timer id here so
@@ -966,7 +1012,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> flushAlive{false};
   auto startFlush = [&]() {
     if (flushAlive.exchange(true)) return;  // already armed
-    flushTimer = app.add_timer(80, flushFeed);
+    flushTimer = app.add_timer(160, flushFeed);
   };
   auto stopFlush = [&]() {
     if (!flushAlive.exchange(false)) return;
@@ -981,7 +1027,8 @@ int main(int argc, char** argv) {
                       &cfg, &pendingAsk, &prettyCount, &collapsedThink,
                       &showThinking, &startFlush, &stopFlush,
                       &pendingRows, &queuedPrompts, &renderToolEvent,
-                      &addAgentRow, &liveToolRows,
+                      &addAgentRow, &liveToolRows, &lastThinkHeader,
+                      &lastReasoningLen, &lastLiveReplyPaint,
                       &reflectFocus, &lastFocused](const agent::AgentEvent& ev) {
     switch (ev.type) {
       case agent::AgentEvent::ReasonChunk:
@@ -1005,7 +1052,8 @@ int main(int argc, char** argv) {
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
               &collapsedThink, &showThinking, &startFlush, &stopFlush,
               &pendingRows, &queuedPrompts, &renderToolEvent, &addAgentRow,
-              &liveToolRows,
+              &liveToolRows, &lastThinkHeader, &lastReasoningLen,
+              &lastLiveReplyPaint,
               &reflectFocus, &lastFocused, ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
@@ -1140,6 +1188,11 @@ int main(int argc, char** argv) {
             liveToolRows.clear();
             pendingRows.clear();
             liveConsumed = false;
+            // Repaint-dedup state: force the first flush of the new turn to
+            // actually paint (empty markers mean "differs").
+            lastThinkHeader.clear();
+            lastReasoningLen = 0;
+            lastLiveReplyPaint.clear();
             turnStart = std::chrono::steady_clock::now();
           } else {
             // Turn complete: collapse the live thinking block to the header
