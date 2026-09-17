@@ -385,8 +385,11 @@ int main(int argc, char** argv) {
                           StyledText().colored(text, theme.error)).body;
     StyledText st;
     if (who == "you") {
-      // claudex user message: no label, the row IS the surface (bg band).
-      st.colored(" " + text, theme.foreground);
+      // Operator rows: violet prompt glyph + padding so the band isn't
+      // jammed against column 0 (opencode's ┃, cleaner). The ❯ mirrors the
+      // input line's gutter — "this is what you typed".
+      st.colored_bold("❯  ", theme.primary)
+          .colored(text, theme.foreground);
     } else if (who == "agent") {
       st.colored(text, theme.foreground);
     } else if (who == "·cmd") {
@@ -409,19 +412,20 @@ int main(int argc, char** argv) {
   };
 
 
-  // Prompt: a claudex-style "> " gutter prefix followed by the single-line
-  // input. The ">" is a fixed-width (2-cell) Label and the Input fills the
-  // rest of the row.
+  // Prompt: a prompt-glyph gutter followed by the single-line input. The
+  // glyph is a fixed-width (2-cell) Label and the Input fills the rest of
+  // the row. ❯ matches the "you" transcript rows' glyph — same metaphor on
+  // both ends of the conversation.
   //
   // The placeholder keeps a LEADING SPACE on purpose: when the Input is
   // empty+focused, cpptui paints a solid cursor block at the Input's own x+0
-  // (cursor_visual_x == 0 for empty value). The "> " gutter is a *separate*
+  // (cursor_visual_x == 0 for empty value). The gutter is a *separate*
   // widget, so it does NOT shield the Input's first cell — a bare "Message…"
   // here would put "M" at x+0 and get hidden under the cursor block. The
   // leading space shifts "M" to x+1, so the cursor sits harmlessly in the gap
-  // after "> ".
+  // after the glyph.
   auto gutter = std::make_shared<Label>(
-      StyledText().colored_bold("> ", theme.primary));
+      StyledText().colored_bold("❯ ", theme.primary));
   gutter->selectable = false;  // non-interactive chrome
   gutter->focusable = false;   // MUST NOT grab focus: cpptui's collect_focusables
                                // visits widgets in tree order, so a focusable
@@ -1012,7 +1016,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> flushAlive{false};
   auto startFlush = [&]() {
     if (flushAlive.exchange(true)) return;  // already armed
-    flushTimer = app.add_timer(160, flushFeed);
+    flushTimer = app.add_timer(80, flushFeed);
   };
   auto stopFlush = [&]() {
     if (!flushAlive.exchange(false)) return;
