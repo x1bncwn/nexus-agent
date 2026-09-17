@@ -176,6 +176,39 @@ StyledText dimStyled(const std::string& text) {
   return StyledText().colored(text, Theme::current().input_placeholder);
 }
 
+// Right-pinned status bar, no vendored patch: the section at `fillIdx`
+// absorbs whatever width remains after the others, recomputed at every
+// paint so resizes/stale pre-layout widths can't desync it. The wide
+// filler naturally frames the gap with the "│" separator on both sides.
+class PinnedStatusBar : public StatusBar {
+ public:
+  size_t fillIdx = 0;
+  void render(Buffer& b) override {
+    if (width > 0 && fillIdx < sections.size()) {
+      auto dispW = [](const StyledText& st) {
+        int w = 0;
+        for (const auto& ci :
+             TextHelper::prepare_text_for_render(st.plain_text()))
+          w += std::max(1, ci.display_width);
+        return w;
+      };
+      int sepW = 0;
+      for (const auto& sc : TextHelper::prepare_text_for_render(separator))
+        sepW += sc.display_width;
+      int used = (int)(sections.size() - 1) * sepW;  // a "│" per gap
+      for (size_t i = 0; i < sections.size(); ++i) {
+        if (i == fillIdx) continue;
+        used += sections[i].fixed_width > 0
+                    ? sections[i].fixed_width
+                    : dispW(sections[i].styled_content);
+      }
+      const int fill = width - used;
+      sections[fillIdx].fixed_width = fill > 0 ? fill : 0;
+    }
+    StatusBar::render(b);
+  }
+};
+
 }  // namespace
 
 // nexus-agent entry point: load config, start the Agent core, run the TUI.
@@ -412,67 +445,65 @@ int main(int argc, char** argv) {
   };
 
 
-  // Prompt: a prompt-glyph gutter followed by the single-line input. The
-  // glyph is a fixed-width (2-cell) Label and the Input fills the rest of
-  // the row. ❯ matches the "you" transcript rows' glyph — same metaphor on
-  // both ends of the conversation.
+  // Prompt row inside a rounded frame: NO glyph (the ❯ was East-Asian-width
+  // ambiguous — cpptui measured "❯ " as 2 cells but painted it wide, which
+  // collided with the Input's first cells and read as "text writing behind
+  // the cursor"). The frame + a one-cell pad is the structure instead.
   //
-  // The placeholder keeps a LEADING SPACE on purpose: when the Input is
-  // empty+focused, cpptui paints a solid cursor block at the Input's own x+0
-  // (cursor_visual_x == 0 for empty value). The gutter is a *separate*
-  // widget, so it does NOT shield the Input's first cell — a bare "Message…"
-  // here would put "M" at x+0 and get hidden under the cursor block. The
-  // leading space shifts "M" to x+1, so the cursor sits harmlessly in the gap
-  // after the glyph.
-  auto gutter = std::make_shared<Label>(
-      StyledText().colored_bold("❯ ", theme.primary));
+  // The pad keeps typed text one cell off the frame edge; the placeholder
+  // keeps its own LEADING SPACE for the same reason — cpptui paints the
+  // solid cursor block at the Input's x+0 when empty, and the pad does NOT
+  // shield that cell (the leading space does).
+  auto gutter = std::make_shared<Label>(StyledText(" "));
   gutter->selectable = false;  // non-interactive chrome
   gutter->focusable = false;   // MUST NOT grab focus: cpptui's collect_focusables
                                // visits widgets in tree order, so a focusable
-                               // gutter (added before the Input) would become
+                               // pad (added before the Input) would become
                                // focusables[0] and steal initial focus from the
                                // input line every render → idle repaint churn.
-  gutter->fixed_width = 2;     // exactly the "> " glyphs
+  gutter->fixed_width = 1;     // one padding cell inside the frame
   auto input = std::make_shared<Input>();
   input->placeholder = " Message the agent…";
   input->cursor_color = theme.foreground;  // white cursor, not the orange accent
-  // Borderless prompt: a bare input row with no frame/title. The prompt surface
-  // reads as a tint (input_bg) sitting flush on the background.
   auto prompt_box = std::make_shared<Horizontal>();
   prompt_box->fixed_height = 1;  // just the input row
   prompt_box->add(gutter);
   prompt_box->add(input);
-  main_area->add(prompt_box);
+  // Framed prompt: a rounded one-row border gives the input line structure
+  // (the fully-borderless look read as unanchored against the left edge).
+  // Focus tints the frame via reflectFocus below.
+  auto prompt_border = std::make_shared<Border>(BorderStyle::Rounded);
+  prompt_border->add(prompt_box);
+  prompt_border->fixed_height = 3;
+  main_area->add(prompt_border);
 
-  // Focus affordance: with the borderless theme there is no frame to tint, so
-  // reflectFocus is a no-op at the widget level — the input's own focus state
-  // (cursor block + placeholder) is the affordance. Kept as a polled hook so
-  // the flush timer / picker-unfocus path still call one place on transitions.
+  // Focus affordance: the prompt frame lights up when the input is focused.
   auto reflectFocus = [&]() {
-    // borderless: nothing to re-color; layout/redraw handles the input focus.
-    (void)input;
+    prompt_border->set_color(input->has_focus()
+                                 ? Theme::current().border_focus
+                                 : Theme::current().border);
   };
   bool lastFocused = true;  // cache so we only repaint on a real transition
 
   main_row->add(main_area);
   root->add(main_row);
 
-  // === status bar: spinner · model · tokens · hints =========================
-  // Follows the compact status-bar convention (spinner + gauge + hints),
-  // similar to claude-code/kimi-cli, using data we actually have:
-  //       [0] braille spinner (animated while busy) + busy/dot
-  //   [1] model name
-  //   [2] session token totals (in/out)
-  //   [3] hint: /help · /quit
-  auto status = std::make_shared<StatusBar>();
+  // === status bar: spinner · model · <gap> · tokens · hint =================
+  // Layout: left cluster (spinner, model+effort) hugs the left edge; a
+  // flexible filler section fills the middle (PinnedStatusBar subclass —
+  // width self-syncs at render time, no library patch); the right cluster
+  // (token meter, ctrl+p hint) pins to the right edge, with the filler's
+  // own "│" separators framing the gap.
+  auto status = std::make_shared<PinnedStatusBar>();
   // Bare pipe separator: spacing is baked into each section's content so the
-  // spinner cell is symmetric (" │ ● │ ") instead of inheriting the default
-  // " │ " separator's leading space (which pushed the icon far-left).
+  // spinner cell is symmetric instead of inheriting a leading space.
   status->separator = "│";
   status->add_section({}, 3, Alignment::Center);  // [0] spinner, " ● "
   status->add_section({}, 0, Alignment::Left);    // [1] model · effort
-  status->add_section({}, 0, Alignment::Center);  // [2] context % usage
-  status->add_section({}, 0, Alignment::Right);   // [3] hint (auto-width)
+  status->add_section({}, 0, Alignment::Left);    // [2] FLEX FILLER (pinned)
+  status->fillIdx = 2;
+  status->add_section({}, 0, Alignment::Center);  // [3] context gauge (right)
+  status->add_section({}, 0, Alignment::Right);   // [4] hint (right edge)
   const char* kBrailleFrames[] = {"⠋", "⠙", "⠹", "⠸", "⠼",
                                   "⠴", "⠦", "⠧", "⠇", "⠏"};
   const int kBrailleN = 10;
@@ -571,11 +602,12 @@ int main(int argc, char** argv) {
     if (pct < 80) gauge = Color((gauge.r + th.foreground.r) / 2,
                                 (gauge.g + th.foreground.g) / 2,
                                 (gauge.b + th.foreground.b) / 2);
-    status->sections[2].styled_content = StyledText().colored(ctx, gauge);
+    status->sections[3].styled_content = StyledText().colored(ctx, gauge);
 
-    // [3] hint: one binding only. No "working" text — the spinner section
-    // already shows activity, so this keeps just the ctrl-p affordance.
-    status->sections[3].styled_content = dimStyled(" ctrl+p commands");
+    // [4] hint: one binding only. Trailing space pads it off the right edge.
+    status->sections[4].styled_content =
+        dimStyled(" ctrl+p commands ");
+    // (The [2] filler width self-syncs at render time — PinnedStatusBar.)
   };
   status->tab_stop = false;
   root->add(status);

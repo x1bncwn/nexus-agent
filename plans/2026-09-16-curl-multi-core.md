@@ -101,6 +101,14 @@ generators per subagent; kimi spawns per-turn actors on its loop).
   synth fallback, rate limiter, 429 rotation) — one behavior, one place.
 - M3: subagent kind: turn lanes. UI lanes by turn-id prefix; kMaxInflight
   config knob. (Future, own doc.)
+- M4 (operator note 2026-09-17, potential design improvement): event-driven
+  dispatch instead of timers — libev + `curl_multi_socket_action` (the
+  qt-irc-test "Tier B" spec direction that the async spec deliberately
+  deferred). Kills the 50ms multi-poll and the flush-timer cadence entirely:
+  socket fds + a timerfd for backoffs drive the loop; the UI flush becomes
+  delta-driven off the same event base. Do NOT adopt libev's thread
+  multiplication (that's why Tier B was rejected); embed ONE loop on the
+  existing inference thread.
 
 ## Anti-goals (learned the hard way today)
 
