@@ -16,6 +16,7 @@
 #include "core/logger.hpp"
 #include "tui/file_tree_sidebar.h"
 #include "tui/theme.h"
+#include "tui/mini_highlight.h"
 
 using namespace nexustui;
 
@@ -464,10 +465,18 @@ int main(int argc, char** argv) {
     scrollTail();
     return gr;
   };
+  // MiniHighlight theme (opencode palette) — shared by reasoning (0.6
+  // alpha "subtle" mode) and reply markdown (full alpha).
+  auto miniTheme = []() { return nexus::MiniTheme{}; };
+
   // Agent prose row: white dot + body text.
   auto addAgentRow = [&](const std::string& text) {
-    return addGutterRow("● ", theme.foreground,
-                        StyledText().colored(text, theme.foreground));
+    // Assistant prose is markdown — headings/fences/inline code all render
+    // through MiniHighlight at full alpha (opencode's message look).
+    StyledText body;
+    nexus::appendSpans(body, nexus::renderMarkdown(text, miniTheme(),
+                                        theme.foreground, nullptr, 1.0));
+    return addGutterRow("● ", theme.foreground, body);
   };
 
   // Styled transcript line (claudex roles, no "role: " labels):
@@ -479,7 +488,7 @@ int main(int argc, char** argv) {
   //   "·help"  — dim operator dump
   auto appendLine = [&](const std::string& who, const std::string& text) {
     if (who == "·info")
-      return addGutterRow("✻  ", theme.secondary,
+      return addGutterRow("✻ ", theme.secondary,
                           StyledText().colored(text, theme.secondary)).body;
     if (who == "!error")
       return addGutterRow("✗ ", theme.error,
@@ -717,6 +726,11 @@ int main(int argc, char** argv) {
   std::shared_ptr<Paragraph> liveReplyPara;   // live reply body (text only)
   std::shared_ptr<Horizontal> liveReplyRow;   // its "● " gutter row container
   std::chrono::steady_clock::time_point turnStart;
+  // Per-SEGMENT clock: reset at turn start AND at every thinking
+  // segment boundary (tool-call collapse) — the header counts THIS
+  // segment's thinking time, not the cumulative turn (opencode shows
+  // per-part durations too).
+  std::chrono::steady_clock::time_point segmentStart;
   bool liveConsumed = false;  // final ReplyChunk overwrote the live block
 
   // Collapsible thinking blocks (claudex pattern): while the model thinks the
@@ -865,12 +879,58 @@ int main(int argc, char** argv) {
                                                            note, err};
   };
 
+  // Compact token counter display ("1.2K" for >=1000, plain otherwise).
+  auto prettyCount = [](long long n) {
+    if (n < 1000) return std::to_string(n);
+    double k = n / 1000.0;
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%.1fK", k);
+    std::string s = buf;
+    auto dot = s.find('.');
+    if (dot != std::string::npos && s.substr(dot) == ".0K")
+      s = s.substr(0, dot) + "K";
+    return s;
+  };
+  // Collapse the live thinking block in place into a muted one-liner
+  // ("∴ Thought for Xs · N tokens (Ctrl+T toggles)") and park the SEGMENT
+  // in collapsedThink for Ctrl+T. Called at turn end AND at tool
+  // boundaries — opencode's segment flow: reasoning that streams after a
+  // tool batch lands in a FRESH block below the tool rows, so the
+  // transcript reads think → act → think → act. The reasoning buffer is
+  // CONSUMED here (cleared under the lock) so the next block starts empty.
+  auto collapseThinking = [&]() {
+    if (!thinkingPara) return;
+    std::string rt;
+    {
+      std::lock_guard<std::mutex> lk(feed.m);
+      rt = feed.reasoning;
+      feed.reasoning.clear();
+    }
+    float sec = std::chrono::duration<float>(
+                    std::chrono::steady_clock::now() - segmentStart)
+                    .count();
+    std::ostringstream summary;
+    summary << "∴ Thought for " << (int)sec << "s · "
+            << prettyCount((long long)((rt.size() + 3) / 4)) << " tokens";
+    thinkingPara->set_styled(StyledText().colored(
+        summary.str() + " (Ctrl+T toggles)", theme.input_placeholder));
+    fitPara(thinkingPara);
+    collapsedThink.push_back({thinkingPara, rt, summary.str()});
+    thinkingPara.reset();
+    // Next segment (post-tool reasoning) counts from NOW.
+    segmentStart = std::chrono::steady_clock::now();
+  };
+
   // Render a structured tool event into transcript rows (claudex tool style):
   //   start  → "● name(args-preview)"   — dim dot (pending)
   //   end    → matching row's dot turns green (red on error), plus the
   //            child result row "  ↳  <first 3 lines> … +N more lines"
   auto renderToolEvent = [&](const agent::AgentEvent& ev) {
     if (ev.type == agent::AgentEvent::ToolCallStart) {
+      // Segment boundary: collapse the reasoning-so-far IN PLACE (opencode
+      // flow) so tool rows never interleave with a live thinking block and
+      // post-tool reasoning starts fresh below.
+      collapseThinking();
       StyledText st;
       st.bold(ev.toolName);
       const std::string marquee = toolArgMarquee(ev.toolName, ev.toolArg);
@@ -890,13 +950,29 @@ int main(int argc, char** argv) {
         matched = true;
         break;
       }
-      // Result row: claudex's indented "  ↳  " continuation. Up to 3 lines
-      // of preview; a faint "… +N" keeps the fold honest.
+      // Result row: the indented "↳" continuation. Up to 3 lines of
+      // preview; a faint "… +N" keeps the fold honest. edit_file results
+      // carry a unified-diff payload — color +/- lines (opencode diff).
       StyledText st;
+      const bool isDiff = ev.toolName == "edit_file" && !isErr &&
+                          preview.find('\n') != std::string::npos;
       const Color bodyC = isErr ? theme.error : theme.secondary;
       if (preview.empty() && note.empty())
         st.colored(isErr ? "(error)" : "(no output)", theme.input_placeholder);
-      if (!preview.empty()) st.colored(preview, bodyC);
+      if (!preview.empty()) {
+        if (isDiff) {
+          // First line is the "Edited path (N replaced)" summary; the rest
+          // are diff lines → MiniHighlight's diff role colors.
+          const size_t nl = preview.find('\n');
+          st.colored(preview.substr(0, nl), bodyC);
+          st.colored("\n", bodyC);
+          nexus::appendSpans(
+              st, nexus::highlightCode(preview.substr(nl + 1), "diff",
+                                       miniTheme(), nullptr, 1.0));
+        } else {
+          st.colored(preview, bodyC);
+        }
+      }
       if (!note.empty())
         st.colored(std::string(preview.empty() ? "" : "\n  ") + note,
                    isErr ? theme.error : theme.input_placeholder);
@@ -905,7 +981,7 @@ int main(int argc, char** argv) {
                    theme.input_placeholder);
       if (matched || !liveToolRows.empty()) {
         // Normal case: hang under its call row via the ↳ gutter.
-        addGutterRow("  ↳  ", theme.input_placeholder, st);
+        addGutterRow("↳ ", theme.input_placeholder, st);
       } else {
         // Orphan finish (start event missed, e.g. mid-turn collapse): show
         // the result with the tool name so it isn't free-floating.
@@ -917,18 +993,6 @@ int main(int argc, char** argv) {
     }
   };
 
-  // Compact token counter display ("1.2K" for >=1000, plain otherwise).
-  auto prettyCount = [](long long n) {
-    if (n < 1000) return std::to_string(n);
-    double k = n / 1000.0;
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%.1fK", k);
-    std::string s = buf;
-    auto dot = s.find('.');
-    if (dot != std::string::npos && s.substr(dot) == ".0K")
-      s = s.substr(0, dot) + "K";
-    return s;
-  };
 
   // === Event-driven painting (nexustui-native) ===============================
   // The docs' model: worker events arrive via App::post, the loop drains
@@ -941,7 +1005,7 @@ int main(int argc, char** argv) {
   // Header line for the live/collapsed thinking block.
   auto buildThinkHeader = [&](size_t rlen) {
     float elapsed = std::chrono::duration<float>(
-                        std::chrono::steady_clock::now() - turnStart)
+                        std::chrono::steady_clock::now() - segmentStart)
                         .count();
     return "∴ Thinking… " + std::to_string((int)elapsed) + "s · " +
            prettyCount((rlen + 3) / 4) + " tok" +
@@ -996,20 +1060,29 @@ int main(int argc, char** argv) {
       }
       StyledText st;
       st.colored(buildThinkHeader(rlen) + "\n", dimColor);
-      if (showThinking) st.colored_italic(rt, dimColor);
+      // Expanded body: opencode's "subtle" reasoning look — the body is
+      // markdown (models embed fenced code) rendered with every fg mixed
+      // 60% toward the background (thinkingOpacity). No italics.
+      if (showThinking)
+        nexus::appendSpans(st, nexus::renderMarkdown(rt, miniTheme(),
+                                        theme.input_placeholder,
+                                        &theme.background, 0.6));
       thinkingPara->set_styled(st);
       fitPara(thinkingPara);
     }
     if (!liveReply.empty()) {
       if (!liveReplyPara) {
         // Live reply stream paints inside a "● " gutter row; only the body
-        // paragraph updates per delta.
+        // paragraph updates per delta. Markdown roles render live too —
+        // partial text degrades gracefully (unparsed fences stay plain).
         auto gr = addGutterRow("● ", theme.foreground, StyledText());
         liveReplyRow = gr.row;
         liveReplyPara = gr.body;
       }
-      liveReplyPara->set_styled(
-          StyledText().colored(liveReply, theme.foreground));
+      StyledText liveBody;
+      nexus::appendSpans(liveBody, nexus::renderMarkdown(liveReply, miniTheme(),
+                                              theme.foreground, nullptr, 1.0));
+      liveReplyPara->set_styled(liveBody);
       fitPara(liveReplyPara, transcript->width - 2);
       if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
     }
@@ -1067,11 +1140,12 @@ int main(int argc, char** argv) {
         break;
     }
     app.post([&app, &appendLine, &setStatus, &feed, &thinkingPara,
-              &liveReplyPara, &liveReplyRow, &liveConsumed, &turnStart,
+              &liveReplyPara, &liveReplyRow, &liveConsumed, &turnStart, &segmentStart,
               &fitPara, &theme, &transcript,
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
               &collapsedThink, &showThinking, &startTick, &stopTick,
               &queuedPrompts, &renderToolEvent, &addAgentRow, &liveToolRows,
+              &collapseThinking, &miniTheme,
               &reflectFocus, &lastFocused, ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
@@ -1079,8 +1153,11 @@ int main(int argc, char** argv) {
             // The live-streamed row already painted; the first final chunk
             // overwrites its body (accurate final text), the rest append as
             // new "● " rows. This gives unbroken stream→final.
-            liveReplyPara->set_styled(
-                StyledText().colored(ev.text, theme.foreground));
+            StyledText finalBody;
+            nexus::appendSpans(finalBody,
+                        nexus::renderMarkdown(ev.text, miniTheme(),
+                                    theme.foreground, nullptr, 1.0));
+            liveReplyPara->set_styled(finalBody);
             fitPara(liveReplyPara, transcript->width - 2);
             if (liveReplyRow)
               liveReplyRow->fixed_height = liveReplyPara->fixed_height;
@@ -1195,28 +1272,11 @@ int main(int argc, char** argv) {
             liveToolRows.clear();
             liveConsumed = false;
             turnStart = std::chrono::steady_clock::now();
+            segmentStart = turnStart;
           } else {
-            // Turn complete: collapse the live thinking block to the header
-            // line ONLY — "∴ Thought for Xs · N tokens (Ctrl+T toggles)".
-            if (thinkingPara) {
-              std::string rt;
-              { std::lock_guard<std::mutex> lk(feed.m); rt = feed.reasoning; }
-              float sec = std::chrono::duration<float>(
-                              std::chrono::steady_clock::now() - turnStart)
-                              .count();
-              size_t estTok = (rt.size() + 3) / 4;
-              std::ostringstream summary;
-              summary << "∴ Thought for " << (int)sec << "s · "
-                      << prettyCount((long long)estTok)
-                      << " tokens";
-              StyledText st;
-              st.colored(summary.str() + " (Ctrl+T toggles)",
-                         theme.input_placeholder);
-              thinkingPara->set_styled(st);
-              fitPara(thinkingPara);
-              collapsedThink.push_back({thinkingPara, rt, summary.str()});
-              thinkingPara.reset();
-            }
+            // Turn complete: collapse the final reasoning segment (same
+            // helper the tool-boundary path uses).
+            collapseThinking();
             // Turn finished → disarm the busy-tick.
             stopTick();
             // Dispatch the oldest queued prompt (if any): kimi's turn-ended
@@ -1593,11 +1653,12 @@ int main(int argc, char** argv) {
       StyledText st;
       st.colored(blk.summary, theme.input_placeholder);
       if (showThinking) {
-        // Expanded: full reasoning body in dim+italic (same style as the
-        // live thinking block's expanded path — the whole block shares one
-        // dim tint; italic marks the thought content itself).
+        // Expanded: subtle markdown (0.6-alpha mix toward the background —
+        // opencode's thinkingOpacity). No italics anywhere.
         st.colored("\n(Ctrl+T to collapse)\n", theme.input_placeholder);
-        st.colored_italic(blk.full, theme.input_placeholder);
+        nexus::appendSpans(st, nexus::renderMarkdown(blk.full, miniTheme(),
+                                       theme.input_placeholder,
+                                       &theme.background, 0.6));
       } else {
         // Collapsed: header only.
         st.colored(" (Ctrl+T toggles)", theme.input_placeholder);

@@ -38,6 +38,12 @@ add_executable(test_context_compaction test_context_compaction.cpp)
 target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME context_compaction COMMAND test_context_compaction)
 
+# MiniHighlight: pure-logic markdown/syntax/diff span renderer.
+add_executable(test_mini_highlight test_mini_highlight.cpp)
+target_include_directories(test_mini_highlight PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_mini_highlight PRIVATE nexustui::nexustui)
+add_test(NAME mini_highlight COMMAND test_mini_highlight)
+
 # model catalog (cache/load/normalized-lookup; refresh itself is not
 # exercised — it needs the network).
 add_executable(test_model_catalog test_model_catalog.cpp
@@ -77,6 +83,6 @@ target_include_directories(test_sse_adapter PRIVATE ${CMAKE_SOURCE_DIR}/src/core
 target_link_libraries(test_sse_adapter PRIVATE jsoncpp_lib)
 add_test(NAME sse_adapter COMMAND test_sse_adapter)
 
-add_custom_target(tests DEPENDS test_context_manager test_tools
+add_custom_target(tests DEPENDS test_context_manager test_tools test_mini_highlight
   test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog)

@@ -23,13 +23,19 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
-#include <nexustui.hpp>
+#include <nexus_tui.hpp>
 
 namespace nexus {
+
+// nexustui types used throughout this header.
+using nexustui::Color;
+using nexustui::StyledText;
+using nexustui::TextSpan;
 
 struct MiniTheme {
   // opencode dark syntax palette.
@@ -253,8 +259,7 @@ inline StyledText highlightDiff(const std::string& text, SpanBuilder& sb) {
     if (!first) sb.plain("\n");
     first = false;
     if (!line.empty() && (line[0] == '+' || line[0] == '-')) {
-      sb.push(line.substr(0, 1), line[0] == '+' ? sb.th_.diffAdd : sb.th_.diffDel);
-      sb.push(line.substr(1), line[0] == '+' ? sb.th_.diffAdd : sb.th_.diffDel);
+      sb.push(line, line[0] == '+' ? sb.th_.diffAdd : sb.th_.diffDel);
     } else if (!line.empty() && line[0] == '=') {
       sb.push(line, sb.th_.diffMuted);
     } else if (line.rfind("@@", 0) == 0) {
@@ -509,15 +514,28 @@ inline void appendSpans(StyledText& dst, const StyledText& src) {
 
 // Render markdown prose: fenced code blocks → highlightCode (fence lang),
 // headings bold+tinted, `inline code`, **strong**, [text](link), > quotes.
-// `dimBase`+alpha apply to everything (opencode's reasoning-body look).
+//
+// opencode's model, ported faithfully: the WHOLE body carries a muted base
+// (`proseFg` — textMuted in their theme; our input_placeholder), and the
+// markdown/syntax roles tint ON TOP, mixed toward `dimBase` at `alpha`
+// (their thinkingOpacity=0.6). Emitted prose spans are EXPLICITLY
+// proseFg-colored — default-colored spans would inherit the Paragraph's
+// full-brightness foreground, which is the "white body" bug.
 inline StyledText renderMarkdown(const std::string& md,
                                  const MiniTheme& th = MiniTheme(),
+                                 const Color proseFg = Color(),
                                  const Color* dimBase = nullptr,
                                  double alpha = 1.0) {
   using namespace mini_detail;
   StyledText out;
   auto tinted = [&](const Color& role) {
     return (dimBase && alpha < 1.0) ? mix(role, *dimBase, alpha) : role;
+  };
+  const bool hasProse = !proseFg.is_default;
+  auto prose = [&](const std::string& t) {
+    if (t.empty()) return;
+    if (hasProse) out.colored(t, proseFg);
+    else out.add(t);
   };
   std::istringstream is(md);
   std::string line;
@@ -540,7 +558,7 @@ inline StyledText renderMarkdown(const std::string& md,
       fenceBuf += '\n';
       continue;
     }
-    if (!first) out.add("\n");
+    if (!first) prose("\n");
     first = false;
     if (line.rfind("```", 0) == 0) {
       inFence = true;
@@ -566,7 +584,7 @@ inline StyledText renderMarkdown(const std::string& md,
     const size_t n = line.size();
     std::string plainBuf;
     auto flush = [&]() {
-      if (!plainBuf.empty()) out.add(plainBuf);
+      prose(plainBuf);
       plainBuf.clear();
     };
     while (i < n) {
