@@ -18,13 +18,13 @@ else()
   message(STATUS "valijson NOT found — building without schema validation")
 endif()
 
-# cpp-tui (single-header TUI) — VENDORED at third_party/cpptui/ since
+# cpp-tui (single-header TUI) — VENDORED at third_party/nexus-tui/ since
 # 2026-09-14 (upstream pinned commit 9543ee3c056583eea1fc44491c6c240f0df0b570,
-# see third_party/cpptui/README for our local patches). Do NOT reintroduce
+# see third_party/nexus-tui/README for our local patches). Do NOT reintroduce
 # FetchContent for this library; patches would be wiped on a clean build.
-add_library(cpptui INTERFACE)
-add_library(cpptui::cpptui ALIAS cpptui)
-target_include_directories(cpptui INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpptui)
+add_library(nexustui INTERFACE)
+add_library(nexustui::nexustui ALIAS nexustui)
+target_include_directories(nexustui INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nexus-tui)
 
 add_executable(nexus-agent
   src/main.cpp
@@ -46,7 +46,7 @@ add_executable(nexus-agent
 target_include_directories(nexus-agent PRIVATE src)
 target_link_libraries(nexus-agent PRIVATE
   CURL::libcurl OpenSSL::SSL OpenSSL::Crypto
-  jsoncpp_lib SQLite::SQLite3 cpptui::cpptui)
+  jsoncpp_lib SQLite::SQLite3 nexustui::nexustui)
 if(HAVE_VALIJSON)
   target_compile_definitions(nexus-agent PRIVATE HAVE_VALIJSON)
 endif()

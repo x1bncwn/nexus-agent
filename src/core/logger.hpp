@@ -5,7 +5,7 @@
 // enum; timestamp formatting uses std::time (no Qt).
 //
 // NOTE: logging goes to a FILE, not stdout/stderr. The TUI owns the terminal
-// (cpptui runs the terminal in raw mode), so any std::cout write would be
+// (nexustui runs the terminal in raw mode), so any std::cout write would be
 // drawn over / interleave with the widget buffer and corrupt the interface.
 // Inspect the tail of the log file (default ./nexus-agent.log) to debug.
 

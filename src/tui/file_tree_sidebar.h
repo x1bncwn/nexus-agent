@@ -2,7 +2,7 @@
 #define FILE_TREE_SIDEBAR_H
 
 // FileTreeSidebar: A file tree sidebar widget for nexus-agent.
-// Built on cpptui's TreeView with custom filesystem population.
+// Built on nexustui's TreeView with custom filesystem population.
 // Provides project navigation with click-to-open and git status indicators.
 //
 // Lazy population: only the direct children of a directory are ever read
@@ -11,7 +11,7 @@
 // build/, .git/, node_modules/ alone would freeze startup for seconds while
 // every TreeNode gets a Button.
 
-#include <cpptui.hpp>
+#include <nexus_tui.hpp>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -23,7 +23,7 @@ namespace fs = std::filesystem;
 namespace nexus {
 
 // TreeView whose nodes are filesystem paths, populated on demand.
-class GitAwareTreeView : public cpptui::TreeView {
+class GitAwareTreeView : public nexustui::TreeView {
  public:
   using GitStatusProvider = std::function<std::string(const fs::path&)>;
 
@@ -38,7 +38,7 @@ class GitAwareTreeView : public cpptui::TreeView {
   void refresh() {
     root_nodes.clear();
 
-    cpptui::TreeNode root;
+    nexustui::TreeNode root;
     root.label = root_dir_.filename().string();
     if (root.label.empty()) root.label = root_dir_.string();
     root.user_data = root_dir_.string();
@@ -46,12 +46,12 @@ class GitAwareTreeView : public cpptui::TreeView {
     populate_children(root, root_dir_);
     root_nodes.push_back(std::move(root));
 
-    // Leaf-node activation (Enter/click on a node with no children). cpptui
+    // Leaf-node activation (Enter/click on a node with no children). nexustui
     // only dispatch on_submit for nodes whose `children` vector is empty,
     // which is exactly our not-yet-load marker for directories too: a dir
     // starts with empty children, submit-populates it. Populated dirs keep
     // their children, so they toggle expand/collapse normally afterwards.
-    on_submit = [this](cpptui::TreeNode* node) {
+    on_submit = [this](nexustui::TreeNode* node) {
       if (!node || node->user_data.empty()) return;
       std::error_code ec;
       if (fs::is_directory(fs::path(node->user_data), ec)) {
@@ -88,13 +88,13 @@ class GitAwareTreeView : public cpptui::TreeView {
 
   // Populate ONLY the direct children of `node` from `dir`. Directory nodes
   // are left with empty children (the lazy marker — populated on expansion).
-  void populate_children(cpptui::TreeNode& node, const fs::path& dir) {
+  void populate_children(nexustui::TreeNode& node, const fs::path& dir) {
     node.children.clear();
     try {
       for (const auto& entry : fs::directory_iterator(dir)) {
         if (skip_entry(entry.path())) continue;
 
-        cpptui::TreeNode child;
+        nexustui::TreeNode child;
         child.user_data = entry.path().string();
         std::string status;
         if (git_status_provider_) status = git_status_provider_(entry.path());
@@ -112,7 +112,7 @@ class GitAwareTreeView : public cpptui::TreeView {
     }
 
     std::sort(node.children.begin(), node.children.end(),
-              [](const cpptui::TreeNode& a, const cpptui::TreeNode& b) {
+              [](const nexustui::TreeNode& a, const nexustui::TreeNode& b) {
                 bool a_is_dir = (a.icon == "\U0001F4C1");
                 bool b_is_dir = (b.icon == "\U0001F4C1");
                 if (a_is_dir != b_is_dir) return a_is_dir;
@@ -121,12 +121,12 @@ class GitAwareTreeView : public cpptui::TreeView {
   }
 };
 
-class FileTreeSidebar : public cpptui::Container {
+class FileTreeSidebar : public nexustui::Container {
  public:
   using FileSelectedCallback = std::function<void(const fs::path&)>;
   using FileActionCallback = std::function<void(const fs::path&, const std::string&)>;
 
-  FileTreeSidebar(cpptui::App* app, const fs::path& root_dir = ".");
+  FileTreeSidebar(nexustui::App* app, const fs::path& root_dir = ".");
 
   // Set the root directory to display
   void setRootDir(const fs::path& root_dir);
@@ -158,7 +158,7 @@ class FileTreeSidebar : public cpptui::Container {
   void buildTree();
   std::string getGitStatusChar(const fs::path& path) const;
 
-  cpptui::App* app_;
+  nexustui::App* app_;
   fs::path root_dir_;
   std::shared_ptr<GitAwareTreeView> tree_view_;
 

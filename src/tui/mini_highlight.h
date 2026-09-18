@@ -1,0 +1,622 @@
+#ifndef NEXUS_TUI_MINI_HIGHLIGHT_H
+#define NEXUS_TUI_MINI_HIGHLIGHT_H
+
+// Miniature syntax/markdown renderer for the TUI, modeled on opencode's
+// visual spec (packages/tui + OpenTUI's code/diff viewers): per-language
+// keyword/string/comment/number tokenizing (a pragmatic stand-in for
+// tree-sitter — highlightCode()/renderMarkdown() are the seam to swap in
+// real grammars later without touching callers), opencode's dark palette,
+// and "subtle" mode (every fg mixed toward a base color — opencode's
+// thinkingOpacity for reasoning bodies).
+//
+// ADDING A LANGUAGE is data, not code: registerLanguage("gleam", {
+//   .keywords = {...}, .lineComment = "//", .blockComments = true })
+// — plus optionally an alias entry via registerAlias("gleam", "gm").
+// Built-ins (cpp, js, python, bash, go, rust, java, json, yaml, make,
+// cmake, toml, diff, markdown) register the same way at static init.
+//
+// Pure logic: no I/O, no widgets; output is a StyledText of colored spans.
+// Tested by tests/test_mini_highlight.cpp.
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include <nexustui.hpp>
+
+namespace nexus {
+
+struct MiniTheme {
+  // opencode dark syntax palette.
+  Color comment{128, 128, 128};    // #808080
+  Color keyword{157, 124, 216};   // #9d7cd8
+  Color function{250, 178, 131};   // #fab283
+  Color variable{224, 108, 117};   // #e06c75
+  Color string{127, 216, 143};    // #7fd88f
+  Color number{245, 167, 66};     // #f5a742
+  Color type{229, 192, 123};      // #e5c07b
+  Color op{86, 182, 194};          // #56b6c2
+  Color punct{238, 238, 238};      // #eeeeee
+  // Markdown roles.
+  Color mdHeading{157, 124, 216};  // #9d7cd8
+  Color mdLink{250, 178, 131};     // #fab283
+  Color mdCode{127, 216, 143};    // #7fd88f
+  Color mdQuote{229, 192, 123};    // #e5c07b
+  Color mdStrong{245, 167, 66};   // #f5a742
+  // Diff roles (sign + line tinting; backgrounds stay the Paragraph's).
+  Color diffAdd{184, 219, 135};    // #b8db87
+  Color diffDel{226, 106, 117};    // #e26a75
+  Color diffMuted{143, 143, 143};  // #8f8f8f
+};
+
+namespace mini_detail {
+
+// ---- language registry (data-driven; extend via registerLanguage) -------
+struct LangSpec {
+  std::unordered_set<std::string> keywords;
+  std::string lineComment;       // "" = no line comments
+  bool blockComments = false;    // /* */ (c-family)
+  std::string extraStringQuotes; // e.g. "`" for js
+};
+
+// The registry: alias→canonical + canonical→spec. Mutex-guarded so future
+// call sites can register from anywhere (realistically: static init).
+inline std::mutex& regMutex() {
+  static std::mutex m;
+  return m;
+}
+inline std::map<std::string, LangSpec>& registry() {
+  static std::map<std::string, LangSpec> r = [] {
+    std::map<std::string, LangSpec> r;
+    auto add = [&r](const char* name, std::initializer_list<const char*> kws,
+                    const char* lineComment, bool block = false,
+                    const char* extraQuotes = "") {
+      LangSpec s;
+      for (const char* k : kws) s.keywords.insert(k);
+      s.lineComment = lineComment;
+      s.blockComments = block;
+      s.extraStringQuotes = extraQuotes;
+      r[name] = std::move(s);
+    };
+    add("cpp",
+        {"alignas", "auto", "bool", "break", "case", "catch", "char",
+         "class", "const", "constexpr", "continue", "default", "delete",
+         "do", "double", "else", "enum", "explicit", "extern", "false",
+         "float", "for", "friend", "goto", "if", "inline", "int", "long",
+         "mutable", "namespace", "new", "noexcept", "nullptr", "operator",
+         "private", "protected", "public", "return", "short", "signed",
+         "sizeof", "static", "struct", "switch", "template", "this",
+         "throw", "true", "try", "typedef", "typename", "union",
+         "unsigned", "using", "virtual", "void", "volatile", "while"},
+        "//", true);
+    add("js",
+        {"async", "await", "break", "case", "catch", "class", "const",
+         "continue", "default", "delete", "do", "else", "export",
+         "extends", "false", "finally", "for", "function", "if", "import",
+         "in", "instanceof", "let", "new", "null", "of", "return", "super",
+         "switch", "this", "throw", "true", "try", "typeof", "undefined",
+         "var", "void", "while", "yield"},
+        "//", true, "`");
+    add("python",
+        {"and", "as", "assert", "async", "await", "break", "class",
+         "continue", "def", "del", "elif", "else", "except", "False",
+         "finally", "for", "from", "global", "if", "import", "in", "is",
+         "lambda", "None", "not", "or", "pass", "raise", "return", "True",
+         "try", "while", "with", "yield"},
+        "#");
+    add("bash",
+        {"case", "do", "done", "elif", "else", "esac", "fi", "for",
+         "function", "if", "in", "return", "then", "until", "while"},
+        "#");
+    add("go",
+        {"break", "case", "chan", "const", "continue", "default", "defer",
+         "else", "fallthrough", "for", "func", "go", "goto", "if",
+         "import", "interface", "map", "package", "range", "return",
+         "select", "struct", "switch", "type", "var"},
+        "//", true);
+    add("rust",
+        {"as", "async", "await", "break", "const", "continue", "crate",
+         "dyn", "else", "enum", "extern", "false", "fn", "for", "if",
+         "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+         "ref", "return", "self", "static", "struct", "super", "trait",
+         "true", "type", "unsafe", "use", "where", "while"},
+        "//", true);
+    add("java",
+        {"abstract", "boolean", "break", "byte", "case", "catch", "char",
+         "class", "const", "continue", "default", "do", "double", "else",
+         "enum", "extends", "final", "finally", "float", "for", "if",
+         "implements", "import", "instanceof", "int", "interface", "long",
+         "native", "new", "package", "private", "protected", "public",
+         "return", "short", "static", "super", "switch", "synchronized",
+         "this", "throw", "throws", "try", "void", "volatile", "while",
+         "true", "false", "null"},
+        "//", true);
+    // Comment-only families (make/cmake/toml): keywords minimal, '#' lines.
+    add("make", {"ifeq", "endif", "include", "export"}, "#");
+    add("cmake", {"if", "else", "endif", "function", "endfunction", "set",
+                  "target_link_libraries", "add_executable", "add_library",
+                  "include_directories", "find_package", "project"},
+        "#");
+    add("toml", {}, "#");
+    return r;
+  }();
+  return r;
+}
+inline std::map<std::string, std::string>& aliases() {
+  static std::map<std::string, std::string> a = [] {
+    std::map<std::string, std::string> m = {
+        {"c", "cpp"}, {"h", "cpp"}, {"cc", "cpp"}, {"cxx", "cpp"},
+        {"hpp", "cpp"}, {"c++", "cpp"}, {"cpp", "cpp"},
+        {"js", "js"}, {"jsx", "js"}, {"ts", "js"}, {"tsx", "js"},
+        {"javascript", "js"}, {"typescript", "js"},
+        {"py", "python"}, {"python", "python"},
+        {"sh", "bash"}, {"zsh", "bash"}, {"shell", "bash"},
+        {"console", "bash"}, {"bash", "bash"},
+        {"json", "json"},
+        {"yaml", "yaml"}, {"yml", "yaml"},
+        {"go", "go"}, {"rs", "rust"}, {"rust", "rust"},
+        {"java", "java"}, {"kt", "java"},
+        {"makefile", "make"}, {"make", "make"}, {"cmake", "cmake"},
+        {"diff", "diff"}, {"patch", "diff"}, {"udiff", "diff"},
+        {"md", "markdown"}, {"markdown", "markdown"},
+        {"toml", "toml"}, {"ini", "toml"},
+    };
+    return m;
+  }();
+  return a;
+}
+
+}  // namespace mini_detail
+
+// Register a NEW language (or replace a built-in). Canonical name + spec;
+// call registerAlias() for extension/fence aliases. Thread-safe.
+inline void registerLanguage(const std::string& canonical,
+                             mini_detail::LangSpec spec) {
+  std::lock_guard<std::mutex> lk(mini_detail::regMutex());
+  mini_detail::registry()[canonical] = std::move(spec);
+  mini_detail::aliases()[canonical] = canonical;
+}
+inline void registerAlias(const std::string& alias,
+                          const std::string& canonical) {
+  std::lock_guard<std::mutex> lk(mini_detail::regMutex());
+  mini_detail::aliases()[alias] = canonical;
+}
+
+namespace mini_detail {
+
+inline std::string lower(std::string s) {
+  for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+  return s;
+}
+
+// Fence-language / extension → canonical name. "" = unknown → plain.
+inline std::string canonLang(const std::string& in) {
+  std::string s = lower(in);
+  auto dot = s.rfind('.');
+  if (dot != std::string::npos && dot + 1 < s.size()) s = s.substr(dot + 1);
+  std::lock_guard<std::mutex> lk(regMutex());
+  auto it = aliases().find(s);
+  return it == aliases().end() ? std::string() : it->second;
+}
+
+inline const LangSpec* specFor(const std::string& canon) {
+  if (canon.empty()) return nullptr;
+  std::lock_guard<std::mutex> lk(regMutex());
+  auto it = registry().find(canon);
+  return it == registry().end() ? nullptr : &it->second;
+}
+
+inline bool isIdentChar(char c) {
+  return std::isalnum((unsigned char)c) || c == '_' || c == '$';
+}
+
+inline Color mix(const Color& fg, const Color& base, double alpha) {
+  auto ch = [&](int f, int b) {
+    return (unsigned char)(f * alpha + b * (1.0 - alpha));
+  };
+  return Color(ch(fg.r, base.r), ch(fg.g, base.g), ch(fg.b, base.b));
+}
+
+// Span builder: everything public (internal detail); batches runs so the
+// StyledText stays compact.
+struct SpanBuilder {
+  MiniTheme th_;
+  const Color* base_ = nullptr;
+  double alpha_ = 1.0;
+  StyledText out_;
+
+  SpanBuilder(const MiniTheme& t, const Color* base, double alpha)
+      : th_(t), base_(base), alpha_(alpha) {}
+  Color c(const Color& role) const {
+    return (base_ && alpha_ < 1.0) ? mix(role, *base_, alpha_) : role;
+  }
+  void push(const std::string& text, const Color& role) {
+    if (!text.empty()) out_.colored(text, c(role));
+  }
+  void plain(const std::string& text) {
+    if (!text.empty()) out_.add(text);
+  }
+  StyledText take() { return std::move(out_); }
+};
+
+// ---- diff --------------------------------------------------------------
+inline StyledText highlightDiff(const std::string& text, SpanBuilder& sb) {
+  std::string line;
+  std::istringstream is(text);
+  bool first = true;
+  while (std::getline(is, line)) {
+    if (!first) sb.plain("\n");
+    first = false;
+    if (!line.empty() && (line[0] == '+' || line[0] == '-')) {
+      sb.push(line.substr(0, 1), line[0] == '+' ? sb.th_.diffAdd : sb.th_.diffDel);
+      sb.push(line.substr(1), line[0] == '+' ? sb.th_.diffAdd : sb.th_.diffDel);
+    } else if (!line.empty() && line[0] == '=') {
+      sb.push(line, sb.th_.diffMuted);
+    } else if (line.rfind("@@", 0) == 0) {
+      sb.push(line, sb.th_.diffMuted);
+    } else {
+      sb.push(line, sb.th_.diffMuted);
+    }
+  }
+  return sb.take();
+}
+
+// ---- json ----------------------------------------------------------------
+inline StyledText highlightJson(const std::string& text, SpanBuilder& sb) {
+  size_t i = 0;
+  const size_t n = text.size();
+  std::string plainRun;
+  auto flushPlain = [&]() {
+    sb.plain(plainRun);
+    plainRun.clear();
+  };
+  while (i < n) {
+    char ch = text[i];
+    if (ch == '"') {
+      flushPlain();
+      size_t j = i + 1;
+      std::string tok = "\"";
+      while (j < n && text[j] != '"') {
+        if (text[j] == '\\' && j + 1 < n) { tok += text.substr(j, 2); j += 2; }
+        else tok += text[j++];
+      }
+      if (j < n) tok += '"';
+      size_t k = j + 1;
+      while (k < n && (text[k] == ' ' || text[k] == '\t')) ++k;
+      sb.push(tok, (k < n && text[k] == ':') ? sb.th_.variable : sb.th_.string);
+      i = j + 1;
+      continue;
+    }
+    if (std::isdigit((unsigned char)ch) ||
+        ((ch == '-') && i + 1 < n && std::isdigit((unsigned char)text[i + 1]))) {
+      flushPlain();
+      size_t j = i + 1;
+      while (j < n && (std::isalnum((unsigned char)text[j]) || text[j] == '.' ||
+                       text[j] == '-' || text[j] == '+' || text[j] == 'e' ||
+                       text[j] == 'E'))
+        ++j;
+      sb.push(text.substr(i, j - i), sb.th_.number);
+      i = j;
+      continue;
+    }
+    if (std::isalpha((unsigned char)ch)) {
+      size_t j = i;
+      while (j < n && std::isalnum((unsigned char)text[j])) ++j;
+      std::string word = text.substr(i, j - i);
+      std::string w = lower(word);
+      if (w == "true" || w == "false" || w == "null") {
+        flushPlain();
+        sb.push(word, sb.th_.keyword);
+      } else {
+        plainRun += word;
+      }
+      i = j;
+      continue;
+    }
+    if (std::strchr("{}[]:,", ch)) {
+      flushPlain();
+      sb.push(std::string(1, ch), sb.th_.punct);
+      ++i;
+      continue;
+    }
+    plainRun += ch;
+    ++i;
+  }
+  flushPlain();
+  return sb.take();
+}
+
+// ---- yaml ----------------------------------------------------------------
+inline StyledText highlightYaml(const std::string& text, SpanBuilder& sb) {
+  std::istringstream is(text);
+  std::string line;
+  bool first = true;
+  while (std::getline(is, line)) {
+    if (!first) sb.plain("\n");
+    first = false;
+    size_t i = 0;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '-')) {
+      sb.plain(std::string(1, line[i]));
+      ++i;
+    }
+    if (i < line.size() && line[i] == '#') {
+      sb.push(line.substr(i), sb.th_.comment);
+      continue;
+    }
+    size_t colon = line.find(':', i);
+    if (colon != std::string::npos && colon > i) {
+      size_t k = colon;
+      while (k > i && line[k - 1] == ' ') --k;
+      if (k > i) {
+        sb.push(line.substr(i, k - i), sb.th_.variable);
+        sb.push(line.substr(k, colon + 1 - k), sb.th_.punct);
+        i = colon + 1;
+      }
+    }
+    if (i < line.size()) {
+      std::string rest = line.substr(i);
+      size_t v = rest.find_first_not_of(" \t");
+      if (v == std::string::npos) {
+        sb.plain(rest);
+      } else {
+        sb.plain(rest.substr(0, v));
+        std::string val = rest.substr(v);
+        if (val[0] == '"' || val[0] == '\'')
+          sb.push(val, sb.th_.string);
+        else if (val[0] == '#')
+          sb.push(val, sb.th_.comment);
+        else
+          sb.push(val, sb.th_.string);
+      }
+    }
+  }
+  return sb.take();
+}
+
+// ---- generic scanner (any registered LangSpec) ---------------------------
+inline StyledText highlightGeneric(const std::string& text,
+                                   const LangSpec& spec, SpanBuilder& sb) {
+  size_t i = 0;
+  const size_t n = text.size();
+  std::string plainRun;
+  auto flushPlain = [&]() {
+    sb.plain(plainRun);
+    plainRun.clear();
+  };
+  while (i < n) {
+    char ch = text[i];
+    if (!spec.lineComment.empty() &&
+        text.compare(i, spec.lineComment.size(), spec.lineComment) == 0) {
+      flushPlain();
+      size_t j = text.find('\n', i);
+      if (j == std::string::npos) j = n;
+      sb.push(text.substr(i, j - i), sb.th_.comment);
+      i = j;
+      continue;
+    }
+    if (spec.blockComments && text.compare(i, 2, "/*") == 0) {
+      flushPlain();
+      size_t j = text.find("*/", i + 2);
+      j = (j == std::string::npos) ? n : j + 2;
+      sb.push(text.substr(i, j - i), sb.th_.comment);
+      i = j;
+      continue;
+    }
+    const bool isQuote = ch == '"' || ch == '\'' ||
+                         spec.extraStringQuotes.find(ch) != std::string::npos;
+    if (isQuote) {
+      flushPlain();
+      size_t j = i + 1;
+      std::string tok(1, ch);
+      while (j < n && text[j] != ch) {
+        if (text[j] == '\\' && j + 1 < n) { tok += text.substr(j, 2); j += 2; }
+        else tok += text[j++];
+      }
+      if (j < n) tok += ch;
+      sb.push(tok, sb.th_.string);
+      i = j + 1;
+      continue;
+    }
+    if (isIdentChar(ch) && !std::isdigit((unsigned char)ch)) {
+      size_t j = i;
+      while (j < n && isIdentChar(text[j])) ++j;
+      std::string word = text.substr(i, j - i);
+      size_t k = j;
+      while (k < n && (text[k] == ' ' || text[k] == '\t')) ++k;
+      if (spec.keywords.count(word)) {
+        flushPlain();
+        sb.push(word, sb.th_.keyword);
+      } else if (k < n && text[k] == '(') {
+        flushPlain();
+        sb.push(word, sb.th_.function);
+      } else if (!word.empty() &&
+                 (std::isupper((unsigned char)word[0]) ||
+                  (word.size() > 2 && word[word.size() - 2] == '_' &&
+                   word[word.size() - 1] == 't'))) {
+        flushPlain();
+        sb.push(word, sb.th_.type);
+      } else {
+        plainRun += word;
+      }
+      i = j;
+      continue;
+    }
+    if (std::isdigit((unsigned char)ch)) {
+      flushPlain();
+      size_t j = i + 1;
+      while (j < n && (std::isalnum((unsigned char)text[j]) || text[j] == '.' ||
+                       text[j] == 'x' || text[j] == 'X'))
+        ++j;
+      sb.push(text.substr(i, j - i), sb.th_.number);
+      i = j;
+      continue;
+    }
+    if (std::strchr("+-*/%=<>!&|^~?:", ch)) {
+      flushPlain();
+      sb.push(std::string(1, ch), sb.th_.op);
+      ++i;
+      continue;
+    }
+    if (std::strchr("(){}[];,.", ch)) {
+      flushPlain();
+      sb.push(std::string(1, ch), sb.th_.punct);
+      ++i;
+      continue;
+    }
+    plainRun += ch;
+    ++i;
+  }
+  flushPlain();
+  return sb.take();
+}
+
+}  // namespace mini_detail
+
+// Highlight `text` as `lang` (fence language or file extension; unknown →
+// plain). `dimBase` + `alpha < 1` renders opencode's "subtle" mode (every
+// fg mixed toward dimBase — reasoning bodies use alpha 0.6).
+inline StyledText highlightCode(const std::string& text, const std::string& lang,
+                                const MiniTheme& th = MiniTheme(),
+                                const Color* dimBase = nullptr,
+                                double alpha = 1.0) {
+  using namespace mini_detail;
+  SpanBuilder sb(th, dimBase, alpha);
+  const std::string l = canonLang(lang);
+  if (l == "diff") return highlightDiff(text, sb);
+  if (l == "json") return highlightJson(text, sb);
+  if (l == "yaml") return highlightYaml(text, sb);
+  const LangSpec* spec = specFor(l);
+  if (!spec) {
+    StyledText out;
+    out.add(text);
+    return out;
+  }
+  return highlightGeneric(text, *spec, sb);
+}
+
+// Append one StyledText's spans into another (StyledText lacks an append).
+inline void appendSpans(StyledText& dst, const StyledText& src) {
+  for (const auto& sp : src.spans()) {
+    if (sp.color.is_default) dst.add(sp.text);
+    else dst.colored(sp.text, sp.color);
+  }
+}
+
+// Render markdown prose: fenced code blocks → highlightCode (fence lang),
+// headings bold+tinted, `inline code`, **strong**, [text](link), > quotes.
+// `dimBase`+alpha apply to everything (opencode's reasoning-body look).
+inline StyledText renderMarkdown(const std::string& md,
+                                 const MiniTheme& th = MiniTheme(),
+                                 const Color* dimBase = nullptr,
+                                 double alpha = 1.0) {
+  using namespace mini_detail;
+  StyledText out;
+  auto tinted = [&](const Color& role) {
+    return (dimBase && alpha < 1.0) ? mix(role, *dimBase, alpha) : role;
+  };
+  std::istringstream is(md);
+  std::string line;
+  bool first = true;
+  bool inFence = false;
+  std::string fenceLang;
+  std::string fenceBuf;
+  while (std::getline(is, line)) {
+    if (inFence) {
+      if (line.rfind("```", 0) == 0) {
+        // Close: fence lines each ended with '\n', so strip the final one
+        // — the next markdown line re-adds its separator.
+        if (!fenceBuf.empty() && fenceBuf.back() == '\n') fenceBuf.pop_back();
+        StyledText code = highlightCode(fenceBuf, fenceLang, th, dimBase, alpha);
+        appendSpans(out, code);
+        inFence = false;
+        continue;
+      }
+      fenceBuf += line;
+      fenceBuf += '\n';
+      continue;
+    }
+    if (!first) out.add("\n");
+    first = false;
+    if (line.rfind("```", 0) == 0) {
+      inFence = true;
+      fenceLang = line.size() > 3 ? line.substr(3) : "";
+      fenceBuf.clear();
+      continue;
+    }
+    // Heading.
+    if (!line.empty() && line[0] == '#') {
+      size_t h = line.find_first_not_of('#');
+      if (h != std::string::npos && (h >= line.size() || line[h] == ' ')) {
+        out.colored_bold(line, tinted(th.mdHeading));
+        continue;
+      }
+    }
+    // Blockquote.
+    if (line.rfind("> ", 0) == 0 || line == ">") {
+      out.colored(line, tinted(th.mdQuote));
+      continue;
+    }
+    // Inline: `code`, **strong**, [text](url).
+    size_t i = 0;
+    const size_t n = line.size();
+    std::string plainBuf;
+    auto flush = [&]() {
+      if (!plainBuf.empty()) out.add(plainBuf);
+      plainBuf.clear();
+    };
+    while (i < n) {
+      if (line[i] == '`') {
+        size_t j = line.find('`', i + 1);
+        if (j != std::string::npos) {
+          flush();
+          out.colored(line.substr(i, j - i + 1), tinted(th.mdCode));
+          i = j + 1;
+          continue;
+        }
+      }
+      if (line.compare(i, 2, "**") == 0) {
+        size_t j = line.find("**", i + 2);
+        if (j != std::string::npos) {
+          flush();
+          out.colored_bold(line.substr(i + 2, j - i - 2), tinted(th.mdStrong));
+          i = j + 2;
+          continue;
+        }
+      }
+      if (line[i] == '[') {
+        size_t close = line.find(']', i);
+        size_t open = (close == std::string::npos)
+                          ? std::string::npos
+                          : line.find('(', close + 1);
+        if (open == close + 1) {
+          size_t shut = line.find(')', open);
+          if (shut != std::string::npos) {
+            flush();
+            out.colored(line.substr(i + 1, close - i - 1), tinted(th.mdLink));
+            i = shut + 1;
+            continue;
+          }
+        }
+      }
+      plainBuf += line[i];
+      ++i;
+    }
+    flush();
+  }
+  if (inFence && !fenceBuf.empty()) {
+    // Unterminated fence (mid-stream render): highlight what we have.
+    if (fenceBuf.back() == '\n') fenceBuf.pop_back();
+    StyledText code = highlightCode(fenceBuf, fenceLang, th, dimBase, alpha);
+    appendSpans(out, code);
+  }
+  return out;
+}
+
+}  // namespace nexus
+
+#endif  // NEXUS_TUI_MINI_HIGHLIGHT_H

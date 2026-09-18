@@ -31,7 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace cpptui {
+namespace nexustui {
 
 constexpr int VERSION_MAJOR = 1;
 constexpr int VERSION_MINOR = 12;
@@ -8880,7 +8880,7 @@ class Border : public Container {
   /// @param style The style of border to draw
   /// @param color The color of the border
   Border(BorderStyle style = BorderStyle::ASCII,
-         const cpptui::Color &color = cpptui::Color())
+         const nexustui::Color &color = nexustui::Color())
       : style_(style), color_(color) {
     focusable = true;
     tab_stop = false;
@@ -10465,7 +10465,7 @@ class LineChart : public ChartBase {
   double max_val = 1.0;
 
   void add_series(const std::vector<double> &d, const std::string &l,
-                  cpptui::Color c, LineStyle s = LineStyle::Lines,
+                  nexustui::Color c, LineStyle s = LineStyle::Lines,
                   std::string m = "*") {
     Series new_series;
     new_series.data = d;
@@ -11270,7 +11270,7 @@ class ScatterChart : public ChartBase {
   double y_min = 0.0, y_max = 1.0;
 
   void add_series(const std::vector<std::pair<double, double>> &p,
-                  const std::string &l, cpptui::Color c, std::string m = "*",
+                  const std::string &l, nexustui::Color c, std::string m = "*",
                   bool braille = false) {
     Series s;
     s.points = p;
@@ -11289,7 +11289,7 @@ class ScatterChart : public ChartBase {
 
   // Backwards compatibility
   void add_series(const std::vector<std::pair<double, double>> &p,
-                  const std::string &l, cpptui::Color c, char m) {
+                  const std::string &l, nexustui::Color c, char m) {
     add_series(p, l, c, std::string(1, m));
   }
 
@@ -11972,7 +11972,7 @@ class BarChart : public ChartBase {
       tooltip_formatter;
 
   void add_series(const std::vector<double> &v, const StyledText &l,
-                  cpptui::Color c) {
+                  nexustui::Color c) {
     series.push_back({v, l, c});
   }
 
@@ -12873,7 +12873,7 @@ class ProportionalBar : public Widget {
   bool show_legend = true;
   bool show_percentages = false;
 
-  void add_segment(double val, const std::string &label, cpptui::Color col) {
+  void add_segment(double val, const std::string &label, nexustui::Color col) {
     segments.push_back({val, label, col});
   }
 
@@ -18141,4 +18141,4 @@ class ColorPicker : public Widget {
   }
 };
 
-}  // namespace cpptui
+}  // namespace nexustui

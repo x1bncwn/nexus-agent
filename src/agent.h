@@ -12,7 +12,7 @@
 //   - Agent::submit()/fetchModels()/stop() -> concurrency::send(...)
 //   - The worker runs inside the spawned thread's function
 //   - Backflow to the UI is via the EventSink callback (which the caller
-//     must marshal; cpptui::App::post does this).
+//     must marshal; nexustui::App::post does this).
 
 #include <atomic>
 #include <deque>
@@ -68,7 +68,7 @@ class Agent {
   Agent& operator=(const Agent&) = delete;
 
   // UI wiring. The sink is invoked ON THE WORKER THREAD — recipients must
-  // marshal onto their own thread (cpptui::App::post does exactly this).
+  // marshal onto their own thread (nexustui::App::post does exactly this).
   void setEventSink(EventSink sink) { sink_ = std::move(sink); }
 
   // -> mailbox, /compact -> mailbox). Deferred-init fetching and manual-init

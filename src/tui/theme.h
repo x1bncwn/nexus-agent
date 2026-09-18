@@ -1,18 +1,18 @@
 #ifndef NEXUS_TUI_THEME_H
 #define NEXUS_TUI_THEME_H
 
-// Theme registry: maps friendly names to cpptui Theme instances. One custom
-// theme ("Nexus Elegant") sits alongside the cpptui built-ins so the look is
+// Theme registry: maps friendly names to nexustui Theme instances. One custom
+// theme ("Nexus Elegant") sits alongside the nexustui built-ins so the look is
 // data, not a hardcoded block in main.cpp. Add new custom themes here (or a
 // separate src/tui/themes/*.h) and register them in themeNames()/themeFromName.
 
-#include <cpptui.hpp>
+#include <nexus_tui.hpp>
 #include <string>
 #include <vector>
 
 namespace nexus {
 
-using namespace cpptui;
+using namespace nexustui;
 
 // "Nexus Elegant": one signature violet accent (#A78BFA) against a warm
 // near-black surface hierarchy. Spend the boldness in ONE place — the agent

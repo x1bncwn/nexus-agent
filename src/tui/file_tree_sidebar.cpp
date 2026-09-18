@@ -2,7 +2,7 @@
 
 namespace nexus {
 
-FileTreeSidebar::FileTreeSidebar(cpptui::App* app, const fs::path& root_dir)
+FileTreeSidebar::FileTreeSidebar(nexustui::App* app, const fs::path& root_dir)
     : app_(app), root_dir_(fs::absolute(root_dir)) {
   focusable = true;
   tab_stop = false;  // reached via mouse, not Tab (input line owns Tab)

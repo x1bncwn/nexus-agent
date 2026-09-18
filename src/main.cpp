@@ -1,6 +1,6 @@
 #include <atomic>
 #include <chrono>
-#include <cpptui.hpp>
+#include <nexus_tui.hpp>
 #include <json/json.h>
 #include <deque>
 #include <filesystem>
@@ -17,9 +17,9 @@
 #include "tui/file_tree_sidebar.h"
 #include "tui/theme.h"
 
-using namespace cpptui;
+using namespace nexustui;
 
-// Bounded, keyboard-driven list picker. cpptui's plain Dialog never maps
+// Bounded, keyboard-driven list picker. nexustui's plain Dialog never maps
 // fixed_width/fixed_height onto width/height (MenuDialog does it manually in
 // show()); and ScrollableVertical scrolls on arrows without moving focus.
 // This dialog owns selection + scroll so Up/Down/Enter/Esc always work.
@@ -32,7 +32,7 @@ class PickerDialog : public Dialog {
   int selected = 0;
   // When a picker is opened synchronously from inside the Enter-key handler
   // (e.g. /theme, /sessions), the SAME Enter keypress is still in flight and
-  // will reach on_event() after open() returns. cpptui dispatches registered
+  // will reach on_event() after open() returns. nexustui dispatches registered
   // key callbacks with consume=false, so the event falls through to the
   // freshly-opened dialog and fires actions[0] before a single frame draws.
   // This flag swallows exactly one Enter to drop that ghost activation.
@@ -210,11 +210,26 @@ class PinnedStatusBar : public StatusBar {
   }
 };
 
+// Tail-following transcript: App::post callbacks run BEFORE the relayout,
+// so pinning scroll inside them used a stale content_height — the old 80ms
+// timer masked this by re-pinning forever. Pinning at LAYOUT time is exact.
+class TailScroll : public ScrollableVertical {
+ public:
+  // Follow-tail policy (the UI's followTail flag); false = user scrolled
+  // away, and the pin must not fight them.
+  std::function<bool()> follow = [] { return true; };
+  void layout() override {
+    ScrollableVertical::layout();
+    if (follow() && height > 0)
+      scroll_offset = std::max(0, content_height - height);
+  }
+};
+
 }  // namespace
 
 // nexus-agent entry point: load config, start the Agent core, run the TUI.
 // All widget mutation happens on the main thread; agent events arrive via
-// App::post from the worker thread (cpptui guarantees thread-safe post).
+// App::post from the worker thread (nexustui guarantees thread-safe post).
 // The look comes from nexus::themeFromName(cfg.theme) (src/tui/theme.h) —
 // data, not a hardcoded block — and can be switched live with `/theme`.
 int main(int argc, char** argv) {
@@ -304,8 +319,14 @@ int main(int argc, char** argv) {
   // === main column: transcript + prompt =====================================
   auto main_area = std::make_shared<Vertical>();
 
+  // Tail-follow policy: shared by TailScroll's layout-time pin and the
+  // immediate scrollTail() below. Declared here so the transcript's follow
+  // hook can capture it.
+  bool followTail = true;
+
   // Transcript: scrolling list of fitted, styled message paragraphs, framed.
-  auto transcript = std::make_shared<ScrollableVertical>();
+  auto transcript = std::make_shared<TailScroll>();
+  transcript->follow = [&followTail]() { return followTail; };
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
   // Borderless transcript: no frame/title; the panel_bg tint separates it from
   // the sidebar and prompt (claude-code's flat surface look).
@@ -377,7 +398,8 @@ int main(int argc, char** argv) {
   // `followTail` implements scrollback: if the user scrolls up (keys/wheel),
   // we stop pinning and DON'T yank them to the bottom every 80ms (that was
   // the "can't scroll" bug). Any movement to the bottom re-arms the pin.
-  bool followTail = true;
+  // (TailScroll re-pins exactly at layout time; this lambda is the
+  // best-effort immediate pin for mid-callback appends.)
   auto scrollTail = [&]() {
     if (!followTail) return;
     int maxScroll =
@@ -465,7 +487,7 @@ int main(int argc, char** argv) {
     StyledText st;
     if (who == "you") {
       // Operator rows: plain band + leading space. No glyph — the ❯ was
-      // East-Asian-AMBIGUOUS width: cpptui painted it 2-cell (skip cell eats
+      // East-Asian-AMBIGUOUS width: nexustui painted it 2-cell (skip cell eats
       // the following space) while fonts render it narrow, which showed as
       // "❯w" with color bleeding into the text. The input rail is the
       // affordance now.
@@ -503,12 +525,12 @@ int main(int argc, char** argv) {
 
 
   // Prompt row inside a rounded frame: NO glyph (the ❯ was East-Asian-width
-  // ambiguous — cpptui measured "❯ " as 2 cells but painted it wide, which
+  // ambiguous — nexustui measured "❯ " as 2 cells but painted it wide, which
   // collided with the Input's first cells and read as "text writing behind
   // the cursor"). The frame + a one-cell pad is the structure instead.
   //
   // The pad keeps typed text one cell off the frame edge; the placeholder
-  // keeps its own LEADING SPACE for the same reason — cpptui paints the
+  // keeps its own LEADING SPACE for the same reason — nexustui paints the
   // solid cursor block at the Input's x+0 when empty, and the pad does NOT
   // shield that cell (the leading space does).
   // Prompt row: a colored LEFT RAIL (1-cell strip) instead of a frame —
@@ -908,7 +930,7 @@ int main(int argc, char** argv) {
     return s;
   };
 
-  // === Event-driven painting (cpptui-native) ===============================
+  // === Event-driven painting (nexustui-native) ===============================
   // The docs' model: worker events arrive via App::post, the loop drains
   // ALL queued callbacks and paints ONCE — coalescing is the framework's
   // job. There is NO content flush timer. The ONLY timer left is a 250ms
@@ -1028,7 +1050,7 @@ int main(int argc, char** argv) {
     switch (ev.type) {
       case agent::AgentEvent::ReasonChunk:
       case agent::AgentEvent::TextChunk: {
-        // cpptui-native painting: fold the delta under the lock, post ONE
+        // nexustui-native painting: fold the delta under the lock, post ONE
         // paint pass; the loop drains queued posts and redraws once. No
         // timer, no polling, no dedup caches (docs/core-concepts.md).
         std::lock_guard<std::mutex> lk(feed.m);
@@ -1130,7 +1152,7 @@ int main(int argc, char** argv) {
           dlg->open();
           dlg->select(0);  // after open() so list height is real
 
-          // cpptui's App dispatches keys to its focused widget BEFORE dialogs,
+          // nexustui's App dispatches keys to its focused widget BEFORE dialogs,
           // and Input::on_event swallows every key it sees. Input only eats
           // keys while has_focus(), so: unfocus it while the picker is up,
           // restore when the picker closes.
@@ -1515,7 +1537,7 @@ int main(int argc, char** argv) {
   // either works to interrupt a running generation.
   auto cancel = [&]() {
     // When a dialog (like the model picker) is on screen, Esc belongs to it
-    // (registered keys fire before dialog dispatch in cpptui and would
+    // (registered keys fire before dialog dispatch in nexustui and would
     // otherwise swallow the keypress AND interrupt the generation).
     for (auto &d : app.dialog_stack)
       if (d->is_open) return;
@@ -1535,7 +1557,7 @@ int main(int argc, char** argv) {
   // yanking the tail back (scrollTail is a no-op when followTail is false
   // and scrollTail is always called by the append path). kimi-cli uses
   // Ctrl+e / Ctrl+y / arrows — PageUp/PageDown (1001/1002) are their own
-  // emitted keys in cpptui.
+  // emitted keys in nexustui.
   auto scrollBy = [&](int delta) {
     if (delta == 0) return;
     int maxScroll =
@@ -1547,7 +1569,7 @@ int main(int argc, char** argv) {
   };
   app.register_key(1001, [&] { scrollBy(-transcript->height); }, /*ctrl=*/false);
   app.register_key(1002, [&] { scrollBy(+transcript->height); }, /*ctrl=*/false);
-  // Up/Down arrows scroll line-wise (cpptui key 1065/1066). consume=true so
+  // Up/Down arrows scroll line-wise (nexustui key 1065/1066). consume=true so
   // the Input (which would otherwise swallow every key while focused) never
   // sees them — arrows are scrollback keys here, not editing keys.
   app.register_key(1065, [&] { scrollBy(-3); }, /*ctrl=*/false);
@@ -1584,7 +1606,7 @@ int main(int argc, char** argv) {
       fitPara(blk.para);
     }
   };
-  // Ctrl+T toggles thinking. cpptui decodes the Ctrl+T byte (20) into
+  // Ctrl+T toggles thinking. nexustui decodes the Ctrl+T byte (20) into
   // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
   // 20, which never matches).
   app.register_key('t', toggleThinking, /*ctrl=*/true);
@@ -1616,7 +1638,7 @@ int main(int argc, char** argv) {
   appendLine("·info", "nexus-agent ready — " +
                           std::to_string(cfg.llama.providers.size()) +
                           " provider(s) configured.");
-  // cpptui's App::run assigns initial focus BEFORE its first layout pass (all
+  // nexustui's App::run assigns initial focus BEFORE its first layout pass (all
   // widgets still measure 0x0), so collect_focusables finds nothing — the
   // input ends up unfocused and typing would do nothing. Focus it explicitly;
   // the focused flag persists through the loop.
