@@ -105,10 +105,11 @@ void fitParagraph(std::shared_ptr<Paragraph> p, int width) {
   if (!p) return;
   int w = width > 4 ? width : 100;
   // Measure with the SAME wrapping settings the renderer will use, and read
-  // preserve_whitespace off the paragraph itself so height stays in sync with
-  // how it's painted (a hardcoded false here would under-estimate height for
-  // indented code and clip it).
-  auto lines = Paragraph::wrap_text_static(p->text, w, 0, 0,
+  // preserve_whitespace + the indents off the paragraph itself so height
+  // stays in sync with how it's painted (hardcoded 0s here would
+  // under-estimate height for indented/hanging code and clip it).
+  auto lines = Paragraph::wrap_text_static(p->text, w, p->first_line_indent,
+                                           p->hanging_indent,
                                            p->preserve_whitespace);
   p->fixed_height = std::max(1, (int)lines.size());
 }
@@ -308,8 +309,24 @@ int main(int argc, char** argv) {
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
   // Borderless transcript: no frame/title; the panel_bg tint separates it from
   // the sidebar and prompt (claude-code's flat surface look).
+  // UNIFORM PADDING: every transcript row sits 1 cell off the LEFT and
+  // RIGHT screen edges — one structural inset here instead of per-row
+  // hacks, so all row types (you-band, ●, ↳, ✻, ∴) share one alignment.
+  // The scrollbar lives INSIDE the scrollable, so it keeps the right pad.
+  auto convo_pad = std::make_shared<Horizontal>();
+  auto left_pad = std::make_shared<Label>(StyledText(" "));
+  auto right_pad = std::make_shared<Label>(StyledText(" "));
+  for (auto* pad : {left_pad.get(), right_pad.get()}) {
+    pad->fixed_width = 1;
+    pad->fixed_height = 0;  // stretches with the row; it's chrome
+    pad->selectable = false;
+    pad->focusable = false;
+  }
+  convo_pad->add(left_pad);
+  convo_pad->add(transcript);
+  convo_pad->add(right_pad);
   auto convo_box = std::make_shared<Vertical>();
-  convo_box->add(transcript);
+  convo_box->add(convo_pad);
   main_area->add(convo_box);
 
   auto& theme = Theme::current();
@@ -338,6 +355,10 @@ int main(int argc, char** argv) {
     g->selectable = false;
     auto p = std::make_shared<Paragraph>(bodyText);
     p->tab_stop = false;  // matches appendPara: content stays mouse-selectable
+    // Preserve whitespace: agent replies embed fenced code and tool results
+    // carry indented output — the default wrap mode normalizes both into
+    // flush-left soup. Safe since the vendored char-count span fix.
+    p->preserve_whitespace = true;
     // Fit against the post-gutter width (fallback before first layout).
     auto row = std::make_shared<Horizontal>();
     row->add(g);
@@ -364,7 +385,32 @@ int main(int argc, char** argv) {
     transcript->scroll_offset = maxScroll;
   };
   // Add a fixed-height styled paragraph + follow tail. Returns it (live rows).
+  // Reflow rows when the transcript's real width changes (resize /
+  // soft-keyboard pop). Rows are fitted at add time; a resize re-fits every
+  // row once — on the next paint after the width actually changed.
+  int seenWidth = 0;          // last refitted transcript width
+  auto refitOnResize = [&]() {
+    if (transcript->width <= 0 || transcript->width == seenWidth) return;
+    seenWidth = transcript->width;
+    for (const auto& ch : transcript->get_children()) {
+      if (auto p = std::dynamic_pointer_cast<Paragraph>(ch)) {
+        fitPara(p);
+      } else if (auto row = std::dynamic_pointer_cast<Horizontal>(ch)) {
+        const auto& kids = row->get_children();
+        if (kids.size() == 2) {
+          if (auto bp = std::dynamic_pointer_cast<Paragraph>(kids[1])) {
+            const int gw = kids[0]->fixed_width;
+            fitPara(bp, transcript->width - gw);
+            row->fixed_height = bp->fixed_height;
+          }
+        }
+      }
+    }
+    scrollTail();
+  };
+
   auto appendPara = [&](const StyledText& st) -> std::shared_ptr<Paragraph> {
+    refitOnResize();  // rows added before first layout / after a resize
     auto p = std::make_shared<Paragraph>(st);
     p->tab_stop = false;
     fitPara(p);
@@ -418,11 +464,12 @@ int main(int argc, char** argv) {
                           StyledText().colored(text, theme.error)).body;
     StyledText st;
     if (who == "you") {
-      // Operator rows: violet prompt glyph + padding so the band isn't
-      // jammed against column 0 (opencode's ┃, cleaner). The ❯ mirrors the
-      // input line's gutter — "this is what you typed".
-      st.colored_bold("❯  ", theme.primary)
-          .colored(text, theme.foreground);
+      // Operator rows: plain band + leading space. No glyph — the ❯ was
+      // East-Asian-AMBIGUOUS width: cpptui painted it 2-cell (skip cell eats
+      // the following space) while fonts render it narrow, which showed as
+      // "❯w" with color bleeding into the text. The input rail is the
+      // affordance now.
+      st.colored(" " + text, theme.foreground);
     } else if (who == "agent") {
       st.colored(text, theme.foreground);
     } else if (who == "·cmd") {
@@ -440,6 +487,16 @@ int main(int argc, char** argv) {
       // when bg_color is non-default, so our message reads as a raised grey
       // slab against the pure-black transcript, exactly like Claude Code.
       p->bg_color = Color(55, 55, 55);
+      // PRESERVE the leading pad (and any exact spacing the operator typed):
+      // the default wrap mode normalizes whitespace, which ate the leading
+      // space entirely. Safe since the vendored char-count span fix — the
+      // old "bleed" artifact was the byte-offset bug, not preserve mode.
+      // Refit after the flag flip so the height matches the new wrapping.
+      p->preserve_whitespace = true;
+      // EVERY line padded off the band's left edge, not just the first —
+      // hanging_indent shifts wrapped + subsequent lines one cell in.
+      p->hanging_indent = 1;
+      fitPara(p);
     }
     return p;
   };
@@ -454,39 +511,43 @@ int main(int argc, char** argv) {
   // keeps its own LEADING SPACE for the same reason — cpptui paints the
   // solid cursor block at the Input's x+0 when empty, and the pad does NOT
   // shield that cell (the leading space does).
-  auto gutter = std::make_shared<Label>(StyledText(" "));
-  gutter->selectable = false;  // non-interactive chrome
-  gutter->focusable = false;   // MUST NOT grab focus: cpptui's collect_focusables
-                               // visits widgets in tree order, so a focusable
-                               // pad (added before the Input) would become
-                               // focusables[0] and steal initial focus from the
-                               // input line every render → idle repaint churn.
-  gutter->fixed_width = 1;     // one padding cell inside the frame
+  // Prompt row: a colored LEFT RAIL (1-cell strip) instead of a frame —
+  // matching rails on the input row and the status bar read as one
+  // connected bottom panel. The rail brightens violet while the input is
+  // focused, dims to the hairline grey otherwise (reflectFocus below).
+  // No pad glyph: typed text starts one cell in, behind the rail.
+  auto prompt_rail = std::make_shared<Label>(StyledText(" "));
+  prompt_rail->selectable = false;  // non-interactive chrome
+  prompt_rail->focusable = false;   // MUST NOT grab focus (see gutter note:
+                                    // collect_focusables order would steal it)
+  prompt_rail->fixed_width = 1;
   auto input = std::make_shared<Input>();
   input->placeholder = " Message the agent…";
   input->cursor_color = theme.foreground;  // white cursor, not the orange accent
   auto prompt_box = std::make_shared<Horizontal>();
   prompt_box->fixed_height = 1;  // just the input row
-  prompt_box->add(gutter);
+  prompt_box->add(prompt_rail);
   prompt_box->add(input);
-  // Framed prompt: a rounded one-row border gives the input line structure
-  // (the fully-borderless look read as unanchored against the left edge).
-  // Focus tints the frame via reflectFocus below.
-  auto prompt_border = std::make_shared<Border>(BorderStyle::Rounded);
-  prompt_border->add(prompt_box);
-  prompt_border->fixed_height = 3;
-  main_area->add(prompt_border);
 
-  // Focus affordance: the prompt frame lights up when the input is focused.
+  // Focus affordance: BOTH rails (input + status) follow input focus — the
+  // connected-rail panel glows violet while typing, dims in dialogs.
+  auto status_rail = std::make_shared<Label>(StyledText(" "));
+  status_rail->selectable = false;
+  status_rail->focusable = false;
+  status_rail->fixed_width = 1;
   auto reflectFocus = [&]() {
-    prompt_border->set_color(input->has_focus()
-                                 ? Theme::current().border_focus
-                                 : Theme::current().border);
+    const Color rail =
+        input->has_focus() ? Theme::current().border_focus : Theme::current().border;
+    prompt_rail->bg_color = rail;
+    status_rail->bg_color = rail;
   };
   bool lastFocused = true;  // cache so we only repaint on a real transition
 
   main_row->add(main_area);
   root->add(main_row);
+  // Bottom panel: input row + status row, both full width, both carrying
+  // the rail at the far left.
+  root->add(prompt_box);
 
   // === status bar: spinner · model · <gap> · tokens · hint =================
   // Layout: left cluster (spinner, model+effort) hugs the left edge; a
@@ -610,7 +671,13 @@ int main(int argc, char** argv) {
     // (The [2] filler width self-syncs at render time — PinnedStatusBar.)
   };
   status->tab_stop = false;
-  root->add(status);
+  // Status row: rail + bar (bar flexes the remaining width). The rail
+  // matches the input row's — one connected bottom panel.
+  auto status_row = std::make_shared<Horizontal>();
+  status_row->fixed_height = 1;
+  status_row->add(status_rail);
+  status_row->add(status);
+  root->add(status_row);
   setStatus(false, /*tickSpinner=*/false);
 
   // Selecting a file in the tree stages its path into the input line so the
@@ -620,7 +687,6 @@ int main(int argc, char** argv) {
     std::string path = p.generic_string();
     input->set_value(path);
     appendLine("·info", "open " + path);
-    app.update();
   });
 
   // === per-turn live widgets + stream buffers ================================
@@ -630,7 +696,6 @@ int main(int argc, char** argv) {
   std::shared_ptr<Horizontal> liveReplyRow;   // its "● " gutter row container
   std::chrono::steady_clock::time_point turnStart;
   bool liveConsumed = false;  // final ReplyChunk overwrote the live block
-  int seenWidth = 0;          // last refitted transcript width
 
   // Collapsible thinking blocks (claudex pattern): while the model thinks the
   // block is a live header only; on turn end it collapses to a one-line
@@ -647,15 +712,10 @@ int main(int argc, char** argv) {
   std::vector<ThinkBlock> collapsedThink;
 
   // Mid-turn Info/tool events are DEFERRED here instead of appended
-  // immediately. Worker events race the 80ms flush timer: a tool row can
-  // land before flushFeed has painted the thinking header, sitting ABOVE
-  // "∴ Thinking…" in the final transcript — the "output is all over the
-  // place" interleave bug. Whole events queue (type preserved); draining
-  // happens (a) in flushFeed directly after the thinking block paints and
-  // (b) at turn end before the timer stops — so transcript order is
-  // deterministic: thinking header first, then tool/Info rows in arrival
-  // order, every time.
-  std::vector<agent::AgentEvent> pendingRows;
+  // (The old pendingRows deferral queue is GONE: event-driven painting via
+  // App::post means the thinking header paints on the first reasoning
+  // delta, so tool/Info rows that arrive later always land below it —
+  // deterministic order with zero queuing.)
 
   // UI-side prompt queue (kimi-code queue semantics): Enter while a turn is
   // busy parks the text here — NOT on the worker mailbox, so Ctrl+S can
@@ -848,228 +908,129 @@ int main(int argc, char** argv) {
     return s;
   };
 
-  // Flush-loop repaint dedup state (CPU discipline 2026-09-17): skip
-  // set_styled+fitPara (the expensive wrap) when the painted content is
-  // byte-identical to the last flush. Reset per turn in BusyChanged(1).
-  std::string lastThinkHeader;
-  size_t lastReasoningLen = 0;
-  std::string lastLiveReplyPaint;
-  // Spinner cadence state (see flushFeed tail).
-  std::chrono::steady_clock::time_point lastSpinnerTick =
-      std::chrono::steady_clock::now();
+  // === Event-driven painting (cpptui-native) ===============================
+  // The docs' model: worker events arrive via App::post, the loop drains
+  // ALL queued callbacks and paints ONCE — coalescing is the framework's
+  // job. There is NO content flush timer. The ONLY timer left is a 250ms
+  // busy-tick that animates the spinner + the thinking-header's elapsed
+  // seconds (the two things that move with no content arriving).
 
-  auto flushFeed = [&]() {
-    bool any = false;
 
-    // (0a) Focus chrome: re-check each poll so a dialog's unfocus/refocus of
-    // the Input mid-turn flips the frames accurately (no per-key hook exists).
+  // Header line for the live/collapsed thinking block.
+  auto buildThinkHeader = [&](size_t rlen) {
+    float elapsed = std::chrono::duration<float>(
+                        std::chrono::steady_clock::now() - turnStart)
+                        .count();
+    return "∴ Thinking… " + std::to_string((int)elapsed) + "s · " +
+           prettyCount((rlen + 3) / 4) + " tok" +
+           (showThinking ? "" : " (Ctrl+T to expand)");
+  };
+
+  // Paint the live blocks from the delta buffers. Runs ON THE UI THREAD via
+  // App::post (one post per delta; the loop coalesces the redraws).
+  auto paintLiveBlocks = [&]() {
+    // Focus chrome: dialogs unfocus the Input; keep the rails honest.
     {
       bool focused = input->has_focus();
       if (focused != lastFocused) {
         lastFocused = focused;
         reflectFocus();
-        any = true;
       }
     }
-
-    // (0) Re-derive followTail from scroll position: wheel/trackpad scrolling
-    // sets the offset directly on the widget and never touches our flag;
-    // treat "offset >= maxScroll" as following again, and offset < max as the
-    // user having scrolled away. The ±1 slack covers content races.
+    refitOnResize();
+    // Re-derive followTail (wheel/trackpad set scroll_offset directly) and
+    // re-pin the tail: ScrollableVertical never clamps scroll_offset.
     {
       int maxScroll =
           std::max(0, transcript->content_height - transcript->height);
       followTail = transcript->scroll_offset >= maxScroll - 1;
     }
-    // (1) Re-pin the tail every tick. Content is appended between frames and
-    // ScrollableVertical never clamps scroll_offset, so this is the reliable
-    // place to keep the newest message at the bottom after each layout.
-    // scrollTail() is a no-op when followTail is false (user scrolled up).
-    int prevScroll = transcript->scroll_offset;
     scrollTail();
-    if (transcript->scroll_offset != prevScroll) any = true;
 
-    // (2) Reflow paragraph heights whenever the real width changes (resize /
-    // soft-keyboard pop/hide). Paragraphs are fitted at add-time against a
-    // fallback width (0 before first layout), so a terminal that changed size
-    // otherwise renders with clipped heights.
-    if (transcript->width > 0 && transcript->width != seenWidth) {
-      seenWidth = transcript->width;
-      for (const auto& ch : transcript->get_children()) {
-        if (auto p = std::dynamic_pointer_cast<Paragraph>(ch)) {
-          fitPara(p);
-        } else if (auto row = std::dynamic_pointer_cast<Horizontal>(ch)) {
-          // Gutter row: refit the body paragraph against the post-gutter
-          // width and re-pin the row height to match.
-          const auto& kids = row->get_children();
-          if (kids.size() == 2) {
-            if (auto bp = std::dynamic_pointer_cast<Paragraph>(kids[1])) {
-              const int gw = kids[0]->fixed_width;
-              fitPara(bp, transcript->width - gw);
-              row->fixed_height = bp->fixed_height;
-            }
-          }
-        }
-      }
-      scrollTail();
-      any = true;
-    }
-
-    // (3) Fold live reasoning/content deltas into the live paragraphs.
     bool haveReasoning = false;
     std::string liveReply;
-    bool dirty = false;
     {
       std::lock_guard<std::mutex> lk(feed.m);
-      dirty = feed.dirty;
-      if (dirty) {
-        if (!feed.reasoning.empty()) haveReasoning = true;
-        liveReply = liveReplyText(feed.content);
-      }
+      if (!feed.reasoning.empty()) haveReasoning = true;
+      liveReply = liveReplyText(feed.content);
+      feed.dirty = false;
     }
-    if (dirty && haveReasoning) {
+    if (haveReasoning) {
       if (!thinkingPara) {
         thinkingPara = appendPara(StyledText());
+        // Preserve whitespace in the reasoning body: models embed code
+        // blocks (fenced, indented) in their thinking. Safe since the
+        // vendored char-count span fix.
+        thinkingPara->preserve_whitespace = true;
+        fitPara(thinkingPara);
       }
-      // Fully-collapsed live thinking (claudex pattern): when showThinking is
-      // off the block is a HEADER ONLY — "∴ Thinking… Ns · M tok (Ctrl+T to
-      // expand)". No tail preview: the preview had to rewrap/refit on every
-      // flush (re-render churn) and its interleave with live tool rows read
-      // as corruption. Ctrl+T expands to the full dim-italic body. All spans
-      // share the one dim tint, so the paint is uniform.
-      //
-      // CPU discipline (2026-09-17): the header only changes once a second
-      // (elapsed) or when tokens tick — re-styling + re-wrapping it every
-      // flush was pure waste at 6+Hz. Read the SIZE under the lock (no copy)
-      // and rebuild the paint only when the header text or the expanded-body
-      // length actually changed.
       const Color dimColor = theme.input_placeholder;
       size_t rlen = 0;
+      std::string rt;
       {
         std::lock_guard<std::mutex> lk(feed.m);
         rlen = feed.reasoning.size();
+        if (showThinking) rt = feed.reasoning;
       }
-      float elapsed = std::chrono::duration<float>(
-                          std::chrono::steady_clock::now() - turnStart)
-                          .count();
-      size_t estTokens = (rlen + 3) / 4;
-      std::string header =
-          "∴ Thinking… " + std::to_string((int)elapsed) + "s · " +
-          prettyCount(estTokens) + " tok" +
-          (showThinking ? "" : " (Ctrl+T to expand)");
-      const bool bodyChanged = rlen != lastReasoningLen;
-      if (header != lastThinkHeader || bodyChanged) {
-        lastThinkHeader = header;
-        lastReasoningLen = rlen;
-        StyledText st;
-        st.colored(header + "\n", dimColor);
-        if (showThinking) {
-          std::string rt;
-          {
-            std::lock_guard<std::mutex> lk(feed.m);
-            rt = feed.reasoning;
-          }
-          st.colored_italic(rt, dimColor);
-        }
-        thinkingPara->set_styled(st);
-        fitPara(thinkingPara);
-        any = true;
-      }
+      StyledText st;
+      st.colored(buildThinkHeader(rlen) + "\n", dimColor);
+      if (showThinking) st.colored_italic(rt, dimColor);
+      thinkingPara->set_styled(st);
+      fitPara(thinkingPara);
     }
-    if (dirty && !liveReply.empty()) {
+    if (!liveReply.empty()) {
       if (!liveReplyPara) {
         // Live reply stream paints inside a "● " gutter row; only the body
-        // paragraph updates per flush.
+        // paragraph updates per delta.
         auto gr = addGutterRow("● ", theme.foreground, StyledText());
         liveReplyRow = gr.row;
         liveReplyPara = gr.body;
       }
-      // Same dedup discipline: re-styling + re-wrapping an unchanged body
-      // every flush is the dominant in-turn CPU cost after the full repaint.
-      if (liveReply != lastLiveReplyPaint) {
-        lastLiveReplyPaint = liveReply;
-        StyledText st;
-        st.colored(liveReply, theme.foreground);
-        liveReplyPara->set_styled(st);
-        fitPara(liveReplyPara, transcript->width - 2);
-        if (liveReplyRow)
-          liveReplyRow->fixed_height = liveReplyPara->fixed_height;
-        any = true;
-      }
-    }
-    if (dirty) {
-      std::lock_guard<std::mutex> lk(feed.m);
-      feed.dirty = false;
-    }
-    // Drain queued tool/Info rows AFTER the thinking block painted this
-    // tick, so they always sit below the thinking header (see pendingRows).
-    if (!pendingRows.empty()) {
-      for (const auto& rowEv : pendingRows) {
-        if (rowEv.type == agent::AgentEvent::Info)
-          appendLine("·info", rowEv.text);
-        else
-          renderToolEvent(rowEv);
-      }
-      pendingRows.clear();
-      any = true;
-    }
-    // The transcript needs a redraw whenever content moved (fresh para, tail
-    // re-pin, width refit). The status bar needs a redraw whenever we flushed
-    // (token counters may have ticked) OR once per flush while busy (spinner
-    // must keep animating even when no content delta arrives). The full-render
-    // cost is bounded by the 80ms flush interval, not by content change.
-    // CPU discipline: full app.update() only when content actually moved
-    // (any) OR the spinner frame is due (~5Hz — the spinner is the only
-    // thing that must animate during silent waits; token-gauge refreshes
-    // ride the same cadence). The old "any || isBusy" repainted the whole
-    // screen 12.5x/s for a two-glyph spinner.
-    bool isBusy = busyNow.load();
-    bool spinnerDue = false;
-    if (isBusy) {
-      auto now = std::chrono::steady_clock::now();
-      if (now - lastSpinnerTick >= std::chrono::milliseconds(200)) {
-        lastSpinnerTick = now;
-        spinnerDue = true;
-      }
-    }
-    if (any || spinnerDue) {
-      scrollTail();
-      setStatus(isBusy, /*tickSpinner=*/spinnerDue);
-      app.update();
+      liveReplyPara->set_styled(
+          StyledText().colored(liveReply, theme.foreground));
+      fitPara(liveReplyPara, transcript->width - 2);
+      if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
     }
   };
 
-  // Coalescing flush timer: redraws ≤~6.25Hz ONLY while the agent is busy —
-  // cpptui unconditionally marks needs_render=true after every timer callback,
-  // so leaving an 80ms timer armed forever spins the loop with full-screen
-  // paints on idle terminals (the 10%-CPU bug). Track the timer id here so
-  // changes to busy state can add/remove it.
-  TimerId flushTimer{};
-  std::atomic<bool> flushAlive{false};
-  auto startFlush = [&]() {
-    if (flushAlive.exchange(true)) return;  // already armed
-    flushTimer = app.add_timer(80, flushFeed);
+  // Busy-tick: the only timer. Animates the spinner + refreshes the thinking
+  // header's elapsed seconds between deltas. App::run marks needs_render
+  // after every timer callback — no explicit app.update() needed here.
+  auto uiTick = [&]() {
+    refitOnResize();
+    if (busyNow.load()) {
+      setStatus(true, /*tickSpinner=*/true);
+      if (thinkingPara && !showThinking) {
+        size_t rlen = 0;
+        {
+          std::lock_guard<std::mutex> lk(feed.m);
+          rlen = feed.reasoning.size();
+        }
+        thinkingPara->set_styled(StyledText().colored(
+            buildThinkHeader(rlen) + "\n", theme.input_placeholder));
+        fitPara(thinkingPara);
+      }
+    }
   };
-  auto stopFlush = [&]() {
-    if (!flushAlive.exchange(false)) return;
-    app.remove_timer(flushTimer);
+  TimerId tickTimer{};
+  std::atomic<bool> tickAlive{false};
+  auto startTick = [&]() {
+    if (tickAlive.exchange(true)) return;  // already armed
+    tickTimer = app.add_timer(250, uiTick);
+  };
+  auto stopTick = [&]() {
+    if (!tickAlive.exchange(false)) return;
+    app.remove_timer(tickTimer);
   };
 
   // --- agent event wiring -----------------------------------------------------
-  agent.setEventSink([&app, &appendLine, &setStatus, &feed,
-                      &thinkingPara, &liveReplyPara, &liveReplyRow,
-                      &liveConsumed, &turnStart,
-                      &fitPara, &theme, &transcript, &busyNow, &agent, &input,
-                      &cfg, &pendingAsk, &prettyCount, &collapsedThink,
-                      &showThinking, &startFlush, &stopFlush,
-                      &pendingRows, &queuedPrompts, &renderToolEvent,
-                      &addAgentRow, &liveToolRows, &lastThinkHeader,
-                      &lastReasoningLen, &lastLiveReplyPaint,
-                      &reflectFocus, &lastFocused](const agent::AgentEvent& ev) {
+  agent.setEventSink([&](const agent::AgentEvent& ev) {
     switch (ev.type) {
       case agent::AgentEvent::ReasonChunk:
       case agent::AgentEvent::TextChunk: {
-        // Worker thread: append to the buffers; the 80ms timer flushes.
+        // cpptui-native painting: fold the delta under the lock, post ONE
+        // paint pass; the loop drains queued posts and redraws once. No
+        // timer, no polling, no dedup caches (docs/core-concepts.md).
         std::lock_guard<std::mutex> lk(feed.m);
         if (ev.type == agent::AgentEvent::ReasonChunk) {
           feed.reasoning += ev.text;
@@ -1077,7 +1038,8 @@ int main(int argc, char** argv) {
           feed.content += ev.text;
         }
         feed.dirty = true;
-        return;  // no app.update needed — the timer redraws
+        app.post([&paintLiveBlocks]() { paintLiveBlocks(); });
+        return;
       }
       default:
         break;
@@ -1086,10 +1048,8 @@ int main(int argc, char** argv) {
               &liveReplyPara, &liveReplyRow, &liveConsumed, &turnStart,
               &fitPara, &theme, &transcript,
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
-              &collapsedThink, &showThinking, &startFlush, &stopFlush,
-              &pendingRows, &queuedPrompts, &renderToolEvent, &addAgentRow,
-              &liveToolRows, &lastThinkHeader, &lastReasoningLen,
-              &lastLiveReplyPaint,
+              &collapsedThink, &showThinking, &startTick, &stopTick,
+              &queuedPrompts, &renderToolEvent, &addAgentRow, &liveToolRows,
               &reflectFocus, &lastFocused, ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
@@ -1112,23 +1072,14 @@ int main(int argc, char** argv) {
           appendLine("!error", ev.text);
           break;
         case agent::AgentEvent::Info:
-          // Mid-turn Info lines queue (see pendingRows) so they always land
-          // below the thinking header; off-turn lines (e.g. /models's
-          // "fetching models …") print immediately.
-          if (busyNow.load())
-            pendingRows.push_back(ev);
-          else
-            appendLine("·info", ev.text);
+          // Event-driven order: the thinking header paints on the FIRST
+          // reasoning delta (posted), so by the time any tool/Info row
+          // arrives the header already sits above — no deferral queue.
+          appendLine("·info", ev.text);
           break;
         case agent::AgentEvent::ToolCallStart:
         case agent::AgentEvent::ToolCallEnd:
-          // Same deferral as Info: tool rows must never out-rank the live
-          // thinking header (see pendingRows).
-          if (busyNow.load()) {
-            pendingRows.push_back(ev);
-          } else {
-            renderToolEvent(ev);
-          }
+          renderToolEvent(ev);
           break;
         case agent::AgentEvent::ModelsFetched: {
           std::istringstream ss(ev.text);
@@ -1156,7 +1107,6 @@ int main(int argc, char** argv) {
               cfg.llama.model = id;
               appendLine("·cmd", "model set to " + id);
               setStatus(busyNow.load(), /*tickSpinner=*/false);
-              app.update();
               if (auto d = dlg_weak.lock()) d->dismiss();
             };
             btn->set_on_click(pick);
@@ -1203,7 +1153,6 @@ int main(int argc, char** argv) {
           pendingAsk.store(true);
           // Also park the model-visible status (spinner does "thinking").
           setStatus(true, /*tickSpinner=*/false);
-          app.update();
           break;
         }
         case agent::AgentEvent::BusyChanged: {
@@ -1211,8 +1160,8 @@ int main(int argc, char** argv) {
           busyNow.store(nowBusy);
           setStatus(nowBusy, /*tickSpinner=*/false);
           if (nowBusy) {
-            // Spin up the flush timer for this turn.
-            startFlush();
+            // Arm the busy-tick (spinner + thinking-header seconds).
+            startTick();
             // New turn: reset live state.
             std::lock_guard<std::mutex> lk(feed.m);
             feed.reasoning.clear();
@@ -1222,18 +1171,11 @@ int main(int argc, char** argv) {
             liveReplyPara.reset();
             liveReplyRow.reset();
             liveToolRows.clear();
-            pendingRows.clear();
             liveConsumed = false;
-            // Repaint-dedup state: force the first flush of the new turn to
-            // actually paint (empty markers mean "differs").
-            lastThinkHeader.clear();
-            lastReasoningLen = 0;
-            lastLiveReplyPaint.clear();
             turnStart = std::chrono::steady_clock::now();
           } else {
             // Turn complete: collapse the live thinking block to the header
             // line ONLY — "∴ Thought for Xs · N tokens (Ctrl+T toggles)".
-            // No tail preview (claudex pattern; see the flushFeed comment).
             if (thinkingPara) {
               std::string rt;
               { std::lock_guard<std::mutex> lk(feed.m); rt = feed.reasoning; }
@@ -1253,18 +1195,8 @@ int main(int argc, char** argv) {
               collapsedThink.push_back({thinkingPara, rt, summary.str()});
               thinkingPara.reset();
             }
-            // Drain rows still queued (the last flush may have fired before
-            // busy flipped) — always below the collapsed header, then stop.
-            for (const auto& rowEv : pendingRows) {
-              if (rowEv.type == agent::AgentEvent::Info)
-                appendLine("·info", rowEv.text);
-              else
-                renderToolEvent(rowEv);
-            }
-            pendingRows.clear();
-            // Turn finished → stop the flush timer (which would otherwise
-            // force full-screen render 12.5x/s even in idle, the hot-loop bug).
-            stopFlush();
+            // Turn finished → disarm the busy-tick.
+            stopTick();
             // Dispatch the oldest queued prompt (if any): kimi's turn-ended
             // drain. The queue head was already painted as a "you" row when
             // it was queued — don't repaint it now.
@@ -1279,7 +1211,6 @@ int main(int argc, char** argv) {
         default:
           break;
       }
-      app.update();
     });
   });
 
@@ -1384,7 +1315,6 @@ int main(int argc, char** argv) {
                         &agent, &app, &appendLine]() {
              agent.setSession(id);
              appendLine("·cmd", "session → " + id);
-             app.update();
              if (auto d = dlg_weak.lock()) d->dismiss();
            };
            btn->set_on_click(pick);
@@ -1431,7 +1361,6 @@ int main(int argc, char** argv) {
              Theme::set_theme(nexus::themeFromName(name));
              cfg.theme = name;
              appendLine("·cmd", "theme set to " + name);
-             app.update();
              if (auto d = dlg_weak.lock()) d->dismiss();
            };
            btn->set_on_click(pick);
@@ -1502,7 +1431,6 @@ int main(int argc, char** argv) {
         queuedPrompts.clear();
         agent.steer(merged);
         appendLine("·info", "steering the queued prompt(s) into the turn…");
-        app.update();
       }
       return;
     }
@@ -1515,7 +1443,6 @@ int main(int argc, char** argv) {
       pendingAsk.store(false);
       appendLine("you", text);
       agent.answerAsk(text);
-      app.update();
       return;
     }
     if (pendingAsk.load()) {
@@ -1533,12 +1460,10 @@ int main(int argc, char** argv) {
         if (nm->empty()) continue;
         if (text == *nm) {
           cmd.run("");
-          app.update();
           return;
         }
         if (text.rfind(*nm + " ", 0) == 0) {
           cmd.run(text.substr(nm->size() + 1));
-          app.update();
           return;
         }
       }
@@ -1548,7 +1473,6 @@ int main(int argc, char** argv) {
     // it rather than silently sending a typo'd slash command to the model.
     if (text[0] == '/') {
       appendLine("·error", "unknown command: " + text + " (try /help)");
-      app.update();
       return;
     }
 
@@ -1582,7 +1506,6 @@ int main(int argc, char** argv) {
     } else {
       if (!agent.submit(text)) appendLine("!error", "agent is shutting down");
     }
-    app.update();
   };
   auto onEnter = [&]() { submitInput(false); };
   app.register_key(13, onEnter, false, false, false, /*consume=*/false);
@@ -1598,7 +1521,6 @@ int main(int argc, char** argv) {
       if (d->is_open) return;
     agent.interrupt();
     appendLine("·cmd", "interrupting current generation...");
-    app.update();
   };
   // consume=false so Esc still reaches an open dialog when cancel opts out.
   app.register_key(27, cancel, false, false, false, /*consume=*/false);
@@ -1622,7 +1544,6 @@ int main(int argc, char** argv) {
     transcript->scroll_offset += delta;
     if (transcript->scroll_offset > maxScroll) transcript->scroll_offset = maxScroll;
     if (transcript->scroll_offset < 0) transcript->scroll_offset = 0;
-    app.update();
   };
   app.register_key(1001, [&] { scrollBy(-transcript->height); }, /*ctrl=*/false);
   app.register_key(1002, [&] { scrollBy(+transcript->height); }, /*ctrl=*/false);
@@ -1635,12 +1556,10 @@ int main(int argc, char** argv) {
   app.register_key(1003, [&] {
     followTail = false;
     transcript->scroll_offset = 0;
-    app.update();
   }, /*ctrl=*/false);
   app.register_key(1004, [&] {
     followTail = true;
     scrollTail();
-    app.update();
   }, /*ctrl=*/false);
 
   // Toggle "show thinking" (Ctrl+T): delegates to a parallel lambda that
@@ -1664,7 +1583,6 @@ int main(int argc, char** argv) {
       blk.para->set_styled(st);
       fitPara(blk.para);
     }
-    app.update();
   };
   // Ctrl+T toggles thinking. cpptui decodes the Ctrl+T byte (20) into
   // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
@@ -1682,7 +1600,6 @@ int main(int argc, char** argv) {
                "keys: Up/Dn/PgUp/PgDn scroll · Home/End jump · Ctrl+T think · "
                "Enter send/queue · Ctrl+S steer · Esc/Ctrl+G interrupt · "
                "Ctrl+P commands");
-    app.update();
   };
   app.register_key('p', openCommands, /*ctrl=*/true);
 

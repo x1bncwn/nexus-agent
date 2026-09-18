@@ -24,10 +24,12 @@ def envelope(text):
     return json.dumps({'messages': [{'message': text}], 'tool_calls': []})
 
 
-def sse_chunk(content=None, finish=None, usage=None):
+def sse_chunk(content=None, finish=None, usage=None, reasoning=None):
     delta = {}
     if content is not None:
         delta['content'] = content
+    if reasoning is not None:
+        delta['reasoning_content'] = reasoning
     chunk = {'id': 'chatcmpl-loadtest', 'object': 'chat.completion.chunk',
              'created': int(time.time()), 'model': MODEL,
              'choices': [{'index': 0, 'delta': delta,
@@ -93,6 +95,73 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+            return
+        mode = self._mode()
+        if mode == 'think':
+            # Reasoning-visible stream: reasoning_content deltas carry a
+            # whitespace-heavy payload (fenced code: indentation, blank
+            # lines, tabs, aligned columns), then the final content
+            # envelope repeats the same payload so the UI test can compare
+            # reply-rendering vs reasoning-rendering. 30ms inter-chunk drip
+            # keeps the turn alive long enough to Ctrl+T mid-flight.
+            think = (
+                'Whitespace test payload follows in fenced blocks.\\n'
+                '\\n'
+                '```cpp\\n'
+                'namespace nexus {\\n'
+                'class Client {\\n'
+                'public:\\n'
+                '  void connect();\\n'
+                '\\n'
+                'private:\\n'
+                '  std::string endpoint_;\\n'
+                '  int retries_ = 3;\\n'
+                '};\\n'
+                '} // namespace nexus\\n'
+                '```\\n'
+                '\\n'
+                '```json\\n'
+                '{\\n'
+                '  "messages": [\\n'
+                '    {"role": "system", "content": "line one"},\\n'
+                '    {"role": "user", "content": "line two"}\\n'
+                '  ],\\n'
+                '  "tool_calls": []\\n'
+                '}\\n'
+                '```\\n'
+                '\\n'
+                '```text\\n'
+                'name  type  default\\n'
+                'stream  bool  false\\n'
+                'top_k  int  unset\\n'
+                '```\\n'
+                '\\n'
+                '```cpp\\n'
+                'if (tabs) {\\n'
+                '\\trender();\\n'
+                '}\\n'
+                '```\\n'
+            )
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(reasoning='').encode())
+                frag = 160
+                for i in range(0, len(think), frag):
+                    self._send(sse_chunk(reasoning=think[i:i + frag]).encode())
+                    time.sleep(0.03)
+                full = envelope(think)
+                for i in range(0, len(full), frag):
+                    self._send(sse_chunk(content=full[i:i + frag]).encode())
+                    time.sleep(0.03)
+                self._send(sse_chunk(finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         delay = 0.05 if mode == 'drip' else 0.0
         total = 200 * 1024 if mode == 'flood' else 2048

@@ -11,3 +11,9 @@ Local patches (deltas over upstream):
    color attributes bled across span boundaries).
 2. StyledText::colored_italic(text, color) added — combined color+style
    setter upstream lacks (reasoning blocks are dim+italic in one span).
+3. char_display_width: Misc Symbols (2600-26FF) + Dingbats (2700-27BF)
+   measure 1 cell, not 2 (East-Asian-AMBIGUOUS; Western terminals render
+   them narrow — the 2-cell measurement desynced the cell grid from the
+   physical screen, corrupting diff-updates after ✻/❯-class glyphs).
+4. prepare_text_for_render expands TABs to 4 spaces — raw control chars
+   must never reach the cell grid (terminal tab stops shifted lines).

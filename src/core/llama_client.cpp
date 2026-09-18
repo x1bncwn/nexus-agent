@@ -2682,6 +2682,12 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
                         std::to_string(inflight.size()),
                     Logger::DEBUG, "llama_client");
         if (turnSink) turnSink(true);  // turn admitted → UI busy
+        // CRITICAL: a fresh turn must CLEAR any latched operator cancel —
+        // generate() does this at entry (resetCancel()), but the async
+        // admission path never did, so one Esc permanently poisoned the
+        // progress callback: every subsequent request aborted at its first
+        // progress tick with "CURL error: request failed".
+        resetCancel();
 
         // Step 5: the request is now in `inflight` at phase BuildingBody. The
         // completion-pull loop below calls stepInflight for it on the very next
@@ -3282,6 +3288,18 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   case InflightPhase::InflightHTTP: {
     long code = req.lastHttpCode;
     if (code == 0) {
+      // OPERATOR CANCEL (Esc): the progress callback aborted the in-flight
+      // transfer on purpose — this is not a provider failure. Surfacing the
+      // raw "CURL error" envelope painted a scary error as the agent's own
+      // reply. Emit a quiet, honest note instead.
+      if (isCancelRequested()) {
+        Logger::log("[async-cancel] req=" + std::to_string(req.reqId) +
+                        " aborted by operator",
+                    Logger::INFO, "llama_client");
+        req.phase = InflightPhase::Done;
+        req.finalContent = makeErrorEnvelope("(turn interrupted)");
+        return false;
+      }
       // No response from server (CURL error / connection failure). The
       // previous Step 4 path tried a 429-style rotation here, but the
       // synchronous generate():1127-1130 just breaks out with a CURL

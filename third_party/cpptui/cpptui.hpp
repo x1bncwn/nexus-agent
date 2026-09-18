@@ -201,11 +201,16 @@ struct TextHelper {
         (codepoint >= 0x3300 && codepoint <= 0x33FF) ||
         (codepoint >= 0xFE30 && codepoint <= 0xFE4F) ||
         (codepoint >= 0x1F300 && codepoint <= 0x1F9FF) ||
-        (codepoint >= 0x1FA00 && codepoint <= 0x1FAFF) ||
-        (codepoint >= 0x2600 && codepoint <= 0x26FF) ||
-        (codepoint >= 0x2700 && codepoint <= 0x27BF)) {
+        (codepoint >= 0x1FA00 && codepoint <= 0x1FAFF)) {
       return 2;
     }
+    // nexus-agent patch: Misc Symbols (2600-26FF) and Dingbats (2700-27BF)
+    // are East-Asian-AMBIGUOUS, not wide — Western terminals and fonts
+    // render them 1 cell (✻ ✂ ❯ ✿ …). Treating them as 2 made the cell
+    // grid disagree with the physical screen by one column per glyph,
+    // which corrupted every diff-update after such a glyph (interleaved
+    // fragments like "❯w", "Kp4"). Removed from the wide list; genuine
+    // wide emoji (1F300+) stay 2.
     return 1;
   }
 
@@ -242,6 +247,21 @@ struct TextHelper {
     std::vector<CharInfo> chars;
     size_t pos = 0;
     while (pos < text.size()) {
+      // nexus-agent patch: expand TABs to 4 spaces BEFORE decoding — a raw
+      // '\t' CharInfo used to be written into the cell grid with width 0
+      // (the <0x20 guard), and when the diff renderer emitted that byte the
+      // TERMINAL jumped to its own tab stop, shifting every following cell
+      // on the line. Never emit control characters into the grid.
+      if (text[pos] == '\t') {
+        for (int i = 0; i < 4; ++i) {
+          CharInfo sp;
+          sp.content = " ";
+          sp.display_width = 1;
+          chars.push_back(sp);
+        }
+        ++pos;
+        continue;
+      }
       uint32_t codepoint;
       int byte_len;
       if (utf8_decode_codepoint(text, pos, codepoint, byte_len)) {
