@@ -117,10 +117,13 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self._send(sse_chunk(content='').encode())
                 frag = 64
-                for i in range(0, len(payload), frag):
-                    self._send(sse_chunk(content=payload[i:i + frag]).encode())
+                body, tailfrag = payload[:-frag], payload[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
                     time.sleep(0.03)
-                self._send(sse_chunk(finish=('length' if first else 'stop'),
+                # NIM terminal shape: last fragment + finish_reason together.
+                self._send(sse_chunk(content=tailfrag,
+                                     finish=('length' if first else 'stop'),
                                      usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
@@ -186,7 +189,9 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(full), frag):
                     self._send(sse_chunk(content=full[i:i + frag]).encode())
                     time.sleep(0.03)
-                self._send(sse_chunk(finish='stop',
+                # NIM terminal shape: last fragment + finish_reason together.
+                body, tail = full[:-frag], full[-frag:]
+                self._send(sse_chunk(content=tail, finish='stop',
                                      usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):

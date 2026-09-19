@@ -1147,8 +1147,11 @@ int main(int argc, char** argv) {
         thinkingPara = appendPara(StyledText());
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the
-        // vendored char-count span fix.
+        // vendored char-count span fix. hanging_indent=2: every line
+        // AFTER the header (i.e. the whole body, every paragraph in it)
+        // sits 2 cells in — uniform reasoning-block indentation.
         thinkingPara->preserve_whitespace = true;
+        thinkingPara->hanging_indent = 2;
         fitPara(thinkingPara);
       }
       const Color dimColor = theme.input_placeholder;

@@ -68,24 +68,33 @@ class OpenAiSseAdapter : public SseAdapter {
       // ("stop" | "length" | ...). "length" means the reply was clipped at
       // the token limit — the engine auto-continues on it, so the reason
       // MUST reach the fold (it was silently dropped before).
+      //
+      // CRITICAL: the SAME terminal chunk often carries the FINAL content
+      // delta too (NIM's shape: {"choices":[{"delta":{"content":"…"},
+      // "finish_reason":"stop"}],"usage":…}). Emitting done and `continue`ing
+      // DROPPED that last fragment — every envelope lost its tail, was cut
+      // mid-JSON, and the model spiraled through nudge loops apologizing
+      // for "malformed" output that was OUR truncation. So: capture the
+      // reason here, fall THROUGH to the delta extraction below, and emit
+      // the done event AFTER the chunk's content has been processed.
+      std::string finishReason;
       if (root.isMember("choices") && root["choices"].isArray() &&
           !root["choices"].empty()) {
         const Json::Value& fr = root["choices"][0].get("finish_reason", Json::Value());
-        if (fr.isString() && !fr.asString().empty()) {
-          SseEvent e;
-          e.kind = SseEvent::Kind::done;
-          e.finishReason = fr.asString();
-          if (root.isMember("usage") && !root["usage"].isNull())
-            e.usage = root["usage"];
-          out.push_back(std::move(e));
-          continue;
-        }
+        if (fr.isString() && !fr.asString().empty()) finishReason = fr.asString();
       }
       // Usage pass-through (final chunk on some providers carries it).
       if (root.isMember("usage") && !root["usage"].isNull()) {
         SseEvent e;
         e.kind = SseEvent::Kind::done;  // conventionally the last chunk
         e.usage = root["usage"];
+        if (!finishReason.empty()) e.finishReason = finishReason;
+        out.push_back(std::move(e));
+        finishReason = "";  // already delivered with this done event
+      } else if (!finishReason.empty()) {
+        SseEvent e;
+        e.kind = SseEvent::Kind::done;
+        e.finishReason = finishReason;
         out.push_back(std::move(e));
       }
       const Json::Value& choices = root["choices"];
