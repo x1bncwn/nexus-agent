@@ -3430,90 +3430,69 @@ class Paragraph : public Widget {
   bool selectable = true;
 
   void render(Buffer &buffer) override {
-    const std::string &plain = text;
+    // nexus-tui: span-native paint. Wrap the STYLED STREAM once and paint
+    // each cell from its own char (content + span style) — no plain-text
+    // rewrap, no global span index map, no byte/char drift possible.
+    // Selection offsets still address the RAW stream (newline chars
+    // included), so the paint accumulates +1 only at hard-line breaks.
+    std::vector<StyledChar> stream = build_stream_(styled_content, text);
+    std::vector<bool> hardBreak;
+    auto lines =
+        word_wrap ? wrap_styled_stream_(stream, width, first_line_indent,
+                                         hanging_indent, &hardBreak)
+                  : [&] {
+                      // word_wrap=false: split on newlines only.
+                      std::vector<std::vector<StyledChar>> out;
+                      std::vector<StyledChar> cur;
+                      std::vector<bool> hb;
+                      for (const auto &sc : stream) {
+                        if (sc.ci.content == "\n") {
+                          out.push_back(cur);
+                          hb.push_back(true);
+                          cur.clear();
+                        } else {
+                          cur.push_back(sc);
+                        }
+                      }
+                      out.push_back(cur);
+                      hb.push_back(false);
+                      hardBreak = hb;
+                      return out;
+                    }();
 
-    std::vector<std::string> lines;
-    if (word_wrap)
-      lines = wrap_text_static(plain, width, first_line_indent, hanging_indent,
-                               preserve_whitespace);
-    else {
-      std::istringstream stream(plain);
-      std::string line;
-      while (std::getline(stream, line)) lines.push_back(line);
-    }
-
-    bool has_styled = !styled_content.empty();
-    struct SpanPos {
-      int first;
-      const TextSpan *second;
-    };
-    std::vector<SpanPos> span_map;
-    if (has_styled) {
-      int pos = 0;
-      for (const auto &span : styled_content.spans()) {
-        span_map.push_back({pos, &span});
-        // nexus-agent patch: measure CHAR count (code points), not bytes.
-        // The paint loop below maps spans by char index (see char_in_plain_
-        // offset + cell_x); text.length() is a BYTE count, so a multibyte
-        // UTF-8 glyph before a span boundary shifted every later boundary,
-        // leaking colors into the wrong characters. prepare_text_for_render
-        // is the same primitive StyledText::ensure_cache() uses.
-        pos += (int)TextHelper::prepare_text_for_render(span.text).size();
-      }
-    }
-
-    auto get_span_at = [&](int pos) -> const TextSpan * {
-      for (int i = (int)span_map.size() - 1; i >= 0; --i) {
-        if (pos >= span_map[i].first) return span_map[i].second;
-      }
-      return nullptr;
-    };
-
-    int char_in_plain_offset = 0;
-    for (int line_idx = 0; line_idx < (int)lines.size() && line_idx < height;
-         ++line_idx) {
-      const std::string &line = lines[line_idx];
-      int indent = (line_idx == 0) ? first_line_indent : hanging_indent;
-      auto chars = TextHelper::prepare_text_for_render(line);
-
+    const bool has_styled = !styled_content.empty();
+    int global_char_idx = 0;  // offset into the RAW stream (newlines count)
+    for (size_t h = 0; h < lines.size() && (int)h < height; ++h) {
+      const auto &ln = lines[h];
+      int indent = (h == 0) ? first_line_indent : hanging_indent;
       for (int dx = 0; dx < width; ++dx) {
         int sx = x + dx;
-        int sy = y + line_idx;
+        int sy = y + (int)h;
         if (sx < 0 || sx >= buffer.width() || sy < 0 || sy >= buffer.height())
           continue;
-
         int cell_x = dx - indent;
-
-        if (cell_x >= 0 && cell_x < (int)chars.size()) {
-          const auto &ci = chars[cell_x];
-          int global_char_idx = char_in_plain_offset + cell_x;
-
+        if (cell_x >= 0 && cell_x < (int)ln.size()) {
+          const auto &sc = ln[cell_x];
           Cell cell;
-          cell.content = ci.content;
+          cell.content = sc.ci.content;
           cell.fg_color = fg_color;
-
           if (bg_color.is_default)
             cell.bg_color = buffer.get(sx, sy).bg_color;
           else
             cell.bg_color = bg_color;
-
-          if (selection_state_.is_selected(global_char_idx)) {
+          if (selection_state_.is_selected(global_char_idx + cell_x)) {
             cell.bg_color = Theme::current().selection;
             cell.fg_color = Color::contrast_color(cell.bg_color);
             cell.bold = true;
-          } else if (has_styled) {
-            if (const TextSpan *span = get_span_at(global_char_idx)) {
-              if (!span->color.is_default) cell.fg_color = span->color;
-              cell.bold = span->bold;
-              cell.italic = span->italic;
-              cell.underline = span->underline;
-            }
+          } else if (has_styled && sc.span) {
+            if (!sc.span->color.is_default) cell.fg_color = sc.span->color;
+            cell.bold = sc.span->bold;
+            cell.italic = sc.span->italic;
+            cell.underline = sc.span->underline;
           }
-
           if (underline) cell.underline = true;
           buffer.set(sx, sy, cell);
-
-          if (ci.display_width == 2 && dx + 1 < width) {
+          if (sc.ci.display_width == 2 && dx + 1 < width) {
             dx++;
             Cell skip;
             skip.content = "";
@@ -3529,7 +3508,8 @@ class Paragraph : public Widget {
           buffer.set(sx, sy, empty);
         }
       }
-      char_in_plain_offset += (int)line.length() + 1;  // +1 for newline
+      global_char_idx += (int)ln.size();
+      if (h < hardBreak.size() && hardBreak[h]) global_char_idx += 1;
     }
   }
 
@@ -3629,128 +3609,175 @@ class Paragraph : public Widget {
     selection_state_.end = e;
   }
 
-  static std::vector<std::string> wrap_text_static(const std::string &input,
-                                                   int max_width,
-                                                   int first_indent,
-                                                   int hang_indent,
-                                                   bool preserve_ws = false) {
-    std::vector<std::string> result;
+  // ---- nexus-tui: span-native wrapping core (2026-09-18) ------------------
+  // One char of the RENDER STREAM. Carrying the owning span through the
+  // wrap means paint consumes the SAME stream that was wrapped — there is
+  // no separate plain-text wrap + span index map left to drift. This
+  // replaces the upstream design (wrap plain text by BYTES, then map
+  // spans by global char index), which was the root of every rendering
+  // artifact this fork fought: multibyte sequences wrapped mid-glyph,
+  // legacy whitespace rewrites changing char counts, tabs counted as 1
+  // byte but painted 4 cells, and wrapped lines shifting span boundaries.
+  struct StyledChar {
+    CharInfo ci;            // content + display width (TABs pre-expanded)
+    const TextSpan *span;   // owning span (nullptr = plain/default)
+  };
+
+  // Wrap a styled stream. Contract:
+  //   - every input char lands in exactly one output line's cells (except
+  //     newline separators, which split hard lines);
+  //   - a codepoint is never split across lines;
+  //   - widths are DISPLAY cells (wide CJK/emoji = 2, tab = 4 via prepare);
+  //   - word-boundary fill when it fits, hard-split runs by cells when a
+  //     token is wider than the line (nothing overflows, nothing drops).
+  // `hadHardBreak` reports whether the ORIGINAL text ended this hard line
+  // with a newline char (selection offsets over the raw stream count it).
+  static std::vector<std::vector<StyledChar>> wrap_styled_stream_(
+      const std::vector<StyledChar> &stream, int max_width, int first_indent,
+      int hang_indent, std::vector<bool> *hardBreakAfter = nullptr) {
+    std::vector<std::vector<StyledChar>> result;
     int first_width = max_width - first_indent;
     int other_width = max_width - hang_indent;
     if (first_width <= 0) first_width = 1;
     if (other_width <= 0) other_width = 1;
 
-    std::istringstream stream(input);
-    std::string paragraph_line;
-    while (std::getline(stream, paragraph_line)) {
-      if (paragraph_line.empty()) {
-        result.push_back("");
-        continue;
+    auto charW = [](const StyledChar &c) {
+      return c.ci.display_width > 0 ? c.ci.display_width : 0;
+    };
+    auto isWs = [](const StyledChar &c) {
+      return c.ci.content == " " || c.ci.content == "\r";
+    };
+
+    // Split on newline chars (hard lines). The newline itself is consumed
+    // as the separator and NOT emitted as a cell.
+    std::vector<std::vector<StyledChar>> hard;
+    {
+      std::vector<StyledChar> cur;
+      for (const auto &sc : stream) {
+        if (sc.ci.content == "\n") {
+          hard.push_back(cur);
+          if (hardBreakAfter) hardBreakAfter->push_back(true);
+          cur.clear();
+        } else {
+          cur.push_back(sc);
+        }
       }
+      hard.push_back(cur);
+      if (hardBreakAfter) hardBreakAfter->push_back(false);
+    }
 
-      /* Legacy mode: use stream extraction which normalizes whitespace. */
-      if (!preserve_ws) {
-        std::vector<std::string> words;
-        std::istringstream word_stream(paragraph_line);
-        std::string word;
-        while (word_stream >> word) words.push_back(word);
+    for (const auto &hl : hard) {
+      if (hl.empty()) { result.push_back({}); continue; }
+      // Tokenize: runs of non-ws chars + the ws run that follows them.
+      struct Tok { std::vector<StyledChar> chars; int width = 0; };
+      std::vector<Tok> toks;
+      Tok t;
+      for (const auto &sc : hl) {
+        if (!isWs(sc)) {
+          t.chars.push_back(sc);
+          t.width += charW(sc);
+        } else {
+          if (!t.chars.empty()) { toks.push_back(t); t = Tok{}; }
+          t.chars.push_back(sc);  // ws rides with the FOLLOWING token
+          t.width += 0;           // ws width counted on append below
+        }
+      }
+      if (!t.chars.empty()) toks.push_back(t);
 
-        if (words.empty()) {
-          result.push_back("");
+      int limit = first_width;
+      bool firstLine = result.empty();
+      std::vector<StyledChar> curLine;
+      int curW = 0;
+      auto emit = [&]() {
+        result.push_back(curLine);
+        curLine.clear();
+        curW = 0;
+        limit = other_width;
+        firstLine = false;
+      };
+      for (const auto &tok : toks) {
+        int pieceW = 0;
+        for (const auto &sc : tok.chars) pieceW += charW(sc);
+        if (firstLine && limit != first_width) limit = first_width;
+        // Token wider than a whole line: flush what we have, then emit
+        // the token in limit-sized chunks (codepoints stay whole); the
+        // final remainder continues the fill on the next line.
+        if (pieceW > limit) {
+          if (!curLine.empty()) emit();
+          std::vector<StyledChar> chunk;
+          int chunkW = 0;
+          for (const auto &sc : tok.chars) {
+            const int w = charW(sc);
+            if (chunkW + w > limit && !chunk.empty()) {
+              result.push_back(chunk);
+              chunk.clear();
+              chunkW = 0;
+            }
+            chunk.push_back(sc);
+            chunkW += w;
+          }
+          curLine = chunk;
+          curW = chunkW;
           continue;
         }
-
-        std::string current_line;
-        int current_width = result.empty() ? first_width : other_width;
-        for (const auto &w : words) {
-          if (current_line.empty())
-            current_line = w;
-          else if ((int)(current_line.length() + 1 + w.length()) <=
-                   current_width)
-            current_line += " " + w;
-          else {
-            result.push_back(current_line);
-            current_line = w;
-            current_width = other_width;
-          }
+        // Normal word fill.
+        if (curLine.empty()) {
+          curLine = tok.chars;
+          curW = pieceW;
+        } else if (curW + pieceW <= limit) {
+          curLine.insert(curLine.end(), tok.chars.begin(), tok.chars.end());
+          curW += pieceW;
+        } else {
+          emit();
+          curLine = tok.chars;
+          curW = pieceW;
         }
-        if (!current_line.empty()) result.push_back(current_line);
       }
-      /* Preserve mode: tokenize with exact whitespace tracking. */
-      else {
-        struct WordToken {
-          std::string
-              word;  ///< Non-whitespace content (with leading ws prepended)
-          std::string ws;  ///< Trailing whitespace after the word
-        };
-        std::vector<WordToken> words;
-
-        size_t i = 0;
-        bool first_token = true;
-        while (i < paragraph_line.size()) {
-          /* Capture leading whitespace and prepend to next word */
-          std::string leading_ws;
-          if (first_token) {
-            size_t ws_start = i;
-            while (i < paragraph_line.size() &&
-                   std::isspace(static_cast<unsigned char>(paragraph_line[i])))
-              ++i;
-            leading_ws.assign(paragraph_line, ws_start, i - ws_start);
-            first_token = false;
-          }
-
-          if (i >= paragraph_line.size()) {
-            /* Line is only whitespace */
-            words.push_back({"", leading_ws});
-            break;
-          }
-
-          /* Collect word characters */
-          size_t start = i;
-          while (i < paragraph_line.size() &&
-                 !std::isspace(static_cast<unsigned char>(paragraph_line[i])))
-            ++i;
-          std::string w(paragraph_line, start, i - start);
-
-          /* Capture trailing whitespace after this word */
-          size_t ws_start2 = i;
-          while (i < paragraph_line.size() &&
-                 std::isspace(static_cast<unsigned char>(paragraph_line[i])))
-            ++i;
-          std::string trailing_ws(paragraph_line, ws_start2, i - ws_start2);
-
-          words.push_back({leading_ws + w, trailing_ws});
-        }
-
-        if (words.empty()) {
-          result.push_back("");
-          continue;
-        }
-
-        /* Rebuild lines preserving original whitespace between words */
-        std::string current_line;
-        int current_width = result.empty() ? first_width : other_width;
-        for (int wi = 0; wi < static_cast<int>(words.size()); ++wi) {
-          const auto &w = words[wi].word;
-          const auto &ws = words[wi].ws;
-          int unit_len = static_cast<int>(w.length() + ws.length());
-
-          if (current_line.empty()) {
-            current_line = w + ws;
-          } else if ((int)(current_line.length() + unit_len) <= current_width) {
-            current_line += w + ws;
-          } else {
-            result.push_back(current_line);
-            /* Strip trailing whitespace when wrapping to avoid lines ending
-             * with spaces */
-            current_line = w + ws;
-            current_width = other_width;
-          }
-        }
-        if (!current_line.empty()) result.push_back(current_line);
-      }
+      result.push_back(curLine);
+      (void)firstLine;
     }
     return result;
+  }
+
+  // Build the render stream from styled spans (or plain text when
+  // unstyled), expanding TABs and decoding UTF-8 exactly like the paint.
+  static std::vector<StyledChar> build_stream_(const StyledText &st,
+                                               const std::string &plain) {
+    std::vector<StyledChar> out;
+    if (!st.empty()) {
+      for (const auto &span : st.spans()) {
+        for (const auto &ci : TextHelper::prepare_text_for_render(span.text))
+          out.push_back({ci, &span});
+      }
+      return out;
+    }
+    for (const auto &ci : TextHelper::prepare_text_for_render(plain))
+      out.push_back({ci, nullptr});
+    return out;
+  }
+
+  // Plain-text wrapping (measurement + external callers). Delegates to the
+  // span-native core with a single null span so measurement and paint can
+  // NEVER diverge. NOTE: content is preserved EXACTLY (whitespace runs
+  // included) — the old "legacy normalize" rewrote char counts, which
+  // desynced any styled consumer; `preserve_ws` is accepted for API
+  // compatibility and intentionally ignored.
+  static std::vector<std::string> wrap_text_static(const std::string &input,
+                                                   int max_width,
+                                                   int first_indent,
+                                                   int hang_indent,
+                                                   bool preserve_ws = false) {
+    (void)preserve_ws;
+    auto lines = wrap_styled_stream_(build_stream_(StyledText(), input),
+                                      max_width, first_indent, hang_indent);
+    std::vector<std::string> out;
+    out.reserve(lines.size());
+    for (const auto &ln : lines) {
+      std::string s;
+      for (const auto &sc : ln) s += sc.ci.content;
+      out.push_back(std::move(s));
+    }
+    return out;
   }
 
  private:

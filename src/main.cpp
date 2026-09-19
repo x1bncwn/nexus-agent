@@ -214,6 +214,39 @@ class PinnedStatusBar : public StatusBar {
 // Tail-following transcript: App::post callbacks run BEFORE the relayout,
 // so pinning scroll inside them used a stale content_height — the old 80ms
 // timer masked this by re-pinning forever. Pinning at LAYOUT time is exact.
+// Paragraph with a click-activation callback. A click is press+release
+// inside bounds with NO intervening drag — selection gestures suppress
+// activation (drag tracking), so click-to-expand and text selection can
+// coexist on the same widget.
+class ClickableParagraph : public Paragraph {
+ public:
+  std::function<void()> on_activate;
+  using Paragraph::Paragraph;
+  bool on_event(const Event& e) override {
+    const bool handled = Paragraph::on_event(e);
+    if (e.is_mouse_event() && contains(e.x, e.y)) {
+      if (e.mouse_left() && !e.mouse_motion()) {
+        pressed_ = true;
+        dragged_ = false;
+      } else if (e.mouse_drag()) {
+        dragged_ = true;
+      } else if (e.mouse_release() && pressed_) {
+        const bool wasClick = !dragged_;
+        pressed_ = false;
+        dragged_ = false;
+        if (wasClick && on_activate) {
+          on_activate();
+          return true;
+        }
+      }
+    }
+    return handled;
+  }
+ private:
+  bool pressed_ = false;
+  bool dragged_ = false;
+};
+
 class TailScroll : public ScrollableVertical {
  public:
   // Follow-tail policy (the UI's followTail flag); false = user scrolled
@@ -221,8 +254,11 @@ class TailScroll : public ScrollableVertical {
   std::function<bool()> follow = [] { return true; };
   void layout() override {
     ScrollableVertical::layout();
+    // +1 while following: the viewport always ends on one BLANK row —
+    // content never presses against the bottom of the screen (the input
+    // row sits directly below the transcript).
     if (follow() && height > 0)
-      scroll_offset = std::max(0, content_height - height);
+      scroll_offset = std::max(0, content_height - height + 1);
   }
 };
 
@@ -367,7 +403,8 @@ int main(int argc, char** argv) {
     std::shared_ptr<Paragraph> body;
   };
   auto makeGutterRow = [&](const std::string& glyph, Color glyphColor,
-                           int gutterWidth, const StyledText& bodyText) {
+                           int gutterWidth, const StyledText& bodyText,
+                           bool clickableBody = false) {
     auto g = std::make_shared<Label>(StyledText(glyph));
     g->fg_color = glyphColor;
     g->fixed_width = gutterWidth;
@@ -375,7 +412,9 @@ int main(int argc, char** argv) {
     g->focusable = false;  // chrome only; rows must not enter the Tab cycle
     g->tab_stop = false;
     g->selectable = false;
-    auto p = std::make_shared<Paragraph>(bodyText);
+    std::shared_ptr<Paragraph> p =
+        clickableBody ? std::make_shared<ClickableParagraph>(bodyText)
+                      : std::make_shared<Paragraph>(bodyText);
     p->tab_stop = false;  // matches appendPara: content stays mouse-selectable
     // Preserve whitespace: agent replies embed fenced code and tool results
     // carry indented output — the default wrap mode normalizes both into
@@ -449,13 +488,27 @@ int main(int argc, char** argv) {
   // The glyph lives in its own Label widget, so the gap between glyph and
   // text is a widget boundary — it can never collapse or be eaten by
   // wrapping/whitespace normalization the way a leading multibyte span can.
+  // One blank row before block-ish rows (opencode's alwaysSeparate):
+  // agent text, tool-call starts, system notes, user rows, thinking
+  // headers. Tool RESULT rows (↳) skip it — they hug their call row.
+  auto gapBeforeBlockRow = [&]() {
+    if (transcript->get_children().empty()) return;
+    auto blank = std::make_shared<Paragraph>(StyledText());
+    blank->tab_stop = false;
+    blank->fixed_height = 1;
+    transcript->add(blank);
+  };
+
   auto addGutterRow = [&](const std::string& glyph, Color glyphColor,
-                          const StyledText& bodyText) {
+                          const StyledText& bodyText, bool clickableBody = false,
+                          bool blockGap = true) {
+    if (blockGap) gapBeforeBlockRow();
     // Gutter width in CELLS (glyph strings are UTF-8: bytes != cells).
     int gw = 0;
     for (const auto& ci : prepare_text_for_render(glyph))
       gw += std::max(1, ci.display_width);
-    auto gr = makeGutterRow(glyph, glyphColor, gw > 0 ? gw : 2, bodyText);
+    auto gr = makeGutterRow(glyph, glyphColor, gw > 0 ? gw : 2, bodyText,
+                            clickableBody);
     int rowW = transcript->width > 0
                    ? transcript->width - gr.gutter->fixed_width
                    : transcript->width;
@@ -487,6 +540,8 @@ int main(int argc, char** argv) {
   //   "·cmd"   — amber "[cmd] " (operator-visible command feedback)
   //   "·help"  — dim operator dump
   auto appendLine = [&](const std::string& who, const std::string& text) {
+    if (who == "you" || who == "·cmd" || who == "·help" || who == "agent")
+      gapBeforeBlockRow();
     if (who == "·info")
       return addGutterRow("✻ ", theme.secondary,
                           StyledText().colored(text, theme.secondary)).body;
@@ -770,6 +825,16 @@ int main(int argc, char** argv) {
   };
   std::vector<ToolRowLive> liveToolRows;
 
+  // Click-to-expand tool results: each ↳ body keeps its payload so the
+  // click handler can repaint collapsed (3-line fold) or expanded (full).
+  struct ExpandableResult {
+    std::shared_ptr<Horizontal> row;
+    std::shared_ptr<Paragraph> body;
+    agent::AgentEvent ev;
+    bool expanded = false;
+  };
+  std::vector<ExpandableResult> expandableResults;
+
   // ---- tool marquee + result formatting (claudex per-tool style) ---------
   // Args arrive as compact JSON; reduce to the ONE identifying field per
   // tool (shell → command line, read/write/edit → path, glob/grep →
@@ -950,38 +1015,66 @@ int main(int argc, char** argv) {
         matched = true;
         break;
       }
-      // Result row: the indented "↳" continuation. Up to 3 lines of
-      // preview; a faint "… +N" keeps the fold honest. edit_file results
-      // carry a unified-diff payload — color +/- lines (opencode diff).
-      StyledText st;
-      const bool isDiff = ev.toolName == "edit_file" && !isErr &&
-                          preview.find('\n') != std::string::npos;
-      const Color bodyC = isErr ? theme.error : theme.secondary;
-      if (preview.empty() && note.empty())
-        st.colored(isErr ? "(error)" : "(no output)", theme.input_placeholder);
-      if (!preview.empty()) {
-        if (isDiff) {
-          // First line is the "Edited path (N replaced)" summary; the rest
-          // are diff lines → MiniHighlight's diff role colors.
-          const size_t nl = preview.find('\n');
-          st.colored(preview.substr(0, nl), bodyC);
-          st.colored("\n", bodyC);
-          nexus::appendSpans(
-              st, nexus::highlightCode(preview.substr(nl + 1), "diff",
-                                       miniTheme(), nullptr, 1.0));
-        } else {
-          st.colored(preview, bodyC);
+      // Result body renderer, shared by the initial collapsed paint and
+      // the click-to-expand toggle. Collapsed: 3-line fold + "… +N (click
+      // to expand)". Expanded: the full payload (bounded by the engine's
+      // preview cap) + "(click to collapse)". edit_file diffs color
+      // through MiniHighlight's diff roles in BOTH states.
+      const auto buildResultBody =
+          [&](const agent::AgentEvent& e, bool expanded) -> StyledText {
+        const auto [pv, hid, nt, err] = toolResultPreview(e);
+        StyledText st;
+        const std::string& text = expanded ? e.toolResult : pv;
+        const std::string& note2 = expanded ? std::string() : nt;
+        const int hidden2 = expanded ? 0 : hid;
+        const bool isDiff = e.toolName == "edit_file" && !err &&
+                            text.find('\n') != std::string::npos;
+        const Color bodyC = err ? theme.error : theme.secondary;
+        if (text.empty() && note2.empty())
+          st.colored(err ? "(error)" : "(no output)",
+                     theme.input_placeholder);
+        if (!text.empty()) {
+          if (isDiff) {
+            // First line is the "Edited path (N replaced)" summary; the
+            // rest are diff lines → MiniHighlight's diff role colors.
+            const size_t nl = text.find('\n');
+            st.colored(text.substr(0, nl), bodyC);
+            st.colored("\n", bodyC);
+            nexus::appendSpans(st,
+                               nexus::highlightCode(text.substr(nl + 1), "diff",
+                                                   miniTheme(), nullptr, 1.0));
+          } else {
+            st.colored(text, bodyC);
+          }
         }
-      }
-      if (!note.empty())
-        st.colored(std::string(preview.empty() ? "" : "\n  ") + note,
-                   isErr ? theme.error : theme.input_placeholder);
-      if (hidden > 0)
-        st.colored("\n  … +" + std::to_string(hidden) + " more lines",
-                   theme.input_placeholder);
+        if (!note2.empty())
+          st.colored(std::string(text.empty() ? "" : "\n  ") + note2,
+                     err ? theme.error : theme.input_placeholder);
+        if (hidden2 > 0)
+          st.colored("\n  … +" + std::to_string(hidden2) +
+                         " more lines (click to expand)",
+                     theme.input_placeholder);
+        else if (expanded)
+          st.colored("\n  (click to collapse)", theme.input_placeholder);
+        return st;
+      };
       if (matched || !liveToolRows.empty()) {
-        // Normal case: hang under its call row via the ↳ gutter.
-        addGutterRow("↳ ", theme.input_placeholder, st);
+        // Normal case: hang under its call row via the ↳ gutter, with a
+        // CLICKABLE body that toggles collapsed/expanded.
+        auto gr = addGutterRow("  ↳  ", theme.input_placeholder,
+                               buildResultBody(ev, false),
+                               /*clickableBody=*/true, /*blockGap=*/false);
+        expandableResults.push_back({gr.row, gr.body, ev, false});
+        const size_t idx = expandableResults.size() - 1;
+        const int gw = gr.gutter->fixed_width;
+        std::static_pointer_cast<ClickableParagraph>(gr.body)->on_activate =
+            [&, idx, gw]() {
+              auto& r = expandableResults[idx];
+              r.expanded = !r.expanded;
+              r.body->set_styled(buildResultBody(r.ev, r.expanded));
+              fitPara(r.body, transcript->width - gw);
+              if (r.row) r.row->fixed_height = r.body->fixed_height;
+            };
       } else {
         // Orphan finish (start event missed, e.g. mid-turn collapse): show
         // the result with the tool name so it isn't free-floating.
@@ -1043,6 +1136,7 @@ int main(int argc, char** argv) {
     }
     if (haveReasoning) {
       if (!thinkingPara) {
+        gapBeforeBlockRow();
         thinkingPara = appendPara(StyledText());
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the

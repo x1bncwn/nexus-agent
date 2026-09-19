@@ -123,8 +123,21 @@ public:
   // the queue; if the turn finishes without consuming it, the NEXT generate()
   // drains it at its first step boundary, which makes it behave just like a
   // queued prompt.
+  //
+  // RESPONSIVE STEER (2026-09-18): waiting for the request's natural end
+  // made Ctrl+S sit dead for the duration of a minutes-long reasoning
+  // stream ("been 10 minutes"). Instead, steer() sets a dedicated abort
+  // flag + cancels the in-flight transfer; the async completion handler
+  // recognizes the steer abort (distinct from Esc), drains the queue
+  // into messages[], and re-arms a fresh attempt immediately. The model
+  // sees the steered text on the very next request, seconds later.
   void steer(const std::string& text);
   size_t steerPending() const;
+  std::atomic<bool> steerAbortRequested_{false};
+  // Live HTTP flights in the multi engine (maintained by processAsyncBatch).
+  // steer() only aborts when this is > 0 — otherwise its abort flags would
+  // latch with no completion to consume them (hot re-arm loop at idle).
+  std::atomic<size_t> inFlightCount_{0};
 
   // === Streaming sink (SSE) ====================================================  // When a request streams (provider sendStream + call asks for it), each
   // reasoning delta and envelope-content delta arrives here LIVE, on the

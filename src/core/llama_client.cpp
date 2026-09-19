@@ -484,8 +484,27 @@ void LlamaClient::setInfoSink(InfoSink sink) {
 
 void LlamaClient::steer(const std::string& text) {
   if (text.empty()) return;
-  std::lock_guard<std::mutex> lk(steerMutex_);
-  steerQueue_.push_back(text);
+  {
+    std::lock_guard<std::mutex> lk(steerMutex_);
+    steerQueue_.push_back(text);
+  }
+  // Responsive steer: abort the in-flight request NOW so the completion
+  // handler injects at once instead of waiting out a minutes-long stream.
+  // steerAbortRequested_ distinguishes this from an Esc cancel at the
+  // completion site (that path emits "(turn interrupted)"; this one
+  // drains the queue and re-arms).
+  //
+  // ONLY when a flight is live. Steering during a NON-HTTP busy phase
+  // (tool execution, backoff park) latched both flags with no completion
+  // to consume them: the NEXT flight then aborted instantly, hit the
+  // steer branch with an empty queue, re-armed, aborted again — a hot
+  // abort/re-arm loop at idle (the 10.3% CPU regression). With no live
+  // flight the queued steer is consumed at the next step boundary
+  // naturally (drainSteers in ToolCallPending / turn-close).
+  if (inFlightCount_.load() > 0) {
+    steerAbortRequested_.store(true);
+    cancelRequested_.store(true);
+  }
 }
 
 size_t LlamaClient::steerPending() const {
@@ -2678,6 +2697,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
 
         ireq.phase = InflightPhase::BuildingBody;
         inflight.push_back(std::move(ireq));
+        inFlightCount_.store(inflight.size());
         Logger::log("[async-batch] inflight add size=" +
                         std::to_string(inflight.size()),
                     Logger::DEBUG, "llama_client");
@@ -2686,8 +2706,11 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
         // generate() does this at entry (resetCancel()), but the async
         // admission path never did, so one Esc permanently poisoned the
         // progress callback: every subsequent request aborted at its first
-        // progress tick with "CURL error: request failed".
+        // progress tick with "CURL error: request failed". The steer-abort
+        // latch is cleared here too (paired guard to steer()'s live-flight
+        // check).
         resetCancel();
+        steerAbortRequested_.store(false);
 
         // Step 5: the request is now in `inflight` at phase BuildingBody. The
         // completion-pull loop below calls stepInflight for it on the very next
@@ -2853,6 +2876,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
         }
         if (it->easy) { curl_easy_cleanup(it->easy); it->easy = nullptr; }
         it = inflight.erase(it);
+        inFlightCount_.store(inflight.size());
         // Turn-end edge: busy=0 only when the lane actually drained.
         if (inflight.empty() && turnSink) turnSink(false);
       } else {
@@ -2924,6 +2948,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
         curl_easy_cleanup(it->easy);
         it->easy = nullptr;
         inflight.erase(it);
+        inFlightCount_.store(inflight.size());
         if (inflight.empty() && turnSink) turnSink(false);  // lane drained
       } else if (reAdd) {
         curl_multi_add_handle(multi, easy);
@@ -2976,6 +3001,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
             r.easy = nullptr;
           }
           it = inflight.erase(it);
+          inFlightCount_.store(inflight.size());
           if (inflight.empty() && turnSink) turnSink(false);
           continue;
         } catch (const std::exception& e) {
@@ -3000,6 +3026,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
             r.easy = nullptr;
           }
           it = inflight.erase(it);
+          inFlightCount_.store(inflight.size());
           if (inflight.empty() && turnSink) turnSink(false);
           continue;
         }
@@ -3021,6 +3048,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
     }
   }
   inflight.clear();
+  inFlightCount_.store(0);
   curl_multi_cleanup(multi);
   Logger::log("processAsyncBatch: inference dispatch loop exiting",
               Logger::INFO, "llama_client");
@@ -3288,6 +3316,43 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   case InflightPhase::InflightHTTP: {
     long code = req.lastHttpCode;
     if (code == 0) {
+      // RESPONSIVE STEER: the operator pressed Ctrl+S and steer() aborted
+      // this flight. NOT a cancel, NOT an error: drain the steer queue
+      // into messages[] (persisted, like every steer), then re-arm a fresh
+      // attempt — the model sees the steered text seconds later instead
+      // of at the natural end of a minutes-long stream.
+      if (steerAbortRequested_.load()) {
+        steerAbortRequested_.store(false);
+        cancelRequested_.store(false);
+        Logger::log("[async-steer] req=" + std::to_string(req.reqId) +
+                        " flight aborted for steer; re-arming",
+                    Logger::INFO, "llama_client");
+        std::deque<std::string> batch;
+        {
+          std::lock_guard<std::mutex> lk(steerMutex_);
+          if (!steerQueue_.empty()) batch.swap(steerQueue_);
+        }
+        for (const auto& s : batch) {
+          Json::Value um;
+          um["role"] = "user";
+          um["content"] = s;
+          req.messages.append(um);
+          if (ctxManager_ && !req.sessionIdSnap.empty()) {
+            Message m;
+            m.role = "user";
+            m.content = s;
+            m.timestamp =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+            ctxManager_->addMessage(req.sessionIdSnap, m);
+          }
+          if (auto info = infoSinkSnapshot())
+            info("steered into the turn: " + s);
+        }
+        req.phase = InflightPhase::BuildingBody;  // kick re-arms + re-adds
+        return false;
+      }
       // OPERATOR CANCEL (Esc): the progress callback aborted the in-flight
       // transfer on purpose — this is not a provider failure. Surfacing the
       // raw "CURL error" envelope painted a scary error as the agent's own
