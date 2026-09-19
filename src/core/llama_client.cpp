@@ -57,6 +57,7 @@ struct SseState {
   Json::Value usage;        // usage object from the final chunk, if any
   bool gotDone = false;
   bool hardFail = false;
+  std::string finishReason;  // folded from the terminal chunk ("length" = clipped)
 
   void resetForAttempt(const std::string& adapterName) {
     adapter = makeAdapter(adapterName);
@@ -66,6 +67,7 @@ struct SseState {
     usage = Json::Value(Json::nullValue);
     gotDone = false;
     hardFail = false;
+    finishReason.clear();
   }
 };
 
@@ -105,6 +107,7 @@ void foldSseEvent(nexus::SseState& s, const nexus::SseEvent& e) {
     }
     case K::done:
       s.gotDone = true;
+      if (!e.finishReason.empty()) s.finishReason = e.finishReason;
       if (!e.usage.isNull()) s.usage = e.usage;
       break;
     case K::error:
@@ -141,6 +144,7 @@ std::string synthesizeNonStreamingBody(const nexus::SseState& s) {
   Json::Value choice;
   choice["message"] = msg;
   choice["index"] = 0;
+  if (!s.finishReason.empty()) choice["finish_reason"] = s.finishReason;
   Json::Value root;
   root["choices"] = Json::Value(Json::arrayValue);
   root["choices"].append(choice);
@@ -3538,6 +3542,47 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     }
     Json::Value message = root["choices"][0]["message"];
     std::string contentStr = message.get("content", "").asString();
+
+    // Auto-continue on token-limit clipping (finish_reason=="length"):
+    // the reply was cut mid-flight, possibly mid-envelope. Echo the RAW
+    // partial back as the assistant message + a "continue exactly where
+    // you stopped" nudge, re-arm, and concatenate the next slice onto
+    // `continuationParts` — the joined text is envelope-validated as a
+    // whole once the model actually finishes. Bounded: 3 continuations.
+    {
+      const Json::Value fr =
+          root["choices"][0].get("finish_reason", Json::Value());
+      const std::string finishReason =
+          fr.isString() ? fr.asString() : std::string();
+      if (finishReason == "length" && req.continuationCount < 3) {
+        ++req.continuationCount;
+        req.continuationParts += contentStr;
+        Logger::log("[length-continue] req=" + std::to_string(req.reqId) +
+                        " clipped at token limit (pass "
+                        + std::to_string(req.continuationCount) +
+                        "); continuing in-turn",
+                    Logger::INFO, "llama_client");
+        Json::Value echo;
+        echo["role"] = "assistant";
+        echo["content"] = contentStr;  // raw partial, cut and all
+        req.messages.append(echo);
+        Json::Value nudge;
+        nudge["role"] = "user";
+        nudge["content"] =
+            "Your previous reply was cut off at the token limit "
+            "(finish_reason=length). Continue EXACTLY where you stopped — "
+            "same output format, no preamble, no repetition of text you "
+            "already wrote. Complete the response.";
+        req.messages.append(nudge);
+        req.phase = InflightPhase::BuildingBody;  // kick re-arms
+        return false;
+      }
+      if (!req.continuationParts.empty()) {
+        // Final slice after continuation(s): join before validation.
+        contentStr = req.continuationParts + contentStr;
+        req.continuationParts.clear();
+      }
+    }
 
     // DIAGNOSTIC: log the raw model output BEFORE any parsing. Mirrors
     // generate():1180-1193. The raw shape tells us whether the model honored

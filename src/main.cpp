@@ -252,13 +252,22 @@ class TailScroll : public ScrollableVertical {
   // Follow-tail policy (the UI's followTail flag); false = user scrolled
   // away, and the pin must not fight them.
   std::function<bool()> follow = [] { return true; };
+  // Pin target: the bottom content row sits one row above the viewport's
+  // last line (permanent blank under the content — it never presses
+  // against the input row); 0 when everything fits. SINGLE SOURCE OF
+  // TRUTH — scrollTail() calls pinTail() too, so the layout-time pin and
+  // the callback-time pin can never disagree (two different formulas
+  // toggling the offset by ±1 every frame was the scroll bounce).
+  int tailOffset() const {
+    if (height <= 0 || content_height <= height) return 0;
+    return content_height - height + 1;
+  }
+  void pinTail() {
+    if (follow() && height > 0) scroll_offset = tailOffset();
+  }
   void layout() override {
     ScrollableVertical::layout();
-    // +1 while following: the viewport always ends on one BLANK row —
-    // content never presses against the bottom of the screen (the input
-    // row sits directly below the transcript).
-    if (follow() && height > 0)
-      scroll_offset = std::max(0, content_height - height + 1);
+    pinTail();
   }
 };
 
@@ -442,9 +451,7 @@ int main(int argc, char** argv) {
   // best-effort immediate pin for mid-callback appends.)
   auto scrollTail = [&]() {
     if (!followTail) return;
-    int maxScroll =
-        std::max(0, transcript->content_height - transcript->height);
-    transcript->scroll_offset = maxScroll;
+    transcript->pinTail();  // same math as the layout-time pin (no bounce)
   };
   // Add a fixed-height styled paragraph + follow tail. Returns it (live rows).
   // Reflow rows when the transcript's real width changes (resize /
@@ -1119,11 +1126,11 @@ int main(int argc, char** argv) {
     refitOnResize();
     // Re-derive followTail (wheel/trackpad set scroll_offset directly) and
     // re-pin the tail: ScrollableVertical never clamps scroll_offset.
-    {
-      int maxScroll =
-          std::max(0, transcript->content_height - transcript->height);
-      followTail = transcript->scroll_offset >= maxScroll - 1;
-    }
+    // Re-derive from the PIN TARGET: the user is "following" while
+    // within one row of it. (The old maxScroll-based compare made 1-2 row
+    // scrollbacks snap back — with the +1 blank under content, only a
+    // deliberate 2+ row scroll-up breaks the follow.)
+    followTail = transcript->scroll_offset >= transcript->tailOffset() - 1;
     scrollTail();
 
     bool haveReasoning = false;

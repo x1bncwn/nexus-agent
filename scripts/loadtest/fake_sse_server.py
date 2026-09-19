@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get('PORT', '8077'))
 MODEL = 'loadtest/fake'
+_length_pass = 0
 NL = chr(10)
 CRLF = chr(13) + chr(10)
 
@@ -97,6 +98,34 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
         mode = self._mode()
+        if mode == 'length':
+            # finish_reason="length" auto-continuation test: the FIRST
+            # request streams half an envelope and reports length; the
+            # SECOND (the engine's continuation nudge) streams the rest and
+            # reports stop. Exercises the join-then-validate path.
+            global _length_pass
+            first = (_length_pass == 0)
+            _length_pass += 1
+            part_a = '{"messages": [{"message": "Part one of the'
+            part_b = ' reply, continued after the token-limit cut."}], "tool_calls": []}'
+            payload = (part_a if first else part_b)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                for i in range(0, len(payload), frag):
+                    self._send(sse_chunk(content=payload[i:i + frag]).encode())
+                    time.sleep(0.03)
+                self._send(sse_chunk(finish=('length' if first else 'stop'),
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if mode == 'think':
             # Reasoning-visible stream: reasoning_content deltas carry a
             # whitespace-heavy payload (fenced code: indentation, blank

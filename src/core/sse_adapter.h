@@ -36,6 +36,7 @@ struct SseEvent {
   Kind kind;
   std::string content;       // for content_delta / reasoning_delta / tool_call_delta
   std::string toolName;      // for tool_call_delta (may be empty mid-shard)
+  std::string finishReason;  // for done: "stop" | "length" | ... ("" unknown)
   std::string toolId;        // for tool_call_delta (first fragment carries id)
   int toolIndex = 0;         // tool_calls[i]["index"] (0 when absent)
   Json::Value usage;         // non-null when a chunk carries token accounting

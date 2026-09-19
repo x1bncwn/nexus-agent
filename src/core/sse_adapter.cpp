@@ -64,6 +64,23 @@ class OpenAiSseAdapter : public SseAdapter {
         out.push_back(std::move(e));
         continue;
       }
+      // Finish reason: the terminal chunk carries choices[0].finish_reason
+      // ("stop" | "length" | ...). "length" means the reply was clipped at
+      // the token limit — the engine auto-continues on it, so the reason
+      // MUST reach the fold (it was silently dropped before).
+      if (root.isMember("choices") && root["choices"].isArray() &&
+          !root["choices"].empty()) {
+        const Json::Value& fr = root["choices"][0].get("finish_reason", Json::Value());
+        if (fr.isString() && !fr.asString().empty()) {
+          SseEvent e;
+          e.kind = SseEvent::Kind::done;
+          e.finishReason = fr.asString();
+          if (root.isMember("usage") && !root["usage"].isNull())
+            e.usage = root["usage"];
+          out.push_back(std::move(e));
+          continue;
+        }
+      }
       // Usage pass-through (final chunk on some providers carries it).
       if (root.isMember("usage") && !root["usage"].isNull()) {
         SseEvent e;

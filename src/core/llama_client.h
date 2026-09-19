@@ -595,6 +595,12 @@ private:
     //   the assistant echo), by NudgePending (as the trigger to write a
     //   nudge against), and by Done (becomes finalContent once validated).
     std::string content;
+    // finish_reason=="length" auto-continuation (bounded): raw partial
+    // text accumulates across continuation requests; when the model stops,
+    // content = parts + final slice, THEN envelope-validated as a whole
+    // (the cut may be mid-JSON — concatenation heals it).
+    std::string continuationParts;
+    int continuationCount = 0;
     // `firstTurnRaw`: the ORIGINAL model output on the final-reply turn,
     //   captured BEFORE any nudge mutate the conversation. The synth
     //   fallback's WARN log correlates "model honored response_format
