@@ -1,108 +1,104 @@
-# Codebase Audit — 2026-09-17
+# Codebase Audit — 2026-09-17 (re-audited 2026-09-20)
 
-Sweep of the current tree (HEAD 129b5ce + working state) for obvious errors.
-Findings ranked by severity. Line numbers verified against the current files.
+Originally audited at HEAD 129b5ce; re-audited 2026-09-20 at HEAD
+18ef14c after the async-engine, rendering, SSE, and hardening commits.
+Line numbers verified against the current files.
+
+## Status summary
+
+| ID | Finding | Status (2026-09-20) |
+|----|---------|--------------------|
+| A1 | Live API keys in git | PARTIAL — untracked now; still in HISTORY → rotate |
+| A2 | TLS verification disabled | RESOLVED |
+| A3 | Shutdown deadlock on pending ask_user | RESOLVED |
+| A4 | Silent persistence failure | RESOLVED |
+| A5 | /quit answers a pending question | RESOLVED |
+| A6 | Timeout kills direct children only | RESOLVED |
+| A7 | mapRow null-role UB | RESOLVED |
 
 ## CRITICAL
 
-### A1. Live API keys committed to git (`config.json:15,21,26,31`)
+### A1. Live API keys — scrubbed from the tree, still in git history. Rotation MANDATORY.
 
-Four live NVIDIA `nvapi-…` keys sit in the tracked `config.json` (plus a
-pool of 4 more under `api_key_pool`). AGENTS.md is explicit: keys belong
-ONLY in the gitignored overlay (`config.local.json`); the committed file
-must stay key-free. Every commit since the initial one has carried them.
+**Fixed since the original audit:** `config.json` is no longer tracked
+(removed from the index and ignored via `.gitignore:6` in 4ab5e48);
+`.claudex-profile.json` is ignored (`.gitignore:13`). `git ls-files`
+confirms neither is tracked at HEAD, so no key ships with the tree.
 
-**Fix:** rotate all keys at NVIDIA, move them to `config.local.json`,
-replace the values in `config.json` with `"nvapi-YOUR_KEY_HERE"` placeholders,
-and commit the scrub. Rotation is mandatory — the committed history has
-leaked them permanently.
+**Still open:** the keys live permanently in git HISTORY — the pickaxe
+(`git log --all -S nvapi-`) hits 83bac9a (initial commit: keys added)
+and 4ab5e48 (removal). Five distinct keys leaked: four in config.json
+(plus its 4-key pool) and `.claudex-profile.json`'s `NVIDIA_API_KEY`,
+which duplicates pool-3's key. **Rotate all of them at NVIDIA.** If the
+repo will ever be shared, also rewrite history (git filter-repo);
+otherwise rotation alone closes the exposure.
 
 ## HIGH
 
-### A2. ~~SSL certificate verification disabled at 5 sites~~ — RESOLVED
-
-**Status: FIXED (verified in code).** All 5 curl sites now verify TLS by
-default (`VERIFYPEER`/`VERIFYHOST` = 1L/2L). The only opt-out is the
+### A2. TLS certificate verification — RESOLVED (verified)
+All five curl sites set VERIFYPEER 1L / VERIFYHOST 2L explicitly
+(llama_client.cpp:934, 1093, 1349, 1652, 2477). The only opt-out is the
 per-provider `insecure_skip_tls_verify` knob — default false, loud
-config-parse warning when enabled, restricted to self-signed dev
-endpoints — fully plumbed through `provider.h`, `config.cpp`, and
-`schemas/config.schema.json`. This is exactly the recommended fix below,
-as shipped.
+config-parse warning, self-signed dev endpoints only.
 
-### A3. Shutdown deadlock while `ask_user` is pending (`agent.cpp`)
-
-The ask handler parks the worker on `fut.get()` (agent.cpp:104).
-`Agent::stop()` (agent.cpp:216–225) joins the inference thread but never
-resolves a pending promise — `answerAsk` is only reachable from the UI's
-Enter path. If the operator quits (or the app tears down) while a question
-is pending, `inferenceThread_.join()` blocks forever: the worker is inside
-a tool call inside `processAsyncBatch`, which never returns.
-
-**Fix:** in `Agent::stop()`, before joining, resolve any pending ask:
-`std::lock_guard lk(askMutex_); if (pendingAsk_) { pendingAsk_->set_value("");
-pendingAsk_ = nullptr; askPending_ = false; }` — mirroring the supersede
-path already in the handler.
+### A3. Shutdown deadlock while ask_user pending — RESOLVED
+`Agent::stop()` (agent.cpp:222–242) resolves any pending ask
+(`set_value("")` under `askMutex_`) BEFORE joining the worker, then
+aborts in-flight HTTP (`cancelCurrent`) and wakes the mailbox
+(`concurrency::stop`). The comment cites A3 explicitly.
 
 ## MEDIUM
 
-### A4. ContextManager failure is silent (`context_manager.cpp:12–19`)
+### A4. ContextManager failure was silent — RESOLVED
+`ok()` accessor (context_manager.h:48) is checked at Agent construction
+(agent.cpp:30), so a failed DB open now surfaces instead of persisting
+nothing quietly.
 
-If `sqlite3_open` fails, the ctor prints to stderr, nulls `db_`, and every
-subsequent method silently no-ops (`addMessage` returns without writing).
-A full disk, bad path, or locked DB means the conversation is silently
-NOT persisted — no error surfaces to the UI or the model.
-
-**Fix:** expose an `ok()`/`healthy()` accessor; have `Agent` emit an
-`AgentEvent::Error` at construction when persistence is down, and log at
-ERROR (not just stderr) on write failures.
-
-### A5. `/quit` typed while `ask_user` pending answers the question instead (`main.cpp:1423–1426`)
-
-The Enter handler checks `pendingAsk` BEFORE command dispatch, so any
-typed text — including `/quit` — is routed to `answerAsk`. The operator
-cannot quit cleanly mid-question (compounds A3).
-
-**Fix:** in the pendingAsk branch, special-case `/quit` (and probably
-`/q`) to fall through to command dispatch after resolving the pending ask
-with an empty answer.
+### A5. /quit while a question is pending answered the question — RESOLVED
+main.cpp:1670–1681: `/quit` and `/q` are exempted from answer-routing;
+the pending ask is resolved empty (worker unwinds) and the text falls
+through to command dispatch.
 
 ## LOW
 
-### A6. Shell-tool timeout kills direct children only (`builtin_tools.cpp:193`)
+### A6. Shell timeout killed direct children only — RESOLVED
+builtin_tools.cpp:196 kills the process GROUP (`kill(-cch, SIGKILL)`);
+children `setpgid(0,0)` at line 109 so pgid == child pid.
 
-On timeout the reaper `kill(cch, SIGKILL)`s each direct child, but a
-child's own descendants (e.g. `grep` spawning nothing, but editors/test
-runners that fork) survive. The children do `setpgid(0,0)` so the group id
-is known.
+### A7. mapRow assumed non-null role — RESOLVED
+context_manager.cpp:97 null-checks `role` like its neighboring columns.
 
-**Fix:** `kill(-pgid, SIGKILL)` (the process group) instead of per-pid
-kills; capture the pgid from the first child.
+## Fresh-sweep notes (code landed since the original audit)
 
-### A7. `mapRow` assumes non-null role (`context_manager.cpp:96`)
+- **M2 robustness parity — CLOSED in code.** The async
+  (`processAsyncBatch`) path carries the full repair stack:
+  NudgePending with tailored nudges mirroring generate()
+  (llama_client.cpp:3966–4105), synth-envelope fallback at nudge
+  exhaustion (4016–4022), pre-nudge firstTurnRaw saved for WARN
+  correlation (3685–3688), finish_reason=length auto-continue
+  (3549–3576), SSE terminal-chunk synthesis (3474–3490). Remaining:
+  one live smoke against NIM to confirm end-to-end.
+- **Loadtest DB isolation — VERIFIED.**
+  scripts/loadtest/config.loadtest.json points at
+  scripts/loadtest/loadtest.db, honoring the 18ef14c data-integrity
+  rule (never the production DB).
+- **Uncommitted ClickableParagraph rework (src/main.cpp +27/−11) —
+  reviewed, sound.** Mouse events are now handled entirely in the
+  subclass: the base's mouse path called set_focus(true) on press,
+  which surfaces the IME on soft-keyboard terminals (Termux) and
+  swallowed taps. Clicks now use a 3-cell Manhattan tolerance (touch
+  jitter), and in-bounds motion is consumed. Documented trade-off:
+  tool-result rows no longer support drag-selection. Nit: the new
+  comment block appears twice in the diff (copy-paste artifact).
 
-`m.role` is assigned from `sqlite3_column_text` without a null check
-(while content/tool_call_id are checked). A NULL role row (hand-edited
-DB) would construct from a null pointer — UB. Cheap guard, same pattern
-as the neighboring lines.
+## Verified-clean areas (carried forward)
 
-## Verified-clean areas (no action)
-
-- `processAsyncBatch` dispatch loop: park sites route popped messages
-  through `enqueueRequest` (Fix A landed); block-5 catch paths erase the
-  Done entry (Fix D landed); the list-vs-vector curl-pointer stability
-  rationale is documented and correct.
-- `runPipeline` (shell tool): argv-only execvp, no `system()`/`sh -c`;
-  timeout + SIGKILL + partial-output envelope; the 25ms nanosleep paths
-  are bounded waits, not spins.
-- `getHistory` ordering: `ORDER BY id DESC LIMIT ?` + reverse, with the
-  comment explaining why — unchanged as required.
-- `seedUsageFromSnapshot`: corrupt-KV values are caught and degrade to 0.
-- Busy pairing: BusyChanged now comes exclusively from turn
-  admission/drain (turnSink) — the Fix E failure class is dead.
-
-## Recommended order
-
-1. A1 (rotate + scrub keys — do this before any further commits)
-2. A3 + A5 (deadlock pair — small, same area)
-3. ~~A2 (TLS verification)~~ — RESOLVED
-4. A4, A6, A7 (hardening)
+- processAsyncBatch dispatch loop: park sites route popped messages
+  through enqueueRequest (Fix A); block-5 catch paths erase the Done
+  entry (Fix D); list-vs-vector curl-pointer stability documented.
+- runPipeline (shell tool): argv-only execvp, no system()/sh -c;
+  timeout + group SIGKILL + partial-output envelope; bounded waits.
+- getHistory ordering: ORDER BY id DESC LIMIT ? + reverse — unchanged.
+- seedUsageFromSnapshot: corrupt-KV values degrade to 0.
+- Busy pairing: BusyChanged exclusively from turn admission/drain —
+  the Fix E failure class is dead by construction.

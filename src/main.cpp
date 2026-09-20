@@ -218,33 +218,49 @@ class PinnedStatusBar : public StatusBar {
 // inside bounds with NO intervening drag — selection gestures suppress
 // activation (drag tracking), so click-to-expand and text selection can
 // coexist on the same widget.
+// Paragraph with a click-activation callback. A CLICK is press+release with
+// small total displacement — touchscreens and jittery mice always move a
+// few cells between tap and release, and the first cut suppressed ANY
+// movement as "drag" (clicks never fired on real terminals; only synthetic
+// same-pixel events worked). Tolerance: Manhattan distance <= 3 cells AND
+// no active text selection (a real selection gesture, however small,
+// suppresses activation — selection and click-to-expand coexist).
+// Paragraph with a click-activation callback. MOUSE events are handled
+// ENTIRELY here — Paragraph::on_event's selection path calls set_focus(true)
+// on press, which on soft-keyboard terminals (Android/Termux) SURFACES THE
+// IME and swallows the tap: clicks never expanded, the keyboard just came
+// up. Skipping the base for mouse means tool-result rows don't support
+// drag-selection — an acceptable trade: on touchscreens the tap matters
+// more, and the transcript still scrolls. Non-mouse events pass through.
+// Click = press+release within a 3-cell Manhattan tolerance (touch jitter).
 class ClickableParagraph : public Paragraph {
  public:
   std::function<void()> on_activate;
   using Paragraph::Paragraph;
   bool on_event(const Event& e) override {
-    const bool handled = Paragraph::on_event(e);
-    if (e.is_mouse_event() && contains(e.x, e.y)) {
+    if (e.is_mouse_event()) {
+      if (!contains(e.x, e.y)) return false;
       if (e.mouse_left() && !e.mouse_motion()) {
         pressed_ = true;
-        dragged_ = false;
-      } else if (e.mouse_drag()) {
-        dragged_ = true;
-      } else if (e.mouse_release() && pressed_) {
-        const bool wasClick = !dragged_;
+        px_ = e.x;
+        py_ = e.y;
+        return true;  // consume the press: no focus steal, no IME
+      }
+      if (e.mouse_release() && pressed_) {
         pressed_ = false;
-        dragged_ = false;
-        if (wasClick && on_activate) {
+        const int dist = std::abs(e.x - px_) + std::abs(e.y - py_);
+        if (dist <= 3 && on_activate) {
           on_activate();
           return true;
         }
       }
+      return true;  // in-bounds motion/wheel: consumed (no selection starts)
     }
-    return handled;
+    return Paragraph::on_event(e);
   }
  private:
   bool pressed_ = false;
-  bool dragged_ = false;
+  int px_ = 0, py_ = 0;
 };
 
 class TailScroll : public ScrollableVertical {

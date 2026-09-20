@@ -17,3 +17,8 @@ Local patches (deltas over upstream):
    physical screen, corrupting diff-updates after ✻/❯-class glyphs).
 4. prepare_text_for_render expands TABs to 4 spaces — raw control chars
    must never reach the cell grid (terminal tab stops shifted lines).
+5. Mouse enable: the full opentui family — pre-clear ?1003, then
+   ?1000h + ?1002h + ?1003h + ?1006h (+ bracketed paste). The old
+   ?1003h+?1006h-only enable never turned mouse on for terminals that
+   require the ?1000 master (Android/Termux-class: zero mouse events
+   reached the app; taps were only the terminal's own IME gesture).

@@ -1864,7 +1864,12 @@ class Terminal {
       vt_supported_ = true;
       // Request Mouse Reporting (1003 = Any Event/Motion, 1006 = SGR)
       // Request Bracketed Paste Mode (2004)
-      write("\033[?1003h\033[?1006h\033[?2004h");
+      // nexus-tui patch: full opentui mouse family — pre-clear 1003
+      // (1000/1002/1003 are one family on many terminals; last write
+      // wins), then 1000h (master) + 1002h (drag) + 1003h (all motion)
+      // + 1006h (SGR). The old 1003h+1006h-only enable never turned
+      // mouse on for terminals that require the 1000 master.
+      write("\033[?1003l\033[?1000h\033[?1002h\033[?1003h\033[?1006h\033[?2004h");
     }
 
     HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
@@ -1953,7 +1958,7 @@ class Terminal {
     write("\033[?1049l");  // Disable alternate screen buffer
 #ifdef _WIN32
     if (vt_supported_) {
-      write("\033[?1003l\033[?1006l\033[?2004l");
+      write("\033[?1003l\033[?1002l\033[?1000l\033[?1006l\033[?2004l");
     }
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     SetConsoleMode(hOut, originalOutMode);
