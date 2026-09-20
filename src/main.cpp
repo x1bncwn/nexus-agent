@@ -993,6 +993,49 @@ int main(int argc, char** argv) {
     segmentStart = std::chrono::steady_clock::now();
   };
 
+  // Result-body renderer, shared by the initial collapsed paint
+// and the click-to-expand toggle. MUST live at main scope: the
+// click lambda captures it by reference and fires long after
+// renderToolEvent returned (the pre-fix local capture dangled).
+  auto buildResultBody =
+      [&](const agent::AgentEvent& e, bool expanded) -> StyledText {
+    const auto [pv, hid, nt, err] = toolResultPreview(e);
+    StyledText st;
+    const std::string& text = expanded ? e.toolResult : pv;
+    const std::string& note2 = expanded ? std::string() : nt;
+    const int hidden2 = expanded ? 0 : hid;
+    const bool isDiff = e.toolName == "edit_file" && !err &&
+                        text.find('\n') != std::string::npos;
+    const Color bodyC = err ? theme.error : theme.secondary;
+    if (text.empty() && note2.empty())
+      st.colored(err ? "(error)" : "(no output)",
+                 theme.input_placeholder);
+    if (!text.empty()) {
+      if (isDiff) {
+        // First line is the "Edited path (N replaced)" summary; the
+        // rest are diff lines → MiniHighlight's diff role colors.
+        const size_t nl = text.find('\n');
+        st.colored(text.substr(0, nl), bodyC);
+        st.colored("\n", bodyC);
+        nexus::appendSpans(st,
+                           nexus::highlightCode(text.substr(nl + 1), "diff",
+                                               miniTheme(), nullptr, 1.0));
+      } else {
+        st.colored(text, bodyC);
+      }
+    }
+    if (!note2.empty())
+      st.colored(std::string(text.empty() ? "" : "\n  ") + note2,
+                 err ? theme.error : theme.input_placeholder);
+    if (hidden2 > 0)
+      st.colored("\n  … +" + std::to_string(hidden2) +
+                     " more lines (click to expand)",
+                 theme.input_placeholder);
+    else if (expanded)
+      st.colored("\n  (click to collapse)", theme.input_placeholder);
+    return st;
+  };
+
   // Render a structured tool event into transcript rows (claudex tool style):
   //   start  → "● name(args-preview)"   — dim dot (pending)
   //   end    → matching row's dot turns green (red on error), plus the
@@ -1027,44 +1070,6 @@ int main(int argc, char** argv) {
       // to expand)". Expanded: the full payload (bounded by the engine's
       // preview cap) + "(click to collapse)". edit_file diffs color
       // through MiniHighlight's diff roles in BOTH states.
-      const auto buildResultBody =
-          [&](const agent::AgentEvent& e, bool expanded) -> StyledText {
-        const auto [pv, hid, nt, err] = toolResultPreview(e);
-        StyledText st;
-        const std::string& text = expanded ? e.toolResult : pv;
-        const std::string& note2 = expanded ? std::string() : nt;
-        const int hidden2 = expanded ? 0 : hid;
-        const bool isDiff = e.toolName == "edit_file" && !err &&
-                            text.find('\n') != std::string::npos;
-        const Color bodyC = err ? theme.error : theme.secondary;
-        if (text.empty() && note2.empty())
-          st.colored(err ? "(error)" : "(no output)",
-                     theme.input_placeholder);
-        if (!text.empty()) {
-          if (isDiff) {
-            // First line is the "Edited path (N replaced)" summary; the
-            // rest are diff lines → MiniHighlight's diff role colors.
-            const size_t nl = text.find('\n');
-            st.colored(text.substr(0, nl), bodyC);
-            st.colored("\n", bodyC);
-            nexus::appendSpans(st,
-                               nexus::highlightCode(text.substr(nl + 1), "diff",
-                                                   miniTheme(), nullptr, 1.0));
-          } else {
-            st.colored(text, bodyC);
-          }
-        }
-        if (!note2.empty())
-          st.colored(std::string(text.empty() ? "" : "\n  ") + note2,
-                     err ? theme.error : theme.input_placeholder);
-        if (hidden2 > 0)
-          st.colored("\n  … +" + std::to_string(hidden2) +
-                         " more lines (click to expand)",
-                     theme.input_placeholder);
-        else if (expanded)
-          st.colored("\n  (click to collapse)", theme.input_placeholder);
-        return st;
-      };
       if (matched || !liveToolRows.empty()) {
         // Normal case: hang under its call row via the ↳ gutter, with a
         // CLICKABLE body that toggles collapsed/expanded.
@@ -1147,10 +1152,14 @@ int main(int argc, char** argv) {
         thinkingPara = appendPara(StyledText());
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the
-        // vendored char-count span fix. hanging_indent=2: every line
-        // AFTER the header (i.e. the whole body, every paragraph in it)
-        // sits 2 cells in — uniform reasoning-block indentation.
+        // vendored char-count span fix. Indentation: the HEADER stays
+        // flush (first_line_indent=0); every BODY line — wrapped or hard
+        // — indents 2 (hanging_indent), and wrapped lines always BEGIN
+        // with a word (the span-core tokenizer never puts whitespace at
+        // a line start), so the body reads as one uniformly-indented
+        // block under the flush header.
         thinkingPara->preserve_whitespace = true;
+        thinkingPara->first_line_indent = 0;
         thinkingPara->hanging_indent = 2;
         fitPara(thinkingPara);
       }

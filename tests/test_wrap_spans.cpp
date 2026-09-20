@@ -169,6 +169,28 @@ int main() {
       CHECK(plain[i] == textOf(styled[i]));
   }
 
+  // 11. Wrapped lines BEGIN with a word — never leading whitespace. The
+  // first cut attached inter-word ws to the FOLLOWING token, so wrapped
+  // prose opened with a space as content; painted indent stacked on it
+  // and continuation lines read as "nested" under their paragraph.
+  {
+    StyledText st = StyledText().add(
+        "The user says still having issues and need you to run some tool "
+        "calls earlier they said no i mean run different tool calls");
+    auto lines = wrapStyled(st, 60, 2, 2);
+    CHECK(lines.size() > 1);  // it actually wraps
+    for (size_t i = 1; i < lines.size(); ++i) {
+      CHECK(!lines[i].empty());
+      CHECK(lines[i].front().ci.content != " ");
+      CHECK(lines[i].front().ci.content != "\t");
+    }
+    // Leading-pad row: the pad survives on the first line.
+    StyledText pad = StyledText().add("  padded row text");
+    auto padLines = wrapStyled(pad, 40, 1, 1);
+    CHECK(!padLines.empty() && !padLines[0].empty());
+    CHECK(padLines[0].front().ci.content == " ");
+  }
+
   if (failures == 0) std::printf("PASS: test_wrap_spans\n");
   return failures ? 1 : 0;
 }

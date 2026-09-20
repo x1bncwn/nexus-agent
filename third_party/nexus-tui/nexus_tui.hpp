@@ -3668,18 +3668,33 @@ class Paragraph : public Widget {
 
     for (const auto &hl : hard) {
       if (hl.empty()) { result.push_back({}); continue; }
-      // Tokenize: runs of non-ws chars + the ws run that follows them.
+      // Tokenize: a token is a word run + the ws run TRAILING it. ws is
+      // NEVER leading on the next token — the first cut attached it to
+      // the FOLLOWING word, so a token that wrapped to a new line began
+      // with whitespace as CONTENT; the painted indent then stacked on
+      // top, and wrapped prose lines appeared "nested" (+1..N columns)
+      // under their first line. Lines must BEGIN with a word (opencode's
+      // uniform reasoning indent depends on exactly that).
       struct Tok { std::vector<StyledChar> chars; int width = 0; };
       std::vector<Tok> toks;
       Tok t;
+      bool wordThenWs = false;
       for (const auto &sc : hl) {
         if (!isWs(sc)) {
+          if (wordThenWs) { toks.push_back(t); t = Tok{}; wordThenWs = false; }
           t.chars.push_back(sc);
           t.width += charW(sc);
         } else {
-          if (!t.chars.empty()) { toks.push_back(t); t = Tok{}; }
-          t.chars.push_back(sc);  // ws rides with the FOLLOWING token
-          t.width += 0;           // ws width counted on append below
+          if (!t.chars.empty()) {
+            t.chars.push_back(sc);  // trailing ws on the current word
+            wordThenWs = true;       // next word closes this token
+          } else if (toks.empty() && !wordThenWs) {
+            // Line-LEADING ws (the you-row's pad): its own token.
+            t.chars.push_back(sc);
+            t.width += charW(sc);
+          }
+          // Inter-word ws with no current word and prior tokens already
+          // flushed cannot happen (ws always trails a word here).
         }
       }
       if (!t.chars.empty()) toks.push_back(t);
