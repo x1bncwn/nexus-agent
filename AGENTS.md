@@ -98,6 +98,17 @@ plans/                        Design/plan documents
 - Each test compiles only the translation units it needs (header-only components like `tool_call_parse.h` and `context_compaction.h` are tested standalone).
 - When adding/changing core logic, add or extend the matching `tests/test_*.cpp` and wire it into `tests/CMakeLists.txt`.
 
+## Data integrity (rule added 2026-09-20 after an operator incident)
+
+- **Never delete or modify rows in `nexus-agent.db` without explicit operator
+  instruction.** The DB is conversation history + live state — the usage KV
+  (`agent_memory` `usage.*`) holds ACTUAL provider-reported token counts,
+  not cache. Test harnesses MUST use their own `db_path`
+  (`scripts/loadtest/config.loadtest.json` → `scripts/loadtest/loadtest.db`)
+  and NEVER the production DB. Any "cleanup" of production data requires an
+  explicit, specific request first — purging "fake" rows without confirming
+  scope destroyed a real usage seed once.
+
 ## Security considerations
 
 - **Never commit API keys.** Real keys go in the gitignored overlay config (`config.local.json`); `config.json` / `config.example.json` must stay key-free. `.gitignore` covers `config.local.json`, `*.db*`, `build/`, `.cache/`, `compile_commands.json`.
