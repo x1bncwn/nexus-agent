@@ -19,16 +19,15 @@ leaked them permanently.
 
 ## HIGH
 
-### A2. SSL certificate verification disabled at 5 sites (`llama_client.cpp`)
+### A2. ~~SSL certificate verification disabled at 5 sites~~ — RESOLVED
 
-`CURLOPT_SSL_VERIFYPEER`/`CURLOPT_SSL_VERIFYHOST` are set to `0L` at
-lines 909–910 (async attempt), 1066–1067, 1322–1323, 1625–1626, and
-2450–2451 (`doRawGenerate`). Every LLM request — including ones carrying
-the API keys — is wide open to man-in-the-middle interception.
-
-**Fix:** remove the overrides (curl verifies by default), or gate behind an
-explicit `inference.insecure_skip_tls_verify` config knob that defaults
-to false and logs a loud warning when enabled.
+**Status: FIXED (verified in code).** All 5 curl sites now verify TLS by
+default (`VERIFYPEER`/`VERIFYHOST` = 1L/2L). The only opt-out is the
+per-provider `insecure_skip_tls_verify` knob — default false, loud
+config-parse warning when enabled, restricted to self-signed dev
+endpoints — fully plumbed through `provider.h`, `config.cpp`, and
+`schemas/config.schema.json`. This is exactly the recommended fix below,
+as shipped.
 
 ### A3. Shutdown deadlock while `ask_user` is pending (`agent.cpp`)
 
@@ -105,5 +104,5 @@ as the neighboring lines.
 
 1. A1 (rotate + scrub keys — do this before any further commits)
 2. A3 + A5 (deadlock pair — small, same area)
-3. A2 (TLS verification)
+3. ~~A2 (TLS verification)~~ — RESOLVED
 4. A4, A6, A7 (hardening)

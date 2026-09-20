@@ -260,7 +260,7 @@ class TailScroll : public ScrollableVertical {
   // toggling the offset by ±1 every frame was the scroll bounce).
   int tailOffset() const {
     if (height <= 0 || content_height <= height) return 0;
-    return content_height - height + 1;
+    return content_height - height + 2;  // +2 blank rows under the content
   }
   void pinTail() {
     if (follow() && height > 0) scroll_offset = tailOffset();
@@ -376,15 +376,17 @@ int main(int argc, char** argv) {
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
   // Borderless transcript: no frame/title; the panel_bg tint separates it from
   // the sidebar and prompt (claude-code's flat surface look).
-  // UNIFORM PADDING: every transcript row sits 1 cell off the LEFT and
-  // RIGHT screen edges — one structural inset here instead of per-row
-  // hacks, so all row types (you-band, ●, ↳, ✻, ∴) share one alignment.
-  // The scrollbar lives INSIDE the scrollable, so it keeps the right pad.
+  // UNIFORM PADDING: every transcript row sits 1 cell off the LEFT and 2
+  // off the RIGHT screen edge (80-col target: text needs a visible margin,
+  // and the scrollbar column sits between content and the pad) — one
+  // structural inset here instead of per-row hacks, so all row types
+  // (you-band, ●, ↳, ✻, ∴) share one alignment.
   auto convo_pad = std::make_shared<Horizontal>();
   auto left_pad = std::make_shared<Label>(StyledText(" "));
-  auto right_pad = std::make_shared<Label>(StyledText(" "));
-  for (auto* pad : {left_pad.get(), right_pad.get()}) {
-    pad->fixed_width = 1;
+  auto right_pad = std::make_shared<Label>(StyledText("  "));
+  left_pad->fixed_width = 1;
+  right_pad->fixed_width = 2;
+  for (auto* pad : {left_pad.get()}) {
     pad->fixed_height = 0;  // stretches with the row; it's chrome
     pad->selectable = false;
     pad->focusable = false;
@@ -1001,7 +1003,22 @@ int main(int argc, char** argv) {
       [&](const agent::AgentEvent& e, bool expanded) -> StyledText {
     const auto [pv, hid, nt, err] = toolResultPreview(e);
     StyledText st;
-    const std::string& text = expanded ? e.toolResult : pv;
+    std::string expandedText = e.toolResult;
+    if (expanded) {
+      // Shell-shaped results: expanded shows the PARSED stdout, not the raw
+      // JSON envelope (the collapsed preview parses; the expanded state must
+      // not regress to {"exit_code":0,...} soup).
+      Json::Value r;
+      Json::CharReaderBuilder rb;
+      std::istringstream is(e.toolResult);
+      if (Json::parseFromStream(rb, is, &r, nullptr) && r.isObject() &&
+          r.isMember("stdout")) {
+        std::string out = r.get("stdout", "").asString();
+        while (!out.empty() && out.back() == '\n') out.pop_back();
+        expandedText = out;
+      }
+    }
+    const std::string& text = expanded ? expandedText : pv;
     const std::string& note2 = expanded ? std::string() : nt;
     const int hidden2 = expanded ? 0 : hid;
     const bool isDiff = e.toolName == "edit_file" && !err &&
@@ -1042,10 +1059,10 @@ int main(int argc, char** argv) {
   //            child result row "  ↳  <first 3 lines> … +N more lines"
   auto renderToolEvent = [&](const agent::AgentEvent& ev) {
     if (ev.type == agent::AgentEvent::ToolCallStart) {
-      // Segment boundary: collapse the reasoning-so-far IN PLACE (opencode
-      // flow) so tool rows never interleave with a live thinking block and
-      // post-tool reasoning starts fresh below.
-      collapseThinking();
+      // opencode behavior: tool rows do NOT collapse the live thinking
+      // block — the header stays open above, tool rows append below it,
+      // and reasoning continues streaming after. (Collapsing at tool
+      // boundaries made every tool call look like a turn break.)
       StyledText st;
       st.bold(ev.toolName);
       const std::string marquee = toolArgMarquee(ev.toolName, ev.toolArg);

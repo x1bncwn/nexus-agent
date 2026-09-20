@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = int(os.environ.get('PORT', '8077'))
 MODEL = 'loadtest/fake'
 _length_pass = 0
+_tool_pass = 0
 NL = chr(10)
 CRLF = chr(13) + chr(10)
 
@@ -124,6 +125,39 @@ class Handler(BaseHTTPRequestHandler):
                 # NIM terminal shape: last fragment + finish_reason together.
                 self._send(sse_chunk(content=tailfrag,
                                      finish=('length' if first else 'stop'),
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'tool':
+            # Two-phase: 1st request → shell tool-call envelope (result is
+            # multi-line, exercises the fold + click-to-expand); 2nd →
+            # final reply.
+            global _tool_pass
+            first = (_tool_pass == 0)
+            _tool_pass += 1
+            if first:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [{
+                        'id': 'call_1', 'name': 'shell',
+                        'arguments': json.dumps({'bin': 'seq', 'args': ['1', '40']})
+                    }]})
+            else:
+                call = envelope('Tool ran. Output was 40 numbered lines.')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
                                      usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):

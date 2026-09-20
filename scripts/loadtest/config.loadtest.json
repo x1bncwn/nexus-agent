@@ -1,6 +1,6 @@
 {
   "system_prompt_path": "prompts/system.md",
-  "db_path": "nexus-agent.db",
+  "db_path": "scripts/loadtest/loadtest.db",
   "inference": {
     "model": "loadtest/fake",
     "temperature": 0.2,
