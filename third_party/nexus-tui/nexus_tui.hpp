@@ -6990,6 +6990,9 @@ class ScrollableVertical : public Container {
   }
 
   bool on_event(const Event &event) override {
+    if (event.is_mouse_event() && getenv("NEXUS_TRACE_MOUSE"))
+      fprintf(stderr, "[dispatch] ScrollableVertical on_event x=%d y=%d off=%d bounds=(%d,%d,%d,%d)\n",
+              event.x, event.y, scroll_offset, x, y, width, height);
     // Ensure non-mouse events (like keyboard navigation/typing) are still
     // delegated
     if (!event.is_mouse_event() && Container::on_event(event)) return true;
@@ -17020,6 +17023,9 @@ class App {
           }
 
           if (!dialog_handled && root) {
+            if (event.is_mouse_event() && getenv("NEXUS_TRACE_MOUSE"))
+              fprintf(stderr, "[dispatch] root.on_event btn=%d x=%d y=%d\n",
+                      event.button, event.x, event.y);
             if (root->on_event(event)) {
               needs_render = true;
             }

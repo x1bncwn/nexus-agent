@@ -26,6 +26,8 @@
 #include <cstdlib>
 #include <functional>
 
+#include "core/logger.hpp"
+
 namespace nexustui {
 
 class ClickableParagraph : public Paragraph {
@@ -35,6 +37,18 @@ class ClickableParagraph : public Paragraph {
 
   bool on_event(const Event& e) override {
     if (e.is_mouse_event()) {
+      // DIAGNOSTIC: log every mouse event that reaches the widget (grep
+      // [tap] in nexus-agent.log). If a tap produces no [tap] lines at all,
+      // the event never got this far — the delivery chain dropped it.
+      Logger::log("[tap] btn=" + std::to_string(e.button) +
+                      " x=" + std::to_string(e.x) + " y=" + std::to_string(e.y) +
+                      " rel=" + (e.mouse_release() ? "1" : "0") +
+                      " lft=" + (e.mouse_left() ? "1" : "0") +
+                      " mot=" + (e.mouse_motion() ? "1" : "0") +
+                      " whl=" + (e.mouse_wheel() ? "1" : "0") +
+                      " in=" + (contains(e.x, e.y) ? "1" : "0") +
+                      " held=" + (pressed_ ? "1" : "0"),
+                  Logger::DEBUG, "ticpar");
       if (!contains(e.x, e.y)) return false;
       // Wheel bubbles to the scroll container — consuming it here made
       // wheel-scrolling dead over every tool-result row.
@@ -50,7 +64,11 @@ class ClickableParagraph : public Paragraph {
       if (e.mouse_release() && pressed_) {
         pressed_ = false;
         const int dist = std::abs((e.x - x) - px_) + std::abs((e.y - y) - py_);
+        Logger::log("[tap] release dist=" + std::to_string(dist) +
+                        " has_cb=" + std::to_string(on_activate ? 1 : 0),
+                    Logger::DEBUG, "ticpar");
         if (dist <= 3 && on_activate) {
+          Logger::log("[tap] activate", Logger::DEBUG, "ticpar");
           on_activate();
           return true;
         }

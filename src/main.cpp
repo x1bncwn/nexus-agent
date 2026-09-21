@@ -1779,7 +1779,10 @@ int main(int argc, char** argv) {
   // Ctrl+T toggles thinking. nexustui decodes the Ctrl+T byte (20) into
   // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
   // 20, which never matches).
-  app.register_key('t', toggleThinking, /*ctrl=*/true);
+  app.register_key('t', [&] {
+    Logger::log("[debug] ctrl+T received", Logger::INFO, "main");
+    toggleThinking();
+  }, /*ctrl=*/true);
   // Ctrl+O: toggle the most recent tool result expanded/collapsed — the
   // keyboard path to the same state the click handler drives (mouse
   // delivery varies by terminal; the key always works).
