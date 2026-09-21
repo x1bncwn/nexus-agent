@@ -91,7 +91,15 @@ target_include_directories(test_wrap_spans PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_wrap_spans PRIVATE nexustui::nexustui)
 add_test(NAME wrap_spans COMMAND test_wrap_spans)
 
+# ClickableParagraph: the transcript tool-result click-to-expand state
+# machine (press/release tolerance, widget-local anchoring, wheel
+# pass-through). Synthetic Mouse events only — no terminal.
+add_executable(test_clickable_paragraph test_clickable_paragraph.cpp)
+target_include_directories(test_clickable_paragraph PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_clickable_paragraph PRIVATE nexustui::nexustui)
+add_test(NAME clickable_paragraph COMMAND test_clickable_paragraph)
+
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mini_highlight
   test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
-  test_wrap_spans)
+  test_wrap_spans test_clickable_paragraph)

@@ -17,6 +17,7 @@
 #include "tui/file_tree_sidebar.h"
 #include "tui/theme.h"
 #include "tui/mini_highlight.h"
+#include "tui/clickable_paragraph.h"
 
 using namespace nexustui;
 
@@ -214,54 +215,9 @@ class PinnedStatusBar : public StatusBar {
 // Tail-following transcript: App::post callbacks run BEFORE the relayout,
 // so pinning scroll inside them used a stale content_height — the old 80ms
 // timer masked this by re-pinning forever. Pinning at LAYOUT time is exact.
-// Paragraph with a click-activation callback. A click is press+release
-// inside bounds with NO intervening drag — selection gestures suppress
-// activation (drag tracking), so click-to-expand and text selection can
-// coexist on the same widget.
-// Paragraph with a click-activation callback. A CLICK is press+release with
-// small total displacement — touchscreens and jittery mice always move a
-// few cells between tap and release, and the first cut suppressed ANY
-// movement as "drag" (clicks never fired on real terminals; only synthetic
-// same-pixel events worked). Tolerance: Manhattan distance <= 3 cells AND
-// no active text selection (a real selection gesture, however small,
-// suppresses activation — selection and click-to-expand coexist).
-// Paragraph with a click-activation callback. MOUSE events are handled
-// ENTIRELY here — Paragraph::on_event's selection path calls set_focus(true)
-// on press, which on soft-keyboard terminals (Android/Termux) SURFACES THE
-// IME and swallows the tap: clicks never expanded, the keyboard just came
-// up. Skipping the base for mouse means tool-result rows don't support
-// drag-selection — an acceptable trade: on touchscreens the tap matters
-// more, and the transcript still scrolls. Non-mouse events pass through.
-// Click = press+release within a 3-cell Manhattan tolerance (touch jitter).
-class ClickableParagraph : public Paragraph {
- public:
-  std::function<void()> on_activate;
-  using Paragraph::Paragraph;
-  bool on_event(const Event& e) override {
-    if (e.is_mouse_event()) {
-      if (!contains(e.x, e.y)) return false;
-      if (e.mouse_left() && !e.mouse_motion()) {
-        pressed_ = true;
-        px_ = e.x;
-        py_ = e.y;
-        return true;  // consume the press: no focus steal, no IME
-      }
-      if (e.mouse_release() && pressed_) {
-        pressed_ = false;
-        const int dist = std::abs(e.x - px_) + std::abs(e.y - py_);
-        if (dist <= 3 && on_activate) {
-          on_activate();
-          return true;
-        }
-      }
-      return true;  // in-bounds motion/wheel: consumed (no selection starts)
-    }
-    return Paragraph::on_event(e);
-  }
- private:
-  bool pressed_ = false;
-  int px_ = 0, py_ = 0;
-};
+// ClickableParagraph (transcript tool-result click-to-expand) lives in
+// tui/clickable_paragraph.h — extracted so the press/release state machine
+// is unit-pinned (tests/test_clickable_paragraph.cpp).
 
 class TailScroll : public ScrollableVertical {
  public:
@@ -857,6 +813,7 @@ int main(int argc, char** argv) {
     std::shared_ptr<Paragraph> body;
     agent::AgentEvent ev;
     bool expanded = false;
+    int gutterWidth = 2;  // row's gutter cells (toggle refits body against it)
   };
   std::vector<ExpandableResult> expandableResults;
 
@@ -1069,6 +1026,18 @@ int main(int argc, char** argv) {
     return st;
   };
 
+  // Expand/collapse a tool-result row (shared by the click handler and
+  // the Ctrl+O key binding — Claude Code's binding; on touchscreens the
+  // keyboard path is the reliable one).
+  auto toggleResult = [&](size_t idx) {
+    if (idx >= expandableResults.size()) return;
+    auto& r = expandableResults[idx];
+    r.expanded = !r.expanded;
+    r.body->set_styled(buildResultBody(r.ev, r.expanded));
+    fitPara(r.body, transcript->width - r.gutterWidth);
+    if (r.row) r.row->fixed_height = r.body->fixed_height;
+  };
+
   // Render a structured tool event into transcript rows (claudex tool style):
   //   start  → "● name(args-preview)"   — dim dot (pending)
   //   end    → matching row's dot turns green (red on error), plus the
@@ -1109,17 +1078,11 @@ int main(int argc, char** argv) {
         auto gr = addGutterRow("  ↳  ", theme.input_placeholder,
                                buildResultBody(ev, false),
                                /*clickableBody=*/true, /*blockGap=*/false);
-        expandableResults.push_back({gr.row, gr.body, ev, false});
+        expandableResults.push_back({gr.row, gr.body, ev, false,
+                                     gr.gutter->fixed_width});
         const size_t idx = expandableResults.size() - 1;
-        const int gw = gr.gutter->fixed_width;
         std::static_pointer_cast<ClickableParagraph>(gr.body)->on_activate =
-            [&, idx, gw]() {
-              auto& r = expandableResults[idx];
-              r.expanded = !r.expanded;
-              r.body->set_styled(buildResultBody(r.ev, r.expanded));
-              fitPara(r.body, transcript->width - gw);
-              if (r.row) r.row->fixed_height = r.body->fixed_height;
-            };
+            [&, idx]() { toggleResult(idx); };
       } else {
         // Orphan finish (start event missed, e.g. mid-turn collapse): show
         // the result with the tool name so it isn't free-floating.
@@ -1817,6 +1780,16 @@ int main(int argc, char** argv) {
   // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
   // 20, which never matches).
   app.register_key('t', toggleThinking, /*ctrl=*/true);
+  // Ctrl+O: toggle the most recent tool result expanded/collapsed — the
+  // keyboard path to the same state the click handler drives (mouse
+  // delivery varies by terminal; the key always works).
+  app.register_key('o', [&]() {
+    if (expandableResults.empty()) {
+      appendLine("·info", "no tool results yet");
+      return;
+    }
+    toggleResult(expandableResults.size() - 1);
+  }, /*ctrl=*/true);
   // Ctrl+P opens the command palette (/help) — the "ctrl+p commands" hint.
   auto openCommands = [&]() {
     appendLine("·help",
