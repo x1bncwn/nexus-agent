@@ -1783,16 +1783,6 @@ int main(int argc, char** argv) {
     Logger::log("[debug] ctrl+T received", Logger::INFO, "main");
     toggleThinking();
   }, /*ctrl=*/true);
-  // Ctrl+O: toggle the most recent tool result expanded/collapsed — the
-  // keyboard path to the same state the click handler drives (mouse
-  // delivery varies by terminal; the key always works).
-  app.register_key('o', [&]() {
-    if (expandableResults.empty()) {
-      appendLine("·info", "no tool results yet");
-      return;
-    }
-    toggleResult(expandableResults.size() - 1);
-  }, /*ctrl=*/true);
   // Ctrl+P opens the command palette (/help) — the "ctrl+p commands" hint.
   auto openCommands = [&]() {
     appendLine("·help",
