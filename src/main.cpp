@@ -14,7 +14,6 @@
 #include "agent.h"
 #include "config.h"
 #include "core/logger.hpp"
-#include "tui/file_tree_sidebar.h"
 #include "tui/theme.h"
 #include "tui/mini_highlight.h"
 #include "tui/clickable_paragraph.h"
@@ -321,23 +320,12 @@ int main(int argc, char** argv) {
 
   auto root = std::make_shared<Vertical>();
 
-  // === main row: file tree sidebar | conversation ==========================
-  // Horizontal (not SplitPane) so the sidebar participates in flex
-  // distribution and can auto-hide when the terminal is narrow (soft-keyboard
-  // / phone screens) — distribute_flex skips invisible children.
+  // === main row: conversation only ===========================================
+  // File-tree sidebar REMOVED (2026-09-22): 28 columns reclaimed for the
+  // transcript, one fewer focus target in the tap dispatch path, one fewer
+  // container in the layout. Paths enter via typed prompts; the agent
+  // resolves content through tools.
   auto main_row = std::make_shared<Horizontal>();
-
-  auto file_tree =
-      std::make_shared<nexus::FileTreeSidebar>(&app, std::filesystem::current_path());
-  // Borderless (claude-style): a flat pane, no frame, no title. The sidebar
-  // is separated from the transcript by the panel_bg tint + a screen-space
-  // background difference, not a hairline. `Vertical` gives the file_tree its
-  // own column without the Border's 1-cell inset.
-  auto files_box = std::make_shared<Vertical>();
-  files_box->fixed_width = 28;
-  files_box->set_responsive(false, true, true);  // hide below 80 cols
-  files_box->add(file_tree);
-  main_row->add(files_box);
 
   // === main column: transcript + prompt =====================================
   auto main_area = std::make_shared<Vertical>();
@@ -386,7 +374,18 @@ int main(int argc, char** argv) {
   auto& theme = Theme::current();
 
   auto fitPara = [&transcript](std::shared_ptr<Paragraph> p, int w = -1) {
-    fitParagraph(p, w > 0 ? w : transcript->width);
+    // Reserve the scrollbar column: ScrollableVertical::layout() gives
+    // children effective_width = width - 1 whenever content overflows
+    // (nexus_tui.hpp ScrollableVertical::layout). Measuring at the full
+    // width wraps text one cell wider than it paints — the last column
+    // lands under the scrollbar and clips (reasoning right-edge
+    // truncation). content_height is only known AFTER layout, so reserve
+    // unconditionally: one cell narrower wrap, zero visual cost, kills
+    // the whole measure/paint width-desync class.
+    const int sb = 1;
+    fitParagraph(p, w > 0 ? w - sb : (transcript->width > sb
+                                       ? transcript->width - sb
+                                       : transcript->width));
   };
   // Horizontal gutter row (claudex Box pattern): [gutter Label][body
   // Paragraph]. Multibyte glyphs (●, ∴, ↳) live in the gutter widget, ISOLATED
@@ -773,15 +772,6 @@ int main(int argc, char** argv) {
   status_row->add(status);
   root->add(status_row);
   setStatus(false, /*tickSpinner=*/false);
-
-  // Selecting a file in the tree stages its path into the input line so the
-  // next prompt can reference it (the agent still resolves content via tools).
-  file_tree->setOnFileSelected([&input, &appendLine, &app](
-                                   const std::filesystem::path& p) {
-    std::string path = p.generic_string();
-    input->set_value(path);
-    appendLine("·info", "open " + path);
-  });
 
   // === per-turn live widgets + stream buffers ================================
   TurnFeed feed;
@@ -1776,6 +1766,14 @@ int main(int argc, char** argv) {
   // idle it submits like Enter (so the binding never does nothing).
   auto sendNow = [&]() { submitInput(true); };
   app.register_key('s', sendNow, /*ctrl=*/true);
+
+  // Focus-in (terminal ?1004 focus tracking): the soft keyboard's IME
+  // unfocuses the terminal on every tap; focus-in is the wake signal.
+  // Re-focus the prompt Input so typed text lands in the input line, not
+  // nowhere. (The library re-arms the mouse DECSET family on this same
+  // event and forwards it here with consume=false semantics.)
+  app.register_key(1090, [&]() { input->set_focus(true); }, false, false,
+                   false, /*consume=*/false);
 
   // Scroll keys: page-up / page-down scroll the transcript viewport *without*
   // yanking the tail back (scrollTail is a no-op when followTail is false

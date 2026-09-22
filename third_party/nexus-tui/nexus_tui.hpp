@@ -16640,7 +16640,18 @@ class App {
         // never reach the app (opentui restoreTerminalModes).
         if (event.is_key_event() && event.key == 1090) {
           Terminal::rearmModes();
-          continue;  // synthetic: not a user key
+          // nexus-tui patch: ALSO dispatch focus-in through registered keys
+          // (consume=false) so chat apps can re-focus their prompt Input on
+          // soft-keyboard wake — the terminal refocuses the app after the
+          // IME closes, and the input must regain keyboard focus or typed
+          // text goes nowhere. The event still falls through to normal
+          // dispatch (no `continue`) so nothing else changes.
+          KeyBinding kv = {event.key, event.ctrl, event.alt, event.shift};
+          auto it = key_events_.find(kv);
+          if (it != key_events_.end()) {
+            it->second.callback();
+            needs_render = true;
+          }
         }
 
         if (event.type == EventType::None) {

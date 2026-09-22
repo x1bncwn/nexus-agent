@@ -30,6 +30,11 @@ Local patches (deltas over upstream):
    companion app-side settings: transcript container focusable=false,
    transcript paragraphs selectable=false (three steal paths closed:
    App walk, container, widget).
+7. Focus-in (?1004 ESC[I, key 1090) is forwarded to registered keys
+   (consume=false) in addition to re-arming the mouse DECSET family.
+   Chat apps bind it to re-focus the prompt Input on soft-keyboard wake
+   (the IME unfocuses the terminal on every tap; without the re-focus,
+   typed text lands nowhere). Upstream had no focus tracking at all.
 6. App::focus_on_click (default true) — opentui's `autoFocus:false` knob.
    When false, the Global Click-to-Focus walk (including the empty-space
    focus CLEAR) is skipped entirely: chat-style apps with a single
