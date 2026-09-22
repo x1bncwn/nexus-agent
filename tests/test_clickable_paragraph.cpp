@@ -61,7 +61,8 @@ int main() {
     activations = 0;
     auto p = makeRow(10, 5, 80, 3);
     assert(p->on_event(pressEv(20, 6)));
-    assert(p->on_event(dragEv(21, 6)));    // 1-cell drift mid-gesture
+    assert(!p->on_event(dragEv(21, 6)));   // drag bubbles to scroll now;
+                                            // tolerance lives at release
     assert(p->on_event(releaseEv(21, 7)));  // total Manhattan 2 <= 3
     assert(activations == 1);
   }
@@ -71,7 +72,8 @@ int main() {
     activations = 0;
     auto p = makeRow(10, 5, 80, 3);
     assert(p->on_event(pressEv(20, 6)));
-    assert(p->on_event(releaseEv(30, 6)));  // 10 cells away
+    assert(!p->on_event(releaseEv(30, 6)));  // 10 cells away: no activate,
+                                             // bubbles to scroll
     assert(activations == 0);
   }
 

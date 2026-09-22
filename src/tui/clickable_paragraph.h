@@ -55,14 +55,20 @@ class ClickableParagraph : public Paragraph {
           return true;
         }
       }
-      return true;  // in-bounds motion/drag: consumed (no selection starts)
+      // In-bounds DRAG beyond tap tolerance = SCROLL intent, not a click:
+      // bubble it so TailScroll's drag-to-scroll takes over. Small motions
+      // stay consumed (tap jitter must not scroll).
+      if (px_ != -32768 &&
+          std::abs((e.x - x) - px_) + std::abs((e.y - y) - py_) > 3)
+        return false;
+      return true;
     }
     return Paragraph::on_event(e);
   }
 
  private:
   bool pressed_ = false;
-  int px_ = 0, py_ = 0;  // press anchor, widget-local cells
+  int px_ = -32768, py_ = 0;  // press anchor, widget-local cells
 };
 
 }  // namespace nexustui

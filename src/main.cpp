@@ -223,6 +223,41 @@ class TailScroll : public ScrollableVertical {
   // Follow-tail policy (the UI's followTail flag); false = user scrolled
   // away, and the pin must not fight them.
   std::function<bool()> follow = [] { return true; };
+  // Called by the drag handler when the user touch-scrolls (breaks follow).
+  std::function<void()> on_manual_scroll = [] {};
+  // TOUCH DRAG-TO-SCROLL (2026-09-22): with the soft keyboard hidden the
+  // terminal forwards finger-drags as mouse drag events — nothing else in
+  // the app scrolls on drag (wheel keys only). A press anchors y; each
+  // drag scrolls by the vertical delta (natural touch direction: finger
+  // up = content up). Drag = manual scroll: breaks follow while active.
+  int drag_anchor_y_ = -1;
+
+  bool on_event(const Event& e) override {
+    if (e.is_mouse_event()) {
+      if (e.mouse_left() && !e.mouse_motion()) {
+        drag_anchor_y_ = e.y;
+      } else if (e.mouse_drag() && drag_anchor_y_ >= 0) {
+        int dy = e.y - drag_anchor_y_;
+        drag_anchor_y_ = e.y;
+        if (dy != 0) {
+          int maxScroll = std::max(0, content_height - height);
+          int next = scroll_offset - dy;
+          if (next < 0) next = 0;
+          if (next > maxScroll) next = maxScroll;
+          if (next != scroll_offset) {
+            scroll_offset = next;
+            on_manual_scroll();  // user drag = manual: break tail-follow
+            return true;
+          }
+          return true;
+        }
+        return true;
+      } else if (e.mouse_release()) {
+        drag_anchor_y_ = -1;
+      }
+    }
+    return ScrollableVertical::on_event(e);
+  }
   // Pin target: the bottom content row sits one row above the viewport's
   // last line (permanent blank under the content — it never presses
   // against the input row); 0 when everything fits. SINGLE SOURCE OF
@@ -338,6 +373,7 @@ int main(int argc, char** argv) {
   // Transcript: scrolling list of fitted, styled message paragraphs, framed.
   auto transcript = std::make_shared<TailScroll>();
   transcript->follow = [&followTail]() { return followTail; };
+  transcript->on_manual_scroll = [&followTail]() { followTail = false; };
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
   // THE transcript container must NOT be focusable: ScrollableVertical's
   // constructor opts IN (focusable = true), so with every row widget
@@ -1063,8 +1099,16 @@ int main(int argc, char** argv) {
       if (ch == r.row) break;
       rowTop += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
     }
-    int maxScroll = std::max(0, transcript->content_height -
-                                    transcript->height);
+    // content_height is only recomputed at layout() time, so it is STALE
+    // here (still the pre-toggle value). Clamping against the stale value
+    // let a COLLAPSE land past the new content end — the viewport showed
+    // blank rows below the last line (“scrolled to empty bottom”). Sum the
+    // children fresh instead: r.row->fixed_height was updated above, so
+    // this is the post-toggle content height.
+    int content = 0;
+    for (const auto& ch : kids)
+      content += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
+    int maxScroll = std::max(0, content - transcript->height);
     transcript->scroll_offset = std::min(rowTop, maxScroll);
     followTail = false;  // deliberate anchor; submit re-arms follow
     // (2) The Input is the app's ONLY keyboard consumer; the global
