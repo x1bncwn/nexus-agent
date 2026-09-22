@@ -140,10 +140,12 @@ class Handler(BaseHTTPRequestHandler):
             if first:
                 call = json.dumps({
                     'messages': [],
-                    'tool_calls': [{
-                        'id': 'call_1', 'name': 'shell',
-                        'arguments': json.dumps({'bin': 'seq', 'args': ['1', '40']})
-                    }]})
+                    'tool_calls': [
+                        {'id': 'call_1', 'name': 'shell',
+                         'arguments': json.dumps({'bin': 'seq', 'args': ['1', '40']})},
+                        {'id': 'call_2', 'name': 'glob',
+                         'arguments': json.dumps({'pattern': 'plans/*.md'})}
+                    ]})
             else:
                 call = envelope('Tool ran. Output was 40 numbered lines.')
             self.send_response(200)

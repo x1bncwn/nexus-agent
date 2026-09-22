@@ -1885,7 +1885,7 @@ class Terminal {
       // wins), then 1000h (master) + 1002h (drag) + 1003h (all motion)
       // + 1006h (SGR). The old 1003h+1006h-only enable never turned
       // mouse on for terminals that require the 1000 master.
-      write("\033[?1003l\033[?1000h\033[?1002h\033[?1003h\033[?1006h\033[?2004h");
+      write("\033[?1003l\033[?1000h\033[?1002h\033[?1006h\033[?2004h");
     }
 
     HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
@@ -1969,7 +1969,7 @@ class Terminal {
     // then 1000h + 1002h + 1003h + 1006h + 1004 (focus tracking:
     // emulators strip DECSET modes while unfocused — the soft keyboard
     // takes focus on every tap — and focus-in re-arms, see App::run).
-    write("\033[?1003l\033[?1000h\033[?1002h\033[?1003h\033[?1006h"
+    write("\033[?1003l\033[?1000h\033[?1002h\033[?1006h"
           "\033[?1004h\033[?2004h");
 #endif
     write("\033[?1049h");  // Enable alternate screen buffer
@@ -1982,7 +1982,7 @@ class Terminal {
   /// tap, so by focus-in the app is mute. Called on every ESC[I.
   static void rearmModes() {
 #ifndef _WIN32
-    std::cout << "\033[?1003l\033[?1000h\033[?1002h\033[?1003h\033[?1006h"
+    std::cout << "\033[?1003l\033[?1000h\033[?1002h\033[?1006h"
                  "\033[?1004h\033[?2004h";
     std::cout.flush();
 #endif
@@ -7026,9 +7026,6 @@ class ScrollableVertical : public Container {
   }
 
   bool on_event(const Event &event) override {
-    if (event.is_mouse_event() && getenv("NEXUS_TRACE_MOUSE"))
-      fprintf(stderr, "[dispatch] ScrollableVertical on_event x=%d y=%d off=%d bounds=(%d,%d,%d,%d)\n",
-              event.x, event.y, scroll_offset, x, y, width, height);
     // Ensure non-mouse events (like keyboard navigation/typing) are still
     // delegated
     if (!event.is_mouse_event() && Container::on_event(event)) return true;
@@ -17069,9 +17066,6 @@ class App {
           }
 
           if (!dialog_handled && root) {
-            if (event.is_mouse_event() && getenv("NEXUS_TRACE_MOUSE"))
-              fprintf(stderr, "[dispatch] root.on_event btn=%d x=%d y=%d\n",
-                      event.button, event.x, event.y);
             if (root->on_event(event)) {
               needs_render = true;
             }

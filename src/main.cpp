@@ -399,6 +399,7 @@ int main(int argc, char** argv) {
         clickableBody ? std::make_shared<ClickableParagraph>(bodyText)
                       : std::make_shared<Paragraph>(bodyText);
     p->tab_stop = false;  // matches appendPara: content stays mouse-selectable
+    p->focusable = false;  // never steals the Input's focus on tap
     // Preserve whitespace: agent replies embed fenced code and tool results
     // carry indented output — the default wrap mode normalizes both into
     // flush-left soup. Safe since the vendored char-count span fix.
@@ -424,14 +425,18 @@ int main(int argc, char** argv) {
   // (TailScroll re-pins exactly at layout time; this lambda is the
   // best-effort immediate pin for mid-callback appends.)
   auto scrollTail = [&]() {
-    if (!followTail) return;
-    transcript->pinTail();  // same math as the layout-time pin (no bounce)
+    // NO immediate pin: content_height is only refreshed at layout(), so
+    // pinning from callbacks used stale geometry — the pin landed 1-2 rows
+    // short, then layout re-pinned: visible jitter and inconsistent bottom
+    // padding. TailScroll::layout() (runs on EVERY render) is the single
+    // authoritative pin.
   };
   // Add a fixed-height styled paragraph + follow tail. Returns it (live rows).
   // Reflow rows when the transcript's real width changes (resize /
   // soft-keyboard pop). Rows are fitted at add time; a resize re-fits every
   // row once — on the next paint after the width actually changed.
   int seenWidth = 0;          // last refitted transcript width
+  int seenHeight = 0;         // last seen viewport height (KB pop/hide)
   auto refitOnResize = [&]() {
     if (transcript->width <= 0 || transcript->width == seenWidth) return;
     seenWidth = transcript->width;
@@ -456,6 +461,8 @@ int main(int argc, char** argv) {
     refitOnResize();  // rows added before first layout / after a resize
     auto p = std::make_shared<Paragraph>(st);
     p->tab_stop = false;
+    p->focusable = false;  // transcript content never steals the Input's
+                           // keyboard focus (tap-to-type keeps working)
     fitPara(p);
     transcript->add(p);
     scrollTail();
@@ -476,6 +483,7 @@ int main(int argc, char** argv) {
     if (transcript->get_children().empty()) return;
     auto blank = std::make_shared<Paragraph>(StyledText());
     blank->tab_stop = false;
+    blank->focusable = false;
     blank->fixed_height = 1;
     transcript->add(blank);
   };
@@ -1036,6 +1044,25 @@ int main(int argc, char** argv) {
     r.body->set_styled(buildResultBody(r.ev, r.expanded));
     fitPara(r.body, transcript->width - r.gutterWidth);
     if (r.row) r.row->fixed_height = r.body->fixed_height;
+    // (1) Anchor the toggled row: an expanded 40-line block pushes its
+    // "(click to collapse)" hint past the fold when the tail pin shows
+    // the transcript's end — open blocks from their TOP instead
+    // ("click to collapse not appearing").
+    const auto& kids = transcript->get_children();
+    int rowTop = 0;
+    for (const auto& ch : kids) {
+      if (ch == r.row) break;
+      rowTop += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
+    }
+    int maxScroll = std::max(0, transcript->content_height -
+                                    transcript->height);
+    transcript->scroll_offset = std::min(rowTop, maxScroll);
+    followTail = false;  // deliberate anchor; submit re-arms follow
+    // (2) The Input is the app's ONLY keyboard consumer; the global
+    // click-to-focus walk can hand focus to chrome widgets (sidebar,
+    // status row), after which typed text vanishes. Re-focus after
+    // every toggle ("input line not consistently getting focus").
+    input->set_focus(true);
   };
 
   // Render a structured tool event into transcript rows (claudex tool style):
@@ -1127,11 +1154,19 @@ int main(int argc, char** argv) {
     refitOnResize();
     // Re-derive followTail (wheel/trackpad set scroll_offset directly) and
     // re-pin the tail: ScrollableVertical never clamps scroll_offset.
-    // Re-derive from the PIN TARGET: the user is "following" while
-    // within one row of it. (The old maxScroll-based compare made 1-2 row
-    // scrollbacks snap back — with the +1 blank under content, only a
-    // deliberate 2+ row scroll-up breaks the follow.)
-    followTail = transcript->scroll_offset >= transcript->tailOffset() - 1;
+    // Re-derive from the PIN TARGET: the user is "following" while within
+    // one row of it — EXCEPT across a viewport-height change (soft-keyboard
+    // pop/hide resizes the terminal ~15 rows): that moves the pin by OUR
+    // geometry, not the user scrolling away, and the old logic killed the
+    // follow on every keyboard pop ("not scrolling to bottom when we
+    // type"). Height change → follow survives; re-pin at the new bottom.
+    if (transcript->height > 0 && transcript->height != seenHeight) {
+      seenHeight = transcript->height;
+      // Keep whatever follow state the user had; re-pin below.
+    } else {
+      followTail =
+          transcript->scroll_offset >= transcript->tailOffset() - 1;
+    }
     scrollTail();
 
     bool haveReasoning = false;
@@ -1668,6 +1703,7 @@ int main(int argc, char** argv) {
     }
 
     appendLine("you", text);
+    followTail = true;  // a submitted prompt = "take me to the new turn"
     const bool busy = busyNow.load();
     if (steer) {
       // Ctrl+S — kimi-code steer: while a turn runs, MOVE the queued
@@ -1779,10 +1815,7 @@ int main(int argc, char** argv) {
   // Ctrl+T toggles thinking. nexustui decodes the Ctrl+T byte (20) into
   // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
   // 20, which never matches).
-  app.register_key('t', [&] {
-    Logger::log("[debug] ctrl+T received", Logger::INFO, "main");
-    toggleThinking();
-  }, /*ctrl=*/true);
+  app.register_key('t', toggleThinking, /*ctrl=*/true);
   // Ctrl+P opens the command palette (/help) — the "ctrl+p commands" hint.
   auto openCommands = [&]() {
     appendLine("·help",
