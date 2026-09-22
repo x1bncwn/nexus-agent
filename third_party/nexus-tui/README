@@ -22,3 +22,20 @@ Local patches (deltas over upstream):
    ?1003h+?1006h-only enable never turned mouse on for terminals that
    require the ?1000 master (Android/Termux-class: zero mouse events
    reached the app; taps were only the terminal's own IME gesture).
+6. App::focus_on_click knob (default true = upstream behavior). Chat
+   apps set it false so the global click-to-focus walk is skipped and
+   taps on inert content can never steal keyboard focus from the prompt
+   Input (upstream's walk would null focused_widget_ on a tap over a
+   non-focusable region). Landed with the transcript tap-focus fix;
+   companion app-side settings: transcript container focusable=false,
+   transcript paragraphs selectable=false (three steal paths closed:
+   App walk, container, widget).
+6. App::focus_on_click (default true) — opentui's `autoFocus:false` knob.
+   When false, the Global Click-to-Focus walk (including the empty-space
+   focus CLEAR) is skipped entirely: chat-style apps with a single
+   keyboard consumer keep the input focused through arbitrary taps.
+7. ScrollableVertical::on_event self-focus gated on `focusable` — the
+   empty-space click and scrollbar-drag paths called set_focus(true)
+   unconditionally; a non-focusable container must never self-focus
+   (the static focused_widget_ swap silently stole keyboard focus from
+   the app-level focus holder on every transcript tap).

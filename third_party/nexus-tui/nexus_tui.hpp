@@ -7065,12 +7065,18 @@ class ScrollableVertical : public Container {
       // Handle scrollbar only for events within our bounds
       if (handle_scrollbar_event(event, x, y, width, height, content_height,
                                  scroll_offset, is_dragging, false,
-                                 [this]() { set_focus(true); })) {
+                                 [this]() {
+                                   if (focusable) set_focus(true);
+                                 })) {
         return true;
       }
 
-      // Focus on Click only when clicking empty space within this container.
-      if (event.mouse_left()) {
+      // Focus on Click only when clicking empty space within this container
+      // (nexus-tui patch: gated on focusable — an unconditional
+      // set_focus(true) here stole the STATIC focused_widget_ from the
+      // App-level focus holder on every transcript tap; a non-focusable
+      // container must never self-focus).
+      if (focusable && event.mouse_left()) {
         if (event.x >= x && event.x < x + width && event.y >= y &&
             event.y < y + height) {
           set_focus(true);
@@ -16445,6 +16451,15 @@ class App {
     if (quit_app) quit_app();
   }
 
+  // nexus-tui patch: focus-on-click opt-out (opentui `autoFocus: false`).
+  // Default true keeps upstream behavior (tap = focus nearest focusable).
+  // Chat-style apps with a SINGLE keyboard consumer (the prompt Input)
+  // set false: taps never move/clear focus, the Input keeps it always —
+  // without this, a tap on inert transcript content cleared focus and
+  // typed text vanished (upstream treats non-focusable hits as "empty
+  // space" and nulls focused_widget_).
+  bool focus_on_click = true;
+
   void run(std::shared_ptr<Widget> root) {
     Terminal term;
     term.drainInputBuffer();  // Clear stale events from initialization
@@ -16860,8 +16875,9 @@ class App {
               }
             }
 
-            // Global Click-to-Focus
-            if (event.mouse_left()) {
+            // Global Click-to-Focus (gated: chat apps with a single
+            // keyboard consumer set App::focus_on_click = false).
+            if (focus_on_click && event.mouse_left()) {
               std::shared_ptr<Widget> clicked_widget = nullptr;
               bool modal_blocking = false;
 

@@ -57,3 +57,20 @@ A Paragraph has no auto-height; every transcript row's `fixed_height` must
 be pinned by `fitParagraph` with the paragraph's real settings, and
 re-pinned on width change (`refitOnResize` walks children; gutter rows
 refit body against `width - gutter` and mirror the row height).
+
+## The THREE focus registries (2026-09-22 tap-to-type incident)
+
+cpptui has App-level focus (`App::focused_widget_`, shared_ptr, key
+dispatch), Widget-level focus (the STATIC `Widget::focused_widget_` raw
+pointer that `set_focus(true)` swaps), and the per-widget `focused_` flag.
+A tap can steal typing through any of them:
+
+1. App's Global Click-to-Focus (moves/clears focus on every tap) — gated
+   by `App::focus_on_click = false` in this app.
+2. `Paragraph::on_event` mouse-press `set_focus(true)` whenever
+   `selectable` — transcript rows here set `selectable = false`.
+3. `ScrollableVertical::on_event` empty-space/scrollbar self-focus,
+   previously unconditional — now gated on `focusable` (patch #7).
+
+Any future "taps break typing" regression: check all three. The Input is
+the ONLY keyboard consumer; it keeps focus because nothing can take it.

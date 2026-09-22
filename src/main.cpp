@@ -307,6 +307,11 @@ int main(int argc, char** argv) {
 
   Theme::set_theme(nexus::themeFromName(cfg.theme));
   App app;
+  // Single-keyboard-consumer app (opencode `autoFocus: false` pattern):
+  // the Input is the ONLY keyboard consumer — taps must never move or
+  // clear focus. Tap-to-expand, scrolling, dialogs all work; typing
+  // always lands in the input.
+  app.focus_on_click = false;
 
   // --- agent core (constructed before the TUI so the status bar can read it) --
   agent::Agent agent(cfg);
@@ -346,6 +351,14 @@ int main(int argc, char** argv) {
   auto transcript = std::make_shared<TailScroll>();
   transcript->follow = [&followTail]() { return followTail; };
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
+  // THE transcript container must NOT be focusable: ScrollableVertical's
+  // constructor opts IN (focusable = true), so with every row widget
+  // non-focusable, App::run's global click-to-focus walk climbs to THIS
+  // container on any transcript tap — focus left the Input and typed text
+  // vanished. Non-focusable container → tap finds nothing → the Input (the
+  // only focusable consumer) keeps focus. Matches the original library
+  // behavior for every region outside the prompt.
+  transcript->focusable = false;
   // Borderless transcript: no frame/title; the panel_bg tint separates it from
   // the sidebar and prompt (claude-code's flat surface look).
   // UNIFORM PADDING: every transcript row sits 1 cell off the LEFT and 2
@@ -398,8 +411,10 @@ int main(int argc, char** argv) {
     std::shared_ptr<Paragraph> p =
         clickableBody ? std::make_shared<ClickableParagraph>(bodyText)
                       : std::make_shared<Paragraph>(bodyText);
-    p->tab_stop = false;  // matches appendPara: content stays mouse-selectable
-    p->focusable = false;  // never steals the Input's focus on tap
+    p->tab_stop = false;
+    p->focusable = false;   // never steals App-level focus
+    p->selectable = false;   // nor WIDGET-level (Paragraph mouse-press
+                             // set_focus steal — see appendPara note)
     // Preserve whitespace: agent replies embed fenced code and tool results
     // carry indented output — the default wrap mode normalizes both into
     // flush-left soup. Safe since the vendored char-count span fix.
@@ -461,8 +476,11 @@ int main(int argc, char** argv) {
     refitOnResize();  // rows added before first layout / after a resize
     auto p = std::make_shared<Paragraph>(st);
     p->tab_stop = false;
-    p->focusable = false;  // transcript content never steals the Input's
-                           // keyboard focus (tap-to-type keeps working)
+    p->focusable = false;  // never steals App-level focus
+    p->selectable = false;  // never steals WIDGET-level focus either:
+                            // Paragraph's mouse-press path set_focus()es
+                            // itself whenever selectable — the static
+                            // focused_widget_ swap that killed typing
     fitPara(p);
     transcript->add(p);
     scrollTail();
@@ -484,6 +502,7 @@ int main(int argc, char** argv) {
     auto blank = std::make_shared<Paragraph>(StyledText());
     blank->tab_stop = false;
     blank->focusable = false;
+    blank->selectable = false;
     blank->fixed_height = 1;
     transcript->add(blank);
   };
