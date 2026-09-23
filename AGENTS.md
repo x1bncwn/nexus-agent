@@ -97,6 +97,16 @@ plans/                        Design/plan documents
 - Test binaries are `EXCLUDE_FROM_ALL`; build them with `cmake --build build --target tests`.
 - Each test compiles only the translation units it needs (header-only components like `tool_call_parse.h` and `context_compaction.h` are tested standalone).
 - When adding/changing core logic, add or extend the matching `tests/test_*.cpp` and wire it into `tests/CMakeLists.txt`.
+- **Clean build + ALL tests green before EVERY commit** (2026-09-22, hard
+  rule after a red commit slipped through): `rm -rf build && cmake -B build
+  && cmake --build build --target tests && ctest --test-dir build` — all
+  pass or the commit does not happen. Partial builds hide header-only changes.
+- **Live-test before commit** (2026-09-18, was lost in a revert): build+ctest
+  green does NOT verify visual/interaction behavior. For ANY change touching
+  `src/main.cpp` UI composition, `third_party/nexus-tui/`, or tool-result
+  rendering: run the app against the fake server (`scripts/loadtest/
+  fake_sse_server.py`, MODE=think/tool) under `tmux`, drive the relevant
+  interaction, capture the pane, and eyeball it BEFORE `git commit`.
 
 ## Data integrity (rule added 2026-09-20 after an operator incident)
 
