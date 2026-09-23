@@ -61,13 +61,24 @@ int main() {
     activations = 0;
     auto p = makeRow(10, 5, 80, 3);
     assert(p->on_event(pressEv(20, 6)));
-    assert(!p->on_event(dragEv(21, 6)));   // drag bubbles to scroll now;
-                                            // tolerance lives at release
+    assert(p->on_event(dragEv(21, 6)));    // 1-cell jitter stays consumed;
+                                           // only >3-cell drags bubble
     assert(p->on_event(releaseEv(21, 7)));  // total Manhattan 2 <= 3
     assert(activations == 1);
   }
 
-  // 3. Drag beyond tolerance does NOT activate.
+  // 3. Drag BEYOND tolerance bubbles to the scroll container (touch
+  //    scroll intent) and does NOT activate on release.
+  {
+    activations = 0;
+    auto p = makeRow(10, 5, 80, 3);
+    assert(p->on_event(pressEv(20, 6)));
+    assert(!p->on_event(dragEv(26, 6)));   // 6 cells: bubbles to scroll
+    assert(!p->on_event(releaseEv(30, 6)));  // 10 cells: no activate
+    assert(activations == 0);
+  }
+
+  // 4. Drag beyond tolerance does NOT activate.
   {
     activations = 0;
     auto p = makeRow(10, 5, 80, 3);
@@ -77,7 +88,7 @@ int main() {
     assert(activations == 0);
   }
 
-  // 4. THE FIELD BUG: row moved between tap-down and tap-up (tail re-pin
+  // 5. THE FIELD BUG: row moved between tap-down and tap-up (tail re-pin
   //    during streaming) — screen-coord anchoring counted the row's own
   //    5-row shift as finger drift and killed the tap. Local coords must
   //    not: same cell OF THE ROW still activates.
