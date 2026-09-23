@@ -68,6 +68,13 @@ HttpAttemptResult driveHttpRetry(const std::function<HttpAttemptResult(const Pro
       case HttpAttemptOutcome::NonRetryableError:
         return last;
 
+      case HttpAttemptOutcome::ContextExceeded:
+        // Return the outcome so the CALLER's one-shot compaction+retry runs
+        // where the history lives (llama_client) — the retry loop proper
+        // must not sleep-and-cycle this class (a second identical call
+        // would just 400 again).
+        return last;
+
       case HttpAttemptOutcome::Retryable5xx: {
         // No key rotation for server errors. Exponential backoff, then retry
         // the same key (unless this was the last attempt).
@@ -112,6 +119,22 @@ HttpAttemptResult driveHttpRetry(const std::function<HttpAttemptResult(const Pro
   }
 
   return last;
+}
+
+// Classify a 400 as ContextExceeded when the body smells like a context/
+// input-length overflow (provider phrasing varies; cover NIM, OpenAI,
+// Anthropic-shaped errors). Callers wire one salvage compaction into their
+// retry loop (stepInflight + generate) — see llama_client.cpp.
+bool isContextLengthOverflow(long httpCode, const std::string& body) {
+  if (httpCode != 400) return false;
+  std::string b = body;
+  for (auto& c : b) c = (char)std::tolower((unsigned char)c);
+  const bool hasContext = b.find("context") != std::string::npos;
+  const bool hasLength = b.find("length") != std::string::npos ||
+                         b.find("too long") != std::string::npos ||
+                         b.find("too large") != std::string::npos ||
+                         b.find("exceeded") != std::string::npos;
+  return hasContext && hasLength;
 }
 
 } // namespace nexus

@@ -1,0 +1,60 @@
+# DeepSeek-harness → nexus-agent ports (2026-09-22)
+
+Reference source: ~/claude/deepseek-harness — DeepSeek's all-plugin Cordis
+agent harness. Their subsystems docs are the ground truth:
+docs/subsystems/{subagent,jobs,shell,subprocess,compaction,web,skills}.md.
+
+## Landing order (chosen, high-value first)
+
+1. **Compaction upgrades** (packages/compaction/*):
+   - tool-result pruner BEFORE summarization: results >8192 chars → head
+     4096 + "[... middle pruned ...]" + tail 1024; prune AT envelope
+     assembly (we re-read history each turn — simpler than their log-edit);
+     NEVER split a tool_call/tool_result pair at the fold boundary.
+   - trigger formula: floor(min(W*0.8, W - reserved - headroom(65536))).
+   - prompts/compact.md gains the "merge into a single consolidated
+     summary if a prior <compacted-summary> block exists" line verbatim.
+   - Overflow recovery: provider 400 context-length error → one maximal
+     balanced-head compaction + retry once (classify as CONTEXT_WINDOW_
+     EXCEEDED in http_retry).
+2. **Skill loader** (packages/skill/skill-filesystem): catalog-of-names only
+   in the prompt (digest-diffed), `skill` tool re-reads the bundle per call
+   and returns <skill_content> + resources root line. Roots: repo .agents/
+   skills + skills/ dirs, then ~/.config/nexus-agent/skills/.
+3. **web_fetch + multi-query web_search** (packages/web/*): SSRF guard
+   (reject non-public IPs incl. DNS64-mapped private v4), pinned resolution,
+   same-origin-only redirects, byte/time caps, non-2xx IS a result; the
+   untrusted-content wrapper text + "cite the URLs" trailer are
+   load-bearing safety — port verbatim.
+4. **Shell hardening** (packages/shell/*): tail-retention + spill file,
+   first-cause markers (timedOut/aborted/signal/exitCode distinct fields),
+   NEXUS_* env scrub before child exec, staged process-group kill (TERM →
+   KILL after grace), promote-on-timeout→job (needs #5).
+5. **Jobs runtime** (packages/jobs/*): ring-buffered per-job output +
+   dual cursors, <kind>-N ids, job_output/job_list/job_kill tools, settle
+   notice as user message; lives INSIDE the Agent actor (no new threads).
+   Substrate for subagents + long shell runs.
+6. **Subagent one-shot spawn/fork** (packages/subagent/*): child =
+   LlamaClient with own session_id, parent's history copied via
+   `INSERT ... SELECT` up to the last complete turn, filtered getToolsJson,
+   maxDepth (default 1, carried in the session row), ToolEvent for the
+   parent UI lane.
+
+## Explicitly NOT ported (spec asserted and skipped)
+
+- packages/workflow (JS-VM orchestration) — subagents+jobs cover it.
+- packages/{browser-use,computer-use} — provider-registration shims for
+  MCP servers; no MCP client here (revisit if MCP lands).
+- packages/bundle — Cordis profile layering; our config.json + overlay
+  covers it.
+- packages/typert — TS RPC descriptor layer; our UI backflow is in-process.
+- packages/terminal (persistent PTY) — only relevant if we add a terminal
+  tool; bookmark signalForeground/inspectActivity for then.
+- packages/context/{time,file-reference}: session-mention + time-in-step
+  injection — add only on explicit request; pollutes history.
+
+## Open questions for the operator
+
+- Do we want the sandbox/ packages (bwrap/Landlock, workspace-write +
+  approved escalation)? Real answer to "tools run with your privileges".
+```

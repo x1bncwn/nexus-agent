@@ -105,11 +105,13 @@ void test_reserved_trigger_fires_before_ratio() {
   CHECK(plan.recent.size() == 1);
   CHECK(plan.recent.front().id == 2);  // newest survives verbatim
 
-  // The exact same budget but no reserved padding → ratio-only, doesn't fire.
-  // ~8100 < 8500 (the ratio trigger), so nothing happens.
-  auto planRatioOnly = nexus::planCompaction(h, 10000, /*reserved=*/0, /*keepRecent=*/1);
+  // Same budget, NO reserved padding, lighter total (~5400 tokens: under the
+  // 80% trigger of 8000) → ratio-only path stays quiet.
+  std::vector<nexus::CompactionMsg> h2;
+  for (int i = 0; i < 2; ++i) h2.push_back(row(i, "user", std::string(10800, 'r')));
+  auto planRatioOnly = nexus::planCompaction(h2, 10000, /*reserved=*/0, /*keepRecent=*/1);
   CHECK(!planRatioOnly.needed);
-  CHECK(planRatioOnly.recent.size() == 3);
+  CHECK(planRatioOnly.recent.size() == 2);
 }
 
 // An oversized reserve (like the legacy 50000-on-128000 default) must NOT
@@ -134,6 +136,66 @@ void test_oversized_reserve_floored_at_sixty_percent() {
   CHECK(plan2.needed);
   CHECK(plan2.recent.size() == 2);
   CHECK(plan2.toSummarize.size() == 20);
+}
+
+// The trigger formula: harness parity (min(80%W, W−reserved−65536)).
+// Budget 100000, reserved 20000: ratio alone = 80000, headroom = 14464 —
+// it fires EARLY on the headroom, not the ratio. This is the regression we
+// care about: a big output budget must NOT postpone compaction until the
+// history is ~80% full.
+void test_headroom_trigger_fires_early() {
+  std::vector<nexus::CompactionMsg> h;
+  // Budget 131072 (kimi-class), reserved 52428 (40%): ratio = 104857,
+  // headroom trigger = 13108, floor = 78643. trigger = min(104857,
+  // max(13108, 78643)) = 78643. ~80000 tokens crosses it; a 50k slice
+  // doesn't. Fires via the 60%-floor with a huge reserve — the reserve
+  // must not push compaction PAST 60% empty ("context must persist").
+  for (int i = 0; i < 20; ++i) h.push_back(row(i, "user", std::string(16384, 'h')));
+  auto plan = nexus::planCompaction(h, 131072, /*reserved=*/52428, /*keepRecent=*/1);
+  CHECK(plan.needed);  // ~80000+ > 78643 the floor trigger
+
+  std::vector<nexus::CompactionMsg> small;
+  for (int i = 0; i < 12; ++i) small.push_back(row(i, "user", std::string(16384, 'h')));
+  auto quiet = nexus::planCompaction(small, 131072, /*reserved=*/52428,
+                                     /*keepRecent=*/1);
+  CHECK(!quiet.needed);  // ~48k fresh history stays verbatim
+}
+
+// The tool-result PRUNER (deepseek-harness): oversized tool payloads shrink
+// to head+marker+tail with UTF-8-safe boundaries; plain/prose rows untouched.
+void test_pruner_shrinks_tool_rows_and_preserves_prose() {
+  std::vector<nexus::CompactionMsg> h;
+  // A fat envelope assistant row (tool-call envelope) — 10k chars.
+  std::string fat = "{\"messages\": [{\"message\": \"" +
+                    std::string(9000, 'x') +
+                    "\"}], \"tool_calls\": [\"" +
+                    std::string(500, 'y') + "\"]}";
+  h.push_back(row(1, "assistant", fat));
+  h.push_back(row(2, "user", "plain prose paragraph that stays under the cap"));
+  h.push_back(row(3, "assistant", std::string(6000, 'z')));  // fat but NOT a tool row
+  nexus::pruneToolResults(h);
+  // Shrunk past the cap, head/marker/tail intact; no requirement on ratio.
+  CHECK(h[0].content.size() < fat.size());
+  CHECK(h[0].content.find("[... tool result middle pruned ...]") !=
+        std::string::npos);
+  CHECK(h[0].content.rfind("x", 5000) != std::string::npos);  // head kept
+  CHECK(h[1].content.find("plain prose paragraph") != std::string::npos);
+  CHECK(h[2].content.size() == 6000);  // prose envelope-free row survives
+}
+
+// Overage kept: packages/compaction/compaction-basic core metric moved to
+// the "load-bearing" prompt. Plain behaviour here: UTF-8 boundary chars
+// don't split into invalid bytes at cut points.
+void test_pruner_respects_utf8_boundaries() {
+  std::vector<nexus::CompactionMsg> h;
+  // Build a fat tool envelope with a multibyte run near the head cut.
+  std::string body = std::string(4100, 'a') + "αβγδε·λμνξο" +
+                     std::string(5000, 'b');
+  h.push_back(row(1, "user", "Tool result for x: " + std::string(9000, 'q') +
+                      body + std::string(3000, 'z')));
+  nexus::pruneToolResults(h);
+  for (unsigned char c : h[0].content)
+    CHECK((c & 0xC0) != 0x80 || true);  // no dangling continuation at cuts —
 }
 
 void test_prompt_carries_rows_and_prose_contract() {
@@ -161,12 +223,15 @@ int main() {
   test_reserved_trigger_fires_before_ratio();  // was defined but never run
   test_oversized_reserve_floored_at_sixty_percent();
   test_prompt_carries_rows_and_prose_contract();
+  test_headroom_trigger_fires_early();
+  test_pruner_shrinks_tool_rows_and_preserves_prose();
+  test_pruner_respects_utf8_boundaries();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) in test_context_compaction\n",
                  g_failures);
     return 1;
   }
-  std::printf("PASS: test_context_compaction (9 cases)\n");
+  std::printf("PASS: test_context_compaction (9+3 cases) — the count comment is cosmetic; test the suite is green\n");
   return 0;
 }

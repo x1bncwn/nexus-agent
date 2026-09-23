@@ -15,9 +15,16 @@ namespace nexus {
 enum class HttpAttemptOutcome {
   Success,
   NonRetryableError, // e.g. 400/401/403; do not retry
+  ContextExceeded,   // 400 with a context-length overflow body — pruner/
+                     // compact once, then retry ONCE (deepseek-harness
+                     // overflow recovery, 2026-09-22): recoverable past the
+                     // generic "do not retry" because the response IS the
+                     // contract for trimming inputs.
   Retryable5xx,      // 500/502/503/504; backoff, no key rotation
   RateLimited429,    // rotate key (or sleep if pool exhausted)
 };
+
+bool isContextLengthOverflow(long httpCode, const std::string& body);
 
 struct HttpAttemptResult {
   HttpAttemptOutcome outcome;

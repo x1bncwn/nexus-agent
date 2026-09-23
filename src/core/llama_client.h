@@ -545,6 +545,10 @@ private:
     Json::Value tools;
     bool sendToolChoice = true;
     int iteration = 0;                // 1..MAX_TOOL_ITERATIONS
+    // The salvage-once guard for 400 context-length overflows
+    // (deepseek-harness overflow map): the deterministic pruner runs once; a
+    // second 400 → hard bail.
+    bool recoveredFromContextOverflow = false;
     // === Step 5 per-request snapshots ====================================
     // The synchronous generate() reads these off the LlamaClient globals
     // (config_, currentSessionId_, currentUser_) at the start of each
@@ -652,6 +656,12 @@ private:
   // Returns true if the request should be re-added to `multi` (loop
   // re-adds on true). Returns false if the request is Done (loop
   // removes and cleans up).
+  // 400-overflow salvage: rebuild req.messages with pruned tool payloads —
+  // deterministic (no LLM call) and one-shot per request. Declared here so
+  // the sync + async HTTP-error branches share it. Returns false when the
+  // request has already had its one salvage attempt.
+  bool salvageFromContextOverflow(InflightRequest& req);
+
   bool stepInflight(InflightRequest& req);
 
   // Build the per-attempt curl_easy_setopt chain for one HTTP attempt

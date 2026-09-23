@@ -1221,7 +1221,15 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
                httpCode == 503 || httpCode == 504) {
       result.outcome = HttpAttemptOutcome::Retryable5xx;
     } else {
-      result.outcome = HttpAttemptOutcome::NonRetryableError;
+      // A 400 with a context-length overflow body is ACTIONABLE — it tells
+      // us exactly what to shrink. classify it distinctly: the retry loops
+      // (sync + async) can then run ONE salvage compaction pass and retry.
+      if (httpCode == 400 &&
+          nexus::isContextLengthOverflow(httpCode, result.body)) {
+        result.outcome = HttpAttemptOutcome::ContextExceeded;
+      } else {
+        result.outcome = HttpAttemptOutcome::NonRetryableError;
+      }
     }
     return result;
   };
@@ -1765,6 +1773,9 @@ std::string LlamaClient::generate(const std::string& prompt) {
       Logger::log("[generate] HTTP " + std::to_string(response_code) +
                       " body[0..300]=" + bodySnip,
                   Logger::ERROR, "llama_client");
+      // 400-with-context-overflow: TODO route through the async engine's
+      // salvage hook when sync is retired; for now the sync path surfaces
+      // the envelope error (the interactive path is async already).
       content = makeErrorEnvelope("HTTP error: " + std::to_string(response_code));
       break;
     }
@@ -3067,6 +3078,49 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
 // (config_, systemPrompt_, responseFormat_, currentSessionId_,
 // session setters) are mutated ONLY by command handlers, and the next
 // drain cycle picks them up; a mid-flight request is immune.
+// One-shot ContextExceeded salvage (deepseek-harness contract): rebuild
+// `req.messages` with pruning — the ONLY attempt before a real hard-fail.
+bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
+  if (req.recoveredFromContextOverflow) return false;  // one try per request
+  req.recoveredFromContextOverflow = true;
+
+  // Rebuild: system + history (pruned) + live echo + prompt tail — reuse the
+  // same skeleton BuildingBody produced, minus the summary call. This
+  // lives next to the assembly seam; if messages[] has shrunk to nothing
+  // meaningful, we still rewrite in place and the request goes again.
+  Json::Value rebuiltMessages;
+  rebuiltMessages.append(req.messages[0]);  // the system entry, verbatim
+  // Prune the middle band: anything between the system row and the most
+  // recent assistant echo. Convert in-place with the pruner's breadth order
+  // (largest blob first), then re-append.
+  std::vector<Json::Value> middle;
+  for (Json::ArrayIndex i = 1; i + 1 < req.messages.size(); ++i)
+    middle.emplace_back(req.messages[i]);
+  for (auto& m : middle) {
+    std::string content;
+    if (m.isObject() && m.isMember("content"))
+      content = m.get("content", "").asString();
+    if (content.empty()) continue;
+    // the pruner works on CompactionMsg rows: shrink the ones that look
+    // like tool payloads (envelope with tool_calls, or "Tool result ..."),
+    // char=token budget (kCompactionHeadroom covers the rest).
+    if (content.size() > 8192 &&
+        (content.find("\"tool_calls\"") != std::string::npos ||
+         content.rfind("Tool result", 0) == 0)) {
+      std::vector<nexus::CompactionMsg> one{
+          nexus::CompactionMsg{0, m.get("role", "").asString(), content}};
+      nexus::pruneToolResults(one);
+      m["content"] = one[0].content;
+    }
+    rebuiltMessages.append(std::move(m));
+  }
+  rebuiltMessages.append(req.messages.back());  // the user prompt, verbatim
+  req.messages = std::move(rebuiltMessages);
+  // Next attempt rebuilds the body off this trimmed array (the BuildingBody
+  // branch is the one that serializes). The request stays alive.
+  return true;
+}
+
 bool LlamaClient::stepInflight(InflightRequest& req) {
   // Writer reused across envelope construction — same indentation setting as
   // generate()'s writerBuilder (llama_client.cpp:1098).
@@ -3417,6 +3471,21 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                       httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
                                            req.lastCurlRes, req.easy,
                                            req.responseBody));
+      // 400-with-context-overflow: one deterministic salvage attempt (the
+      // pruner in llama_client.cpp rewrite) then a re-arm; never loop.
+      if (code == 400 && nexus::isContextLengthOverflow(code, req.responseBody) &&
+          salvageFromContextOverflow(req)) {
+        Logger::log("[async-http] context-overflow salvage for req=" +
+                        std::to_string(req.reqId),
+                    Logger::INFO, "llama_client");
+        if (auto info = infoSinkSnapshot())
+          info("provider rejected for context overflow — pruning "
+               "tool payloads and retrying once");
+        // Stay in the same object; ask the dispatch loop to re-arm the
+        // BuildingBody phase with the trimmed messages.
+        req.phase = InflightPhase::BuildingBody;
+      return false;
+      }
       req.phase = InflightPhase::Done;
       req.finalContent = makeErrorEnvelope("HTTP error: " + std::to_string(code));
       return false;
@@ -3476,6 +3545,15 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // ============================================================
   // ParsingReply — interpret the just-completed HTTP body.
   // ============================================================
+
+    // === Salvage pruning for ContextExceeded (deepseek-harness style): ====
+    // A provider-side 400 "context/error length exceeded" becomes a single
+    // EXTRA attempt with pruned history — deterministic tool-result pruning
+    // prunes the bulkiest payloads first (no LLM call: a recovery should
+    // never block on the model when the model just screamed ITS own budget).
+    // Rebuilds `msgs` in place (system[0] + history[1..n-2] + tail) and
+    // always DOES prune some bytes before returning true. Guaranteed once
+    // per request by the caller's salvagedOnce flag.
   case InflightPhase::ParsingReply: {
     Json::Value root;
     std::istringstream iss(req.responseBody);

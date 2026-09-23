@@ -58,6 +58,46 @@ inline int estimateTokens(const std::string& s) {
   return static_cast<int>(s.size() / 4);
 }
 
+// Trigger + Pruner (ported from deepseek-harness's compaction-basic +
+// compaction-tool-result-pruner, 2026-09-22):
+//   trigger = min(80% of budget, budget - reserved - headroom(65536)),
+//   floored at 60% of the budget — a huge reserved output budget means
+//   compacting EARLIER; a degenerate/tiny window compacts at the floor
+//   rather than overflowing.
+inline constexpr long long kCompactionHeadroom = 65536;
+
+// Tool-result PRUNER: before any summarization is considered, oversized
+// tool payloads are replaced by head+marker+tail at codepoint boundaries.
+// A trim pass can drop the total under the trigger, skipping the LLM call.
+// We never mutate SQLite rows — pruning applies to the assembly copy only.
+//   role-rows that count: envelope assistant rows containing a tool_calls
+//   array, and user rows beginning "Tool result" (our persisted fold-ins).
+inline void pruneToolResults(std::vector<CompactionMsg>& history,
+                             std::size_t thresholdChars = 8192,
+                             std::size_t headChars = 4096,
+                             std::size_t tailChars = 1024) {
+  for (auto& m : history) {
+    if (m.content.size() <= thresholdChars) continue;
+    const bool isTool =
+        m.content.find("\"tool_calls\"") != std::string::npos ||
+        (m.role == "user" && m.content.rfind("Tool result", 0) == 0);
+    if (!isTool) continue;
+    // UTF-8-safe cuts: never split a sequence's continuation bytes.
+    auto snapBack = [&](std::size_t p) -> std::size_t {
+      while (p > 0 && (m.content[p] & 0xC0) == 0x80) --p;
+      return p;
+    };
+    auto snapForward = [&](std::size_t p) -> std::size_t {
+      while (p < m.content.size() && (m.content[p] & 0xC0) == 0x80) ++p;
+      return p;
+    };
+    const std::string head = m.content.substr(0, snapBack(headChars));
+    const std::string tail =
+        m.content.substr(snapForward(m.content.size() - tailChars));
+    m.content = head + "\n\n[... tool result middle pruned ...]\n\n" + tail;
+  }
+}
+
 struct CompactionPlan {
   bool needed = false;                     // true => use toSummarize+recent
   std::vector<CompactionMsg> toSummarize;  // oldest overflow (chronological)
@@ -98,18 +138,22 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
     total += estimateTokens(m.content) +
              static_cast<int>(m.role.size()) / 4 + 1;
 
-  // When the caller reserves no room for the pending reply, use the 85%-of-
-  // budget ratio trigger alone. A positive reserve fires EARLIER than the
-  // ratio only when it clears a 60%-of-budget floor — a reserve bigger than
-  // ~40% of the window (e.g. the legacy 50000-on-128000 default) would start
-  // throwing away verbatim history while 60% of the context was still empty,
-  // which is the "context length must persist until ~80%" regression.
-  const long long ratioTrigger = (maxContextTokens * 85) / 100;
+  // delegated via pruning before summarization (tool-result pruner above).
+  //   ratioTrigger   — 85% → 80% of budget (harness parity 2026-09-22)
+  //   headroomTrigger— budget − reserved − 65536 (explicit "fit the next
+  //                    response" accounting)
+  // trigger = max(min(ratio, headroom-floor), floor60): a huge reserved
+  // shift pulls the fire earlier; a tiny/degenerate one can't shred the
+  // window while the context is still mostly empty.
+  const long long ratioTrigger = (maxContextTokens * 80) / 100;
   long long trigger = ratioTrigger;
   if (reservedContextTokens > 0) {
+    const long long headroomTrigger = maxContextTokens -
+                                      reservedContextTokens -
+                                      kCompactionHeadroom;
+    if (headroomTrigger > 0) trigger = std::min(ratioTrigger, headroomTrigger);
     const long long floor = (maxContextTokens * 60) / 100;
-    const long long reserveTrigger = maxContextTokens - reservedContextTokens;
-    trigger = std::max(reserveTrigger, floor);
+    trigger = std::max(trigger, floor);
   }
   const bool triggered = total >= trigger;
   if (!triggered) return plan;

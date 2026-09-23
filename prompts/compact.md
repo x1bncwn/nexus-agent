@@ -17,6 +17,11 @@ The above is a list of messages in an agent conversation. You are now given a ta
 - REMOVE: Redundant explanations, failed attempts (keep lessons learned), verbose comments
 - CONDENSE: Long code blocks → keep signatures + key logic only
 
+**Prior checkpoints:** If the excerpt already contains a block starting
+with "[Earlier conversation, automatically summarized]" (this exact prefix is
+what earlier compaction passes write), MERGE that summary into your new
+limit; do not nest a summary inside a summary or keep the old block as-is.
+
 **Special Handling:**
 - For code: Keep full version if < 20 lines, otherwise keep signature + key logic
 - For errors: Keep full error message + final solution
