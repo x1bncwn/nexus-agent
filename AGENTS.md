@@ -118,8 +118,12 @@ plans/                        Design/plan documents
 - When adding/changing core logic, add or extend the matching `tests/test_*.cpp` and wire it into `tests/CMakeLists.txt`.
 - **Clean build + ALL tests green before EVERY commit** (2026-09-22, hard
   rule after a red commit slipped through): `rm -rf build && cmake -B build
-  && cmake --build build --target tests && ctest --test-dir build` — all
-  pass or the commit does not happen. Partial builds hide header-only changes.
+  -G Ninja && cmake --build build --target tests && ctest --test-dir build`
+  — all pass or the commit does not happen. Partial builds hide
+  header-only changes. ALWAYS pass `-G Ninja` (2026-09-24: a gate without
+  it silently reconfigured the operator's build dir to Makefiles and
+  cost a full unnecessary rebuild); when everything is current the
+  operator's `cmake --build build` must print `ninja: no work to do.`
 - **Live-test before commit** (2026-09-18, was lost in a revert): build+ctest
   green does NOT verify visual/interaction behavior. For ANY change touching
   `src/main.cpp` UI composition, `third_party/nexus-tui/`, or tool-result
