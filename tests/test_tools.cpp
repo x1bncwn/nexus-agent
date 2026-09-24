@@ -1,7 +1,11 @@
 // Pins the native ToolRegistry contract + builtin tool behaviors that are
 // safe to test offline (edit_file, read_file, write_file, todo, glob, grep).
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
+
+#include <json/json.h>
 
 #include "core/tool_manager.h"
 #include "../src/tools/native_tool.h"
@@ -187,6 +191,105 @@ int main() {
   tc["action"] = "clear";
   std::string cleared = tm.executeTool("todo", tc);
   CHECK(cleared.find("\"todos\":[]") != std::string::npos);
+
+  // --- shell hardening (dsh port): tail-retention/spill, first-cause
+  // markers, staged kill, NEXUS_* env scrub ---------------------------------
+  // Helper: run `sh -c CMD` through the tool and parse the JSON envelope.
+  auto shEnvelope = [&](const std::string& cmd, Json::Value& out) {
+    Json::Value a;
+    a["bin"] = "sh";
+    Json::Value ar(Json::arrayValue);
+    ar.append("-c");
+    ar.append(cmd);
+    a["args"] = ar;
+    std::string raw = tm.executeTool("shell", a);
+    Json::CharReaderBuilder rb;
+    std::istringstream iss(raw);
+    std::string errs;
+    return Json::parseFromStream(rb, iss, &out, &errs);
+  };
+
+  {
+    // Small output: no truncation, no spill, no markers, exit 0 clean.
+    Json::Value out;
+    CHECK(shEnvelope("echo small", out));
+    CHECK(out["exit_code"].asInt() == 0);
+    CHECK(out["timed_out"].asBool() == false);
+    CHECK(out.get("signal", "").asString() == "");
+    CHECK(out.get("stdout_spill", "").asString() == "");
+    CHECK(out.get("markers", Json::Value(Json::arrayValue)).size() == 0);
+  }
+  {
+    // Over-cap output: tail retained (ends with the LAST bytes), spill
+    // file holds the COMPLETE stream, in-band notice + envelope fields.
+    Json::Value out;
+    CHECK(shEnvelope("seq 1 200000", out));  // ~1.3MB >> 256KiB cap
+    CHECK(out["stdout_truncated"].asBool() == true);
+    std::string so = out["stdout"].asString();
+    CHECK(so.find("[output truncated; full output: ") != std::string::npos);
+    CHECK(so.find("200000") != std::string::npos && "tail keeps the END");
+    CHECK(so.find("\n1\n2\n3") == std::string::npos && "head is dropped");
+    std::string spill = out["stdout_spill"].asString();
+    CHECK(!spill.empty());
+    std::ifstream sf(spill, std::ios::binary);
+    CHECK(sf.good());
+    std::string first;
+    std::getline(sf, first);
+    CHECK(first == "1" && "spill holds the COMPLETE stream from byte 0");
+    std::filesystem::remove_all(spill);  // test cleanup of the kept spill
+  }
+  {
+    // Non-zero exit: exit-code marker present (render.ts parity).
+    Json::Value out;
+    CHECK(shEnvelope("exit 3", out));
+    CHECK(out["exit_code"].asInt() == 3);
+    const Json::Value& m = out["markers"];
+    CHECK(m.size() == 1 && m[0].asString() == "[exit code: 3]");
+  }
+  {
+    // NEXUS_* scrub: children never inherit agent-owned env facts.
+    Json::Value out;
+    CHECK(shEnvelope("env | grep -c '^NEXUS_' || true", out));
+    // We set a NEXUS_ var in OUR environment first to prove the scrub.
+    Json::Value probe;
+    CHECK(shEnvelope("printenv NEXUS_TEST_PROBE", probe) &&
+          "baseline: probe var unset");
+    setenv("NEXUS_TEST_PROBE", "leak", 1);
+    Json::Value leaked;
+    CHECK(shEnvelope("printenv NEXUS_TEST_PROBE; true", leaked));
+    std::string so = leaked["stdout"].asString();
+    CHECK(so.find("leak") == std::string::npos && "NEXUS_* must not leak");
+    unsetenv("NEXUS_TEST_PROBE");
+  }
+  {
+    // Timeout + staged kill (test seam: 1s timeout, TERM first; sh traps
+    // nothing so TERM wins inside the grace window).
+    setenv("NEXUS_TEST_SHELL_TIMEOUT_S", "1", 1);
+    Json::Value out;
+    CHECK(shEnvelope("sleep 30", out));
+    unsetenv("NEXUS_TEST_SHELL_TIMEOUT_S");
+    CHECK(out["timed_out"].asBool() == true);
+    CHECK(out["timed_out_ms"].asInt() == 1000);
+    CHECK(out["signal"].asString() == "TERM");
+    const Json::Value& m = out["markers"];
+    bool sawTimeoutMarker = false, sawSignalMarker = false;
+    for (const auto& mk : m) {
+      if (mk.asString() == "[timed out after 1000ms]") sawTimeoutMarker = true;
+      if (mk.asString() == "[killed by signal: TERM]") sawSignalMarker = true;
+    }
+    CHECK(sawTimeoutMarker && sawSignalMarker);
+  }
+  {
+    // TERM-trapping child: staged kill escalates to KILL after grace —
+    // a trapped TERM must NOT hang the tool past timeout+grace.
+    setenv("NEXUS_TEST_SHELL_TIMEOUT_S", "1", 1);
+    Json::Value out;
+    CHECK(shEnvelope("trap '' TERM; sleep 30", out));
+    unsetenv("NEXUS_TEST_SHELL_TIMEOUT_S");
+    CHECK(out["timed_out"].asBool() == true);
+    CHECK(out["signal"].asString() == "KILL" &&
+          "grace expired -> SIGKILL escalation");
+  }
 
   std::filesystem::remove_all(dir);
   if (failures == 0) std::printf("tools tests PASSED\n");

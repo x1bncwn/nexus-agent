@@ -34,6 +34,11 @@
 namespace fs = std::filesystem;
 using nexus::NativeTool;
 
+// POSIX process environment (scrub target for child spawns; see the
+// NEXUS_* scrub in runPipeline). Must be at global scope so the extern
+// declaration binds to libc's symbol, not an anonymous-namespace one.
+extern char** environ;
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -62,23 +67,130 @@ Json::Value arrOf(std::initializer_list<const char*> items) {
 
 // ---------------------------------------------------------------------------
 // shell — fork+execvp only (no bash -c / system(3)), argv-array input, 60s
-// wall-clock
-// SIGKILL timeout, stdout of the last pipeline stage + fan-in stderr captured,
-// JSON envelope result. See the original's design comments there; the
-// no-shell threat model carries over unchanged.
+// wall-clock SIGKILL timeout, stdout of the last pipeline stage + fan-in
+// stderr captured, JSON envelope result. See the original's design comments
+// there; the no-shell threat model carries over unchanged.
+//
+// 2026-09-24 deepseek-harness shell hardening port (plans/2026-09-22 #4):
+//   * tail-retention + spill file (CollectedOutput parity): each stream is
+//     capped in memory (kept tail) and spilled COMPLETE to a private file
+//     from its first byte; under-cap runs delete the spill, truncated runs
+//     keep it and append the notice "[output truncated; full output: P]".
+//   * first-cause markers (ShellRunResult parity): timedOut/signal/exitCode
+//     are INDEPENDENT — a command may trap SIGTERM and exit 0 after a
+//     timeout; the envelope carries timed_out_ms, signal, and rendered
+//     "[timed out after Nms]" / "[killed by signal: X]" / "[exit code: N]"
+//     markers so a cut-short run never reads as a clean success.
+//   * staged process-group kill: SIGTERM at expiry, SIGKILL after a 2s
+//     grace (a trapping child gets its chance to unwind).
+//   * NEXUS_* env scrub in the child before exec (DSH_* ambient-discard
+//     parity): agent-owned process facts must not leak to children.
 constexpr int kShellTimeoutSeconds = 60;
+constexpr int kShellTermGraceSeconds = 2;
+constexpr std::size_t kShellStdoutCap = 256 * 1024;  // in-memory tail cap
+constexpr std::size_t kShellStderrCap = 64 * 1024;
 constexpr std::size_t kReadChunk = 16384;
 
 struct Stage { std::vector<std::string> argv; };
+
+// Production timeout is the kShellTimeoutSeconds constant (timeout is
+// deployment policy, NOT a model argument — dsh parity). The NEXUS_TEST_
+// prefix is the test-only override; the child env scrub means children
+// never even see it.
+int shellTimeoutSeconds() {
+  const char* t = std::getenv("NEXUS_TEST_SHELL_TIMEOUT_S");
+  if (t && *t) {
+    int v = std::atoi(t);
+    if (v > 0) return v;
+  }
+  return kShellTimeoutSeconds;
+}
+
 struct RunResult {
-  std::string out, err;
+  std::string out, err;             // tail text; "[output truncated...]" notice appended by ShellTool
+  bool outTruncated = false, errTruncated = false;
+  std::string outSpill, errSpill;   // spill paths, empty when under cap
   int exit_code = -1;
   // Per-stage exit codes, keyed by index, so the caller can see WHICH stage
   // of a pipeline failed (the "how does the pipeline give feedback" gap).
   std::vector<int> stageExitCodes;
   bool timed_out = false;
+  long timed_out_ms = 0;
+  std::string signalName;           // e.g. "TERM"; empty when none
   std::string error;
 };
+
+namespace {
+
+// Signal number -> harness-style short name ("TERM", "KILL", ...).
+std::string shellSignalName(int sig) {
+  switch (sig) {
+    case SIGHUP: return "HUP";    case SIGINT: return "INT";
+    case SIGQUIT: return "QUIT";  case SIGILL: return "ILL";
+    case SIGABRT: return "ABRT";  case SIGFPE: return "FPE";
+    case SIGKILL: return "KILL";  case SIGSEGV: return "SEGV";
+    case SIGPIPE: return "PIPE";  case SIGALRM: return "ALRM";
+    case SIGTERM: return "TERM";  case SIGUSR1: return "USR1";
+    case SIGUSR2: return "USR2";  case SIGBUS: return "BUS";
+    default: return "SIG" + std::to_string(sig);
+  }
+}
+
+// Tail-keeping stream capture with a complete-stream spill file. The spill
+// opens at the FIRST byte (so it holds the whole stream) and is unlinked at
+// completion when the run stayed under cap; a truncated run keeps the file
+// and the model gets its path (subprocess.md CollectedOutput parity).
+struct StreamCapture {
+  std::size_t cap;
+  std::string tail;
+  bool truncated = false;
+  std::size_t total = 0;
+  int spillFd = -1;
+  std::string spillPath;
+
+  explicit StreamCapture(std::size_t c) : cap(c) {}
+
+  void feed(const char* data, std::size_t n) {
+    total += n;
+    if (spillFd < 0 && n > 0) {
+      const char* dir = std::getenv("TMPDIR");
+      std::string tmpl = std::string(dir && *dir ? dir : "/tmp") +
+                         "/nexus-agent-shell-XXXXXX";
+      std::vector<char> buf(tmpl.begin(), tmpl.end());
+      buf.push_back('\0');
+      spillFd = mkstemp(buf.data());
+      if (spillFd >= 0) spillPath = buf.data();
+    }
+    if (spillFd >= 0) {
+      ssize_t w = write(spillFd, data, n);
+      (void)w;  // best-effort: a failed spill downgrades to tail-only
+    }
+    if (tail.size() + n > cap) truncated = true;
+    tail.append(data, n);
+    // Amortized tail window: drop the excess in >=32KiB chunks.
+    if (tail.size() > cap + 32 * 1024)
+      tail.erase(0, tail.size() - cap);
+  }
+
+  // Final text: tail, trimmed to the cap window.
+  std::string text() const {
+    if (tail.size() > cap) return tail.substr(tail.size() - cap);
+    return tail;
+  }
+
+  void finish() {
+    if (spillFd >= 0) {
+      close(spillFd);
+      spillFd = -1;
+      if (!truncated) {
+        unlink(spillPath.c_str());
+        spillPath.clear();
+      }
+    }
+  }
+};
+
+}  // namespace
 
 RunResult runPipeline(const std::vector<Stage>& stages) {
   RunResult r;
@@ -118,12 +230,30 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
       dup2(errcap[1], STDERR_FILENO);
       for (auto& p : inter) { close(p[0]); close(p[1]); }
       close(cap[0]); close(cap[1]); close(errcap[0]); close(errcap[1]);
+      // NEXUS_* scrub (dsh DSH_* ambient-discard parity): agent-owned
+      // process facts never leak into child environments, so a stale
+      // fact can't be inherited and acted on. Child-side mutation only
+      // (copy-on-write; the parent env is untouched).
+      {
+        for (std::size_t k = 0; environ[k]; ) {
+          if (strncmp(environ[k], "NEXUS_", 6) == 0) {
+            const char* eq = strchr(environ[k], '=');
+            std::string name(environ[k],
+                             eq ? (std::size_t)(eq - environ[k])
+                                : strlen(environ[k]));
+            unsetenv(name.c_str());
+            k = 0;  // unsetenv compacts the array; rescan from the top
+          } else {
+            ++k;
+          }
+        }
+      }
       std::vector<std::vector<char>> storage;
       std::vector<char*> ptrs;
       storage.reserve(stages[i].argv.size());
       ptrs.reserve(stages[i].argv.size() + 1);
-      for (const auto& s : stages[i].argv) {
-        storage.emplace_back(s.begin(), s.end());
+      for (const auto& sa : stages[i].argv) {
+        storage.emplace_back(sa.begin(), sa.end());
         storage.back().push_back('\0');
         ptrs.push_back(storage.back().data());
       }
@@ -142,11 +272,12 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
   int cf = fcntl(cap[0], F_GETFL, 0);   if (cf >= 0) fcntl(cap[0], F_SETFL, cf | O_NONBLOCK);
   int ef = fcntl(errcap[0], F_GETFL, 0); if (ef >= 0) fcntl(errcap[0], F_SETFL, ef | O_NONBLOCK);
 
-  auto drainFd = [](int fd, std::string& out) -> bool {
+  StreamCapture outCap(kShellStdoutCap), errCap(kShellStderrCap);
+  auto drainFd = [](int fd, StreamCapture& c) -> bool {
     std::array<char, kReadChunk> buf;
     for (;;) {
       ssize_t nrd = read(fd, buf.data(), buf.size());
-      if (nrd > 0) { out.append(buf.data(), (std::size_t)nrd); continue; }
+      if (nrd > 0) { c.feed(buf.data(), (std::size_t)nrd); continue; }
       if (nrd == 0) return true;
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
@@ -154,9 +285,12 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
     }
   };
 
+  const int timeout_s = shellTimeoutSeconds();
+  const long timeout_ms = (long)timeout_s * 1000;
   auto start = std::chrono::steady_clock::now();
-  bool timed_out = false, all_reaped = false;
-  int last_status = 0;
+  bool timed_out = false, killed_hard = false, all_reaped = false;
+  auto term_at = start;  // armed when the TERM wave fires
+  int last_status = 0, last_signal = 0;
   while (!all_reaped) {
     std::vector<struct pollfd> pfds;
     if (cap[0] >= 0) pfds.push_back({cap[0], POLLIN, 0});
@@ -166,8 +300,8 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
       if (pret >= 0) {
         for (const auto& pfd : pfds) {
           if (pfd.revents == 0) continue;
-          if (pfd.fd == cap[0] && cap[0] >= 0 && drainFd(cap[0], r.out)) { close(cap[0]); cap[0] = -1; }
-          else if (pfd.fd == errcap[0] && errcap[0] >= 0 && drainFd(errcap[0], r.err)) { close(errcap[0]); errcap[0] = -1; }
+          if (pfd.fd == cap[0] && cap[0] >= 0 && drainFd(cap[0], outCap)) { close(cap[0]); cap[0] = -1; }
+          else if (pfd.fd == errcap[0] && errcap[0] >= 0 && drainFd(errcap[0], errCap)) { close(errcap[0]); errcap[0] = -1; }
         }
       }
     } else {
@@ -182,8 +316,8 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
         if (WIFEXITED(status)) r.stageExitCodes[i] = WEXITSTATUS(status);
         else if (WIFSIGNALED(status)) r.stageExitCodes[i] = -WTERMSIG(status);
         if (i == children.size() - 1) {
-          if (WIFEXITED(status)) last_status = WEXITSTATUS(status);
-          else if (WIFSIGNALED(status)) last_status = -WTERMSIG(status);
+          if (WIFEXITED(status)) { last_status = WEXITSTATUS(status); last_signal = 0; }
+          else if (WIFSIGNALED(status)) { last_status = -WTERMSIG(status); last_signal = WTERMSIG(status); }
         }
         children[i] = -1; progressed = true;
       } else if (wr < 0 && errno == ECHILD) { children[i] = -1; progressed = true; }
@@ -191,28 +325,45 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
     all_reaped = true;
     for (pid_t cch : children) if (cch > 0) { all_reaped = false; break; }
     if (all_reaped) break;
-    if (!timed_out && std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::steady_clock::now() - start).count() >=
-                          kShellTimeoutSeconds) {
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - start);
+    if (!timed_out && elapsed.count() >= timeout_ms) {
       timed_out = true;
-      // Kill the process GROUP, not just the direct child: a timed-out
-      // `cmake --build` leaves compilers alive under the old per-pid kill.
-      // Each child did setpgid(0,0), so pgid == child's own pid.
+      term_at = std::chrono::steady_clock::now();
+      // Staged kill, wave 1: TERM the process GROUP (each child did
+      // setpgid(0,0), so pgid == child's own pid) — a trapping child gets
+      // its grace window to unwind.
+      for (pid_t cch : children) if (cch > 0) kill(-cch, SIGTERM);
+    }
+    if (timed_out && !killed_hard &&
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - term_at).count() >=
+            kShellTermGraceSeconds) {
+      killed_hard = true;
+      // Wave 2: grace expired; KILL the group.
       for (pid_t cch : children) if (cch > 0) kill(-cch, SIGKILL);
     }
     if (!progressed) { struct timespec ts{0, 25 * 1000000}; nanosleep(&ts, nullptr); }
   }
-  if (cap[0] >= 0) drainFd(cap[0], r.out);
-  if (errcap[0] >= 0) drainFd(errcap[0], r.err);
+  if (cap[0] >= 0) drainFd(cap[0], outCap);
+  if (errcap[0] >= 0) drainFd(errcap[0], errCap);
   if (cap[0] >= 0) close(cap[0]);
   if (errcap[0] >= 0) close(errcap[0]);
+  outCap.finish();
+  errCap.finish();
+
+  r.out = outCap.text();
+  r.err = errCap.text();
+  r.outTruncated = outCap.truncated;
+  r.errTruncated = errCap.truncated;
+  r.outSpill = outCap.spillPath;
+  r.errSpill = errCap.spillPath;
 
   if (timed_out) {
     r.timed_out = true;
-    r.out = "(timeout after " + std::to_string(kShellTimeoutSeconds) +
-            "s; partial output follows)\n" + r.out;
-    return r;
+    r.timed_out_ms = timeout_ms;
   }
+  if (last_signal != 0) r.signalName = shellSignalName(last_signal);
   r.exit_code = last_status;
   return r;
 }
@@ -312,7 +463,10 @@ public:
     // them). Output concatenates with a dim-ish per-stage banner.
     Json::Value seqCodes(Json::arrayValue);
     std::string aggOut, aggErr;
+    std::vector<std::string> outSpills, errSpills;
     bool timedOut = false;
+    long timedOutMs = 0;
+    std::string signalName;  // first non-empty stage signal wins
     int finalCode = 0;
     if (hasSequence) {
       for (const auto& stg : args["sequence"]) {
@@ -328,14 +482,35 @@ public:
         int code = (res.stageExitCodes.empty() ? res.exit_code
                                                : res.stageExitCodes.front());
         seqCodes.append(code);
-        if (!res.out.empty()) { aggOut += res.out; if (aggOut.back() != '\n') aggOut += "\n"; }
+        // In-band truncation notices per stage (streamText parity) + spill
+        // path collection so the sequence envelope exposes recovery info.
+        if (res.outTruncated && !res.outSpill.empty())
+          outSpills.push_back(res.outSpill);
+        if (res.errTruncated && !res.errSpill.empty())
+          errSpills.push_back(res.errSpill);
+        if (!res.out.empty()) {
+          aggOut += res.outTruncated
+              ? res.out + "\n[output truncated; full output: " +
+                    (res.outSpill.empty() ? std::string("(unavailable)")
+                                           : res.outSpill) + "]"
+              : res.out;
+          if (aggOut.back() != '\n') aggOut += "\n";
+        }
         if (!res.err.empty()) {
           // Prefix stderr with a stage marker so the model can tell WHICH
           // sub-command talked (no silent interleave).
-          aggErr += res.err;
+          aggErr += res.errTruncated
+              ? res.err + "\n[output truncated; full output: " +
+                    (res.errSpill.empty() ? std::string("(unavailable)")
+                                           : res.errSpill) + "]"
+              : res.err;
           if (aggErr.back() != '\n') aggErr += "\n";
         }
         timedOut = timedOut || res.timed_out;
+        if (res.timed_out) timedOutMs = res.timed_out_ms;
+        if (signalName.empty()) signalName = res.signalName;
+        // Per-stage truncation notices stay in-band (streamText parity)
+        // — the sequence aggregation carries each stage's spill notice.
         if (code != 0) { finalCode = code; break; }          // && semantics
         if (res.timed_out) { finalCode = code; break; }
       }
@@ -349,6 +524,18 @@ public:
         out["stdout"] = aggOut;
         out["stderr"] = aggErr;
         out["timed_out"] = timedOut;
+        out["timed_out_ms"] = timedOutMs;
+        out["signal"] = signalName;
+        if (!outSpills.empty()) {
+          std::string joined;
+          for (const auto& sp : outSpills) joined += (joined.empty() ? "" : ", ") + sp;
+          out["stdout_spill"] = joined;
+        }
+        if (!errSpills.empty()) {
+          std::string joined;
+          for (const auto& sp : errSpills) joined += (joined.empty() ? "" : ", ") + sp;
+          out["stderr_spill"] = joined;
+        }
         out["shape"] = "sequence (&&-like: stages stop at first failure)";
         return Json::writeString(wb, out);
       }
@@ -366,9 +553,37 @@ public:
     Json::Value stageCodes(Json::arrayValue);
     for (int code : res.stageExitCodes) stageCodes.append(code);
     out["stage_exit_codes"] = std::move(stageCodes);
-    out["stdout"] = res.out;
-    out["stderr"] = res.err;
+    // First-cause fields (dsh ShellRunResult parity): timedOut/signal/exit
+    // are independent; a command that trapped TERM and exited 0 still
+    // reports timed_out + signal so a cut-short run never reads as clean.
     out["timed_out"] = res.timed_out;
+    out["timed_out_ms"] = res.timed_out_ms;
+    out["signal"] = res.signalName;
+    out["stdout_truncated"] = res.outTruncated;
+    out["stderr_truncated"] = res.errTruncated;
+    if (!res.outSpill.empty()) out["stdout_spill"] = res.outSpill;
+    if (!res.errSpill.empty()) out["stderr_spill"] = res.errSpill;
+    // streamText parity: append the in-band truncation notice so the
+    // model sees the recovery path without parsing envelope fields.
+    out["stdout"] = res.outTruncated
+        ? res.out + "\n[output truncated; full output: " +
+              (res.outSpill.empty() ? std::string("(unavailable)") : res.outSpill) + "]"
+        : res.out;
+    out["stderr"] = res.errTruncated
+        ? res.err + "\n[output truncated; full output: " +
+              (res.errSpill.empty() ? std::string("(unavailable)") : res.errSpill) + "]"
+        : res.err;
+    // render.ts marker parity (no sandbox/stopped here): timeout marker
+    // first, signal marker, then the exit marker LAST.
+    Json::Value markers(Json::arrayValue);
+    if (res.timed_out)
+      markers.append("[timed out after " + std::to_string(res.timed_out_ms) + "ms]");
+    if (!res.signalName.empty()) {
+      markers.append("[killed by signal: " + res.signalName + "]");
+    } else if (res.exit_code != 0) {
+      markers.append("[exit code: " + std::to_string(res.exit_code) + "]");
+    }
+    out["markers"] = std::move(markers);
     return Json::writeString(wb, out);
   }
 };

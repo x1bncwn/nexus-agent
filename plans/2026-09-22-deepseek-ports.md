@@ -8,6 +8,13 @@ docs/subsystems/{subagent,jobs,shell,subprocess,compaction,web,skills}.md.
 
 Progress:
 - 2026-09-22 [DONE, 8e8b5f9] #1 compaction pruner/trigger/400-classification.
+- 2026-09-24 [DONE] #4 shell hardening — tail-retention + complete-stream
+  spill files (kept on truncation, notice in-band + envelope), first-cause
+  markers (timedOut/signal/exitCode independent; "[timed out after Nms]",
+  "[killed by signal: X]", "[exit code: N]" — exit marker last),
+  NEXUS_* ambient-env scrub in the child, staged group kill TERM(60s)→
+  KILL(+2s grace). NOT ported yet: promote-on-timeout→job (needs #5 jobs
+  runtime); sandbox info fields (no sandbox seam in this codebase).
 - 2026-09-23 [DONE] #3 web tools — web_policy.{h,cpp} + web_fetch (SSRF
   resolve-validate-pin, NAT64 incl. unconditional 64:ff9b::/96 WKP check,
   same-origin-only redirects re-validated per hop, 4MiB/64Ki-char caps,
