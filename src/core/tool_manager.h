@@ -53,6 +53,17 @@ class SkillManager;
 // ToolManager's lifetime).
 void registerSkillTool(ToolManager& tm, std::shared_ptr<SkillManager> skills);
 
+class JobRegistry;
+
+// Hand the already-registered `shell` tool its background-job registry
+// (enables the background:true shape). Safe dynamic interface — see
+// builtin_tools.cpp.
+void setShellJobRegistry(ToolManager& tm, std::shared_ptr<JobRegistry> jobs);
+
+// Register job_output / job_list / job_kill bound to the shared registry.
+// The registry is worker-thread-owned (actor rule); tools run on the worker.
+void registerJobTools(ToolManager& tm, std::shared_ptr<JobRegistry> jobs);
+
 class ToolManager {
 public:
   ToolManager() = default;

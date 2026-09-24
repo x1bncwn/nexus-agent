@@ -9,6 +9,7 @@
 #include "agent_tools.h"
 #include "native_tool.h"
 #include "web_policy.h"
+#include "core/job_registry.h"
 
 #include <algorithm>
 #include <cctype>
@@ -33,6 +34,17 @@
 
 namespace fs = std::filesystem;
 using nexus::NativeTool;
+
+namespace nexus {
+// Same-TU sink interface: ShellTool (anon namespace below) implements it;
+// setShellJobRegistry hands the background registry over via
+// ToolManager::getToolInstance + dynamic_cast.
+class ShellJobSink {
+ public:
+  virtual ~ShellJobSink() = default;
+  virtual void setJobRegistry(std::shared_ptr<JobRegistry> jobs) = 0;
+};
+}  // namespace nexus
 
 // POSIX process environment (scrub target for child spawns; see the
 // NEXUS_* scrub in runPipeline). Must be at global scope so the extern
@@ -368,8 +380,12 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
   return r;
 }
 
-class ShellTool : public NativeTool {
+class ShellTool : public NativeTool, public nexus::ShellJobSink {
 public:
+  void setJobRegistry(std::shared_ptr<nexus::JobRegistry> jobs) override {
+    jobs_ = std::move(jobs);
+  }
+  std::shared_ptr<nexus::JobRegistry> jobs_;
   std::string name() const override { return "shell"; }
   std::string description() const override {
     return "Run commands directly via execvp (NO shell). Shapes — send "
@@ -385,6 +401,14 @@ public:
   Json::Value parametersSchema() const override {
     Json::Value props;
     props["bin"] = strSchema("binary to exec (resolved via $PATH)");
+    {
+      Json::Value bg;
+      bg["type"] = "boolean";
+      bg["description"] =
+          "true: register a background job instead of running "
+          "synchronously; returns the job id (output via job_output)";
+      props["background"] = bg;
+    }
     Json::Value arr;
     arr["type"] = "array";
     arr["items"] = strSchema("argv element");
@@ -456,6 +480,28 @@ public:
     } else if (!hasSequence) {
       return "Error: shell tool requires one of `bin`+`args`, `pipeline`, "
              "or `sequence`";
+    }
+
+    // background:true — register a background job instead of running the
+    // foreground pipeline (dsh tool-bash background parity). Returns the
+    // job id immediately; output flows through job_output.
+    if (args.isMember("background") && args["background"].asBool()) {
+      std::vector<std::vector<std::string>> stageArgv;
+      for (const auto& stg : stages)
+        stageArgv.push_back(stg.argv);
+      if (stageArgv.empty())
+        return "Error: background requires one of bin+args / pipeline";
+      if (!jobs_)
+        return "Error: background jobs are not available in this session";
+      std::string jerr;
+      std::string id = jobs_->startShellJob(stageArgv, std::string(), jerr);
+      if (id.empty()) return "Error: " + jerr;
+      std::ostringstream guid;
+      guid << "Background job " << id << " started.\n"
+              "The command keeps running in the background. You will be "
+              "notified when it finishes; read newer output with "
+              "job_output, stop it with job_kill.";
+      return guid.str();
     }
 
     // unix `&&`: run each stage to completion, in order, and stop at the
@@ -1510,6 +1556,168 @@ class SkillTool : public NativeTool {
   std::shared_ptr<nexus::SkillManager> skills_;
 };
 
+// ---------------------------------------------------------------------------
+// job tools (dsh tool-jobs port): consuming reads through the model cursor,
+// stderr in a marked section, status lines, kill with reason. All three
+// run on the worker thread and fence access by the registry's owner
+// session (JobRegistry is worker-thread-only — see job_registry.h).
+std::string joinVisibleDelta(const std::vector<nexus::JobChunk>& chunks,
+                             bool& anyErr, std::string& errText) {
+  std::string out;
+  for (const auto& c : chunks) {
+    if (c.channel == nexus::JobChannel::Stdout) out += c.text;
+    else if (c.channel == nexus::JobChannel::Stderr) { errText += c.text; anyErr = true; }
+    // Log channel: producer narration — never reaches the model (dsh).
+  }
+  return out;
+}
+
+std::string jobStatusLine(const nexus::JobView& v) {
+  return v.detail.empty()
+      ? "[status: " + nexus::jobStatusName(v.status) + "]"
+      : "[status: " + nexus::jobStatusName(v.status) + ", " + v.detail + "]";
+}
+
+class JobOutputTool : public NativeTool {
+ public:
+  explicit JobOutputTool(std::shared_ptr<nexus::JobRegistry> jobs)
+      : jobs_(std::move(jobs)) {}
+  std::string name() const override { return "job_output"; }
+  std::string description() const override {
+    return "Read new output from a background job. Args: {\"job_id\": "
+           "string, \"wait\"?: boolean, \"timeout_ms\"?: number}. With "
+           "wait:true blocks until the job settles or the timeout expires "
+           "(a timed-out wait returns [status: running] and leaves the job "
+           "alive). Each call returns only output since your previous "
+           "read, then a status line.";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["job_id"] = strSchema("job id returned by the tool that started "
+                                "the background work");
+    props["wait"] = strSchema("block until terminal status or timeout "
+                              "(default false)");
+    props["timeout_ms"] = strSchema("max wait in ms with wait:true "
+                                    "(default 30000)");
+    return objSchema(std::move(props), arrOf({"job_id"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    if (!args.isMember("job_id") || !args["job_id"].isString())
+      return "Error: job_id parameter required";
+    if (!jobs_) return "Error: job registry unavailable";
+    const std::string id = args["job_id"].asString();
+    const bool wait = args.isMember("wait") && args["wait"].asBool();
+    int timeoutMs = 30000;
+    if (args.isMember("timeout_ms") && args["timeout_ms"].isNumeric())
+      timeoutMs = std::max(1, std::min(600000, args["timeout_ms"].asInt()));
+    nexus::JobRead rd;
+    std::string err;
+    bool ok = wait ? jobs_->readJobWait(jobs_->ownerSession(), id,
+                                        timeoutMs, rd, err)
+                   : jobs_->readJob(jobs_->ownerSession(), id, rd, err);
+    if (!ok) return "Error: " + err;
+    // renderModelDelta parity: stdout in order, stderr in one marked
+    // section, dropped-output notice naming spill files when lossy.
+    bool anyErr = false;
+    std::string errText;
+    std::string body = joinVisibleDelta(rd.chunks, anyErr, errText);
+    if (anyErr) {
+      if (!body.empty() && body.back() != '\n') body += "\n";
+      body += "[stderr]\n" + errText;
+    }
+    if (rd.lossy) {
+      std::string paths;
+      for (const auto& sp : rd.job.spillPaths)
+        paths += (paths.empty() ? "" : ", ") + sp;
+      if (!body.empty() && body.back() != '\n') body += "\n";
+      body += "[some output was dropped from memory; full output: " +
+              (paths.empty() ? std::string("(unavailable)") : paths) + "]";
+    }
+    if (rd.hasResult) {
+      if (!body.empty() && body.back() != '\n') body += "\n";
+      body += rd.result;
+    }
+    if (body.empty()) body = "(no new output)";
+    else if (body.back() != '\n') body += "\n";
+    return body + jobStatusLine(rd.job);
+  }
+ private:
+  std::shared_ptr<nexus::JobRegistry> jobs_;
+};
+
+class JobListTool : public NativeTool {
+ public:
+  explicit JobListTool(std::shared_ptr<nexus::JobRegistry> jobs)
+      : jobs_(std::move(jobs)) {}
+  std::string name() const override { return "job_list"; }
+  std::string description() const override {
+    return "List your background jobs (running and finished) with their "
+           "ids, kinds, and statuses.";
+  }
+  Json::Value parametersSchema() const override {
+    return objSchema(Json::Value(Json::objectValue),
+                     Json::Value(Json::arrayValue));
+  }
+  std::string execute(const Json::Value&) override {
+    if (!jobs_) return "Error: job registry unavailable";
+    std::vector<nexus::JobView> jobs;
+    jobs_->listJobs(jobs_->ownerSession(), jobs);
+    if (jobs.empty()) return "(no background jobs)";
+    std::string out;
+    for (const auto& j : jobs) {
+      if (!out.empty()) out += "\n";
+      out += j.id + " [" + j.kind + "] " + nexus::jobStatusName(j.status) +
+             " \u2014 " + j.label;
+    }
+    return out;
+  }
+ private:
+  std::shared_ptr<nexus::JobRegistry> jobs_;
+};
+
+class JobKillTool : public NativeTool {
+ public:
+  explicit JobKillTool(std::shared_ptr<nexus::JobRegistry> jobs)
+      : jobs_(std::move(jobs)) {}
+  std::string name() const override { return "job_kill"; }
+  std::string description() const override {
+    return "Request cancellation of a running background job by job id. "
+           "Returns immediately; the job settles as killed once its work "
+           "actually stops. Args: {\"job_id\": string, \"reason\"?: "
+           "string}.";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["job_id"] = strSchema("job id returned by the tool that started "
+                                "the background work");
+    props["reason"] = strSchema("optional short reason, recorded and "
+                                "forwarded to the job");
+    return objSchema(std::move(props), arrOf({"job_id"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    if (!args.isMember("job_id") || !args["job_id"].isString())
+      return "Error: job_id parameter required";
+    if (!jobs_) return "Error: job registry unavailable";
+    std::string err;
+    std::string reason = args.isMember("reason") && args["reason"].isString()
+                             ? args["reason"].asString() : std::string();
+    std::string res = jobs_->killJob(jobs_->ownerSession(),
+                                      args["job_id"].asString(), reason, err);
+    if (res.empty()) return "Error: " + err;
+    if (res == "already-finished") {
+      nexus::JobRead rd;
+      if (jobs_->readJob(jobs_->ownerSession(), args["job_id"].asString(),
+                         rd, err))
+        return "job " + rd.job.id + " had already finished " +
+               jobStatusLine(rd.job);
+      return "job " + args["job_id"].asString() + " had already finished";
+    }
+    return "requested cancellation of job " + args["job_id"].asString();
+  }
+ private:
+  std::shared_ptr<nexus::JobRegistry> jobs_;
+};
+
 }  // namespace
 
 namespace nexus {
@@ -1531,6 +1739,17 @@ void registerBuiltinTools(ToolManager& tm) {
 
 void registerSkillTool(ToolManager& tm, std::shared_ptr<SkillManager> skills) {
   tm.registerTool(std::make_unique<SkillTool>(std::move(skills)));
+}
+
+void setShellJobRegistry(ToolManager& tm, std::shared_ptr<JobRegistry> jobs) {
+  if (auto* shell = dynamic_cast<ShellJobSink*>(tm.getToolInstance("shell")))
+    shell->setJobRegistry(std::move(jobs));
+}
+
+void registerJobTools(ToolManager& tm, std::shared_ptr<JobRegistry> jobs) {
+  tm.registerTool(std::make_unique<JobOutputTool>(jobs));
+  tm.registerTool(std::make_unique<JobListTool>(jobs));
+  tm.registerTool(std::make_unique<JobKillTool>(jobs));
 }
 
 }  // namespace nexus

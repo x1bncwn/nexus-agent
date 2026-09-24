@@ -8,6 +8,7 @@ find_package(CURL REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(jsoncpp REQUIRED)
 find_package(SQLite3 REQUIRED)
+find_package(Threads REQUIRED)
 
 # valijson is optional (JSON Schema validation of tool args / config).
 find_package(valijson QUIET)
@@ -39,6 +40,7 @@ add_executable(nexus-agent
   src/core/sse_adapter.cpp
   src/core/llama_client.cpp
   src/core/skill_manager.cpp
+  src/core/job_registry.cpp
   src/tools/builtin_tools.cpp
   src/tools/web_policy.cpp
   src/config.cpp

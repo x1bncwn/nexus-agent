@@ -11,6 +11,7 @@
 #include "sse_adapter.h"
 #include "model_catalog.h"
 #include "token_accounting.h"
+#include "job_registry.h"
 #include "core/logger.hpp"
 #include <algorithm>
 #include <atomic>
@@ -479,6 +480,11 @@ LlamaClient::ToolEventSink LlamaClient::toolEventSinkSnapshot() const {
 
 void LlamaClient::setToolManager(std::shared_ptr<ToolManager> toolManager) {
   toolManager_ = std::move(toolManager);
+}
+
+void LlamaClient::setJobPump(JobPumpHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  jobPump_ = std::move(hook);
 }
 
 void LlamaClient::setInfoSink(InfoSink sink) {
@@ -2585,9 +2591,11 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
   // starts running. Subsequent setter calls can't race with a mid-flight
   // request — this local copy is immutable for the lifetime of the loop.
   ReplySink replySink;
+  JobPumpHook jobPump;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     replySink = replySink_;
+    jobPump = jobPump_;
   }
 
   // Container is std::list<InflightRequest>. List chosen because the
@@ -2610,6 +2618,13 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
   // SEGV-under-concurrency bug.
   std::list<InflightRequest> inflight;
   while (running.load()) {
+    // 0. Background jobs (plans/2026-09-22 #5): pump live pipes/rings and
+    // settle finished jobs at the top of EVERY iteration — busy turns
+    // cycle through curl_multi_poll anyway (~20x/s), and the idle path
+    // below parks on a short mailbox timeout while jobs are live.
+    int jobsLive = 0;
+    if (jobPump) jobsLive = jobPump();
+
     // 1. Drain mailbox while we have headroom under kMaxInflight.
     //
     // Idle path: when NOTHING is in flight, block on the mailbox condvar via
@@ -2740,9 +2755,18 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
 
     while (inflight.size() < kMaxInflight) {
       PromptRequest req;
-      bool got = inflight.empty()
-          ? concurrency::receive(req)                 // idle — block on condvar
-          : concurrency::receiveTimeout(0, req);      // busy — non-blocking poll
+      bool got = false;
+      if (!inflight.empty()) {
+        got = concurrency::receiveTimeout(0, req);    // busy — non-blocking poll
+      } else if (jobsLive > 0) {
+        // Idle BUT jobs are running: park on the pump cadence instead of
+        // blocking indefinitely, so background streams keep flowing and
+        // settles surface as notice prompts between turns.
+        got = concurrency::receiveTimeout(
+            nexus::JobRegistry::kPumpIdleWakeMs, req);
+      } else {
+        got = concurrency::receive(req);             // idle — block on condvar
+      }
       // receive()/receiveTimeout(0) both return false when the mailbox is
       // stopped (running.load() == false): stop() sets the stopped flag and
       // wakes the cond, so the blocking wait unblocks and we bail, letting the

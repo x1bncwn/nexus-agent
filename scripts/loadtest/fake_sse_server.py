@@ -20,6 +20,7 @@ _length_pass = 0
 _tool_pass = 0
 _skillcall_pass = 0
 _webcall_pass = 0
+_jobcall_pass = 0
 NL = chr(10)
 CRLF = chr(13) + chr(10)
 
@@ -141,6 +142,48 @@ class Handler(BaseHTTPRequestHandler):
                 # NIM terminal shape: last fragment + finish_reason together.
                 self._send(sse_chunk(content=tailfrag,
                                      finish=('length' if first else 'stop'),
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'jobcall':
+            # Background-jobs runtime live check (plans/2026-09-22 #5):
+            # pass 0 -> shell background:true spawns a 1s job; pass 1 ->
+            # the turn closes with a plain reply; the job then settles, the
+            # settle notice enqueues a NEW user turn, and that request
+            # (assertable via DUMP_REQ) must carry '[background job
+            # shell-1 finished]' + the status line.
+            global _jobcall_pass
+            first = (_jobcall_pass == 0)
+            _jobcall_pass += 1
+            if first:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_bg', 'name': 'shell',
+                         'arguments': json.dumps({'bin': 'sh',
+                                                  'args': ['-c', 'sleep 1; echo job-done'],
+                                                  'background': True})}
+                    ]})
+            else:
+                # Mirror the tool RESULT like skillcall/webcall: only claim
+                # success when the tool result actually says the job started.
+                raw = self._raw_req or b''
+                started = b'Background job shell-' in raw
+                call = envelope('job-started-in-result: %s' % started)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
                                      usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):

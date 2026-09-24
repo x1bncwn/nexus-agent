@@ -8,6 +8,19 @@ docs/subsystems/{subagent,jobs,shell,subprocess,compaction,web,skills}.md.
 
 Progress:
 - 2026-09-22 [DONE, 8e8b5f9] #1 compaction pruner/trigger/400-classification.
+- 2026-09-24 [DONE] #5 jobs runtime — JobRegistry (src/core/job_registry.*):
+  shell-N ids, 256KiB/16KiB ring with absolute-offset chunks + lossy reads
+  naming complete-stream spill files, owner-session fence, admission cap
+  (10 running per owner), staged TERM(→2s)→KILL, settle-first-wins with
+  waited-settles suppressed (dsh `awaited`), settle notice as a synthetic
+  user PromptRequest. Tools: shell background:true, job_output (wait flag,
+  [stderr] section, "[status: …]" line), job_list, job_kill. Pump runs at
+  the top of every processAsyncBatch iteration; idle park at 150ms while
+  jobs live. NOT ported: remote/browser roster streams + controller (no
+  remote seam here), JobEvent fan-out (in-process consumers only), the
+  `log` channel (implemented, unused by shell jobs), removal/explicit GC
+  (records live for the process lifetime). Live-verified end-to-end via
+  the harness jobcall mode incl. the notice-becomes-a-turn flow.
 - 2026-09-24 [DONE] #4 shell hardening — tail-retention + complete-stream
   spill files (kept on truncation, notice in-band + envelope), first-cause
   markers (timedOut/signal/exitCode independent; "[timed out after Nms]",

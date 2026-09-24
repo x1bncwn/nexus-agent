@@ -28,6 +28,7 @@
 #include "core/context_manager.h"
 #include "core/llama_client.h"
 #include "core/skill_manager.h"
+#include "core/job_registry.h"
 #include "core/messagequeue.hpp"
 #include "core/tool_manager.h"
 
@@ -169,6 +170,12 @@ class Agent {
   // the catalog block is composed into EVERY system-prompt rebuild via
   // refreshMemorySystemBlock() so it survives session switches.
   std::shared_ptr<nexus::SkillManager> skills_;
+  // Background job registry (dsh packages/jobs port, plans/2026-09-22 #5).
+  // Worker-thread-only (actor rule): pumped from processAsyncBatch's top
+  // of loop via the JobPumpHook; tools run on the worker; the settle sink
+  // enqueues the notice PromptRequest (mailbox send is thread-safe, and
+  // the sink itself fires on the worker anyway).
+  std::shared_ptr<nexus::JobRegistry> jobs_;
 
   EventSink sink_;
   // Worker handle: spawn() gives us the routing Tid + the std::thread

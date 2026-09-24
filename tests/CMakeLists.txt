@@ -16,6 +16,7 @@ add_test(NAME context_manager COMMAND test_context_manager)
 add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
   ../src/core/context_manager.cpp
   ../src/core/skill_manager.cpp
+  ../src/core/job_registry.cpp
   ../src/core/tool_validator.cpp
   ../src/core/tool_manager.cpp
   ../src/tools/builtin_tools.cpp
@@ -117,7 +118,17 @@ target_include_directories(test_web_policy PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_web_policy PRIVATE CURL::libcurl)
 add_test(NAME web_policy COMMAND test_web_policy)
 
+# Job registry (dsh packages/jobs port): ring/lossy reads, spill files,
+# owner fence, kill + staged escalation, settle-notice suppression. Real
+# child processes driven by hand-pumped pump() calls — no threads.
+add_executable(test_job_registry EXCLUDE_FROM_ALL test_job_registry.cpp
+  ../src/core/job_registry.cpp)
+target_include_directories(test_job_registry PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_job_registry PRIVATE Threads::Threads)
+add_test(NAME job_registry COMMAND test_job_registry)
+
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mini_highlight
   test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
-  test_wrap_spans test_clickable_paragraph test_skill_manager test_web_policy)
+  test_wrap_spans test_clickable_paragraph test_skill_manager test_web_policy
+  test_job_registry)

@@ -56,6 +56,14 @@ src/
     messagequeue.hpp             concurrency:: MessageQueue (spawn/send/receive actor kit)
     agent_inbox.h             The single mailbox message type (AgentInboxMsg)
     prompt_request.h          PromptRequest struct
+    job_registry.*            Background job runtime (dsh packages/jobs port):
+                              <kind>-N ids, bounded output ring (256KiB live /
+                              16KiB settled, lossy reads name the spill
+                              files), owner-session fence, staged TERM→KILL,
+                              settle-notice-as-user-message. WORKER-THREAD-
+                              ONLY (actor rule); pumped at the top of every
+                              processAsyncBatch iteration; the idle mailbox
+                              wait parks on 150ms while jobs are live.
     skill_manager.*           Skill registry + SKILL.md parser (qt-irc-test port).
                               Discovery: ~/.config/nexus-agent/skills then
                               .nexus/skills (project last — wins collisions);
@@ -71,15 +79,19 @@ src/
                               same-origin redirect discipline, content-type/
                               charset decode (latin-1 widen; loud-fail else),
                               single-pass HTML→text, round-robin search merge.
-    builtin_tools.cpp         shell, read_file, write_file, edit_file, glob, grep,
+    builtin_tools.cpp         shell (background:true -> JobRegistry via
+                              setShellJobRegistry), read_file, write_file,
+                              edit_file, glob, grep,
                               web_search (multi-query 1-5, serper, round-robin
                               merged, capped 8, untrusted-notice + cite trailer),
                               web_fetch (SSRF-guarded: resolve-once-validate-
                               pin via CURLOPT_RESOLVE, same-origin redirects,
                               byte/char caps, non-2xx IS a result), think
-                              (+ skill, registered separately via
-                              registerSkillTool(tm, skills) from the Agent
-                              after skill discovery)
+                              (+ skill and job_output/job_list/job_kill,
+                              registered separately from the Agent:
+                              registerSkillTool(tm, skills) after discovery;
+                              setShellJobRegistry(tm, jobs) +
+                              registerJobTools(tm, jobs) for the jobs runtime)
     agent_tools.h             ask_user (blocking≤) / remember (KV) + typed accessors
   tui/
     file_tree_sidebar.*       File-tree sidebar widget
@@ -102,6 +114,7 @@ plans/                        Design/plan documents
 - **Context budget is the MODEL's context length in tokens** — there is NO message-count knob (the legacy `context_window` was removed; the config key is ignored with a warning). No hardcoded catalog table either (NIM's roster churns): `model_catalog.{h,cpp}` caches `https://models.dev/api.json` to `<dbPath>.models.json`, refreshes on miss/stale(7d) and on `/models`. **Precedence: explicit `inference.max_context_tokens` ALWAYS wins → catalog → 0 (unresolved, loud UI warning; never a guessed default).** Token-estimate (chars/4) planning lives in `context_compaction.h`; overflow is summarized by an LLM call into a cached summary prefix (`compactedHistorySummary`). `/compact` forces one pass. Engine emits Info rows when compaction fires (`LlamaClient::setInfoSink`).
 - **Input semantics (kimi-code port):** Enter submits a new prompt; while a turn is busy the text parks in a UI-side FIFO (`queuedPrompts` in main.cpp), which turn-end auto-dispatches (BusyChanged "0" → pop head → submit). Ctrl+S while a turn runs **steers**: queue contents + current input combine into one user message to `LlamaClient::steer()`, which the tool loop appends at the next step boundary AND at turn-close (a steer arriving mid-final-request keeps the turn open — kimi's drain). Esc/Ctrl+G cancel only the running turn; the UI-side queue is untouched.
 - **Sessions**: history is keyed per closed `session_id` inside `conversation_history`. CLI flags: `--session NAME` (or `--session=NAME`) and `--resume/-c/--continue` pick a named session (or the most recently used one). The active `session_id` drives `Agent::setSession`/`Agent::sessionName`, and the `remember` tool's scope. **cpptui key ordering:** REORDER pipeline events every time: `registered keys` fire FIRST, then the focused widget, then dialogs, then root. If you silently swallow input, the Input's `on_event` returning true for everything is almost always the cause. `Fixed_height`/`fixed_width` are REQUESTS; `width/height` are realized. **AskUserTool / RememberTool / `agent_tools.h`**: We expose these via typed accessors `nexus::getAskUserTool(ToolManager&)` and `nexus::getRememberTool(ToolManager&)` since the instances are deep in an anonymous namespace in `builtin_tools.cpp` and a `NativeTool*` down-cast here is dangerous.
+- **Background jobs (dsh packages/jobs port):** JobRegistry is worker-thread-ONLY — pumped from the top of processAsyncBatch (LlamaClient::setJobPump hook); tools run on the worker; the settle sink enqueues a PromptRequest so an un-awaited settle surfaces as the next user turn. The idle mailbox receive parks on JobRegistry::kPumpIdleWakeMs (150ms) while jobs are live — zero-CPU idle preserved when none are. Shutdown kills jobs via the "shutdown" control verb ON THE WORKER (Agent::stop enqueues it before concurrency::stop). Ids are predictable (`shell-N`); the owner session fences access, not secrecy.
 - **`shell` tool threat model:** fork+execvp with argv arrays only — never `system()`/`sh -c`. Keep it that way. Hardening (2026-09-24, dsh shell port): staged process-group kill (SIGTERM at the 60s timeout, SIGKILL after 2s grace — a TERM-trapping child cannot hang the tool); per-stream tail-retention (stdout 256KiB / stderr 64KiB in memory) with a complete-stream spill file kept when truncated and its path surfaced in-band (`[output truncated; full output: P]`) plus envelope fields; independent first-cause fields in the JSON envelope (`timed_out`, `timed_out_ms`, `signal`, `markers[]` — a run that trapped TERM and exited 0 still reports the interruption); `NEXUS_*` env entries scrubbed from children before exec (child-side unsetenv loop). Tests use the `NEXUS_TEST_SHELL_TIMEOUT_S` seam for kill-path coverage without 60s waits.
 
 ## Code style

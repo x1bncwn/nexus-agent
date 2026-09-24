@@ -6,6 +6,7 @@
 #include "core/logger.hpp"
 #include "core/model_catalog.h"
 #include "core/skill_manager.h"
+#include "core/job_registry.h"
 #include "tools/agent_tools.h"
 
 #include <cstdlib>
@@ -75,6 +76,28 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   // for both the default "main" session and any session the CLI later picks.)
   refreshMemorySystemBlock();
   seedUsageFromSnapshot();
+
+  // Background jobs (dsh packages/jobs port): registry is worker-thread
+  // owned; tools + pump + settle sink all run on the worker (see the
+  // threading contract in core/job_registry.h).
+  jobs_ = std::make_shared<nexus::JobRegistry>();
+  jobs_->setOwnerSession(sessionId_);
+  nexus::setShellJobRegistry(*tools_, jobs_);
+  nexus::registerJobTools(*tools_, jobs_);
+  llama_->setJobPump([this] { return jobs_->pump(); });
+  // Settle notice as a user message (dsh wakeup parity): an UN-awaited
+  // settle enqueues a synthetic PromptRequest so the next turn carries it
+  // to the model. Mailbox send is thread-safe; the sink fires on the
+  // worker thread.
+  jobs_->setSettleSink([this](const std::string& id,
+                              const std::string& line) {
+    concurrency::send(
+        inferenceTid_,
+        nexus::PromptRequest{
+            nexus::PromptRequest::Kind::Prompt,
+            "[background job " + id + " finished] " + line +
+                "\nRead any remaining output with job_output."});
+  });
 
   // Live streaming (SSE): reasoning + envelope-content deltas arrive on the
   // worker thread from the curl callback; the UI marshals via App::post on
@@ -187,6 +210,7 @@ void Agent::setSession(const std::string& name) {
   seedUsageFromSnapshot();
   if (auto* r = nexus::getRememberTool(*tools_))
     r->setSessionScope(sessionId_);
+  if (jobs_) jobs_->setOwnerSession(sessionId_);
   // Rebuild the system prompt with this session's memory block — before
   // any turns run. Caller expects refreshMemorySystemBlock to be available.
   refreshMemorySystemBlock();
@@ -201,6 +225,7 @@ void Agent::startWithSession(const std::string& name) {
   llama_->setSessionId(sessionId_);
   if (auto* r = nexus::getRememberTool(*tools_))
     r->setSessionScope(sessionId_);
+  if (jobs_) jobs_->setOwnerSession(sessionId_);
   refreshMemorySystemBlock();
   seedUsageFromSnapshot();  // same 0-gauge fix as setSession
 }
@@ -277,6 +302,14 @@ void Agent::stop() {
         askPending_ = false;
       }
     }
+    // Jobs teardown runs as a Control verb ON THE WORKER (registry is
+    // worker-thread-only); sending before concurrency::stop() lets the
+    // mailbox FIFO deliver it ahead of the wake.
+    if (running_.load() && jobs_)
+      concurrency::send(
+          inferenceTid_,
+          nexus::PromptRequest{nexus::PromptRequest::Kind::Control,
+                                "shutdown"});
     // Abort any in-flight HTTP so an active transfer doesn't outlive the
     // 30-minute request timeout inside the shutdown path.
     llama_->cancelCurrent();
@@ -428,6 +461,12 @@ void Agent::onControlPayload(const std::string& verb) {
     return;
   }
 
+  if (verb == "shutdown") {
+    // Worker-thread teardown (Actor stop path): TERM wave, grace, KILL
+    // wave, synchronous reap — no settle notices (no reader is left).
+    if (jobs_) jobs_->killAll();
+    return;
+  }
   if (verb == "shutdownHint") return;  // legacy no-op message
   if (sink_) sink_({AgentEvent::Error, "unknown control verb: " + verb});
 }

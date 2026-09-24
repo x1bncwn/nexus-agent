@@ -1,0 +1,488 @@
+// job_registry.cpp — see job_registry.h for the port contract. Worker-
+// thread-only by design (actor rule); no locks anywhere in this file.
+
+#include "core/job_registry.h"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <array>
+#include <cstring>
+#include <ctime>
+
+#include "core/logger.hpp"
+
+// POSIX process environment at TRANSLATION-UNIT scope: the extern must sit
+// OUTSIDE every named namespace to bind to libc's symbol (a
+// namespace-scope extern declares a new member and links nowhere — the
+// same lesson as builtin_tools.cpp).
+extern char** environ;
+
+namespace nexus {
+
+namespace {
+
+std::string joinLabel(const std::vector<std::vector<std::string>>& stages) {
+  std::string out;
+  for (std::size_t i = 0; i < stages.size(); ++i) {
+    if (i) out += " | ";
+    for (std::size_t k = 0; k < stages[i].size(); ++k) {
+      if (k) out += " ";
+      out += stages[i][k];
+    }
+  }
+  return out;
+}
+
+std::string shellSignalName(int sig) {
+  switch (sig) {
+    case SIGHUP: return "HUP";   case SIGINT: return "INT";
+    case SIGQUIT: return "QUIT"; case SIGILL: return "ILL";
+    case SIGABRT: return "ABRT"; case SIGFPE: return "FPE";
+    case SIGKILL: return "KILL"; case SIGSEGV: return "SEGV";
+    case SIGPIPE: return "PIPE"; case SIGALRM: return "ALRM";
+    case SIGTERM: return "TERM"; default: return "SIG" + std::to_string(sig);
+  }
+}
+
+long long nowMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(system_clock::now().time_since_epoch())
+      .count();
+}
+
+void scrubNexusEnvInChild() {
+  for (std::size_t k = 0; environ[k]; ) {
+    if (strncmp(environ[k], "NEXUS_", 6) == 0) {
+      const char* eq = strchr(environ[k], '=');
+      std::string name(environ[k],
+                       eq ? (std::size_t)(eq - environ[k])
+                          : strlen(environ[k]));
+      unsetenv(name.c_str());
+      k = 0;  // unsetenv compacts; rescan
+    } else {
+      ++k;
+    }
+  }
+}
+
+}  // namespace
+
+std::string jobStatusName(JobStatus s) {
+  switch (s) {
+    case JobStatus::Running: return "running";
+    case JobStatus::Stopping: return "stopping";
+    case JobStatus::Completed: return "completed";
+    case JobStatus::Killed: return "killed";
+    case JobStatus::Failed: return "failed";
+  }
+  return "?";
+}
+
+JobRegistry::~JobRegistry() { killAll(); }
+
+// ---- ring -----------------------------------------------------------------
+
+void JobRegistry::appendChunk(ShellJob& j, const char* data, std::size_t n,
+                              JobChannel ch, bool intoStdout) {
+  if (n == 0) return;  // dsh: empty appends drop
+  if (intoStdout) j.outTotal += n; else j.errTotal += n;
+  JobChunk chunk;
+  chunk.at = j.total;
+  chunk.text.assign(data, n);
+  chunk.channel = ch;
+  j.total += n;
+  j.retained += n;
+  j.ring.push_back(std::move(chunk));
+  trimRing(j);
+}
+
+void JobRegistry::trimRing(ShellJob& j) {
+  const std::size_t cap =
+      j.status == JobStatus::Running ? kLiveRetainBytes : kSettledRetainBytes;
+  while (j.retained > cap && !j.ring.empty()) {
+    j.retained -= j.ring.front().text.size();
+    j.ring.pop_front();
+  }
+}
+
+// ---- view -----------------------------------------------------------------
+
+JobView JobRegistry::viewOf(const ShellJob& j) const {
+  JobView v;
+  v.id = j.id;
+  v.kind = j.kind;
+  v.label = j.label;
+  v.status = j.status;
+  v.detail = j.detail;
+  v.startedAtMs = j.startedAtMs;
+  v.finishedAtMs = j.finishedAtMs;
+  v.ringTotal = j.total;
+  v.ringEarliest = j.ring.empty() ? j.total : j.ring.front().at;
+  if (!j.outSpillPath.empty()) v.spillPaths.push_back(j.outSpillPath);
+  if (!j.errSpillPath.empty()) v.spillPaths.push_back(j.errSpillPath);
+  return v;
+}
+
+// ---- start ----------------------------------------------------------------
+
+JobId JobRegistry::startShellJob(
+    const std::vector<std::vector<std::string>>& stages,
+    const std::string& labelIn, std::string& error) {
+  if (stages.empty() || stages.front().empty()) {
+    error = "empty argv";
+    return {};
+  }
+  int live = 0;
+  for (const auto& j : jobs_)
+    if (j->status == JobStatus::Running || j->status == JobStatus::Stopping)
+      ++live;
+  if ((std::size_t)live >= kMaxRunningPerOwner) {
+    error = "too many running background jobs (" +
+            std::to_string(kMaxRunningPerOwner) + " max)";
+    return {};
+  }
+
+  auto j = std::make_unique<ShellJob>();
+  j->kind = "shell";
+  j->label = labelIn.empty() ? joinLabel(stages) : labelIn;
+  j->owner = ownerSession_;
+  j->startedAtMs = nowMs();
+
+  const std::size_t n = stages.size();
+  std::vector<std::array<int, 2>> inter(n - 1);
+  std::array<int, 2> cap{-1, -1}, errcap{-1, -1};
+  auto closeAll = [&]() {
+    for (auto& p : inter) { if (p[0] >= 0) close(p[0]); if (p[1] >= 0) close(p[1]); }
+    if (cap[0] >= 0) close(cap[0]); if (cap[1] >= 0) close(cap[1]);
+    if (errcap[0] >= 0) close(errcap[0]); if (errcap[1] >= 0) close(errcap[1]);
+  };
+  for (auto& p : inter)
+    if (pipe(p.data()) != 0) { error = "pipe() failed"; return {}; }
+  if (pipe(cap.data()) != 0) { closeAll(); error = "capture pipe failed"; return {}; }
+  if (pipe(errcap.data()) != 0) { closeAll(); error = "stderr pipe failed"; return {}; }
+
+  std::vector<pid_t> children;
+  for (std::size_t i = 0; i < n; ++i) {
+    pid_t pid = fork();
+    if (pid < 0) {
+      closeAll();
+      for (pid_t ch : children) { kill(-ch, SIGKILL); waitpid(ch, nullptr, 0); }
+      error = "fork() failed";
+      return {};
+    }
+    if (pid == 0) {
+      setpgid(0, 0);
+      if (i > 0) dup2(inter[i - 1][0], STDIN_FILENO);
+      if (i + 1 < n) dup2(inter[i][1], STDOUT_FILENO);
+      else dup2(cap[1], STDOUT_FILENO);
+      dup2(errcap[1], STDERR_FILENO);
+      for (auto& p : inter) { close(p[0]); close(p[1]); }
+      close(cap[0]); close(cap[1]); close(errcap[0]); close(errcap[1]);
+      scrubNexusEnvInChild();
+      std::vector<std::vector<char>> storage;
+      std::vector<char*> ptrs;
+      storage.reserve(stages[i].size());
+      ptrs.reserve(stages[i].size() + 1);
+      for (const auto& sa : stages[i]) {
+        storage.emplace_back(sa.begin(), sa.end());
+        storage.back().push_back('\0');
+        ptrs.push_back(storage.back().data());
+      }
+      ptrs.push_back(nullptr);
+      execvp(stages[i].front().c_str(), ptrs.data());
+      std::string e = "execvp failed: " + std::string(strerror(errno));
+      ssize_t w = write(STDERR_FILENO, e.data(), e.size());
+      (void)w;
+      _exit(127);
+    }
+    children.push_back(pid);
+  }
+
+  for (auto& p : inter) { close(p[0]); close(p[1]); }
+  close(cap[1]);
+  close(errcap[1]);
+  int cf = fcntl(cap[0], F_GETFL, 0);
+  if (cf >= 0) fcntl(cap[0], F_SETFL, cf | O_NONBLOCK);
+  int ef = fcntl(errcap[0], F_GETFL, 0);
+  if (ef >= 0) fcntl(errcap[0], F_SETFL, ef | O_NONBLOCK);
+
+  j->children = std::move(children);
+  j->outFd = cap[0];
+  j->errFd = errcap[0];
+  j->id = "shell-" + std::to_string(nextShellId_++);
+  jobs_.push_back(std::move(j));
+  Logger::log("[jobs] started " + jobs_.back()->id + " (" +
+              jobs_.back()->label + ")", Logger::INFO, "jobs");
+  return jobs_.back()->id;
+}
+
+// ---- pump -----------------------------------------------------------------
+
+void JobRegistry::drainStream(ShellJob& j, int& fd, bool& open, JobChannel ch) {
+  if (fd < 0 || !open) return;
+  const bool isStdout = ch == JobChannel::Stdout;
+  std::array<char, 16384> buf;
+  for (;;) {
+    ssize_t nrd = read(fd, buf.data(), buf.size());
+    if (nrd > 0) {
+      // Spill opens at the FIRST byte so it always holds the complete
+      // stream (shell-hardening StreamCapture parity).
+      int& spill = isStdout ? j.outSpill : j.errSpill;
+      std::string& path = isStdout ? j.outSpillPath : j.errSpillPath;
+      if (spill < 0) {
+        const char* dir = std::getenv("TMPDIR");
+        std::string tmpl = std::string(dir && *dir ? dir : "/tmp") +
+                           "/nexus-agent-job-XXXXXX";
+        std::vector<char> b(tmpl.begin(), tmpl.end());
+        b.push_back('\0');
+        int fdsp = mkstemp(b.data());
+        if (fdsp >= 0) {
+          spill = fdsp;
+          path = b.data();
+        }
+      }
+      if (spill >= 0) {
+        ssize_t w = write(spill, buf.data(), (std::size_t)nrd);
+        (void)w;
+      }
+      appendChunk(j, buf.data(), (std::size_t)nrd, ch, isStdout);
+      continue;
+    }
+    if (nrd == 0) { open = false; return; }
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+    open = false;  // hard read error — treat as closed
+    return;
+  }
+}
+
+int JobRegistry::pump() {
+  int live = 0;
+  for (auto& jptr : jobs_) {
+    ShellJob& j = *jptr;
+    if (j.status == JobStatus::Running || j.status == JobStatus::Stopping) {
+      drainStream(j, j.outFd, j.outOpen, JobChannel::Stdout);
+      drainStream(j, j.errFd, j.errOpen, JobChannel::Stderr);
+      if (!j.outOpen && j.outFd >= 0) { close(j.outFd); j.outFd = -1; }
+      if (!j.errOpen && j.errFd >= 0) { close(j.errFd); j.errFd = -1; }
+
+      // Reap children; capture the LAST stage's first-cause on its way out
+      // (exit code / signal) — the settle detail rides on it.
+      bool sawLastExit = false, lastBySignal = false;
+      int lastExit = 0, lastSig = 0;
+      for (std::size_t i = 0; i < j.children.size(); ++i) {
+        if (j.children[i] <= 0) continue;
+        int status;
+        pid_t wr = waitpid(j.children[i], &status, WNOHANG);
+        if (wr == j.children[i]) {
+          j.children[i] = -1;
+          if (i == j.children.size() - 1) {
+            sawLastExit = true;
+            if (WIFEXITED(status)) {
+              lastExit = WEXITSTATUS(status);
+              lastBySignal = false;
+            } else if (WIFSIGNALED(status)) {
+              lastBySignal = true;
+              lastSig = WTERMSIG(status);
+            }
+          }
+        } else if (wr < 0 && errno == ECHILD) {
+          j.children[i] = -1;
+        }
+      }
+      bool allReaped = true;
+      for (pid_t ch : j.children) if (ch > 0) { allReaped = false; break; }
+
+      // Staged kill escalation (shell-hardening parity).
+      if (j.status == JobStatus::Stopping && !j.killSent &&
+          std::chrono::duration_cast<std::chrono::seconds>(
+              std::chrono::steady_clock::now() - j.termAt).count() >=
+              kTermGraceSeconds) {
+        j.killSent = true;
+        for (pid_t ch : j.children) if (ch > 0) kill(-ch, SIGKILL);
+      }
+
+      if (allReaped && !j.outOpen && !j.errOpen) {
+        if (j.status == JobStatus::Stopping) {
+          // Signal beats reason wording when we saw one; dsh keeps the kill
+          // reason merged: "[status: killed, <reason>]".
+          std::string detail = j.pendingReason;
+          if (lastBySignal && lastSig != SIGKILL)
+            detail += (detail.empty() ? std::string() : std::string(", ")) +
+                      "killed by signal: " + shellSignalName(lastSig);
+          settle(j, JobStatus::Killed, detail);
+        } else if (sawLastExit && lastBySignal) {
+          settle(j, JobStatus::Failed,
+                 "killed by signal: " + shellSignalName(lastSig));
+        } else {
+          settle(j, JobStatus::Completed,
+                 "exit code: " + std::to_string(sawLastExit ? lastExit : 0));
+        }
+      }
+    }
+    if (j.status == JobStatus::Running || j.status == JobStatus::Stopping)
+      ++live;
+  }
+  return live;
+}
+
+// ---- settle ---------------------------------------------------------------
+
+void JobRegistry::settle(ShellJob& j, JobStatus status, std::string detail) {
+  j.status = status;
+  j.detail = std::move(detail);
+  j.finishedAtMs = nowMs();
+  trimRing(j);  // settled cap
+  finishSpills(j);
+  Logger::log("[jobs] settled " + j.id + " [" + jobStatusName(status) +
+              (j.detail.empty() ? "" : ", " + j.detail) + "]",
+              Logger::INFO, "jobs");
+  if (settleSink_ && j.waiters == 0) {
+    // dsh `awaited` parity: a settle that a live model wait observed is
+    // delivered by that wait's own read — the notice would only repeat it.
+    std::string line = "[status: " + jobStatusName(status) +
+                       (j.detail.empty() ? "" : ", " + j.detail) + "]";
+    settleSink_(j.id, line);
+  }
+}
+
+void JobRegistry::finishSpills(ShellJob& j) {
+  // Keep a stream's complete file exactly when that stream overflowed the
+  // live-retain cap (the ring evicted bytes); under-cap runs delete it.
+  auto finish = [](int& fd, std::string& path, std::uint64_t streamTotal) {
+    if (fd < 0) return;
+    close(fd);
+    fd = -1;
+    if (streamTotal <= kLiveRetainBytes) {
+      unlink(path.c_str());
+      path.clear();
+    }
+  };
+  finish(j.outSpill, j.outSpillPath, j.outTotal);
+  finish(j.errSpill, j.errSpillPath, j.errTotal);
+}
+
+// ---- model-facing operations ----------------------------------------------
+
+JobRegistry::ShellJob* JobRegistry::find(const JobId& id,
+                                         const std::string& caller,
+                                         std::string& error) {
+  for (auto& j : jobs_) {
+    if (j->id != id) continue;
+    if (!caller.empty() && !j->owner.empty() && j->owner != caller) {
+      error = "job " + id + " belongs to another session";
+      return nullptr;
+    }
+    return j.get();
+  }
+  error = "no such job: " + id;
+  return nullptr;
+}
+
+bool JobRegistry::listJobs(const std::string& caller,
+                           std::vector<JobView>& out) const {
+  out.clear();
+  for (const auto& j : jobs_) {
+    if (!caller.empty() && !j->owner.empty() && j->owner != caller) continue;
+    out.push_back(viewOf(*j));
+  }
+  return true;
+}
+
+bool JobRegistry::readJob(const std::string& caller, const JobId& id,
+                          JobRead& out, std::string& error) {
+  ShellJob* j = find(id, caller, error);
+  if (!j) return false;
+  out.chunks.clear();
+  out.lossy = false;
+  out.job = viewOf(*j);
+  if (j->modelCursor < out.job.ringEarliest) out.lossy = true;
+  for (const auto& chunk : j->ring) {
+    if (chunk.at < j->modelCursor) continue;
+    JobChunk c = chunk;
+    c.gapBefore = false;
+    out.chunks.push_back(std::move(c));
+  }
+  j->modelCursor = j->total;
+  out.hasResult = !j->resultDelivered && !j->result.empty();
+  out.result = j->result;
+  j->resultDelivered = true;
+  return true;
+}
+
+bool JobRegistry::readJobWait(const std::string& caller, const JobId& id,
+                              int timeout_ms, JobRead& out,
+                              std::string& error) {
+  ShellJob* j = find(id, caller, error);
+  if (!j) return false;
+  ++j->waiters;  // settle inside this wait is 'awaited' — notice suppressed
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    pump();
+    j = find(id, caller, error);  // re-lookup: pump may have settled it
+    if (!j) { --j->waiters; return false; }  // unreachable (no removal), kept for shape
+    bool terminal = j->status == JobStatus::Completed ||
+                    j->status == JobStatus::Killed ||
+                    j->status == JobStatus::Failed;
+    if (terminal) break;
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    struct timespec ts{0, 10 * 1000000};
+    nanosleep(&ts, nullptr);
+  }
+  --j->waiters;
+  return readJob(caller, id, out, error);
+}
+
+std::string JobRegistry::killJob(const std::string& caller, const JobId& id,
+                                 const std::string& reason,
+                                 std::string& error) {
+  ShellJob* j = find(id, caller, error);
+  if (!j) return {};
+  if (j->status == JobStatus::Completed || j->status == JobStatus::Killed ||
+      j->status == JobStatus::Failed)
+    return "already-finished";
+  j->status = JobStatus::Stopping;
+  j->pendingReason = reason.empty() ? "cancelled" : reason;
+  j->termAt = std::chrono::steady_clock::now();
+  j->termSent = true;
+  for (pid_t ch : j->children) if (ch > 0) kill(-ch, SIGTERM);
+  Logger::log("[jobs] kill requested " + id + " (" + j->pendingReason + ")",
+              Logger::INFO, "jobs");
+  return "requested";
+}
+
+void JobRegistry::killAll() {
+  for (auto& j : jobs_) {
+    if (j->status == JobStatus::Running || j->status == JobStatus::Stopping) {
+      j->status = JobStatus::Stopping;
+      j->termAt = std::chrono::steady_clock::now();
+      j->termSent = true;
+      for (pid_t ch : j->children) if (ch > 0) kill(-ch, SIGTERM);
+    }
+  }
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::seconds(kTermGraceSeconds + 1);
+  while (std::chrono::steady_clock::now() < deadline) {
+    pump();
+    bool any = false;
+    for (const auto& j : jobs_)
+      if (j->status == JobStatus::Running || j->status == JobStatus::Stopping)
+        any = true;
+    if (!any) return;
+    struct timespec ts{0, 50 * 1000000};
+    nanosleep(&ts, nullptr);
+  }
+  for (auto& j : jobs_) {
+    if (j->status == JobStatus::Running || j->status == JobStatus::Stopping) {
+      for (pid_t ch : j->children) if (ch > 0) kill(-ch, SIGKILL);
+      pump();
+    }
+  }
+}
+
+}  // namespace nexus

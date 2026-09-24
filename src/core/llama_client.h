@@ -177,6 +177,16 @@ public:
   // windows, …). Forwarded to the transcript as dim "✻ " lines.
   using InfoSink = std::function<void(const std::string&)>;
   void setInfoSink(InfoSink sink);
+  // Background-job pump hook (jobs runtime, plans/2026-09-22 #5): called at
+  // the TOP of every processAsyncBatch iteration on the worker thread; the
+  // callback drains live job pipes/rings and returns the still-running
+  // count. While >0 the loop's IDLE wait parks on a 150ms mailbox timeout
+  // (JobRegistry::kPumpIdleWakeMs) instead of blocking indefinitely. Zero
+  // CPU while idle is preserved: no jobs -> blocking receive.
+  using JobPumpHook = std::function<int()>;
+  // Install the job pump (worker thread calls it; snapshotted once at
+  // processAsyncBatch entry like the other sinks).
+  void setJobPump(JobPumpHook hook);
   InfoSink infoSinkSnapshot() const;
 
   // Rate limiting
@@ -372,6 +382,7 @@ private:
   StreamSink streamSink_;
   ToolEventSink toolEventSink_;
   InfoSink infoSink_;
+  JobPumpHook jobPump_;
 
   // Steer queue (see steer() above) — own mutex; the generate() loop drains
   // it without touching mutex_, so no interaction with config locks.
