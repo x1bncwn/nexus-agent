@@ -45,6 +45,14 @@ struct ReloadReport {
 // Forward declaration for builtin tools registration
 void registerBuiltinTools(ToolManager& tm);
 
+class SkillManager;
+
+// Register the `skill` tool bound to a shared skill registry. Called by the
+// Agent AFTER SkillManager discovery so the tool's SkillManager* references
+// the same registry as the catalog block (shared_ptr keeps it alive for
+// ToolManager's lifetime).
+void registerSkillTool(ToolManager& tm, std::shared_ptr<SkillManager> skills);
+
 class ToolManager {
 public:
   ToolManager() = default;

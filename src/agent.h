@@ -27,6 +27,7 @@
 #include "core/prompt_request.h"
 #include "core/context_manager.h"
 #include "core/llama_client.h"
+#include "core/skill_manager.h"
 #include "core/messagequeue.hpp"
 #include "core/tool_manager.h"
 
@@ -163,6 +164,11 @@ class Agent {
   std::shared_ptr<nexus::ContextManager> ctx_;
   std::shared_ptr<nexus::ToolManager> tools_;
   std::unique_ptr<nexus::LlamaClient> llama_;
+  // Skill registry (QT-IRC port + deepseek catalog/body split, see
+  // src/core/skill_manager.h). Discovery happens once at construction;
+  // the catalog block is composed into EVERY system-prompt rebuild via
+  // refreshMemorySystemBlock() so it survives session switches.
+  std::shared_ptr<nexus::SkillManager> skills_;
 
   EventSink sink_;
   // Worker handle: spawn() gives us the routing Tid + the std::thread

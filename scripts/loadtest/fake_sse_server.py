@@ -18,6 +18,7 @@ PORT = int(os.environ.get('PORT', '8077'))
 MODEL = 'loadtest/fake'
 _length_pass = 0
 _tool_pass = 0
+_skillcall_pass = 0
 NL = chr(10)
 CRLF = chr(13) + chr(10)
 
@@ -77,6 +78,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get('Content-Length', '0'))
         raw = self.rfile.read(length) if length else b''
+        self._raw_req = raw  # per-request stash for mode=skillcall's assert
+        # DUMP_REQ=<path> mirrors each request body to <path>N.json — lets
+        # tests assert what the app actually SENT (system prompt contents,
+        # tools array) without a packet capture.
+        dump_dir = os.environ.get('DUMP_REQ')
+        if dump_dir:
+            global _dump_count
+            try:
+                globals()['_dump_count'] = globals().get('_dump_count', 0) + 1
+                os.makedirs(dump_dir, exist_ok=True)
+                with open(os.path.join(dump_dir, '%03d.json' % globals()['_dump_count']), 'wb') as df:
+                    df.write(raw)
+            except OSError:
+                pass
         try:
             want_stream = bool(json.loads(raw).get('stream'))
         except ValueError:
@@ -125,6 +140,44 @@ class Handler(BaseHTTPRequestHandler):
                 # NIM terminal shape: last fragment + finish_reason together.
                 self._send(sse_chunk(content=tailfrag,
                                      finish=('length' if first else 'stop'),
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'skillcall':
+            # Exercise the two-phase skill loader: request 1 → the model
+            # invokes the `skill` tool; request 2 → the tool RESULT is
+            # embedded in the request (assertable via DUMP_REQ), and the
+            # server replies with a final envelope.
+            global _skillcall_pass
+            first = (_skillcall_pass == 0)
+            _skillcall_pass += 1
+            if first:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_skill', 'name': 'skill',
+                         'arguments': json.dumps({'name': 'demo-skill'})}
+                    ]})
+            else:
+                # Verify the tool result reached the model-side request:
+                # grep the body dump for the skill envelope's telltales.
+                raw = self._raw_req or b''
+                seen_body = b'Demo skill body' in raw
+                call = envelope('Tool-result-in-request: %s' % seen_body)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
                                      usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):

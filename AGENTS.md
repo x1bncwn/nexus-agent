@@ -53,14 +53,22 @@ src/
     api_key_rotator.*         Key/provider pool for 429 rotation
     http_retry.*              429/5xx retry + backoff policy
     llm_rate_limiter.*        Rate limiting
-    messagequeue.hpp          concurrency:: MessageQueue (spawn/send/receive actor kit)
+    messagequeue.hpp             concurrency:: MessageQueue (spawn/send/receive actor kit)
     agent_inbox.h             The single mailbox message type (AgentInboxMsg)
     prompt_request.h          PromptRequest struct
+    skill_manager.*           Skill registry + SKILL.md parser (qt-irc-test port).
+                              Discovery: ~/.config/nexus-agent/skills then
+                              .nexus/skills (project last — wins collisions);
+                              system prompt gets the name/description catalog
+                              only, bodies load on demand via the `skill` tool
+                              (deepseek two-phase; never bulk-inject bodies).
     logger.hpp, tool_logger.hpp
   tools/
     native_tool.h             NativeTool abstract base (compiled-in tools, no plugins)
     builtin_tools.cpp         shell, read_file, write_file, edit_file, glob, grep,
-                              web_search, think
+                              web_search, think (+ skill, registered separately
+                              via registerSkillTool(tm, skills) from the Agent
+                              after skill discovery)
     agent_tools.h             ask_user (blocking≤) / remember (KV) + typed accessors
   tui/
     file_tree_sidebar.*       File-tree sidebar widget

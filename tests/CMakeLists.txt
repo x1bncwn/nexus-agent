@@ -15,6 +15,7 @@ add_test(NAME context_manager COMMAND test_context_manager)
 
 add_executable(test_tools test_tools.cpp
   ../src/core/context_manager.cpp
+  ../src/core/skill_manager.cpp
   ../src/core/tool_validator.cpp
   ../src/core/tool_manager.cpp
   ../src/tools/builtin_tools.cpp)
@@ -99,7 +100,14 @@ target_include_directories(test_clickable_paragraph PRIVATE ${CMAKE_SOURCE_DIR}/
 target_link_libraries(test_clickable_paragraph PRIVATE nexustui::nexustui)
 add_test(NAME clickable_paragraph COMMAND test_clickable_paragraph)
 
+# Skill registry (qt-irc-test port): frontmatter parsing, normalization,
+# autoload gating, catalog/body two-phase. Temp-dir scratch files only.
+add_executable(test_skill_manager test_skill_manager.cpp
+  ../src/core/skill_manager.cpp)
+target_include_directories(test_skill_manager PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME skill_manager COMMAND test_skill_manager)
+
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mini_highlight
   test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
-  test_wrap_spans test_clickable_paragraph)
+  test_wrap_spans test_clickable_paragraph test_skill_manager)

@@ -38,6 +38,7 @@ add_executable(nexus-agent
   src/core/tool_manager.cpp
   src/core/sse_adapter.cpp
   src/core/llama_client.cpp
+  src/core/skill_manager.cpp
   src/tools/builtin_tools.cpp
   src/config.cpp
   src/agent.cpp

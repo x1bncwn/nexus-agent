@@ -6,6 +6,20 @@ docs/subsystems/{subagent,jobs,shell,subprocess,compaction,web,skills}.md.
 
 ## Landing order (chosen, high-value first)
 
+Progress:
+- 2026-09-22 [DONE, 8e8b5f9] #1 compaction pruner/trigger/400-classification.
+- 2026-09-23 [DONE] #2 skill loader — qt-irc-test port as the parser base,
+  deepseek catalog+body two-phase on top: SKILL.md registry under
+  ~/.config/nexus-agent/skills + .nexus/skills (project wins), catalog in
+  the standing system prompt, bodies on demand via the `skill` tool.
+  Live-verified end-to-end against the fake SSE server (skillcall mode +
+  DUMP_REQ request-mirroring hook, both landed in the harness). 14/14 tests.
+  Spec-adjustment: root dirs did not include repo `.agents/skills` (kept
+  .nexus/skills only — single project convention); the digest-diff and
+  speculative-prefetch refinements are deferrable since our context is
+  rebuild-per-turn, not append-only.
+
+
 1. **Compaction upgrades** (packages/compaction/*):
    - tool-result pruner BEFORE summarization: results >8192 chars → head
      4096 + "[... middle pruned ...]" + tail 1024; prune AT envelope

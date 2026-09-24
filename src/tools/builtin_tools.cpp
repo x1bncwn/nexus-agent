@@ -2,7 +2,10 @@
 // edit_file, glob, grep, web_search, think, ask_user, remember. Registered
 // via registerBuiltinTools(); the ask/remember instances are reachable
 // from the agent/agent-side wiring through ToolManager::getToolInstance.
+// The `skill` tool is registered separately (registerSkillTool) because it
+// binds a SkillManager instance assembled by the Agent.
 #include "core/tool_manager.h"
+#include "core/skill_manager.h"
 #include "agent_tools.h"
 #include "native_tool.h"
 
@@ -879,6 +882,52 @@ class ThinkTool : public NativeTool {
   }
 };
 
+// ---------------------------------------------------------------------------
+// skill — phase 2 of the deepseek two-phase skill contract (see
+// src/core/skill_manager.h): the system prompt carries only name+description
+// (the catalog); this tool returns the FULL body on demand, wrapped in a
+// tagged envelope so the body is attributable inside the transcript. Bodies
+// never bulk-inject into the standing prompt.
+//
+// Discovery note: the catalog block in the system prompt is the model's
+// ground truth for "which skills exist" — the tool rejects unknown names
+// with the available list so a hallucinated name self-corrects.
+class SkillTool : public NativeTool {
+ public:
+  explicit SkillTool(std::shared_ptr<nexus::SkillManager> skills)
+      : skills_(std::move(skills)) {}
+
+  std::string name() const override { return "skill"; }
+  std::string description() const override {
+    return "Load a skill's full instructions on demand. The system prompt "
+           "lists available skills (name + when to use); call this with "
+           "{\"name\": string} to get the complete instruction body before "
+           "applying it. Returns the skill's markdown wrapped in a tagged "
+           "envelope.";
+  }
+  Json::Value parametersSchema() const override {
+    Json::Value props;
+    props["name"] =
+        strSchema("name of the skill to load (exactly as listed in the "
+                  "available-skills catalog)");
+    return objSchema(std::move(props), arrOf({"name"}));
+  }
+  std::string execute(const Json::Value& args) override {
+    if (!args.isMember("name") || !args["name"].isString())
+      return "Error: name parameter required";
+    if (!skills_) return "Error: skill registry unavailable";
+    std::string out, err;
+    if (!skills_->getSkillBody(args["name"].asString(), out, err))
+      return "Error: " + err;
+    Logger::log("[skill] loaded \"" + args["name"].asString() + "\"",
+                Logger::INFO, "tools");
+    return out;
+  }
+
+ private:
+  std::shared_ptr<nexus::SkillManager> skills_;
+};
+
 }  // namespace
 
 namespace nexus {
@@ -895,6 +944,10 @@ void registerBuiltinTools(ToolManager& tm) {
   tm.registerTool(std::make_unique<ThinkTool>());
   tm.registerTool(std::make_unique<AskUserTool>());
   tm.registerTool(std::make_unique<RememberTool>());
+}
+
+void registerSkillTool(ToolManager& tm, std::shared_ptr<SkillManager> skills) {
+  tm.registerTool(std::make_unique<SkillTool>(std::move(skills)));
 }
 
 }  // namespace nexus

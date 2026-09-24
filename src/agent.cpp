@@ -5,8 +5,10 @@
 #include "core/context_compaction.h"
 #include "core/logger.hpp"
 #include "core/model_catalog.h"
+#include "core/skill_manager.h"
 #include "tools/agent_tools.h"
 
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -27,6 +29,22 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   tools_ = std::make_shared<nexus::ToolManager>();
   nexus::registerBuiltinTools(*tools_);
   tools_->setContextManager(ctx_);
+
+  // Skills (qt-irc-test port, deepseek catalog/body split): discover from
+  // the USER dir first and the PROJECT dir LAST so project wins collisions.
+  // The catalog enters the system prompt via refreshMemorySystemBlock();
+  // bodies reach the context only through the `skill` tool.
+  skills_ = std::make_shared<nexus::SkillManager>();
+  {
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+      skills_->setSkillsDir(std::string(home) + "/.config/nexus-agent/skills");
+      skills_->loadAllFromDir();
+    }
+    skills_->setSkillsDir(".nexus/skills");
+    skills_->loadAllFromDir();
+    nexus::registerSkillTool(*tools_, skills_);
+  }
   if (!ctx_->ok()) {
     // DB failed to open (read-only fs, bad path, corruption): without the
     // guard, conversation history silently drops for the whole session.
@@ -190,22 +208,49 @@ void Agent::startWithSession(const std::string& name) {
 std::string Agent::sessionName() const { return sessionId_; }
 
 // Build the system prompt that goes out over the wire:
-//   cfg.systemPrompt + "\n\n" + memory block for this session.
-// Memory lines live inside session scope "shared across resume/switch" in
-// one place so the SAME contents are visible to the LLM exactly when the
-// model expects them (before the first user turn of every turn).
+//   cfg.systemPrompt + skills catalog block + memory block for this session.
+// The SKILLS CATALOG is phase 1 of the two-phase contract (deepseek port):
+// names/descriptions go into the standing prompt; bodies arrive via the
+// `skill` tool on demand. Memory lines live inside session scope "shared
+// across resume/switch" so the SAME contents are visible to the LLM exactly
+// when the model expects them (before the first user turn of every turn).
+// Compose-on-every-rebuild: the skills catalog and the memory block must
+// BOTH survive setSession() path switches.
 void Agent::refreshMemorySystemBlock() {
-  auto mems = ctx_->listMemories(sessionId_, 32);
-  if (mems.empty()) return;
-  std::string extra = "\n\n# Session memories (remembered facts — always live).\n";
-  for (const auto& m : mems) {
-    extra += "- " + m.key + ": " + m.value + "\n";
+  std::string sys = cfg_.systemPrompt;
+
+  std::size_t skillCount = 0;
+  if (skills_) {
+    std::string catalog = skills_->buildCatalogBlock();
+    if (!catalog.empty()) {
+      sys += "\n\n# Available skills\n"
+             "These skills extend your capabilities with pre-loaded "
+             "instructions. Invoke the `skill` tool with a skill's `name` "
+             "to load its full instructions before applying it.\n" +
+             catalog;
+      skillCount = skills_->listSkills().size();
+    }
   }
-  extra += "They persist restart/compaction. Use `remember` to update.";
-  llama_->setSystemPrompt(cfg_.systemPrompt + extra);
-  Logger::log("memory: injected " + std::to_string(mems.size()) +
-                  " memories into system prompt",
-              Logger::INFO, "agent");
+
+  auto mems = ctx_->listMemories(sessionId_, 32);
+  if (!mems.empty()) {
+    sys += "\n\n# Session memories (remembered facts — always live).\n";
+    for (const auto& m : mems) {
+      sys += "- " + m.key + ": " + m.value + "\n";
+    }
+    sys += "They persist restart/compaction. Use `remember` to update.";
+  }
+
+  // Always re-set (even when sys == cfg_.systemPrompt) — a session switch
+  // may have shrunk the memory block to empty and the OLD composed prompt
+  // must not linger in the client.
+  llama_->setSystemPrompt(sys);
+  if (!mems.empty() || skillCount > 0) {
+    Logger::log("system prompt composed (skills=" +
+                    std::to_string(skillCount) +
+                    ", memories=" + std::to_string(mems.size()) + ")",
+                Logger::INFO, "agent");
+  }
 }
 
 Agent::~Agent() { stop(); }
