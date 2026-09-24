@@ -4,7 +4,7 @@
 
 enable_testing()
 
-add_executable(test_context_manager test_context_manager.cpp
+add_executable(test_context_manager EXCLUDE_FROM_ALL test_context_manager.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_context_manager PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_context_manager PRIVATE SQLite::SQLite3)
@@ -13,7 +13,7 @@ add_test(NAME context_manager COMMAND test_context_manager)
 
 # Convenience aggregate: cmake --build build --target tests
 
-add_executable(test_tools test_tools.cpp
+add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
   ../src/core/context_manager.cpp
   ../src/core/skill_manager.cpp
   ../src/core/tool_validator.cpp
@@ -30,56 +30,56 @@ add_test(NAME tools COMMAND test_tools)
 # ---- Pure-logic ports from qt-irc-test (safe: header-only or small TU) --------
 
 # Header-only parse gate for tool_calls entries.
-add_executable(test_tool_call_parse test_tool_call_parse.cpp)
+add_executable(test_tool_call_parse EXCLUDE_FROM_ALL test_tool_call_parse.cpp)
 target_include_directories(test_tool_call_parse PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 target_link_libraries(test_tool_call_parse PRIVATE jsoncpp_lib)
 add_test(NAME tool_call_parse COMMAND test_tool_call_parse)
 
 # Header-only compaction planner.
-add_executable(test_context_compaction test_context_compaction.cpp)
+add_executable(test_context_compaction EXCLUDE_FROM_ALL test_context_compaction.cpp)
 target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME context_compaction COMMAND test_context_compaction)
 
 # MiniHighlight: pure-logic markdown/syntax/diff span renderer.
-add_executable(test_mini_highlight test_mini_highlight.cpp)
+add_executable(test_mini_highlight EXCLUDE_FROM_ALL test_mini_highlight.cpp)
 target_include_directories(test_mini_highlight PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_mini_highlight PRIVATE nexustui::nexustui)
 add_test(NAME mini_highlight COMMAND test_mini_highlight)
 
 # model catalog (cache/load/normalized-lookup; refresh itself is not
 # exercised — it needs the network).
-add_executable(test_model_catalog test_model_catalog.cpp
+add_executable(test_model_catalog EXCLUDE_FROM_ALL test_model_catalog.cpp
   ../src/core/model_catalog.cpp)
 target_include_directories(test_model_catalog PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 target_link_libraries(test_model_catalog PRIVATE jsoncpp_lib CURL::libcurl)
 add_test(NAME model_catalog COMMAND test_model_catalog)
 
 # Header-only token accounting (uncached input = prompt_tokens - cached_tokens).
-add_executable(test_token_accounting test_token_accounting.cpp)
+add_executable(test_token_accounting EXCLUDE_FROM_ALL test_token_accounting.cpp)
 target_include_directories(test_token_accounting PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 target_link_libraries(test_token_accounting PRIVATE jsoncpp_lib)
 add_test(NAME token_accounting COMMAND test_token_accounting)
 
-add_executable(test_api_key_rotator test_api_key_rotator.cpp
+add_executable(test_api_key_rotator EXCLUDE_FROM_ALL test_api_key_rotator.cpp
   ../src/core/api_key_rotator.cpp)
 target_include_directories(test_api_key_rotator PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 target_link_libraries(test_api_key_rotator PRIVATE jsoncpp_lib)
 add_test(NAME api_key_rotator COMMAND test_api_key_rotator)
 
-add_executable(test_build_request_body test_build_request_body.cpp
+add_executable(test_build_request_body EXCLUDE_FROM_ALL test_build_request_body.cpp
   ../src/core/build_request_body.cpp)
 target_include_directories(test_build_request_body PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 target_link_libraries(test_build_request_body PRIVATE jsoncpp_lib)
 add_test(NAME build_request_body COMMAND test_build_request_body)
 
-add_executable(test_http_retry test_http_retry.cpp
+add_executable(test_http_retry EXCLUDE_FROM_ALL test_http_retry.cpp
   ../src/core/api_key_rotator.cpp
   ../src/core/http_retry.cpp)
 target_include_directories(test_http_retry PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 target_link_libraries(test_http_retry PRIVATE jsoncpp_lib)
 add_test(NAME http_retry COMMAND test_http_retry)
 
-add_executable(test_sse_adapter test_sse_adapter.cpp
+add_executable(test_sse_adapter EXCLUDE_FROM_ALL test_sse_adapter.cpp
   ../src/core/sse_adapter.cpp)
 target_include_directories(test_sse_adapter PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 target_link_libraries(test_sse_adapter PRIVATE jsoncpp_lib)
@@ -88,7 +88,7 @@ add_test(NAME sse_adapter COMMAND test_sse_adapter)
 # nexus-tui span-native wrapping core: the contract every transcript
 # paragraph depends on (colors follow their chars across wraps,
 # codepoints never split, tabs/CJK widths, content-exactness).
-add_executable(test_wrap_spans test_wrap_spans.cpp)
+add_executable(test_wrap_spans EXCLUDE_FROM_ALL test_wrap_spans.cpp)
 target_include_directories(test_wrap_spans PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_wrap_spans PRIVATE nexustui::nexustui)
 add_test(NAME wrap_spans COMMAND test_wrap_spans)
@@ -96,14 +96,14 @@ add_test(NAME wrap_spans COMMAND test_wrap_spans)
 # ClickableParagraph: the transcript tool-result click-to-expand state
 # machine (press/release tolerance, widget-local anchoring, wheel
 # pass-through). Synthetic Mouse events only — no terminal.
-add_executable(test_clickable_paragraph test_clickable_paragraph.cpp)
+add_executable(test_clickable_paragraph EXCLUDE_FROM_ALL test_clickable_paragraph.cpp)
 target_include_directories(test_clickable_paragraph PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_clickable_paragraph PRIVATE nexustui::nexustui)
 add_test(NAME clickable_paragraph COMMAND test_clickable_paragraph)
 
 # Skill registry (qt-irc-test port): frontmatter parsing, normalization,
 # autoload gating, catalog/body two-phase. Temp-dir scratch files only.
-add_executable(test_skill_manager test_skill_manager.cpp
+add_executable(test_skill_manager EXCLUDE_FROM_ALL test_skill_manager.cpp
   ../src/core/skill_manager.cpp)
 target_include_directories(test_skill_manager PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME skill_manager COMMAND test_skill_manager)
@@ -111,7 +111,7 @@ add_test(NAME skill_manager COMMAND test_skill_manager)
 # Web policy (deepseek port): URL validation, SSRF/public-address gates
 # with a STUBBED resolver (no network), NAT64 embed, redirect discipline,
 # content-type/charset, HTML->text, search merge.
-add_executable(test_web_policy test_web_policy.cpp
+add_executable(test_web_policy EXCLUDE_FROM_ALL test_web_policy.cpp
   ../src/tools/web_policy.cpp)
 target_include_directories(test_web_policy PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_web_policy PRIVATE CURL::libcurl)
