@@ -65,9 +65,20 @@ src/
     logger.hpp, tool_logger.hpp
   tools/
     native_tool.h             NativeTool abstract base (compiled-in tools, no plugins)
+    web_policy.{h,cpp}        Web fetch/search policy (deepseek-harness port):
+                              URL validation (CURLU), public-IP/NAT64 gates,
+                              resolver seam (injectable; system default),
+                              same-origin redirect discipline, content-type/
+                              charset decode (latin-1 widen; loud-fail else),
+                              single-pass HTML→text, round-robin search merge.
     builtin_tools.cpp         shell, read_file, write_file, edit_file, glob, grep,
-                              web_search, think (+ skill, registered separately
-                              via registerSkillTool(tm, skills) from the Agent
+                              web_search (multi-query 1-5, serper, round-robin
+                              merged, capped 8, untrusted-notice + cite trailer),
+                              web_fetch (SSRF-guarded: resolve-once-validate-
+                              pin via CURLOPT_RESOLVE, same-origin redirects,
+                              byte/char caps, non-2xx IS a result), think
+                              (+ skill, registered separately via
+                              registerSkillTool(tm, skills) from the Agent
                               after skill discovery)
     agent_tools.h             ask_user (blocking≤) / remember (KV) + typed accessors
   tui/

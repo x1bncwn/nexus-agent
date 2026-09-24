@@ -40,6 +40,7 @@ add_executable(nexus-agent
   src/core/llama_client.cpp
   src/core/skill_manager.cpp
   src/tools/builtin_tools.cpp
+  src/tools/web_policy.cpp
   src/config.cpp
   src/agent.cpp
   src/tui/file_tree_sidebar.cpp

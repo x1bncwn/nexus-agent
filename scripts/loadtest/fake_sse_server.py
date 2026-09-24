@@ -19,6 +19,7 @@ MODEL = 'loadtest/fake'
 _length_pass = 0
 _tool_pass = 0
 _skillcall_pass = 0
+_webcall_pass = 0
 NL = chr(10)
 CRLF = chr(13) + chr(10)
 
@@ -140,6 +141,43 @@ class Handler(BaseHTTPRequestHandler):
                 # NIM terminal shape: last fragment + finish_reason together.
                 self._send(sse_chunk(content=tailfrag,
                                      finish=('length' if first else 'stop'),
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'webcall':
+            # Two-phase web_fetch exercise: request 1 -> the model calls
+            # web_fetch on a real public URL (SSRF guard lets it through;
+            # loopback targets are blocked by design); request 2 -> final
+            # reply. Assert the tool result landed in the request via
+            # DUMP_REQ ('Fetched <url>' telltale).
+            global _webcall_pass
+            first = (_webcall_pass == 0)
+            _webcall_pass += 1
+            if first:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_fetch', 'name': 'web_fetch',
+                         'arguments': json.dumps({'url': 'https://example.com'})}
+                    ]})
+            else:
+                raw = self._raw_req or b''
+                seen = b'Fetched https://example.com' in raw
+                call = envelope('Fetch-result-in-request: %s' % seen)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
                                      usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):

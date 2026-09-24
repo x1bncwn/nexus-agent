@@ -8,6 +8,17 @@ docs/subsystems/{subagent,jobs,shell,subprocess,compaction,web,skills}.md.
 
 Progress:
 - 2026-09-22 [DONE, 8e8b5f9] #1 compaction pruner/trigger/400-classification.
+- 2026-09-23 [DONE] #3 web tools — web_policy.{h,cpp} + web_fetch (SSRF
+  resolve-validate-pin, NAT64 incl. unconditional 64:ff9b::/96 WKP check,
+  same-origin-only redirects re-validated per hop, 4MiB/64Ki-char caps,
+  non-2xx-is-a-result, verbatim trust notice + truncation footer) +
+  web_search rewritten to the multi-query contract (queries 1-5, round-
+  robin URL-dedup merge capped at 8, untrusted-notice + cite trailer).
+  Divergences documented in web_policy.h: no turndown DOM (single-pass
+  O(n) HTML→text scanner, no depth-cap needed), no iconv (latin-1 widen
+  only, loud-fail otherwise), serper stays the only search provider (the
+  harness's provider registry is config we don't need yet). Live-verified
+  against example.com via the harness's new webcall mode; 15/15 tests.
 - 2026-09-23 [DONE] #2 skill loader — qt-irc-test port as the parser base,
   deepseek catalog+body two-phase on top: SKILL.md registry under
   ~/.config/nexus-agent/skills + .nexus/skills (project wins), catalog in
