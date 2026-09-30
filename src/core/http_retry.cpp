@@ -5,14 +5,14 @@
 
 namespace nexus {
 
-namespace {
-// Exponential backoff for 5xx retries: 1s, 2s, 4s, ... capped at 30s.
+// Exponential backoff for 5xx + transient transport retries: 1s, 2s, 4s,
+// ... capped at 30s. Exported (http_retry.h) — the async engine's
+// transport backoff passes share the same curve.
 std::chrono::milliseconds backoffFor5xx(std::size_t attemptIndex) {
-  // attemptIndex is 0-based count of 5xx retries so far.
+  // attemptIndex is 0-based count of retries so far.
   long ms = 1000LL << attemptIndex;
   return std::chrono::milliseconds(std::min<long>(ms, 30000));
 }
-} // namespace
 
 std::chrono::milliseconds backoffFor429(std::size_t attemptIndex) {
   // attemptIndex is 0-based count of pool-exhausted cooldown entries so far

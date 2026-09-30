@@ -13,7 +13,7 @@
 #include <json/json.h>
 #include <curl/curl.h>
 #include "context_manager.h"
-#include "tool_manager.h"
+#include "tools/tool_manager.h"
 #include "llm_rate_limiter.h"
 #include "api_key_rotator.h"
 #include "provider.h"
@@ -71,6 +71,26 @@ struct LlamaConfig {
   // still applies as a capability gate (either false ⇒ non-streaming).
   // Nudge/compaction calls always stay non-streaming.
   bool stream = false;
+  // Carrier for provider-block send_stream inheritance: mirrors `stream`
+  // at parse time (config.cpp applyInference), so `stream: true` makes
+  // every provider in the rotation stream unless it explicitly opts out
+  // with its own send_stream:false. Kept separate from `stream` — this is
+  // the per-PROVIDER default, that is the per-REQUEST want.
+  bool sendStream = false;
+  // Reasoning knobs, rotation-wide defaults: `inference.reasoning_effort` /
+  // `inference.reasoning_budget_tokens` / `inference.reasoning_budget_param` /
+  // `inference.send_reasoning_budget` set them once for every provider;
+  // per-provider blocks override. applyProviderBlock inherits from these.
+  // (The Provider struct docs the wire semantics — the budget's wire PATH is
+  // per-model, and the gate keeps it off models that lack the field.)
+  std::string reasoningEffort;
+  long long reasoningBudgetTokens = 0;
+  std::string reasoningBudgetParam;  // "" = no resolvable path, don't send
+  bool sendReasoningBudget = false;
+  // GLM clear_thinking (rotation-wide default; per-provider overrides):
+  // ships chat_template_kwargs.clear_thinking=true for chat scenarios.
+  bool clearThinking = false;
+  bool sendClearThinking = true;
   };
 
 class LlamaClient {
@@ -89,6 +109,11 @@ public:
   void setToolManager(std::shared_ptr<ToolManager> toolManager);
   void reloadTools();
   void setSystemPrompt(const std::string& prompt);
+
+  // Mutex-guarded copy of the CURRENT composed system prompt (skills
+  // catalog + session memories included). The subagent runner seeds the
+  // child LlamaClient with this — fork children inherit context.
+  std::string currentSystemPrompt() const;
   std::string getSystemPrompt() const;
   bool loadSchema(const std::string& schemaPath);
   void applySchema(const std::string& schemaName);
@@ -133,6 +158,11 @@ public:
   // are pending).
   void steer(const std::string& text);
   size_t steerPending() const;
+  // Appdata watchdog (2026-09-27, the 08:20 kimi-k3 stall): keepalive
+  // bytes defeat the LOW_SPEED guard; the implementation lives in
+  // llama_client.cpp as TU-scope functions (worker-thread-only) armed on
+  // streaming attempts — see the write-up there.
+
   // Live HTTP flights in the multi engine (maintained by processAsyncBatch).
   // steer() only aborts when this is > 0 — otherwise its abort flags would
   // latch with no completion to consume them (hot re-arm loop at idle).
@@ -184,9 +214,15 @@ public:
   // (JobRegistry::kPumpIdleWakeMs) instead of blocking indefinitely. Zero
   // CPU while idle is preserved: no jobs -> blocking receive.
   using JobPumpHook = std::function<int()>;
-  // Install the job pump (worker thread calls it; snapshotted once at
+  // Live job read-fds for the single blocking wait (CURL_WAIT_POLLIN set).
+  using JobFdsHook = std::function<void(std::vector<int>&)>;
+  // ms until the earliest staged-kill grace expiry; 0 when none pending.
+  using JobDeadlineHook = std::function<long long()>;
+  // Install the job hooks (worker thread calls them; snapshotted once at
   // processAsyncBatch entry like the other sinks).
   void setJobPump(JobPumpHook hook);
+  void setJobFdsCollector(JobFdsHook hook);
+  void setJobDeadlineProvider(JobDeadlineHook hook);
   InfoSink infoSinkSnapshot() const;
 
   // Rate limiting
@@ -228,6 +264,9 @@ public:
   long long getMaxContextTokens() const { std::lock_guard<std::mutex> lock(mutex_); return config_.maxContextTokens; }
   long long getReservedContextTokens() const;
   void setModel(const std::string& model);
+  // Reset the session-peak occupancy gauge (model switch / session switch /
+  // compaction): the next reported request re-establishes the peak.
+  void resetWindowPeak();
   std::string getModel() const { std::lock_guard<std::mutex> lock(mutex_); return config_.model; }
 
   // One-shot synchronous GET <first-provider-apiUrl>/models, returning the
@@ -248,6 +287,11 @@ public:
     long long lastCacheReadTokens = 0;  // cached prefix re-read on the most
     // recent request (already inside lastInputTokens's prompt_tokens; kept
     // separate so callers can report cache-hit rate)
+    // Session-monotonic window occupancy: max(lastInput+lastCacheRead)
+    // observed. Falls ONLY on setModel/session switch/compaction (the
+    // explicit resets) — providers re-tokenize the same history
+    // differently, and a raw per-request drop reads as lost context.
+    long long peakWindowTokens = 0;
   };
   UsageTotals usageTotals() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -266,6 +310,7 @@ public:
     usageTotals_.lastCacheReadTokens = 0;
     usageTotals_.inputTokens = inputTokens;
     usageTotals_.outputTokens = outputTokens;
+    usageTotals_.peakWindowTokens = promptTokens;
   }
   std::string getApiUrl() const { std::lock_guard<std::mutex> lock(mutex_); return config_.apiUrl; }
   void setApiKey(const std::string& key);
@@ -376,6 +421,12 @@ private:
   // from the caller's admin-command path can't race with a
   // mid-flight request reading stale values.
   ReplySink replySink_;
+  // Snapshot for member-context emission (stepInflight's pre-tool-call
+  // feedback) without holding mutex_ across curl work.
+  ReplySink replySinkSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return replySink_;
+  }
 
   // Streaming sink; snapshot at each generate()/performWithRotation entry so
   // mid-flight setter swaps can't race the curl callback.
@@ -383,6 +434,8 @@ private:
   ToolEventSink toolEventSink_;
   InfoSink infoSink_;
   JobPumpHook jobPump_;
+  JobFdsHook jobFdsHook_;
+  JobDeadlineHook jobDeadlineHook_;
 
   // Steer queue (see steer() above) — own mutex; the generate() loop drains
   // it without touching mutex_, so no interaction with config locks.
@@ -461,6 +514,7 @@ private:
   // at destruction). The multi handle (CURLM*) is owned by the loop,
   // not by the InflightRequest — it's remove'd from multi at
   // completion, never bound to the request's lifetime beyond that.
+public:
   enum class InflightPhase {
     BuildingBody,         // initial entry; about to construct first HTTP attempt
     InflightHTTP,         // curl_easy added to multi, awaiting completion
@@ -470,6 +524,8 @@ private:
     AwaitingRetryBackoff, // 429/5xx; sleeping until retryReadyAt
     Done                  // final reply emitted (or fatal error); cleanup next
   };
+
+private:
 
   struct InflightRequest {
     // The original PromptRequest, captured by value at construction.
@@ -560,6 +616,11 @@ private:
     // (deepseek-harness overflow map): the deterministic pruner runs once; a
     // second 400 → hard bail.
     bool recoveredFromContextOverflow = false;
+    // Transient-transport retry budget (2026-09-27): a dead keepalive or a
+    // refused/reset connection must rotate to the next provider instead of
+    // surfacing "CURL error" in the TUI — same policy as 429/5xx, bounded
+    // so a truly dead pool still fails honestly.
+    int transportRetries = 0;
     // === Step 5 per-request snapshots ====================================
     // The synchronous generate() reads these off the LlamaClient globals
     // (config_, currentSessionId_, currentUser_) at the start of each
@@ -651,6 +712,12 @@ private:
     // Per-request (not per-rotator) so each new InflightRequest starts at
     // step 0; rotator's currentIndex_ rotation is independent.
     std::size_t rateLimitedAttempts = 0;
+
+    // Zombie-stream rotations used (LOW_SPEED abort recovery): caps the
+    // mid-stream-stall rotation at exactly ONE fresh provider so a provider
+    // whose LB reliably idle-kills long streams can't bounce the request
+    // around the pool forever. Second stall → generic error path.
+    int sseZombieRotations = 0;
 
     InflightPhase phase = InflightPhase::BuildingBody;
   };

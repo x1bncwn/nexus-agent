@@ -67,9 +67,31 @@ void applyProviderBlock(const Json::Value& p, nexus::Provider& prov,
   if (p.isMember("max_tokens_param")) prov.maxTokensParam = p["max_tokens_param"].asString();
   if (p.isMember("disable_thinking")) prov.disableThinking = p["disable_thinking"].asBool();
   if (p.isMember("enable_thinking")) prov.enableThinking = p["enable_thinking"].asBool();
-  if (p.isMember("reasoning_effort")) prov.reasoningEffort = p["reasoning_effort"].asString();
-  if (p.isMember("reasoning_budget_tokens")) prov.reasoningBudgetTokens = p["reasoning_budget_tokens"].asInt64();
-  if (p.isMember("send_stream")) prov.sendStream = p["send_stream"].asBool();
+  // GLM clear_thinking inherits the top-level inference block (the user's
+  // rotation-wide default), per-provider overrides. Its send_* gate follows
+  // the same inheritance contract.
+  prov.clearThinking = p.get("clear_thinking", tld.clearThinking).asBool();
+  prov.sendClearThinking = p.get("send_clear_thinking",
+                                  tld.sendClearThinking).asBool();
+  // Reasoning knobs inherit the top-level inference block (rotation-wide
+  // default); a per-provider key overrides.
+  prov.reasoningEffort = p.get("reasoning_effort", tld.reasoningEffort).asString();
+  if (p.isMember("reasoning_budget_tokens"))
+    prov.reasoningBudgetTokens = p["reasoning_budget_tokens"].asInt64();
+  else
+    prov.reasoningBudgetTokens = tld.reasoningBudgetTokens;
+  prov.reasoningBudgetParam =
+      p.get("reasoning_budget_param", tld.reasoningBudgetParam).asString();
+  if (p.isMember("send_reasoning_budget"))
+    prov.sendReasoningBudget = p["send_reasoning_budget"].asBool();
+  else
+    prov.sendReasoningBudget = tld.sendReasoningBudget;
+  // send_stream INHERITS the top-level `stream` knob (the operator's
+  // rotation-wide intent): stream:true ⇒ every provider streams unless it
+  // explicitly opts out; stream:false/unset ⇒ nobody streams. An explicit
+  // per-provider send_stream always overrides — a non-SSE backend can sit
+  // in an otherwise-streaming rotation (and vice versa).
+  prov.sendStream = p.get("send_stream", tld.sendStream).asBool();
   if (p.isMember("send_native_tools")) prov.sendNativeTools = p["send_native_tools"].asBool();
   if (p.isMember("sse_adapter")) prov.sseAdapter = p["sse_adapter"].asString();
   if (p.isMember("insecure_skip_tls_verify")) {
@@ -118,6 +140,28 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
   if (inf.isMember("reserved_context_tokens")) cfg.reservedContextTokens = inf["reserved_context_tokens"].asInt64();
   // Requests ship stream:true ONLY when streaming is explicitly enabled.
   if (inf.isMember("stream")) cfg.stream = inf["stream"].asBool();
+  // Carrier for provider-block inheritance (see applyProviderBlock): the
+  // top-level `stream` is the rotation-wide DEFAULT for send_stream, so
+  // mirror it BEFORE the providers loop runs.
+  cfg.sendStream = cfg.stream;
+  // Reasoning knobs: settable ONCE at the top level for the whole rotation
+  // (per-provider blocks override). LlamaConfig carries them so
+  // applyProviderBlock can inherit the same way temperature etc. do —
+  // a per-provider copy is what actually ships in requests.
+  if (inf.isMember("reasoning_effort"))
+    cfg.reasoningEffort = inf["reasoning_effort"].asString();
+  // GLM clear_thinking: rotation-wide default, inherited by every provider
+  // block (applyProviderBlock), overridable per-provider.
+  if (inf.isMember("clear_thinking"))
+    cfg.clearThinking = inf["clear_thinking"].asBool();
+  if (inf.isMember("send_clear_thinking"))
+    cfg.sendClearThinking = inf["send_clear_thinking"].asBool();
+  if (inf.isMember("reasoning_budget_tokens"))
+    cfg.reasoningBudgetTokens = inf["reasoning_budget_tokens"].asInt64();
+  if (inf.isMember("reasoning_budget_param"))
+    cfg.reasoningBudgetParam = inf["reasoning_budget_param"].asString();
+  if (inf.isMember("send_reasoning_budget"))
+    cfg.sendReasoningBudget = inf["send_reasoning_budget"].asBool();
   if (inf.isMember("providers") && inf["providers"].isArray()) {
     cfg.providers.clear();
     for (const auto& p : inf["providers"]) {
@@ -297,6 +341,11 @@ bool loadConfig(const std::string& path, const std::string& overlayPath, Config&
   out.systemPrompt =
       renderSystemPrompt(merged.get("system_prompt_path", "").asString());
   out.dbPath = merged.get("db_path", out.dbPath).asString();
+  // Tool-plugin paths (optional; defaults in config.h).
+  if (merged.isMember("tools_config_path"))
+    out.toolsConfigPath = merged["tools_config_path"].asString();
+  if (merged.isMember("tools_lib_dir"))
+    out.toolsLibDir = merged["tools_lib_dir"].asString();
   out.theme = merged.get("theme", out.theme).asString();
   applyInference(merged.get("inference", Json::Value()), out.llama);
   return true;

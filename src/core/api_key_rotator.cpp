@@ -87,6 +87,18 @@ std::optional<std::chrono::seconds> ApiKeyRotator::parseRetryAfter(const std::st
   return std::chrono::seconds(capped);
 }
 
+std::size_t ApiKeyRotator::currentIndex() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return currentIndex_;
+}
+
+ApiKeyRotator::ApiKeyRotator(std::vector<Provider> providers,
+                             std::size_t startIndex) {
+  setKeys(std::move(providers));
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!keys_.empty()) currentIndex_ = startIndex % keys_.size();
+}
+
 ApiKeyRotator::ApiKeyRotator(std::vector<Provider> providers) {
   setKeys(std::move(providers));
 }

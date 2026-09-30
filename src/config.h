@@ -14,6 +14,10 @@ struct Config {
   nexus::LlamaConfig llama;
   std::string systemPrompt;
   std::string dbPath = "nexus-agent.db";
+  // Tool-plugin manifest + library dir (the ONLY tool path — qt-irc
+  // tool_manager port). Defaults resolve from the working directory.
+  std::string toolsConfigPath = "tools/tools.json";
+  std::string toolsLibDir = "tools/lib";
   std::string theme = "claude";  // friendly name → nexus::themeFromName
 };
 

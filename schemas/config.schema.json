@@ -3,68 +3,225 @@
   "title": "nexus-agent config",
   "type": "object",
   "properties": {
-    "system_prompt_path": { "type": "string" },
-    "db_path": { "type": "string" },
-    "theme": { "type": "string" },
+    "system_prompt_path": {
+      "type": "string"
+    },
+    "db_path": {
+      "type": "string"
+    },
+    "theme": {
+      "type": "string"
+    },
     "inference": {
       "type": "object",
       "properties": {
-        "api_url": { "type": "string" },
-        "url": { "type": "string" },
-        "api_key": { "type": "string" },
-        "model": { "type": "string" },
-        "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
-        "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
-        "top_k": { "type": "integer", "minimum": 0 },
-        "max_tokens": { "type": "integer", "minimum": 1 },
-        "presence_penalty": { "type": "number" },
-        "frequency_penalty": { "type": "number" },
-        "repetition_penalty": { "type": "number" },
-        "seed": { "type": "integer" },
-        "max_context_tokens": { "type": "integer", "minimum": 0 },
-        "reserved_context_tokens": { "type": "integer", "minimum": 0 },
-        "stream": { "type": "boolean" },
+        "api_url": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "api_key": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "top_p": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "presence_penalty": {
+          "type": "number"
+        },
+        "frequency_penalty": {
+          "type": "number"
+        },
+        "repetition_penalty": {
+          "type": "number"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "max_context_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reserved_context_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stream": {
+          "type": "boolean"
+        },
+        "clear_thinking": {
+          "type": "boolean"
+        },
+        "send_clear_thinking": {
+          "type": "boolean"
+        },
+        "reasoning_effort": {
+          "type": "string"
+        },
+        "reasoning_budget_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reasoning_budget_param": {
+          "type": "string"
+        },
+        "send_reasoning_budget": {
+          "type": "boolean"
+        },
         "providers": {
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
-              "name": { "type": "string" },
-              "role": { "type": "string", "enum": ["assistant", "subagent"] },
-              "api_url": { "type": "string" },
-              "url": { "type": "string" },
-              "api_key": { "type": "string" },
-              "key": { "type": "string" },
-              "model": { "type": "string" },
-              "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
-              "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
-              "top_k": { "type": "integer", "minimum": 0 },
-              "max_tokens": { "type": "integer", "minimum": 1 },
-              "max_tokens_param": { "type": "string" },
-              "presence_penalty": { "type": "number" },
-              "frequency_penalty": { "type": "number" },
-              "repetition_penalty": { "type": "number" },
-              "seed": { "type": "integer" },
-              "send_seed": { "type": "boolean" },
-              "send_top_k": { "type": "boolean" },
-              "send_presence_penalty": { "type": "boolean" },
-              "send_frequency_penalty": { "type": "boolean" },
-              "send_repetition_penalty": { "type": "boolean" },
-              "send_response_format": { "type": "boolean" },
-              "disable_thinking": { "type": "boolean" },
-              "enable_thinking": { "type": "boolean" },
-              "reasoning_effort": { "type": "string" },
-              "reasoning_budget_tokens": { "type": "integer", "minimum": 0 },
-              "send_stream": { "type": "boolean" },
-              "send_native_tools": { "type": "boolean" },
-              "insecure_skip_tls_verify": { "type": "boolean" },
-              "sse_adapter": { "type": "string", "enum": ["openai", "nim", "anthropic"] }
+              "name": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string",
+                "enum": [
+                  "assistant",
+                  "subagent"
+                ]
+              },
+              "api_url": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              },
+              "api_key": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "temperature": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "top_p": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "top_k": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_tokens": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "max_tokens_param": {
+                "type": "string"
+              },
+              "presence_penalty": {
+                "type": "number"
+              },
+              "frequency_penalty": {
+                "type": "number"
+              },
+              "repetition_penalty": {
+                "type": "number"
+              },
+              "seed": {
+                "type": "integer"
+              },
+              "send_seed": {
+                "type": "boolean"
+              },
+              "send_top_k": {
+                "type": "boolean"
+              },
+              "send_presence_penalty": {
+                "type": "boolean"
+              },
+              "send_frequency_penalty": {
+                "type": "boolean"
+              },
+              "send_repetition_penalty": {
+                "type": "boolean"
+              },
+              "send_response_format": {
+                "type": "boolean"
+              },
+              "disable_thinking": {
+                "type": "boolean"
+              },
+              "enable_thinking": {
+                "type": "boolean"
+              },
+              "clear_thinking": {
+                "type": "boolean"
+              },
+              "send_clear_thinking": {
+                "type": "boolean"
+              },
+              "reasoning_effort": {
+                "type": "string"
+              },
+              "reasoning_budget_tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "reasoning_budget_param": {
+                "type": "string"
+              },
+              "send_reasoning_budget": {
+                "type": "boolean"
+              },
+              "send_stream": {
+                "type": "boolean"
+              },
+              "send_native_tools": {
+                "type": "boolean"
+              },
+              "insecure_skip_tls_verify": {
+                "type": "boolean"
+              },
+              "sse_adapter": {
+                "type": "string",
+                "enum": [
+                  "openai",
+                  "nim",
+                  "anthropic"
+                ]
+              }
             },
             "additionalProperties": false
           }
         }
       },
       "additionalProperties": false
+    },
+    "tools_config_path": {
+      "type": "string"
+    },
+    "tools_lib_dir": {
+      "type": "string"
     }
   },
   "additionalProperties": false

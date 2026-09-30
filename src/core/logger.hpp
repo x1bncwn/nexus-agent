@@ -33,7 +33,18 @@ public:
     // process-lifetime static keeps it open until exit.
     static std::ofstream &stream()
     {
-        static std::ofstream s("nexus-agent.log", std::ios::app);
+        // Per-RUN log file (2026-09-26): one process, one file — the old
+        // shared append-mode log interleaved concurrent runs (live session
+        // + loadtest harness + operator restarts) and made "check the log"
+        // useless. Name carries the epoch seconds so the newest run sorts
+        // last; `ls -t nexus-agent-*.log | head -1` is the live one.
+        static std::ofstream s([] {
+          char buf[64];
+          std::snprintf(buf, sizeof(buf), "nexus-agent-%lld.log",
+                       (long long)std::time(nullptr));
+          return std::string(buf);
+        }(),
+                              std::ios::app);
         return s;
     }
 

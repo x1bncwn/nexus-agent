@@ -66,6 +66,22 @@ public:
   // failed backup as veto against destructive follow-ups.
   bool backupDatabase(const std::string& outPath);
 
+  // === Subagent fork support (dsh subagent-fork-in-process port) ==========
+  // The boundary row id of `sessionId`'s CURRENT turn: the newest user row
+  // that is a real prompt (not a "Tool results:" row). Everything STRICTLY
+  // BELOW it is the balanced prefix of completed turns — the valid seed
+  // for a forked child (dsh: "the current tool-call turn is unbalanced and
+  // cannot be replayed"). Returns -1 when the session has no rows.
+  long long lastUserPromptRowId(const std::string& sessionId);
+
+  // Copy `from`'s history rows with id < `beforeExclusive` into `to`
+  // (INSERT ... SELECT — one statement, one implicit transaction). Child
+  // rows keep role/content/timestamp; tool_call_id is NOT copied (it is
+  // request-scoped). Returns the copied row count, or -1 on failure.
+  long long copyHistoryToSession(const std::string& from,
+                                 const std::string& to,
+                                 long long beforeExclusive);
+
   // === agent memory ==========================================================
   // Cross-session persistent memory for the coding agent: durable "remember"
   // notes the model saves explicitly and re-reads on session start. Keys are

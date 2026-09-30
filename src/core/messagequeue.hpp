@@ -2,6 +2,9 @@
 #ifndef MESSAGEQUEUE_H
 #define MESSAGEQUEUE_H
 
+#include <sys/eventfd.h>
+#include <unistd.h>
+
 #include <any>
 #include <atomic>
 #include <chrono>
@@ -171,11 +174,45 @@ private:
     std::condition_variable cond;     // For blocking receives
     std::atomic<bool> stopped{false}; // Flag to wake up waiters during shutdown
     Tid owner;                        // Who spawned this thread
+    // FD wake channel (event-driven dispatch, 2026-09-24): send() posts a
+    // byte here in ADDITION to the condvar notify, so the agent worker can
+    // block inside ONE fd wait (curl_multi_wait) covering mailbox + curl
+    // sockets + job pipes — no polling loops anywhere. drainEvent() is
+    // called by the event loop after it notices readability; the byte is
+    // level-triggered bookkeeping, NOT the message.
+    int eventFd = -1;
 
-    Mailbox() { MQ_LOG("Mailbox created"); }
+    Mailbox() {
+      eventFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+      MQ_LOG("Mailbox created");
+    }
 
     ~Mailbox() {
       MQ_LOG("Mailbox destroyed, " << messages.size() << " messages left");
+      if (eventFd >= 0) {
+        close(eventFd);
+        eventFd = -1;
+      }
+    }
+
+    // Post the wake byte (after enqueue + notify). EAGAIN (counter full)
+    // is fine: a pending byte already guarantees a wake.
+    void postEvent() {
+      if (eventFd >= 0) {
+        uint64_t one = 1;
+        ssize_t w = write(eventFd, &one, sizeof(one));
+        (void)w;
+      }
+    }
+
+    // Consume the wake byte (non-blocking; the queue itself is re-checked
+    // under the mutex by tryReceive, so the byte is only a doorbell).
+    void drainEvent() {
+      if (eventFd >= 0) {
+        uint64_t val = 0;
+        ssize_t r = read(eventFd, &val, sizeof(val));
+        (void)r;
+      }
     }
   };
 
@@ -327,6 +364,7 @@ public:
       MQ_LOG("message queued, new size: " << mailbox->messages.size());
     }
     mailbox->cond.notify_one();
+    mailbox->postEvent();  // fd doorbell for the event-driven dispatch loop
     MQ_LOG("send successful, receiver notified");
     return true;
   }
@@ -353,6 +391,7 @@ public:
       MQ_LOG("message queued, new size: " << mailbox->messages.size());
     }
     mailbox->cond.notify_one();
+    mailbox->postEvent();  // fd doorbell for the event-driven dispatch loop
     MQ_LOG("send successful, receiver notified");
     return true;
   }
@@ -431,6 +470,47 @@ public:
            << mailbox->messages.size());
 
     return true;
+  }
+
+  /**
+   * NON-WAITING receive: consume one message if the queue holds one.
+   * This is NOT a poll loop primitive — the event-driven dispatch loop
+   * calls it only AFTER its single blocking fd wait reported the mailbox
+   * doorbell readable (or another wake reason), so the queue is expected
+   * to be non-empty. Returns false without waiting when empty or stopped.
+   */
+  template <typename U> bool tryReceive(U &msg) {
+    auto mailbox = getCurrentMailbox();
+    if (!mailbox) return false;
+    std::lock_guard<std::mutex> lock(mailbox->mutex);
+    if (mailbox->messages.empty()) return false;
+    Message &message = mailbox->messages.front();
+    if (!message.is<U>()) {
+      mailbox->messages.pop();  // wrong type, discard (legacy semantics)
+      return false;
+    }
+    msg = message.get<U>();
+    mailbox->messages.pop();
+    return true;
+  }
+
+  /**
+   * The current thread's mailbox doorbell fd (event-driven dispatch: one
+   * blocking wait covers this + curl sockets + job pipes). -1 when the
+   * thread has no mailbox or eventfd was unavailable.
+   */
+  static int currentEventFd() {
+    auto mb = MessageQueue::instance().getCurrentMailbox();
+    return mb ? mb->eventFd : -1;
+  }
+
+  /**
+   * Consume the doorbell byte for this thread's mailbox (call after the
+   * fd wait reported it readable, before draining messages).
+   */
+  static void drainCurrentEvent() {
+    auto mb = MessageQueue::instance().getCurrentMailbox();
+    if (mb) mb->drainEvent();
   }
 
   /**
@@ -564,6 +644,7 @@ public:
       MQ_LOG("stopping mailbox");
       mailbox->stopped = true;
       mailbox->cond.notify_all();
+      mailbox->postEvent();  // wake the fd-based event loop for shutdown
     } else {
       MQ_LOG("mailbox not found");
     }

@@ -6,6 +6,10 @@
 #   drip  - 50ms between chunks (idle behavior)
 #   429   - always HTTP 429 (backoff-park path; Fix A verification)
 #   ok    - small non-streaming completion (baseline)
+#   stall - stream one reasoning delta then go SILENT (zombie-connection
+#           repro: NIM LB idle-kill shape; verifies the LOW_SPEED_* guard
+#           aborts + rotation recovers. Server holds the socket open —
+#           NOT TCP_RST — exactly like a half-killed LB connection).
 # Self-test: python3 fake_sse_server.py --self-test
 import json
 import os
@@ -21,6 +25,8 @@ _tool_pass = 0
 _skillcall_pass = 0
 _webcall_pass = 0
 _jobcall_pass = 0
+_badargs_pass = 0
+_subcall_pass = 0
 NL = chr(10)
 CRLF = chr(13) + chr(10)
 
@@ -54,7 +60,16 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
     def log_message(self, fmt, *args):
-        pass
+        # Server-side request log (with flush) so E2E harnesses can watch
+        # connections arrive in real time (tail -f the nohup log). Default
+        # off to keep self-test output clean: LOG_REQ=1 enables.
+        if os.environ.get('LOG_REQ'):
+            try:
+                print('%s [%s] %s' % (time.strftime('%H:%M:%S'),
+                                      self.address_string(), fmt % args),
+                      flush=True)
+            except Exception:
+                pass
 
     def _mode(self):
         if 'mode=' in self.path:
@@ -147,6 +162,82 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        if mode == 'subcall':
+            # Subagent fork live check (plans/2026-09-22 #6): pass 0 -> the
+            # model calls the subagent tool; the child's own request also
+            # lands here (pass 1) and gets a plain reply; the parent's
+            # post-tool request (pass 2) must carry the child's result
+            # (assertable via DUMP_REQ: "Subagent '<d>' completed").
+            global _subcall_pass
+            which = _subcall_pass
+            _subcall_pass += 1
+            if which == 0:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_sub', 'name': 'subagent',
+                         'arguments': json.dumps({'description': 'research',
+                                                  'prompt': 'go research'})}
+                    ]})
+            else:
+                call = envelope('child reply %d' % which)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'badargs':
+            # Failed-tool-call repeat repro (2026-09-28 live incident x2):
+            # pass 0/1 -> envelope with COMMENTARY TEXT + a tool call whose
+            # arguments JSON is malformed (bad escape, the exact GLM shape
+            # from the live logs); pass 2 -> final reply. DUMP_REQ then
+            # shows exactly what the model receives after the failed call
+            # (the echo + the rejection result) — the input that drives a
+            # verbatim re-emit.
+            global _badargs_pass
+            which = _badargs_pass
+            _badargs_pass += 1
+            if which < 2:
+                call = json.dumps({
+                    'messages': [{'message':
+                        'Announcing the tool call for pass %d now.' % which}],
+                    'tool_calls': [
+                        {'id': 'call_bad_%d' % which, 'name': 'grep',
+                         # Bad escape \q — the live "Bad escape sequence"
+                         # rejection shape.
+                         'arguments': '{\"pattern\": \"foo\\q bar\"}'}]
+                })
+            else:
+                call = envelope('Done after the failures.')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if mode == 'jobcall':
             # Background-jobs runtime live check (plans/2026-09-22 #5):
             # pass 0 -> shell background:true spawns a 1s job; pass 1 ->
@@ -155,9 +246,9 @@ class Handler(BaseHTTPRequestHandler):
             # (assertable via DUMP_REQ) must carry '[background job
             # shell-1 finished]' + the status line.
             global _jobcall_pass
-            first = (_jobcall_pass == 0)
+            which = _jobcall_pass
             _jobcall_pass += 1
-            if first:
+            if which == 0:
                 call = json.dumps({
                     'messages': [],
                     'tool_calls': [
@@ -166,12 +257,24 @@ class Handler(BaseHTTPRequestHandler):
                                                   'args': ['-c', 'sleep 1; echo job-done'],
                                                   'background': True})}
                     ]})
+            elif which == 1:
+                # The exact call shape that failed live (2026-09-25): a
+                # NUMERIC timeout_ms + BOOLEAN wait must pass validation
+                # against the SHIPPED binary's schema.
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_jo', 'name': 'job_output',
+                         'arguments': json.dumps({'job_id': 'shell-1',
+                                                 'timeout_ms': 10000,
+                                                 'wait': True})}
+                    ]})
             else:
-                # Mirror the tool RESULT like skillcall/webcall: only claim
-                # success when the tool result actually says the job started.
+                # Mirror the tool RESULT: pass only when the wait-mode read
+                # executed (validation accepted the types) and returned.
                 raw = self._raw_req or b''
-                started = b'Background job shell-' in raw
-                call = envelope('job-started-in-result: %s' % started)
+                waited = b'job-done' in raw
+                call = envelope('job_output-wait-in-result: %s' % waited)
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')
@@ -296,6 +399,25 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(sse_chunk(content=tailfrag, finish='stop',
                                      usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'stall':
+            # Zombie connection: one reasoning delta, then the socket stays
+            # open and silent — the NIM LB idle-kill shape (2026-09-26 live
+            # incident: 3-byte delta, then 7.5+ min of nothing while curl
+            # sat on the half-open socket). The client's LOW_SPEED_* guard
+            # must abort this after 60s and the rotator must recover on the
+            # next provider. Hold forever: the test kills the server.
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(reasoning='...').encode())
+                self._send(sse_chunk(content='partial...').encode())
+                time.sleep(600)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return

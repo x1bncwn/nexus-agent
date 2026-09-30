@@ -1,5 +1,6 @@
 #include "build_request_body.h"
 
+#include <sstream>
 #include <string>
 
 namespace nexus {
@@ -59,15 +60,40 @@ Json::Value buildRequestBody(const Provider& p,
     req["chat_template_kwargs"] = Json::Value(Json::objectValue);
     req["chat_template_kwargs"]["enable_thinking"] = !p.disableThinking;
   }
+  // GLM-5.x model card: chat scenarios should pass clear_thinking=true
+  // explicitly (the template defaults it to false). Merged into the same
+  // chat_template_kwargs object — creating it if enable_thinking didn't —
+  // so templates that don't know the kwarg just ignore it.
+  if (p.sendClearThinking && p.clearThinking) {
+    req["chat_template_kwargs"]["clear_thinking"] = true;
+  }
   // Reasoning effort (free-form string pass-through; values differ per model:
   // "low"/"medium"/"high"/"xhigh"/"very high"/"max" — do NOT enum-validate,
   // some providers accept longer lists). Sent whenever non-empty.
   if (!p.reasoningEffort.empty()) {
     req["reasoning_effort"] = p.reasoningEffort;
   }
-  if (p.reasoningBudgetTokens > 0) {
-    req["reasoning_budget"] = Json::Value(static_cast<Json::Int64>(
-        p.reasoningBudgetTokens));
+  // Reasoning budget: capability-gated (sendReasoningBudget — the
+  // send_stream idiom). Models without budget support must not see the
+  // field AT ALL, so the gate is opt-in and the wire path must resolve:
+  // value>0 AND gate on AND non-empty path. Path shape is per-model
+  // (reasoningBudgetParam): bare name = flat top-level field; dotted =
+  // nested (vLLM chat_template_kwargs pass-through). A wrong guess is an
+  // instant HTTP 400 "Unsupported parameter" — verified live, NIM glm-5.3.
+  if (p.sendReasoningBudget && p.reasoningBudgetTokens > 0 &&
+      !p.reasoningBudgetParam.empty()) {
+    Json::Int64 budget = static_cast<Json::Int64>(p.reasoningBudgetTokens);
+    Json::Value* dst = &req;
+    // Walk/create the path: "chat_template_kwargs.thinking_budget" →
+    // req["chat_template_kwargs"]["thinking_budget"]. Note enable_thinking
+    // (above) may already have created the parent — reuse it, don't clobber.
+    std::string seg;
+    std::istringstream path(p.reasoningBudgetParam);
+    while (std::getline(path, seg, '.')) {
+      if (!dst->isObject()) *dst = Json::Value(Json::objectValue);
+      dst = &(*dst)[seg];
+    }
+    *dst = Json::Value(budget);
   }
   req["stream"] = (stream && p.sendStream);
   if (req["stream"].asBool()) {

@@ -340,4 +340,53 @@ void ContextManager::touchSession(const std::string& sessionId) {
   sqlite3_finalize(stmt);
 }
 
+
+long long ContextManager::lastUserPromptRowId(const std::string& sessionId) {
+  // The CURRENT turn's opening prompt: the newest user row whose content is
+  // a real prompt (tool-result rows are user-role by engine convention and
+  // are excluded). Everything strictly below this id is the completed-turn
+  // prefix a forked child may inherit.
+  const char* sql =
+      "SELECT MAX(id) FROM conversation_history "
+      "WHERE session_id = ?1 AND role = 'user' "
+      "  AND (content IS NULL OR substr(content, 1, 13) <> 'Tool results:')";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  long long id = -1;
+  if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL)
+    id = sqlite3_column_int64(stmt, 0);
+  sqlite3_finalize(stmt);
+  return id;
+}
+
+long long ContextManager::copyHistoryToSession(const std::string& from,
+                                                const std::string& to,
+                                                long long beforeExclusive) {
+  // One INSERT ... SELECT — a single implicit transaction, so the child's
+  // seed is a consistent snapshot of the parent prefix (dsh plans wording:
+  // "parent's history copied via INSERT ... SELECT up to the last complete
+  // turn"). tool_call_id stays NULL: it is request-scoped and the child's
+  // tool loop mints its own.
+  const char* sql =
+      "INSERT INTO conversation_history (session_id, role, content, timestamp) "
+      "SELECT ?1, role, content, timestamp FROM conversation_history "
+      "WHERE session_id = ?2 AND id < ?3";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return -1;
+  sqlite3_bind_text(stmt, 1, to.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, from.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 3, beforeExclusive);
+  long long copied = -1;
+  if (sqlite3_step(stmt) == SQLITE_DONE)
+    copied = sqlite3_changes64(db_);
+  else
+    std::cerr << "copyHistoryToSession failed: " << sqlite3_errmsg(db_)
+              << std::endl;
+  sqlite3_finalize(stmt);
+  return copied;
+}
+
 }  // namespace nexus

@@ -218,6 +218,51 @@ static void test_retry_after_fallback_when_no_hint_seen() {
   CHECK_EQ(r.currentRetryAfter(std::chrono::seconds(5)).count(), 5);
 }
 
+
+
+// Per-request seeding (2026-09-28): the async engine constructs a
+// per-request rotator at the GLOBAL's current index — consecutive prompts
+// round-robin even when every request succeeds (no 429 pressure).
+static void test_start_index_seeds_per_prompt_round_robin() {
+  auto mk3 = [&] {
+    std::vector<nexus::Provider> out;
+    const char* urls[3] = {"u0", "u1", "u2"};
+    for (int i = 0; i < 3; ++i) {
+      nexus::Provider p;
+      p.apiUrl = urls[i];
+      p.name = std::string("provider-") + std::to_string(i);
+      out.push_back(std::move(p));
+    }
+    return out;
+  };
+  nexus::ApiKeyRotator global(mk3());
+  CHECK(global.currentProvider().name == "provider-0");
+
+  // Prompt 1: per-request rotator seeded at global's index (0).
+  nexus::ApiKeyRotator req1(global.keys(), global.currentIndex());
+  CHECK(req1.currentProvider().name == "provider-0");
+  // Prompt 1 succeeded -> global advances.
+  global.advanceForNextRequest();
+
+  // Prompt 2: seeded at index 1.
+  nexus::ApiKeyRotator req2(global.keys(), global.currentIndex());
+  CHECK(req2.currentProvider().name == "provider-1");
+  global.advanceForNextRequest();
+
+  // Prompt 3: index 2; then wraps.
+  nexus::ApiKeyRotator req3(global.keys(), global.currentIndex());
+  CHECK(req3.currentProvider().name == "provider-2");
+  global.advanceForNextRequest();
+
+  nexus::ApiKeyRotator req4(global.keys(), global.currentIndex());
+  CHECK(req4.currentProvider().name == "provider-0");
+
+  // startIndex wraps modulo pool size.
+  nexus::ApiKeyRotator wrapped(global.keys(), 5);
+  CHECK(wrapped.currentProvider().name == "provider-2");
+}
+
+
 int main() {
   test_empty_rotator_is_a_noop();
   test_single_key_pool_does_not_rotate_immediately();
@@ -227,6 +272,7 @@ int main() {
   test_blanks_dropped_from_pool();
   test_set_keys_replaces_and_resets();
   test_advance_for_next_request_round_robins();
+  test_start_index_seeds_per_prompt_round_robin();
   test_advance_for_next_request_is_noop_for_small_pool();
   test_advance_for_next_request_does_not_clear_bookkeeping();
   test_parse_retry_after_delta_seconds();

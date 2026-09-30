@@ -77,6 +77,11 @@ struct Provider {
   // non-streaming calls (nudges, compaction summaries) stay single-shot even
   // when this is true. Verified-live on NIM (pkimi probes): stream:true +
   // response_format keeps the model schema-bound per-delta.
+  // Streaming capability/intent, one knob. In config-loaded pools this is
+  // INHERITED from the top-level `inference.stream` (rotation-wide default,
+  // config.cpp applyProviderBlock) with a per-provider send_stream override
+  // for non-SSE stragglers. The struct default stays true ONLY for
+  // hand-constructed Providers (rebuildKeyPool's legacy path, tests).
   bool sendStream = true;
 
   // Native OpenAI function-calling. false (default) = manual envelope mode —
@@ -109,17 +114,48 @@ struct Provider {
   bool enableThinking = true;
   bool disableThinking = false;
 
+  // GLM-5.x chat-template flag (model card): "In the chat template
+  // clear_thinking defaults to false; chat scenarios should pass
+  // clear_thinking=true explicitly." Ships as
+  // chat_template_kwargs.clear_thinking alongside enable_thinking; other
+  // templates (DeepSeek etc.) ignore the extra kwarg.
+  bool clearThinking = false;
+
+  // Capability gate for clearThinking, the send_* idiom. Default TRUE
+  // (unlike send_reasoning_budget): the kwarg rides chat_template_kwargs,
+  // whose pass-through contract means non-supporting templates ignore it —
+  // live-verified by enable_thinking shipping on every request without
+  // 400s. This gate is an escape hatch for a yet-unseen strict validator,
+  // not a proven-rejection guard; the value flag itself stays opt-in.
+  bool sendClearThinking = true;
+
   // Optional reasoning budget ("low"/"medium"/"high") forwarded as the
   // provider-side `reasoning_effort` field when non-empty. Models that don't
   // support it ignore it; models that do (NIM DeepSeek etc.) take it as a
   // request-level hint that tunes how much thinking is emitted.
   std::string reasoningEffort = "";  // "" = don't send
 
-  // Reasoning budget cap, in tokens. 0 = unset (server default). Forwarded
-  // as `reasoning_budget` — NIM's official field name (verified against the
-  // NIM catalog curl example: "reasoning_budget":16384, flat top-level key).
-  // Anthropic uses thinking.budget_tokens; don't use that shape — NIM is flat.
+  // Reasoning budget cap, in tokens. 0 = unset (server default). Emitted
+  // ONLY when sendReasoningBudget is true AND a wire path resolves (see
+  // below) — models without budget support must not see the field at all
+  // (glm-5.3 400s: "Unsupported parameter(s): reasoning_budget", verified
+  // live 2026-09-26; its model card: budget is controlled by
+  // reasoning_effort, no separate field).
   long long reasoningBudgetTokens = 0;  // 0 = don't send
+
+  // Capability gate (the send_stream / send_native_tools idiom): opt-in
+  // per provider. Off (or no resolvable wire path) ⇒ the budget never
+  // ships, so non-supporting models in the rotation are safe by default.
+  bool sendReasoningBudget = false;
+
+  // Wire path for the budget VALUE above — bare name ("reasoning_budget")
+  // ships flat at top level; dotted path ("chat_template_kwargs.xxx")
+  // nests (vLLM passes chat_template_kwargs through to the model's Jinja
+  // chat template, so the leaf must match what the TEMPLATE reads).
+  // Per-model: NVIDIA nemotron-3.5 takes flat reasoning_budget (their
+  // published prototype ships exactly that); other backends differ
+  // (Anthropic: thinking.budget_tokens). Mirrors maxTokensParam.
+  std::string reasoningBudgetParam = "";  // "" = don't send the budget at all
 };
 
 } // namespace nexus

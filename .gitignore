@@ -1,10 +1,14 @@
 build/
+build-asan/
 .cache/
 compile_commands.json
 config.local.json
+# saved config backup — carries the same live API key as config.json
+config.json.sav
 # local, non-template config carries the API key — never commit it
 config.json
 nexus-agent.log
+nexus-agent-*.log
 *.db
 *.db-shm
 *.db-wal

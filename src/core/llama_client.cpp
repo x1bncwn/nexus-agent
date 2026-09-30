@@ -4,14 +4,14 @@
 // and so concurrency::receiveTimeout<PromptRequest> resolves the template.
 #include "prompt_request.h"
 #include "build_request_body.h"
-#include "tool_manager.h"
+#include "tools/tool_manager.h"
 #include "tool_call_parse.h"
 #include "context_compaction.h"
 #include "http_retry.h"
 #include "sse_adapter.h"
 #include "model_catalog.h"
 #include "token_accounting.h"
-#include "job_registry.h"
+#include "tools/job_registry.h"
 #include "core/logger.hpp"
 #include <algorithm>
 #include <atomic>
@@ -34,6 +34,9 @@
 #endif
 
 namespace nexus {
+
+
+
 
 static size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::string* userp) {
   size_t totalSize = size * nmemb;
@@ -59,6 +62,13 @@ struct SseState {
   bool gotDone = false;
   bool hardFail = false;
   std::string finishReason;  // folded from the terminal chunk ("length" = clipped)
+  // Per-request appdata stall clock (2026-09-28): the earlier TU-global
+  // watch broke under interleaved requests — a subagent child's generate()
+  // on the same worker disarmed/reset the PARENT's stalled stream (the
+  // 16m33s live hang). State is per-STREAM now: armedAt set at attempt
+  // build; lastTouch on every visible-data delta.
+  std::chrono::steady_clock::time_point armedAt{};
+  std::chrono::steady_clock::time_point lastTouch{};
 
   void resetForAttempt(const std::string& adapterName) {
     adapter = makeAdapter(adapterName);
@@ -72,7 +82,7 @@ struct SseState {
   }
 };
 
-namespace {
+
 // Fold one adapter event into the accumulating state + fire the live sink.
 void foldSseEvent(nexus::SseState& s, const nexus::SseEvent& e) {
   using K = nexus::SseEvent::Kind;
@@ -82,6 +92,19 @@ void foldSseEvent(nexus::SseState& s, const nexus::SseEvent& e) {
       if (s.sink && s.sink->onText) s.sink->onText(e.content);
       break;
     case K::reasoning_delta:
+      // Observability (2026-09-26): "reasoning doesn't render" debugging
+      // kept stalling on the same gap — the reply painted but nothing in
+      // the log could prove whether reasoning deltas ever reached the sink
+      // handoff. Log the FIRST delta of each stream (sink state + byte
+      // count), never the rest: arrival is a one-shot question, volume
+      // would just re-flood the log.
+      if (s.reasoning.empty()) {
+        Logger::log("[sse] first reasoning delta handed to sink (len=" +
+                        std::to_string(e.content.size()) + " sink=" +
+                        (s.sink ? (s.sink->onReasoning ? "live" : "null-cb")
+                                : "null") + ")",
+                    Logger::DEBUG, "llama_client");
+      }
       s.reasoning += e.content;
       if (s.sink && s.sink->onReasoning) s.sink->onReasoning(e.content);
       break;
@@ -121,6 +144,14 @@ size_t SseWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
   auto* s = static_cast<nexus::SseState*>(userdata);
   const size_t n = size * nmemb;
   if (!s || !s->adapter) return 0;  // abort transfer (CURLE_WRITE_ERROR)
+  // Wire-level aliveness (2026-09-28): ANY bytes — including keepalives —
+  // prove the connection is live and the generation may still be thinking.
+  // The stall clock touches HERE, not on visible deltas: reasoning models
+  // legitimately stream silent-thinking stretches; rotating on 60s of no
+  // DELTAS killed live generations (the rotation carousel + clipped
+  // replies). The true zombie (half-open socket, 08:20) produces ZERO
+  // bytes — the callback never runs — and the deadline expires.
+  s->lastTouch = std::chrono::steady_clock::now();
   std::vector<nexus::SseEvent> events;
   if (!s->adapter->feed(ptr, n, events)) {
     s->hardFail = true;  // caller's post-flight check triggers the fallback
@@ -152,7 +183,6 @@ std::string synthesizeNonStreamingBody(const nexus::SseState& s) {
   if (!s.usage.isNull()) root["usage"] = s.usage;
   return nexus::serializeRequestBody(root);
 }
-}  // namespace
 
 // Resolve a model's context window against the disk-cached catalog
 // (model_catalog.*). On a MISS with a stale/missing cache, do ONE
@@ -224,7 +254,29 @@ static std::string makeErrorEnvelopeString(const std::string& msg) {
 // is extracted defensively. Empty URL or empty body_SEIViD gets logged as
 // "(none)" / "(empty)" so the operator can distinguish "curl_easy_getinfo
 // failed" from "the server actually returned an empty body".
-static std::string httpDiagnosticSuffix(uint64_t reqId,
+static // Transient-transport classification (2026-09-27): rotate+retry these curl
+// failures through the provider pool (bounded by InflightRequest::
+// transportRetries); a dead keepalive or a reset connection must not
+// surface "CURL error" in the TUI. Operator cancels (ABORTED_BY_CALLBACK)
+// and configuration-class failures (malformed URL, unsupported scheme)
+// stay fatal.
+bool isTransientCurlResult(CURLcode r) {
+  switch (r) {
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_GOT_NOTHING:
+    case CURLE_RECV_ERROR:
+    case CURLE_SEND_ERROR:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_RESOLVE_PROXY:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::string httpDiagnosticSuffix(uint64_t reqId,
                                         const std::string& sessionId,
                                         long httpCode,
                                         CURLcode curlRes,
@@ -482,9 +534,24 @@ void LlamaClient::setToolManager(std::shared_ptr<ToolManager> toolManager) {
   toolManager_ = std::move(toolManager);
 }
 
+std::string LlamaClient::currentSystemPrompt() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return systemPrompt_;
+}
+
 void LlamaClient::setJobPump(JobPumpHook hook) {
   std::lock_guard<std::mutex> lock(mutex_);
   jobPump_ = std::move(hook);
+}
+
+void LlamaClient::setJobFdsCollector(JobFdsHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  jobFdsHook_ = std::move(hook);
+}
+
+void LlamaClient::setJobDeadlineProvider(JobDeadlineHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  jobDeadlineHook_ = std::move(hook);
 }
 
 void LlamaClient::setInfoSink(InfoSink sink) {
@@ -806,6 +873,11 @@ void LlamaClient::setSeed(int seed) {
   if (!config_.providers.empty()) rebuildKeyPool();
 }
 
+void LlamaClient::resetWindowPeak() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  usageTotals_.peakWindowTokens = 0;
+}
+
 void LlamaClient::setModel(const std::string& model) {
   std::lock_guard<std::mutex> lock(mutex_);
   config_.model = model;
@@ -1052,7 +1124,28 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
     if (req.sseState) req.sseState->resetForAttempt(provider.sseAdapter);
     curl_easy_setopt(req.easy, CURLOPT_WRITEFUNCTION, SseWriteCallback);
     curl_easy_setopt(req.easy, CURLOPT_WRITEDATA, req.sseState);
+    // Zombie-stream guard (live NIM incident 2026-09-26: stream delivered
+    // one 3-byte delta then zero bytes for 7.5+ min while curl sat on a
+    // half-killed socket — LB idle-kills mid-generation; CURLOPT_TIMEOUT is
+    // a TOTAL cap (1800s) so it never fires mid-stream). LOW_SPEED_* aborts
+    // when the transfer drops below 1 byte/s for 60s. STREAMING-ONLY: a
+    // non-streaming reasoning request legitimately sits at zero bytes for
+    // minutes while the model thinks, then delivers the whole body at once
+    // — applying the guard there would falsely kill healthy long requests.
+    // Reset to 0 on the else-branch: the easy handle is recycled across
+    // attempts (sync fallback, 429 rotate, tool-iteration re-arm), and a
+    // stale low-speed cap leaking into a plain attempt would abort it at
+    // 60s of a legit pause. Single-flight cap on the rotator side (below).
+    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_TIME, 60L);
+    // Per-request appdata watch (see SseState): keepalives defeat the
+    // LOW_SPEED byte counter; visible-data arrival is the honest stall
+    // signal. State on the REQUEST, not the TU — children interleave.
+    req.sseState->armedAt = std::chrono::steady_clock::now();
+    req.sseState->lastTouch = req.sseState->armedAt;
   } else {
+    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_LIMIT, 0L);
+    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_TIME, 0L);
     req.responseBody.clear();
     curl_easy_setopt(req.easy, CURLOPT_WRITEFUNCTION, WriteCallback);
     curl_easy_setopt(req.easy, CURLOPT_WRITEDATA, &req.responseBody);
@@ -1204,9 +1297,22 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
     }
 
     if (curlRes != CURLE_OK) {
-      // Transport error — not retryable by rotation. Treat as non-retryable;
-      // the caller surfaces it via curl_easy_strerror.
-      result.outcome = HttpAttemptOutcome::NonRetryableError;
+      // Transport error. Transient classes (dead keepalive, reset/refused
+      // connection, TLS blip, DNS) rotate like 429/5xx (2026-09-27: a
+      // transport hiccup must not surface "CURL error" in the TUI); the
+      // sync retry loop's backoff driver bounds them by attempt count,
+      // and an exhausted pool still lands on the honest envelope.
+      // Cancel + config-class failures stay non-retryable.
+      result.outcome = isTransientCurlResult(curlRes)
+                           ? HttpAttemptOutcome::Retryable5xx
+                           : HttpAttemptOutcome::NonRetryableError;
+      if (result.outcome == HttpAttemptOutcome::Retryable5xx) {
+        Logger::log("[http-retry] transient transport curl=" +
+                        std::to_string((int)curlRes) + " (" +
+                        std::string(curl_easy_strerror(curlRes)) +
+                        ") — rotating",
+                    Logger::INFO, "llama_client");
+      }
       return result;
     }
     if (httpCode == 200) {
@@ -1408,6 +1514,10 @@ void LlamaClient::noteUsage_(const Json::Value& root) {
   usageTotals_.lastCacheReadTokens = acct.cacheRead;
   usageTotals_.inputTokens += acct.uncachedInput;
   usageTotals_.outputTokens += out;
+  const long long window = usageTotals_.lastInputTokens +
+                           usageTotals_.lastCacheReadTokens;
+  if (window > usageTotals_.peakWindowTokens)
+    usageTotals_.peakWindowTokens = window;
   if (rateLimiter_) {
     LLMRateLimiter::TokenUsage tokenUsage;
     tokenUsage.inputTokens = in;  // rate limiter still bills the full prompt
@@ -1421,11 +1531,15 @@ void LlamaClient::noteUsage_(const Json::Value& root) {
   // NOTE: we hold mutex_ here, but ContextManager has its own lock and never
   // calls back into LlamaClient, so no deadlock cycle.
   if (ctxManager_ && !currentSessionId_.empty()) {
-    const std::string promptTotal =
-        std::to_string(usageTotals_.lastInputTokens +
-                       usageTotals_.lastCacheReadTokens);
+    // Persist the PEAK, not the last request's count (2026-09-29, the
+    // gauge-regression-on-restart bug): providers re-tokenize the same
+    // history differently (80K vs 90K across the pool), so the LAST
+    // request's count can be lower than the session peak — a restart
+    // seeded that lower value and the gauge read as "fluctuating down".
+    // The peak only ever falls at compaction, which resets it explicitly.
     ctxManager_->setMemory(currentSessionId_, "usage.prompt_tokens",
-                           promptTotal);
+                           std::to_string(
+                               usageTotals_.peakWindowTokens));
     ctxManager_->setMemory(currentSessionId_, "usage.input_tokens",
                            std::to_string(usageTotals_.inputTokens));
     ctxManager_->setMemory(currentSessionId_, "usage.output_tokens",
@@ -1596,6 +1710,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
         }());
       std::string summary =
           compactedHistorySummary(currentSessionId_, overflowMsgs);
+    resetWindowPeak();  // compaction: occupancy drops by design
       if (!summary.empty()) {
         Json::Value sumMsg;
         sumMsg["role"] = "user";
@@ -2567,6 +2682,34 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt) {
 // curl_multi_cleanup + curl_easy_cleanup for any in-flight handle — no
 // std::thread join needed because no thread was spawned.
 
+// Per-request appdata stall computation (2026-09-28): the deadline is the
+// ms remaining until the OLDEST live streaming request exceeds 60s without
+// visible data (armedAt/lastTouch on its SseState). 0 = no live stream.
+// REQUEST-SCOPED — a child generate() on this worker can no longer disarm
+// or refresh the parent's watch (the 16m33s hang root cause).
+namespace {
+// InflightPhase is a nested LlamaClient type — alias it for the helper.
+using IP = LlamaClient::InflightPhase;
+template <typename Req>
+long long appdataStallDeadlineMs(const std::list<Req>& inflight) {
+  long long best = 0;
+  constexpr int kAppdataStallSeconds = 60;  // mirrors LOW_SPEED_TIME
+  const auto now = std::chrono::steady_clock::now();
+  for (const auto& r : inflight) {
+    if (r.phase != IP::InflightHTTP || !r.streamRequest || !r.sseState)
+      continue;
+    const auto last = std::max(r.sseState->armedAt, r.sseState->lastTouch);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - last);
+    const long long remain =
+        (long long)kAppdataStallSeconds * 1000 - elapsed.count();
+    const long long clamped = remain < 1 ? 1 : remain;
+    if (best == 0 || clamped < best) best = clamped;
+  }
+  return best;
+}
+}  // namespace
+
 void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
                                     const std::atomic<bool>& running,
                                     std::size_t kMaxInflight,
@@ -2592,10 +2735,14 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
   // request — this local copy is immutable for the lifetime of the loop.
   ReplySink replySink;
   JobPumpHook jobPump;
+  JobFdsHook jobFdsHook;
+  JobDeadlineHook jobDeadlineHook;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     replySink = replySink_;
     jobPump = jobPump_;
+    jobFdsHook = jobFdsHook_;
+    jobDeadlineHook = jobDeadlineHook_;
   }
 
   // Container is std::list<InflightRequest>. List chosen because the
@@ -2617,13 +2764,80 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
   // it was relaxing to std::vector in the Step 5 push that introduced the
   // SEGV-under-concurrency bug.
   std::list<InflightRequest> inflight;
+  // [wait] diagnostic state: the gate in block 6 emits on live-stream
+  // transitions, not every return (per-return logging flooded ~25/sec).
+  bool prevLiveStream = false;
   while (running.load()) {
     // 0. Background jobs (plans/2026-09-22 #5): pump live pipes/rings and
     // settle finished jobs at the top of EVERY iteration — busy turns
     // cycle through curl_multi_poll anyway (~20x/s), and the idle path
-    // below parks on a short mailbox timeout while jobs are live.
-    int jobsLive = 0;
-    if (jobPump) jobsLive = jobPump();
+    // 0. Post-wake job maintenance: drain live pipes, reap, settle. Runs
+    // after EVERY wait return — job-pipe readability is a first-class wake
+    // event in the single wait below, so there is NO pump cadence and NO
+    // polling: an idle job costs zero wakeups.
+    if (jobPump) jobPump();
+
+    // 0.5 Appdata-stall expiry (the 08:20 kimi-k3 case): the wait budgeted
+    // the deadline; on expiry the stalled streaming request takes the SAME
+    // rotate-once/honest-error chain as the curl LOW_SPEED zombie guard —
+    // the watchdog exists because keepalives defeat that guard.
+    if (appdataStallDeadlineMs(inflight) <= 1) {
+      for (auto reqIt = inflight.begin(); reqIt != inflight.end(); ++reqIt) {
+        auto& r = *reqIt;
+        if (r.phase != InflightPhase::InflightHTTP || !r.streamRequest ||
+            !r.sseState)
+          continue;
+        const auto last = std::max(r.sseState->armedAt, r.sseState->lastTouch);
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - last)
+                .count() < 60000)
+          continue;  // a different request expired; only the oldest fires
+        Logger::log("[async-http] appdata stall (req=" +
+                        std::to_string(r.reqId) +
+                        " no visible data for 60s) — rotating",
+                    Logger::WARN, "llama_client");
+        // Operator rule (2026-09-28): walk ALL providers before erroring —
+        // each 60s silence advances to the next one; the honest envelope
+        // comes only when the rotator has exhausted the pool. A stalled
+        // provider is not a verdict on the pool.
+        ++r.sseZombieRotations;
+        const bool tryNext = r.perRequestRotator->onRateLimited(std::nullopt);
+        if (tryNext) {
+          curl_multi_remove_handle(multi, r.easy);
+          Provider p = r.perRequestRotator->currentProvider();
+          buildAndStartAttempt(r, p);  // re-arms the per-request stall clock
+          r.phase = InflightPhase::InflightHTTP;
+          curl_multi_add_handle(multi, r.easy);
+          break;
+        }
+        // Pool exhausted: honest envelope, never a truncated reply-as-success.
+        // DRAIN INLINE (2026-09-28, the 23-minute hang): a request killed
+        // OUTSIDE the completion-pull never generates a CURLMSG_DONE, so a
+        // bare phase=Done parks it in `inflight` forever — no appdata
+        // deadline, no wait wake, the UI spins until the 1h safety cap.
+        // Emit + cleanup + erase here, mirroring the pre-wait drain.
+        curl_multi_remove_handle(multi, r.easy);
+        r.phase = InflightPhase::Done;
+        r.finalContent = makeErrorEnvelopeString(
+            "stream stalled (no data for 60s); all providers "
+            "exhausted");
+        try {
+          emitReplyAndLog(r, replySink);
+        } catch (const std::exception& e) {
+          Logger::log(std::string("[dispatch] stall-drain emit threw: ") +
+                          e.what(),
+                      Logger::ERROR, "llama_client");
+        }
+        if (r.easy) {
+          curl_easy_cleanup(r.easy);
+          r.easy = nullptr;
+        }
+        inflight.erase(reqIt);
+        inFlightCount_.store(inflight.size());
+        if (inflight.empty() && turnSink) turnSink(false);
+        break;
+      }
+    }
 
     // 1. Drain mailbox while we have headroom under kMaxInflight.
     //
@@ -2753,107 +2967,17 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
       }
     };
 
+    // 1. Admission is CONSUME-ONLY: the doorbell byte posted by send() is
+    // the wake event in the wait below, so by the time we're here after a
+    // doorbell wake the queue holds messages. drainCurrentEvent clears the
+    // byte; tryReceive pops what arrived. Zero polling — no timed receive
+    // anywhere (2026-09-24: the receiveTimeout(0)/150ms-park loop was the
+    // idle-CPU spin).
+    concurrency::MessageQueue::drainCurrentEvent();
     while (inflight.size() < kMaxInflight) {
       PromptRequest req;
-      bool got = false;
-      if (!inflight.empty()) {
-        got = concurrency::receiveTimeout(0, req);    // busy — non-blocking poll
-      } else if (jobsLive > 0) {
-        // Idle BUT jobs are running: park on the pump cadence instead of
-        // blocking indefinitely, so background streams keep flowing and
-        // settles surface as notice prompts between turns.
-        got = concurrency::receiveTimeout(
-            nexus::JobRegistry::kPumpIdleWakeMs, req);
-      } else {
-        got = concurrency::receive(req);             // idle — block on condvar
-      }
-      // receive()/receiveTimeout(0) both return false when the mailbox is
-      // stopped (running.load() == false): stop() sets the stopped flag and
-      // wakes the cond, so the blocking wait unblocks and we bail, letting the
-      // outer while(running.load()) exit on the next check.
-      if (!got) break;
+      if (!concurrency::MessageQueue::instance().tryReceive(req)) break;
       enqueueRequest(req);
-    }
-
-    // 2. Wait for the next thing that needs service — a mailbox message, an
-    // HTTP transfer, or the earliest retry-backoff deadline. This is where the
-    // "parked in backoff" busy-spin lived: a 429 puts a request into
-    // AwaitingRetryBackoff and REMOVES its easy handle from multi (no live
-    // transfer), yet inflight stays non-empty, so a blind curl_multi_poll(50ms)
-    // had no fd to wait on, returned instantly, and the loop spun at full CPU
-    // until retryReadyAt finally elapsed. We fix it by folding all three wake
-    // sources into ONE blocking wait.
-    //
-    //   - If a transfer is live, curl_multi_poll's timeout isn't what wakes us
-    //     anyway (socket fd activity is), so 50ms is fine.
-    //   - If nothing is transferring but a request is parked in backoff, block
-    //     on the MAILBOX condvar for exactly the remaining backoff time — that
-    //     yields the CPU for the whole wait and still services a fresh
-    //     PromptRequest mid-wait (receiveTimeout wakes on messages).
-    //   - If inflight is empty, the drain above already blocked via receive(),
-    //     so we skip this block entirely.
-    if (!inflight.empty()) {
-      // Does any request currently hold a live transfer IN multi? Only the
-      // InflightHTTP phase has curl_multi_add_handle'd its easy handle;
-      // BuildingBody is added in block 3 below (not yet in multi), and
-      // AwaitingRetryBackoff has been curl_multi_remove_handle'd. So the
-      // multi only has fd activity worth polling for while some request is
-      // InflightHTTP.
-      bool liveTransfer = false;
-      for (const auto& r : inflight) {
-        if (r.phase == InflightPhase::InflightHTTP) { liveTransfer = true; break; }
-      }
-
-      if (liveTransfer) {
-        int stillRunning = 0;
-        curl_multi_perform(multi, &stillRunning);
-        int numfds = 0;
-        curl_multi_poll(multi, nullptr, 0, 50, &numfds);
-      } else {
-        // No live transfer. The only thing that needs servicing is one or
-        // more requests parked in AwaitingRetryBackoff (waiting out a 2s..60s
-        // 429/5xx backoff) — or nothing at all (a request may be Done-but-not-
-        // yet-erased, which the emit sweep below handles). Block on the
-        // MAILBOX condvar for the earliest backoff deadline so the worker
-        // sleeps (yields CPU) for the whole wait instead of busy-spinning.
-        // receiveTimeout(waitMs) wakes early on a fresh PromptRequest (so a
-        // new request isn't needlessly delayed behind a backoff) and wakes on
-        // stop() for shutdown.
-        auto now = std::chrono::steady_clock::now();
-        int waitMs = -1;  // sentinel: no deadline → use a 10ms poll
-        for (const auto& r : inflight) {
-          if (r.phase == InflightPhase::AwaitingRetryBackoff &&
-              r.retryReadyAt > now) {
-            int ms = static_cast<int>(std::chrono::duration_cast<
-                std::chrono::milliseconds>(r.retryReadyAt - now).count());
-            if (ms < 1) ms = 1;  // guard against 0 → non-blocking poll spin
-            if (waitMs < 0 || ms < waitMs) waitMs = ms;
-          }
-        }
-        // The park wakes when a message arrives OR the deadline elapses. On a
-        // message wake, receiveTimeout POPS the front mailbox entry into
-        // `req` — we must enqueue it, not drop it (that was the request-loss
-        // bug). On a timeout wake `got` is false and nothing was popped.
-        PromptRequest req;
-        bool got = false;
-        if (waitMs < 0) {
-          // No future backoff deadline (e.g. a Done request awaiting erase).
-          // Poll briefly; <=0 in receiveTimeout means pure non-blocking poll,
-          // which would spin an empty mailbox, so use a small positive wait.
-          got = concurrency::receiveTimeout(10, req);
-        } else {
-          got = concurrency::receiveTimeout(waitMs, req);
-        }
-        // Enqueue unconditionally — do NOT gate on kMaxInflight here. The
-        // message has already been popped from the mailbox; dropping it would
-        // re-create the request-loss bug this whole change exists to fix. In
-        // the (theoretical) case where inflight is already at kMaxInflight
-        // this overshoots the cap by one until the next drain; the cap exists
-        // to decorrelate 429 retries, and a transient +1 is benign compared
-        // to a silently lost prompt. The TUI drives one prompt per turn
-        // anyway, so the overshoot path is unreachable in practice.
-        if (got) enqueueRequest(req);
-      }
     }
 
     // 3. Kick off any requests still at BuildingBody. stepInflight for a
@@ -2911,6 +3035,15 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
         if (reAdd) curl_multi_add_handle(multi, it->easy);
         ++it;
       }
+    }
+
+    // 3.5 Drive the multi: the wait returned because fds moved (or a
+    // deadline fired) — curl_multi_perform progresses every live transfer
+    // and queues completion messages for block 4. Without this the request
+    // sits unsent in the multi (the 2026-09-25 missing-perform hang).
+    {
+      int stillRunning = 0;
+      curl_multi_perform(multi, &stillRunning);
     }
 
     // 4. Pull completions. Each CURLMSG_DONE drives one stepInflight call for
@@ -3061,6 +3194,138 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
         if (reAdd) curl_multi_add_handle(multi, r.easy);
       }
       ++it;
+    }
+
+    // 5.5 Drive the multi before sleeping, then DRAIN completions: handles
+    // added/re-armed this iteration start connecting immediately, so the
+    // wait blocks on REAL fd activity — and a transfer that already FAILED
+    // (dead-port connect refused in milliseconds) must not sit unread in
+    // curl's queue through the whole wait (the dead-pool E2E, 2026-09-28:
+    // each rotation silently waited out the 60s appdata budget because
+    // block 4 only drains after the 3.5 perform). NEVER enter the wait
+    // with unprocessed completions.
+    {
+      int stillRunning = 0;
+      curl_multi_perform(multi, &stillRunning);
+      CURLMsg* dm = nullptr;
+      int dLeft = 0;
+      while ((dm = curl_multi_info_read(multi, &dLeft)) != nullptr) {
+        if (dm->msg != CURLMSG_DONE) continue;
+        CURL* deasy = dm->easy_handle;
+        auto dit = std::find_if(inflight.begin(), inflight.end(),
+                                 [&](const InflightRequest& r) {
+                                   return r.easy == deasy;
+                                 });
+        if (dit == inflight.end()) continue;
+        curl_multi_remove_handle(multi, deasy);
+        dit->lastCurlRes = dm->data.result;
+        long dcode = 0;
+        curl_easy_getinfo(deasy, CURLINFO_RESPONSE_CODE, &dcode);
+        dit->lastHttpCode = dcode;
+        bool dReAdd = false;
+        try {
+          dReAdd = stepInflight(*dit);
+        } catch (const std::exception& e) {
+          Logger::log(std::string("[dispatch] pre-wait drain stepInflight "
+                      "threw: ") + e.what() + " session=" + dit->sessionIdSnap,
+                      Logger::ERROR, "llama_client");
+          dit->phase = InflightPhase::Done;
+          dit->finalContent = makeErrorEnvelopeString(
+              std::string("Error: ") + e.what() + " (pre-wait drain)");
+        }
+        if (dit->phase == InflightPhase::Done) {
+          try {
+            emitReplyAndLog(*dit, replySink);
+          } catch (const std::exception& e) {
+            Logger::log(std::string("[dispatch] pre-wait drain emit threw: ")
+                        + e.what(), Logger::ERROR, "llama_client");
+          }
+          if (dit->easy) { curl_easy_cleanup(dit->easy); dit->easy = nullptr; }
+          inflight.erase(dit);
+          inFlightCount_.store(inflight.size());
+          if (inflight.empty() && turnSink) turnSink(false);
+        } else {
+          if (dReAdd) curl_multi_add_handle(multi, dit->easy);
+        }
+      }
+    }
+
+    // 6. THE single blocking wait — the ONLY place this thread ever parks.
+    // Wake sources, all fd- or deadline-driven (zero polling):
+    //   * mailbox doorbell (eventfd; send() posts a byte after enqueue)
+    //   * curl sockets via `multi` (live HTTP transfers)
+    //   * live background-job pipes (registered as CURL_WAIT_POLLIN so job
+    //     output/EOF wakes us the instant bytes land — no pump cadence)
+    //   * a real deadline, when one exists: the earliest retry-backoff
+    //     retryReadyAt or a staged-kill grace expiry (jobDeadlineHook).
+    //     The deadline IS the event — it fires once, the loop acts on it.
+    // With no live events and no deadline the wait is effectively
+    // unbounded (1h safety cap); idle CPU is zero.
+    {
+      std::vector<curl_waitfd> extra;
+      extra.reserve(18);
+      int ev = concurrency::MessageQueue::currentEventFd();
+      if (ev >= 0) {
+        curl_waitfd w;
+        w.fd = (curl_socket_t)ev;
+        w.events = CURL_WAIT_POLLIN;
+        w.revents = 0;
+        extra.push_back(w);
+      }
+      std::vector<int> jobFds;
+      if (jobFdsHook) jobFdsHook(jobFds);
+      for (int fd : jobFds) {
+        if (extra.size() >= 16) break;  // curl_waitfd array sanity cap
+        curl_waitfd w;
+        w.fd = (curl_socket_t)fd;
+        w.events = CURL_WAIT_POLLIN;
+        w.revents = 0;
+        extra.push_back(w);
+      }
+      auto now = std::chrono::steady_clock::now();
+      int waitMs = 3600000;  // ~1h safety net; real events wake instantly
+      for (const auto& r : inflight) {
+        if (r.phase == InflightPhase::AwaitingRetryBackoff &&
+            r.retryReadyAt > now) {
+          int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                       r.retryReadyAt - now).count();
+          if (ms < 1) ms = 1;
+          if (ms < waitMs) waitMs = ms;
+        }
+      }
+      if (jobDeadlineHook) {
+        long long jd = jobDeadlineHook();  // 0 = no staged-kill pending
+        if (jd > 0 && jd < (long long)waitMs) waitMs = (int)jd;
+      }
+      {
+        long long sd = appdataStallDeadlineMs(inflight);  // 0 = none live
+        if (sd > 0 && sd < (long long)waitMs) waitMs = (int)sd;
+      }
+      const auto waitStart = std::chrono::steady_clock::now();
+      curl_multi_wait(multi, extra.empty() ? nullptr : extra.data(),
+                      (unsigned)extra.size(), waitMs, nullptr);
+      const long long blockedMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - waitStart)
+              .count();
+      // Stall diagnostics (2026-09-28, the 24-minute tomb): GATED to state
+      // changes (2026-09-28 evening, handoff #13) — the unconditional
+      // per-return form flooded the log at ~25 lines/sec during healthy
+      // streaming (every curl fd wake is a wait return). Emits when a live
+      // stream APPEARS, and when a wait consumes its FULL budget (nothing
+      // woke it — the true stall signature, and the one case this line
+      // exists to prove reached the wait).
+      bool liveStream = false;
+      for (const auto& r : inflight)
+        if (r.phase == InflightPhase::InflightHTTP && r.streamRequest)
+          liveStream = true;
+      if (liveStream && (!prevLiveStream || blockedMs >= (long long)waitMs))
+        Logger::log("[wait] blocked=" + std::to_string(blockedMs) +
+                        "ms budget=" + std::to_string(waitMs) + "ms appdata=" +
+                        std::to_string(appdataStallDeadlineMs(inflight)) +
+                        "ms inflight=" + std::to_string(inflight.size()),
+                    Logger::INFO, "llama_client");
+      prevLiveStream = liveStream;
     }
   }
 
@@ -3218,7 +3483,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // or NudgePending have appended assistant echo + user turn) messages[] is
     // already populated and we skip straight to buildAndStartAttempt.
     if (!req.perRequestRotator) {
-      req.perRequestRotator = std::make_unique<ApiKeyRotator>(keyRotator_.keys());
+      // Seed at the GLOBAL rotator's current position: consecutive prompts
+      // round-robin across the pool (qt-irc contract; the sync path honors
+      // this via advanceForNextRequest — the async engine seeds here and
+      // advances at terminal success).
+      req.perRequestRotator = std::make_unique<ApiKeyRotator>(
+          keyRotator_.keys(), keyRotator_.currentIndex());
       if (req.perRequestRotator->empty()) {
         req.phase = InflightPhase::Done;
         req.finalContent = makeErrorEnvelope("Error: no LLM providers configured");
@@ -3313,6 +3583,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           }
           std::string summary =
               compactedHistorySummary(req.sessionIdSnap, overflowMsgs);
+    resetWindowPeak();  // compaction: occupancy drops by design
           if (!summary.empty()) {
             Json::Value sumMsg;
             sumMsg["role"] = "user";
@@ -3386,6 +3657,69 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // ============================================================
   case InflightPhase::InflightHTTP: {
     long code = req.lastHttpCode;
+    // Zombie-stream recovery (LOW_SPEED abort): the streaming attempt was
+    // killed mid-stream by the stall guard. This is a TRANSPORT failure of
+    // THIS attempt, not a verdict on the provider — LB idle-kills are
+    // random and re-arming on the next provider in the pool gives a fresh
+    // connection. Rotate exactly ONCE (single-flight cap via
+    // sseZombieRotations): the abort is CURLE_OPERATION_TIMEDOUT with
+    // headers already received, so code==200 here and without this
+    // intercept the request would fall into the 200-OK path and emit a
+    // TRUNCATED reply as success.
+    // gotDone read below is the mid-stream test: guard + streamRequest +
+    // non-null sseState.
+    if (code == 200 && req.lastCurlRes == CURLE_OPERATION_TIMEDOUT &&
+        req.streamRequest && req.sseState && !req.sseState->gotDone) {
+      // Rotation budget available: rotate ONCE to the next provider
+      // (single-flight cap via sseZombieRotations — a provider whose LB
+      // reliably idle-kills long streams must not bounce the request
+      // around the pool forever). This is a TRANSPORT failure of THIS
+      // attempt, not a verdict on the provider — LB idle-kills are random.
+      if (req.sseZombieRotations < 1) {
+        ++req.sseZombieRotations;
+        const bool tryNext = req.perRequestRotator->onRateLimited(std::nullopt);
+        Logger::log("[async-http] zombie stream (req=" +
+                        std::to_string(req.reqId) + " " +
+                        httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
+                                             req.lastCurlRes, req.easy,
+                                             req.responseBody) +
+                        ") — rotating to next provider",
+                    Logger::WARN, "llama_client");
+        if (tryNext) {
+          // Re-arm INLINE (mirroring the AwaitingRetryBackoff exit at
+          // 3415-3420): the completion-pull caller re-adds the easy to
+          // multi on `return true`. Setting phase=BuildingBody with
+          // `return false` would PARK the request — the BuildingBody kick
+          // only runs at the top of the next dispatch-loop iteration, and
+          // block 6's curl_multi_wait(1h) has no deadline budgeted for it,
+          // so with an empty multi the worker strands the request on a
+          // wake that never comes (unless some unrelated mailbox event
+          // rescues it — masking the bug in interactive use).
+          // buildAndStartAttempt frees + rebuilds attemptHeaders and
+          // resetForAttempt()s the SseState fold; deltas already surfaced
+          // to the UI before the stall simply re-stream on the new attempt.
+          Provider p = req.perRequestRotator->currentProvider();
+          buildAndStartAttempt(req, p);
+          req.phase = InflightPhase::InflightHTTP;
+          return true;  // caller re-adds to multi immediately
+        }
+      }
+      // Budget spent (or pool exhausted): honest error, not a truncated
+      // reply-as-success. The 200-OK path below would
+      // synthesizeNonStreamingBody from the PARTIAL fold — silent
+      // corruption; bailing here shows the operator what happened.
+      Logger::log("[async-http] zombie stream (req=" +
+                      std::to_string(req.reqId) + " " +
+                      httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
+                                           req.lastCurlRes, req.easy,
+                                           req.responseBody) +
+                      ") — no rotation left, bailing",
+                  Logger::WARN, "llama_client");
+      req.phase = InflightPhase::Done;
+      req.finalContent = makeErrorEnvelope(
+          "stream stalled (no data for 60s); rotation budget spent");
+      return false;
+    }
     if (code == 0) {
       // OPERATOR CANCEL (Esc): the progress callback aborted the in-flight
       // transfer on purpose — this is not a provider failure. Surfacing the
@@ -3422,6 +3756,45 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                       httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
                                            req.lastCurlRes, req.easy,
                                            req.responseBody));
+      // Transient transport failures rotate through the pool (2026-09-27,
+      // operator rule: this error must not surface in the TUI on a hiccup).
+      // Pool-walk (2026-09-28): keep advancing while the rotator has
+      // providers left — ALL attempts on ALL providers before erroring.
+      // Cancel + config-class failures fall through fatal.
+      if (isTransientCurlResult(req.lastCurlRes)) {
+        ++req.transportRetries;
+        const bool tryNext = req.perRequestRotator->onRateLimited(std::nullopt);
+        Logger::log("[async-http] transient transport (curl=" +
+                        std::to_string((int)req.lastCurlRes) +
+                        ") rotate #" + std::to_string(req.transportRetries) +
+                        " disposition=" +
+                        (tryNext ? "rotate" : "pool-exhausted"),
+                    Logger::INFO, "llama_client");
+        if (tryNext) {
+          Provider next = req.perRequestRotator->currentProvider();
+          buildAndStartAttempt(req, next);
+          req.phase = InflightPhase::InflightHTTP;
+          return true;  // re-add the easy to multi
+        }
+        // Pool exhausted: qt-irc retry-driver shape — the reference
+        // bounds TOTAL attempts at kMaxAttempts=10 (llama_client.cpp:1059
+        // upstream; our sync path uses the same), NOT 2 passes. Back off
+        // (backoffFor5xx curve) and retry the pool; the rotator resumes
+        // at index 0 with a fresh round. Honest envelope after the 10th
+        // attempt.
+        constexpr int kMaxTransportAttempts = 10;  // matches kMaxAttempts
+        if (req.transportRetries < kMaxTransportAttempts) {
+          req.phase = InflightPhase::AwaitingRetryBackoff;
+          req.retryReadyAt = std::chrono::steady_clock::now() +
+                             nexus::backoffFor5xx((std::size_t)req.transportRetries);
+          Logger::log("[async-http] transient transport pool exhausted — "
+                      "backoff, attempt " +
+                          std::to_string(req.transportRetries + 1) + "/" +
+                          std::to_string(kMaxTransportAttempts),
+                      Logger::INFO, "llama_client");
+          return false;  // parked; the dispatch loop re-arms at the deadline
+        }
+      }
       req.phase = InflightPhase::Done;
       req.finalContent = makeErrorEnvelope("CURL error: request failed (no response from server)");
       return false;
@@ -3608,7 +3981,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           root["choices"][0].get("finish_reason", Json::Value());
       const std::string finishReason =
           fr.isString() ? fr.asString() : std::string();
-      if (finishReason == "length" && req.continuationCount < 3) {
+      // No-terminal = the stream was cut before [DONE]: the envelope may
+      // parse but be incomplete (live incident 2026-09-28: a truncated
+      // envelope parsed clean and ended the turn mid-reply). Same continue
+      // path as finish_reason=length.
+      const bool cutWithoutDone =
+          req.streamRequest && req.sseState && !req.sseState->gotDone;
+      if ((finishReason == "length" || cutWithoutDone) &&
+          req.continuationCount < 3) {
         ++req.continuationCount;
         req.continuationParts += contentStr;
         Logger::log("[length-continue] req=" + std::to_string(req.reqId) +
@@ -3628,8 +4008,16 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             "same output format, no preamble, no repetition of text you "
             "already wrote. Complete the response.";
         req.messages.append(nudge);
-        req.phase = InflightPhase::BuildingBody;  // kick re-arms
-        return false;
+        // INLINE re-arm (the parking fix, 2026-09-28 live incident 17:37:
+        // `BuildingBody + return false` strands the request — the kick
+        // only runs at the top of the next dispatch iteration and block 6
+        // has no deadline for an empty multi, so the turn sat 17+ minutes
+        // after the continue nudge). Mirror the AwaitingRetryBackoff exit:
+        // build the attempt HERE, hand the easy back to multi.
+        Provider p2 = req.perRequestRotator->currentProvider();
+        buildAndStartAttempt(req, p2);
+        req.phase = InflightPhase::InflightHTTP;
+        return true;  // caller re-adds to multi immediately
       }
       if (!req.continuationParts.empty()) {
         // Final slice after continuation(s): join before validation.
@@ -3744,6 +4132,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
 
       if (isValidEnvelope(req.content)) {
+        // Round-robin across prompts (qt-irc contract): this prompt
+        // SUCCEEDED — the next one starts on the next provider.
+        keyRotator_.advanceForNextRequest();
+        Logger::log("[rr] prompt succeeded — advancing to provider index " +
+                        std::to_string(keyRotator_.currentIndex()),
+                    Logger::INFO, "llama_client");
         // Steer-at-turn-close: a Ctrl+S that arrived while the FINAL request
         // was in flight must NOT strand the text until the next turn (kimi
         // holds the turn open instead). Echo the just-finished reply into
@@ -3810,6 +4204,28 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           "Error: tool-call loop exhausted maximum iterations (" +
           std::to_string(MAX_TOOL_ITERATIONS) + ")");
       return false;
+    }
+
+    // Pre-tool-call feedback (2026-09-28, revised 2026-09-29): emit for
+    // ALL tool-turn envelopes — the UI's ReplyChunk handler OVERWRITES the
+    // live-stream row when liveConsumed=false (one display, positioned
+    // above the tool rows), and appends when the live row is already
+    // consumed. The overwrite is the dedupe: emit + live stream are the
+    // same row, never two. The raw envelope echo below persists the
+    // text — no extra DB row.
+    if (true) {
+      if (envelope.isMember("messages") && envelope["messages"].isArray()) {
+        for (const auto& m : envelope["messages"]) {
+          const std::string text =
+              m.isObject() && m.isMember("message") && m["message"].isString()
+                  ? m["message"].asString()
+                  : std::string();
+          if (!text.empty() &&
+              text.find_first_not_of(" \t\r\n") != std::string::npos) {
+            if (auto rs = replySinkSnapshot()) rs(text);
+          }
+        }
+      }
     }
 
     // Execute each tool call. Mirrors generate():1544-1591.
@@ -3905,48 +4321,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // array stays at its pre-append size on the cap branch so we don't
     // leak a giant assistant echo past the abort.
     //
-    // === mid-turn reply extraction (2026-08-11) =============================
-    // The strict-envelope schema (schemas/default.json) has no `type`
-    // discriminator on messages[] entries, so a tool-call envelope can
-    // co-locate genuine end-user reply text in messages[*].message
-    // alongside tool_calls. The prior code only routed messages[].message
-    // on the FINAL turn (tool_calls empty); tool-turn envelopes had their
-    // messages[].message silently dropped at L1668-1685 (sync) / here
-    // (async) — only the raw envelope JSON was preserved as the assistant
-    // echo for the model's own history.
-    //
-    // Symptom (operator incident 2026-08-11 14:15): the model emitted
-    //   iter=0 tool-turn/envelope N=1
-    // with messages[0].message = "x1bncwn: ok I've got AGENTS.md in front
-    // of me..." + a single tool_call. The tool branch here executed the
-    // tool, looped back, the model emitted another tool-turn envelope
-    // with another user-facing reply + another tool_call, and so on —
-    // every reply the operator should have seen was hidden inside the
-    // tool-call loop. From the operator's POV the agent appeared to
-    // "hang" with repeating [llm-branch] tool-turn/envelope log lines
-    // but no output.
-    //
-    // Fix: surface any non-empty messages[*].message from a tool-turn
-    // envelope in the same turn. We snap the replySink_ under the mutex
-    // (matching processAsyncBatch's entry snapshot) and emit each non-empty
-    // message line-by-line. Every entry in messages[].message is a reply.
-    if (envelope.isMember("messages") && envelope["messages"].isArray() &&
-        !envelope["messages"].empty()) {
-      ReplySink replySink;
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        replySink = replySink_;
-      }
-      if (replySink) {
-        for (const auto& m : envelope["messages"]) {
-          if (!m.isMember("message")) continue;
-          std::string msg = m.get("message", "").asString();
-          if (msg.empty()) continue;
-          if (msg.find_first_not_of(" \t\r\n") == std::string::npos) continue;
-          replySink(msg);
-        }
-      }
-    }
+    // (Duplicate-text fix, 2026-09-28: this block used to re-emit
+    // messages[].message a SECOND time — unconditionally, after tool
+    // execution — so tool-turn envelope text double-painted (non-streamed
+    // turns: twice via the reply sink; streamed turns: once more on top of
+    // the live SSE TextChunks that already painted it). The pre-tool emit
+    // above is the SINGLE paint path now — gated !streamRequest — and the
+    // raw envelope echo below still persists the text for the model's own
+    // history, so nothing is lost.)
 
     Json::Value priorAssistant;
     priorAssistant["role"] = "assistant";

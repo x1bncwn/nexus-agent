@@ -56,6 +56,11 @@ struct HttpAttemptResult {
 // one shape — single source of truth for the fallback backoff curve.
 std::chrono::milliseconds backoffFor429(std::size_t attemptIndex);
 
+// Exponential backoff for transient transport/5xx retries (1s, 2s, 4s, ...
+// capped at 30s) — the retry driver's shape, exposed for the async
+// engine's transient-transport backoff passes (single source of truth).
+std::chrono::milliseconds backoffFor5xx(std::size_t attemptIndex);
+
 // Drives the retry policy for an HTTP request against an API that may rate
 // limit (429) and where we have a pool of interchangeable providers. Pure
 // logic — the caller supplies the `perform` callable (which actually issues

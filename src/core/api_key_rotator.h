@@ -47,6 +47,11 @@ public:
 
   ApiKeyRotator() = default;
   explicit ApiKeyRotator(std::vector<Provider> providers);
+  // Seed at `startIndex` (wrapped): the ASYNC engine's per-request rotator
+  // starts where the GLOBAL rotator currently points, so consecutive
+  // prompts round-robin across the pool (the qt-irc contract that the
+  // sync path honors via advanceForNextRequest).
+  ApiKeyRotator(std::vector<Provider> providers, std::size_t startIndex);
 
   // Reload the entire provider pool. Resets rotation bookkeeping. The active
   // provider moves to index 0. Providers with an empty apiUrl are dropped
@@ -56,6 +61,9 @@ public:
 
   std::vector<Provider> keys() const;
   std::size_t size() const;
+  // Current rotation position (the next-request seed for per-request
+  // rotators).
+  std::size_t currentIndex() const;
   bool empty() const;
 
   // Index of the provider the caller should currently use. For an empty

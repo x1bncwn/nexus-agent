@@ -436,8 +436,11 @@ static void test_disable_thinking_ships_chat_template_kwargs() {
   CHECK(!req.isMember("chat_template_kwargs"));  // both off -> absent
 }
 
-// Reasoning knobs: reasoning_effort ships when set (free-form string), and
-// reasoning_budget ships as the flat NIM `reasoning_budget` field when >0.
+// Reasoning knobs: reasoning_effort ships when set (free-form string). The
+// budget ships at the WIRES PATH named by reasoningBudgetParam — "" = never
+// send (a wrong field name is an instant 400 "Unsupported parameter",
+// verified live against NIM glm-5.3); bare = flat top-level; dotted =
+// nested (vLLM chat_template_kwargs pass-through).
 static void test_reasoning_knobs() {
   auto p = defaultProvider();
   pid_t orig = 0; (void)orig;
@@ -451,10 +454,66 @@ static void test_reasoning_knobs() {
                                 Json::Value{}, false);
   CHECK(req["reasoning_effort"].asString() == "high");
 
+  // Budget with NO param: value alone must NOT emit any field. Clear the
+  // thinking flags first — enableThinking defaults true and would create
+  // chat_template_kwargs on its own, making the kwargs-absence CHECK below
+  // fail for the wrong reason (it must isolate the budget emitter).
+  p.enableThinking = false;
+  p.disableThinking = false;
   p.reasoningBudgetTokens = 16384;
   req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
                                 Json::Value{}, false);
-  CHECK(req["reasoning_budget"] == 16384);
+  CHECK(!req.isMember("reasoning_budget"));
+  CHECK(!req.isMember("chat_template_kwargs"));
+
+  // Value + param but GATE OFF (default): models without budget support
+  // must not see the field AT ALL (glm-5.3 400s on it, verified live).
+  p.reasoningBudgetParam = "reasoning_budget";
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                Json::Value{}, false);
+  CHECK(!req.isMember("reasoning_budget"));
+
+  // Flat path: bare name ships top-level (gate on).
+  p.sendReasoningBudget = true;
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                Json::Value{}, false);
+  CHECK(req["reasoning_budget"].asInt64() == 16384);
+
+  // Dotted path: nests without clobbering enable_thinking (which may have
+  // created the parent first — the GLM case: budget + thinking on).
+  p.reasoningBudgetParam = "chat_template_kwargs.thinking_budget";
+  p.enableThinking = true;
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                Json::Value{}, false);
+  CHECK(req["chat_template_kwargs"]["thinking_budget"].asInt64() == 16384);
+  CHECK(req["chat_template_kwargs"]["enable_thinking"].asBool() == true);
+}
+
+// clearThinking (GLM-5.x model card: "In the chat template clear_thinking
+// defaults to false; chat scenarios should pass clear_thinking=true
+// explicitly"). Ships as chat_template_kwargs.clear_thinking alongside
+// enable_thinking; must not clobber the sibling kwarg.
+static void test_clear_thinking() {
+  auto p = defaultProvider();
+  p.clearThinking = true;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                            Json::Value{}, false);
+  CHECK(req["chat_template_kwargs"]["clear_thinking"].asBool() == true);
+
+  // Default off: the GLM template default (false) applies server-side.
+  auto q = defaultProvider();
+  req = nexus::buildRequestBody(q, sampleMessages(), Json::Value{},
+                                Json::Value{}, false);
+  CHECK(!req.isMember("chat_template_kwargs") ||
+        !req["chat_template_kwargs"].isMember("clear_thinking"));
+
+  // Gate OFF (per-provider escape hatch): value set but nothing ships.
+  q.clearThinking = true;
+  q.sendClearThinking = false;
+  req = nexus::buildRequestBody(q, sampleMessages(), Json::Value{},
+                                Json::Value{}, false);
+  CHECK(!req.isMember("chat_template_kwargs") ||
+        !req["chat_template_kwargs"].isMember("clear_thinking"));
 }
 
 int main() {
@@ -486,6 +545,7 @@ int main() {
   test_knob_serialization_has_no_float_artifacts();
   test_disable_thinking_ships_chat_template_kwargs();
   test_reasoning_knobs();
+  test_clear_thinking();
 
   if (g_failures == 0) {
     std::printf("ALL BUILD-REQUEST-BODY TESTS PASSED\n");
