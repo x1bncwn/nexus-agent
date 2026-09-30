@@ -14,7 +14,7 @@ There is no README or other top-level documentation. The authoritative documenta
 - **Build system:** CMake >= 3.16 (root `CMakeLists.txt`; tests in `tests/CMakeLists.txt`).
 - **Dependencies (system):** libcurl, OpenSSL, jsoncpp, SQLite3 (`find_package` REQUIRED).
 - **Optional dependency:** valijson — enables JSON-Schema validation of tool arguments and config via the `HAVE_VALIJSON` compile definition. The build works without it.
-- **Vendored dependency:** `cpp-tui` (single-header TUI) lived at upstream pinned commit `9543ee3c...` and is now **vendored in-tree at `third_party/cpptui/`** (CMake builds it as an INTERFACE target, NO FetchContent — patches would be wiped otherwise). Local patches are logged in `third_party/cpptui/README`; keep that list current. Two exist so far: Paragraph/TextList span boundaries count CHARS not bytes (multibyte glyphs shift colors otherwise), and `StyledText::colored_italic`.
+- **Vendored dependency:** `cpp-tui` (single-header TUI) is **vendored in-tree at `third_party/nexus-tui/`** (our renamed fork; CMake builds it as an INTERFACE target `nexustui`, NO FetchContent — patches would be wiped otherwise). Local patches are logged in `third_party/nexus-tui/README`; keep that list current — every fork patch lands there with a reason. Notable patches: Paragraph/TextList span boundaries count CHARS not bytes (multibyte glyphs shift colors otherwise), `StyledText::colored_italic`, the span-native wrap/paint core (`wrap_text_static` consumes the styled stream — wrap and paint see identical cells, `preserve_ws` is accepted but ignored; whitespace is always preserved), a `content_version_`-keyed wrap cache (carry the full reasoning body per delta without O(n²) re-wrap), `App::focus_on_click` (default true; chat apps set false so taps can't steal Input focus), `ClickableParagraph` (widget-local tap anchor; drags bubble for touch scroll), and mouse DECSET 1000/1002/1003/1006 enable.
 
 ## Build and test commands
 
@@ -29,7 +29,7 @@ Runtime configuration:
 
 - `config.json` is the main config (see `config.example.json` and `schemas/config.schema.json`).
 - A local **overlay file** (e.g. `config.local.json`, which is gitignored) is applied on top and is where live API keys go — the committed file must stay key-free. See `src/config.h` (`loadConfig(path, overlayPath, out)`).
-- Runtime artifacts (`nexus-agent.db`, `*.db-wal`, `*.db-shm`, `nexus-agent.log`) are gitignored.
+- Runtime artifacts (`nexus-agent.db`, `*.db-wal`, `*.db-shm`, per-run `nexus-agent-*.log`) are gitignored.
 
 ## Code organization
 
@@ -48,14 +48,68 @@ src/
     context_manager.*         SQLite persistence: conversation_history + sessions
                               + agent_memory (KV) tables
     context_compaction.h      Header-only compaction planner
-    tool_manager.*            Tool registry (getToolsJson / executeTool / getToolInstance)
     tool_validator.*          Optional valijson-backed arg validation
-    api_key_rotator.*         Key/provider pool for 429 rotation
+    api_key_rotator.*         Key/provider pool (qt-irc-test port). Per-prompt
+                              round-robin: per-request rotators seed at the
+                              global rotator's current index (seeding ctor),
+                              terminal success calls advanceForNextRequest()
+                              so the next prompt starts on the next key (free
+                              load balancing when nothing is 429ing), and
+                              429/transient faults call onRateLimited()
+                              within the request, rotating until pool
+                              exhaustion, then the honest error envelope.
     http_retry.*              429/5xx retry + backoff policy
     llm_rate_limiter.*        Rate limiting
     messagequeue.hpp             concurrency:: MessageQueue (spawn/send/receive actor kit)
-    agent_inbox.h             The single mailbox message type (AgentInboxMsg)
+    agent_inbox.h             DEPRECATED mailbox msg type (AgentInboxMsg; kept
+                              for QA archeology — the live mailbox carries
+                              PromptRequest, see messagequeue.hpp)
     prompt_request.h          PromptRequest struct
+    logger.hpp, tool_logger.hpp
+  tools/
+    tool_abi.h                Tool plugin ABI (qt-irc-test port): EVERY tool is a
+                              dlopen'd module exporting `tool_execute` (required)
+                              plus optional setters resolved via dlsym
+                              (tool_set_context_manager / tool_set_job_registry /
+                              tool_set_skill_manager / tool_set_ask_handler).
+                              C++ types cross the boundary — plugins and the
+                              host link the SAME system libstdc++/libjsoncpp.
+                              There is NO compiled-in tool registry — the .so
+                              path is the only path.
+    tool_manager.{h,cpp}      Dynamic-loading-only ToolManager (qt-irc-test
+                              bot::ToolManager port): tools/tools.json declares
+                              name/description/parameters/handler per tool;
+                              executeTool schema-validates args (valijson when
+                              built with it) and injects `session` where the
+                              schema declares it; reload() short-circuits on
+                              mtime unless forced (in-flight reload after a .so
+                              rebuild); a bad config leaves the previous set
+                              intact. Worker-thread only; mutex_ keeps the
+                              loaded-set swap atomic.
+    plugins/                  One TU per tool (18), each building the .so the
+                              ToolManager dlopens: shell (background:true ->
+                              JobRegistry), read_file, write_file, edit_file,
+                              glob, grep (shared fs_walk.h walker), todo, think,
+                              web_search (multi-query 1-5, serper, round-robin
+                              merged, capped 8, untrusted-notice + cite
+                              trailer), web_fetch (SSRF-guarded: resolve-once-
+                              validate-pin via CURLOPT_RESOLVE, same-origin
+                              redirects, byte/char caps, non-2xx IS a result),
+                              skill, job_output/job_list/job_kill, subagent,
+                              ask_user, remember, self_prompt (queues the
+                              next turn for the agentic self-improvement loop;
+                              8-consecutive chain cap, operator prompt resets).
+    schema_helpers.h          JSON-Schema builder helpers shared by the plugins
+                              (the parameter schemas mirror tools.json); formerly
+                              the private helpers in builtin_tools.cpp.
+    fs_walk.h                 Shared recursive file walker (glob + grep plugins):
+                              skips VCS metadata + build dirs, bounded depth 12.
+    web_policy.{h,cpp}        Web fetch/search policy (deepseek-harness port):
+                              URL validation (CURLU), public-IP/NAT64 gates,
+                              resolver seam (injectable; system default),
+                              same-origin redirect discipline, content-type/
+                              charset decode (latin-1 widen; loud-fail else),
+                              single-pass HTML→text, round-robin search merge.
     job_registry.*            Background job runtime (dsh packages/jobs port):
                               <kind>-N ids, bounded output ring (256KiB live /
                               16KiB settled, lossy reads name the spill
@@ -70,42 +124,33 @@ src/
                               system prompt gets the name/description catalog
                               only, bodies load on demand via the `skill` tool
                               (deepseek two-phase; never bulk-inject bodies).
-    logger.hpp, tool_logger.hpp
-  tools/
-    native_tool.h             NativeTool abstract base (compiled-in tools, no plugins)
-    web_policy.{h,cpp}        Web fetch/search policy (deepseek-harness port):
-                              URL validation (CURLU), public-IP/NAT64 gates,
-                              resolver seam (injectable; system default),
-                              same-origin redirect discipline, content-type/
-                              charset decode (latin-1 widen; loud-fail else),
-                              single-pass HTML→text, round-robin search merge.
-    builtin_tools.cpp         shell (background:true -> JobRegistry via
-                              setShellJobRegistry), read_file, write_file,
-                              edit_file, glob, grep,
-                              web_search (multi-query 1-5, serper, round-robin
-                              merged, capped 8, untrusted-notice + cite trailer),
-                              web_fetch (SSRF-guarded: resolve-once-validate-
-                              pin via CURLOPT_RESOLVE, same-origin redirects,
-                              byte/char caps, non-2xx IS a result), think
-                              (+ skill and job_output/job_list/job_kill,
-                              registered separately from the Agent:
-                              registerSkillTool(tm, skills) after discovery;
-                              setShellJobRegistry(tm, jobs) +
-                              registerJobTools(tm, jobs) for the jobs runtime)
-    agent_tools.h             ask_user (blocking≤) / remember (KV) + typed accessors
+    subagent.{h,cpp}          One-shot subagent (child agent) port of
+                              deepseek-harness packages/subagent: inherits
+                              history to the last complete turn, depth-gated
+                              (KV subagent.depth, maxDepth 1 default), child
+                              lacks the subagent/remember/ask_user tools.
   tui/
-    file_tree_sidebar.*       File-tree sidebar widget
-tests/                        8 unit-test binaries (pure logic only)
+    file_tree_sidebar.*       File-tree sidebar (DISABLED in main.cpp
+                              2026-09-22 — 28 columns reclaimed; kept for
+                              reference, not composed)
+    clickable_paragraph.h     Tap-to-expand result rows (widget-local anchor)
+    mini_highlight.h          Syntax/diff/markdown span renderer
+    theme.h                   Theme registry (built-ins + customs)
+tests/                        17 unit-test suites (pure logic only)
 prompts/                      system.md (system prompt), init.md (/init), compact.md
 schemas/                      config.schema.json, default.json
+tools/                        tools.json (host tool declarations: name/description/
+                              parameters/handler per tool — the single source of
+                              truth the ToolManager loads) + child-tools.json
+                              (the reduced set the subagent child gets)
 plans/                        Design/plan documents
 ```
 
 ## Architecture conventions (important)
 
-- **Actor model, no ad-hoc threads.** The Agent worker is spawned via `concurrency::spawn` (`src/core/messagequeue.hpp`) and ALL work — user prompts, `/init`, `/compact`, model-catalog fetches, shutdown — flows through **one ordered mailbox** (`AgentInboxMsg`, `src/core/agent_inbox.h`). Do not introduce new threads; send messages to the mailbox.
+- **Actor model, no ad-hoc threads.** The Agent worker is spawned via `concurrency::spawn` (`src/core/messagequeue.hpp`) and ALL work flows through **one ordered mailbox of `nexus::PromptRequest`** (Kind::{Prompt,Control} — `/init`/`/compact`/model fetches ride as Control verbs handled inline). The worker loop IS the curl-multi dispatch loop (`Agent::run()` → `processAsyncBatch`): a single `curl_multi_wait` multiplexes the mailbox eventfd + curl sockets + job pipes — event-driven, NO `receiveTimeout(0)` polling anywhere. `AgentInboxMsg` (`src/core/agent_inbox.h`) is DEPRECATED (kept for QA archeology). Do not introduce new threads; send PromptRequests to the mailbox.
 - **UI backflow.** The worker emits `AgentEvent`s (`ReplyChunk`, `TextChunk`, `ReasonChunk`, `BusyChanged`, `Info`, `Error`, `ModelsFetched`, `AskQuestion`, `ToolCallStart`, `ToolCallEnd`) through the `EventSink` callback. The sink is invoked **on the worker thread** — recipients must marshal onto the UI thread (`cpptui::App::post`). Tool events are STRUCTURED (no "[tool]…" strings): `LlamaClient::ToolEvent{start,name,argPreview,resultPreview,…}` → UI paints gutter rows (`● name(args)` + `↳ result`).
-- **Interactive tools**: `ask_user` and `remember` are the two that leave the worker thread. `ask_user` blocks it (worker waits for the next UI keystroke) — implementation in `src/tools/agent_tools.h.Just be careful with pendingAsk_`. `remember` writes into the `agent_memory` table (SQLite KV) and is session-scoped.
+- **Interactive tools**: `ask_user` and `remember` are the two that leave the worker thread. `ask_user` blocks it (worker waits for the next UI keystroke) — the handler reaches the `tool_ask_user` plugin via the ABI setter `tool_set_ask_handler`; just be careful with `pendingAsk_`. `remember` writes into the `agent_memory` table (SQLite KV) and is session-scoped.
 - **Namespaces:** `agent::` for top-level app glue (Agent, Config), `nexus::` for the core library, `concurrency::` for the message-queue kit.
 - **Tool calling is manual-envelope by default:** the model emits tool calls inside a strict `response_format` JSON envelope with `messages` and `tool_calls` arrays; native OpenAI `tools`/`tool_choice` is opt-in per provider (`sendNativeTools`). The assistant must always reply with that envelope shape — see `prompts/system.md`.
 - **Provider compatibility is data-driven**, not code-branchy: per-provider booleans in `Provider` gate `top_k`, `seed`, `response_format`, streaming, etc.; `maxTokensParam` selects the max-tokens field name. Add new provider quirks as config knobs, not `#if`.
@@ -113,8 +158,12 @@ plans/                        Design/plan documents
 - **SQLite timestamps are epoch milliseconds**; `getHistory` selects `ORDER BY id DESC LIMIT ?` then reverses in C++ — do not change this to `ORDER BY timestamp ASC` (see the comment in `context_manager.h`).
 - **Context budget is the MODEL's context length in tokens** — there is NO message-count knob (the legacy `context_window` was removed; the config key is ignored with a warning). No hardcoded catalog table either (NIM's roster churns): `model_catalog.{h,cpp}` caches `https://models.dev/api.json` to `<dbPath>.models.json`, refreshes on miss/stale(7d) and on `/models`. **Precedence: explicit `inference.max_context_tokens` ALWAYS wins → catalog → 0 (unresolved, loud UI warning; never a guessed default).** Token-estimate (chars/4) planning lives in `context_compaction.h`; overflow is summarized by an LLM call into a cached summary prefix (`compactedHistorySummary`). `/compact` forces one pass. Engine emits Info rows when compaction fires (`LlamaClient::setInfoSink`).
 - **Input semantics (kimi-code port):** Enter submits a new prompt; while a turn is busy the text parks in a UI-side FIFO (`queuedPrompts` in main.cpp), which turn-end auto-dispatches (BusyChanged "0" → pop head → submit). Ctrl+S while a turn runs **steers**: queue contents + current input combine into one user message to `LlamaClient::steer()`, which the tool loop appends at the next step boundary AND at turn-close (a steer arriving mid-final-request keeps the turn open — kimi's drain). Esc/Ctrl+G cancel only the running turn; the UI-side queue is untouched.
-- **Sessions**: history is keyed per closed `session_id` inside `conversation_history`. CLI flags: `--session NAME` (or `--session=NAME`) and `--resume/-c/--continue` pick a named session (or the most recently used one). The active `session_id` drives `Agent::setSession`/`Agent::sessionName`, and the `remember` tool's scope. **cpptui key ordering:** REORDER pipeline events every time: `registered keys` fire FIRST, then the focused widget, then dialogs, then root. If you silently swallow input, the Input's `on_event` returning true for everything is almost always the cause. `Fixed_height`/`fixed_width` are REQUESTS; `width/height` are realized. **AskUserTool / RememberTool / `agent_tools.h`**: We expose these via typed accessors `nexus::getAskUserTool(ToolManager&)` and `nexus::getRememberTool(ToolManager&)` since the instances are deep in an anonymous namespace in `builtin_tools.cpp` and a `NativeTool*` down-cast here is dangerous.
+- **Sessions**: history is keyed per closed `session_id` inside `conversation_history`. CLI flags: `--session NAME` (or `--session=NAME`) and `--resume/-c/--continue` pick a named session (or the most recently used one). The active `session_id` drives `Agent::setSession`/`Agent::sessionName`, and the `remember` tool's scope. **cpptui key ordering:** REORDER pipeline events every time: `registered keys` fire FIRST, then the focused widget, then dialogs, then root. If you silently swallow input, the Input's `on_event` returning true for everything is almost always the cause. `Fixed_height`/`fixed_width` are REQUESTS; `width/height` are realized.
 - **Background jobs (dsh packages/jobs port):** JobRegistry is worker-thread-ONLY — pumped from the top of processAsyncBatch (LlamaClient::setJobPump hook); tools run on the worker; the settle sink enqueues a PromptRequest so an un-awaited settle surfaces as the next user turn. The idle mailbox receive parks on JobRegistry::kPumpIdleWakeMs (150ms) while jobs are live — zero-CPU idle preserved when none are. Shutdown kills jobs via the "shutdown" control verb ON THE WORKER (Agent::stop enqueues it before concurrency::stop). Ids are predictable (`shell-N`); the owner session fences access, not secrecy.
+- **Streaming transport hardening (2026-09-26/27):** three stacked guards. (1) **Zombie-SSE guard** — LB idle-kills leave sockets half-open mid-stream where `CURLOPT_TIMEOUT` never fires; streaming handles get `CURLOPT_LOW_SPEED_LIMIT 1` + `CURLOPT_LOW_SPEED_TIME 60` (non-stream resets to 0 — handles recycle). Intercept at stepInflight InflightHTTP: 200 + `CURLE_OPERATION_TIMEDOUT` + streamRequest + sseState + `!gotDone` → rotate once via inline re-arm (`buildAndStartAttempt` → phase=InflightHTTP → return true; `return false` with phase=BuildingBody parks the request FOREVER on a wake that never comes — do not regress this). (2) **Appdata watchdog** — provider keepalives defeat the low-speed guard (the 08:20 kimi-k3 stall): a 60s deadline clock arms on streaming start and `foldSseEvent` touches it ONLY on visible deltas (content/reasoning/tool — keepalive noise doesn't reset); expiry runs the same rotate-once chain; the deadline folds into the single curl_multi_wait. (3) **Transient-transport rotate/retry** — `isTransientCurlResult()` (connect/recv/send/SSL/timeout/resolve) rotates through the key pool, bounded at 2 retries; honest error envelope only after budget spent.
+- **Context gauge is MONOTONIC** (2026-09-27): `UsageTotals.peakWindowTokens` holds the peak prompt occupancy; the status bar reads the peak and it resets ONLY at compaction / model switch / session switch. Providers re-tokenize the same history differently after model switches (80K→65K with zero content change) — a raw last-request gauge would flap.
+- **Reasoning display (opencode format):** live header `∴ Thinking[: title] · N tok` (braille spinner icon in theme.primary + dim label, animated on the 250ms uiTick), settled header `∴ ± Thought: <title> · <duration>` (the ∴ marker flips to the settled 3-byte form). `/thinking` toggles. The body is FULL live markdown (no tail cap) — carried by the vendored `content_version_` wrap cache; the dirty-flag contract (MessageBuffer-style, qt-irc-test port) gates re-render so streaming reasoning costs O(new bytes), not O(turn²). NO timer-driven TUI rendering beyond the spinner.
+- **Per-run logs:** `nexus-agent-<epoch>.log` per process (the old shared append log interleaved concurrent runs and made E2E debugging ambiguous).
 - **`shell` tool threat model:** fork+execvp with argv arrays only — never `system()`/`sh -c`. Keep it that way. Hardening (2026-09-24, dsh shell port): staged process-group kill (SIGTERM at the 60s timeout, SIGKILL after 2s grace — a TERM-trapping child cannot hang the tool); per-stream tail-retention (stdout 256KiB / stderr 64KiB in memory) with a complete-stream spill file kept when truncated and its path surfaced in-band (`[output truncated; full output: P]`) plus envelope fields; independent first-cause fields in the JSON envelope (`timed_out`, `timed_out_ms`, `signal`, `markers[]` — a run that trapped TERM and exited 0 still reports the interruption); `NEXUS_*` env entries scrubbed from children before exec (child-side unsetenv loop). Tests use the `NEXUS_TEST_SHELL_TIMEOUT_S` seam for kill-path coverage without 60s waits.
 
 ## Code style

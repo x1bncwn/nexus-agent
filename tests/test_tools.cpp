@@ -7,8 +7,11 @@
 
 #include <json/json.h>
 
-#include "core/tool_manager.h"
-#include "../src/tools/native_tool.h"
+#include "tools/tool_manager.h"
+#include "core/context_manager.h"
+
+#include <unistd.h>
+#include "tools/tool_manager.h"
 
 static int failures = 0;
 #define CHECK(cond)                                                   \
@@ -19,11 +22,14 @@ static int failures = 0;
     }                                                                 \
   } while (0)
 
-namespace nexus {
-void registerBuiltinTools(ToolManager& tm);  // under test
+// self_prompt test channel: captures what the plugin forwards.
+static std::string g_selfPromptCaptured;
+static int testSelfPromptFn(const char* prompt, void*) {
+  g_selfPromptCaptured = prompt ? prompt : "";
+  return 0;
 }
 
-int main() {
+int main(int argc, char** argv) {
   std::filesystem::path dir =
       std::filesystem::temp_directory_path() / "nexus_agent_tools_test";
   std::filesystem::remove_all(dir);
@@ -31,7 +37,17 @@ int main() {
   const std::string dirStr = dir.string() + "/";
 
   nexus::ToolManager tm;
-  nexus::registerBuiltinTools(tm);
+  tm.setPluginLibDir(argc > 1 ? argv[1]
+                              : std::string(NEXUS_SOURCE_DIR "/tools/lib"));
+  tm.setContextManager(std::make_shared<nexus::ContextManager>(
+      (std::filesystem::temp_directory_path() /
+       ("nexus_agent_tools_test_" + std::to_string(::getpid()) + ".db"))
+          .string()));
+  tm.setSelfPromptHandler(&testSelfPromptFn, nullptr);
+  auto report = tm.loadFromFile(NEXUS_SOURCE_DIR "/tools/tools.json",
+                                 /*force=*/true);
+  CHECK(report.ok);
+  CHECK(report.loadedNames.size() >= 18 && "18-tool manifest loaded");
 
   // --- registry surface ---------------------------------------------------
   auto tools = tm.getToolsJson(/*includeAdmin=*/true);
@@ -51,6 +67,23 @@ int main() {
   Json::Value shellArgs;
   shellArgs["command"] = "echo hi";
   CHECK(tm.executeTool("shell", shellArgs).find("Error:") == 0);
+
+  // --- self_prompt (agentic self-improvement loop) ------------------------
+  // Channel wired above: the plugin forwards the prompt to the host
+  // handler and returns a queued confirmation.
+  {
+    Json::Value a;
+    a["prompt"] = "continue improving the build";
+    std::string r = tm.executeTool("self_prompt", a);
+    CHECK(r.find("Self-prompt queued") != std::string::npos);
+    CHECK(g_selfPromptCaptured == "continue improving the build");
+  }
+  // Whitespace-only prompt is rejected by the plugin itself.
+  {
+    Json::Value a;
+    a["prompt"] = "   ";
+    CHECK(tm.executeTool("self_prompt", a).find("Error:") == 0);
+  }
 
   // shell: bin+args is the single-command shape.
   {

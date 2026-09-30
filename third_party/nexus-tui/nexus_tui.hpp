@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -3458,6 +3459,7 @@ class Paragraph : public Widget {
     text = t;
     styled_content.clear();
     selection_state_.clear();
+    ++content_version_;  // wrap-layout cache: content changed
   }
 
   /// @brief Set styled text content, clearing any plain text
@@ -3465,41 +3467,20 @@ class Paragraph : public Widget {
     styled_content = st;
     text = st.plain_text();
     selection_state_.clear();
+    ++content_version_;  // wrap-layout cache: content changed
   }
 
   /// @brief If true, text can be selected and copied
   bool selectable = true;
 
   void render(Buffer &buffer) override {
-    // nexus-tui: span-native paint. Wrap the STYLED STREAM once and paint
-    // each cell from its own char (content + span style) — no plain-text
-    // rewrap, no global span index map, no byte/char drift possible.
+    // nexus-tui: span-native paint. The stream build + wrap ran on every
+    // paint; a 250ms timer repaint re-wrapped large live paragraphs 4x/sec
+    // (idle-CPU burn, 2026-09-25) — now cached in wrapped_lines().
     // Selection offsets still address the RAW stream (newline chars
     // included), so the paint accumulates +1 only at hard-line breaks.
-    std::vector<StyledChar> stream = build_stream_(styled_content, text);
-    std::vector<bool> hardBreak;
-    auto lines =
-        word_wrap ? wrap_styled_stream_(stream, width, first_line_indent,
-                                         hanging_indent, &hardBreak)
-                  : [&] {
-                      // word_wrap=false: split on newlines only.
-                      std::vector<std::vector<StyledChar>> out;
-                      std::vector<StyledChar> cur;
-                      std::vector<bool> hb;
-                      for (const auto &sc : stream) {
-                        if (sc.ci.content == "\n") {
-                          out.push_back(cur);
-                          hb.push_back(true);
-                          cur.clear();
-                        } else {
-                          cur.push_back(sc);
-                        }
-                      }
-                      out.push_back(cur);
-                      hb.push_back(false);
-                      hardBreak = hb;
-                      return out;
-                    }();
+    const auto &lines = wrapped_lines();
+    const auto &hardBreak = cache_hardBreak_;
 
     const bool has_styled = !styled_content.empty();
     int global_char_idx = 0;  // offset into the RAW stream (newlines count)
@@ -3838,6 +3819,71 @@ class Paragraph : public Widget {
 
  private:
   SelectionState selection_state_;
+
+  // ---- nexus-tui: render wrap-layout cache (2026-09-25) ---------------------
+  // wrapped_lines(): the cached stream-build + wrap. Rebuilds only when
+  // content_version_ (set_text/set_styled) or any layout input changes;
+  // a pure repaint costs ZERO wrap work. cache_stream_ is rebuilt with the
+  // lines so span pointers into styled_content stay version-consistent.
+  const std::vector<std::vector<StyledChar>> &wrapped_lines() {
+    if (!cache_valid_ || cache_version_ != content_version_ ||
+        cache_width_ != width || cache_first_indent_ != first_line_indent ||
+        cache_hang_indent_ != hanging_indent ||
+        cache_word_wrap_ != word_wrap) {
+      cache_stream_ = build_stream_(styled_content, text);
+      cache_hardBreak_.clear();
+      if (word_wrap) {
+        cache_lines_ = wrap_styled_stream_(
+            cache_stream_, width, first_line_indent, hanging_indent,
+            &cache_hardBreak_);
+      } else {
+        // word_wrap=false: split on newlines only.
+        std::vector<std::vector<StyledChar>> out;
+        std::vector<StyledChar> cur;
+        std::vector<bool> hb;
+        for (const auto &sc : cache_stream_) {
+          if (sc.ci.content == "\n") {
+            out.push_back(cur);
+            hb.push_back(true);
+            cur.clear();
+          } else {
+            cur.push_back(sc);
+          }
+        }
+        out.push_back(cur);
+        hb.push_back(false);
+        cache_hardBreak_ = hb;
+        cache_lines_ = std::move(out);
+      }
+      cache_valid_ = true;
+      cache_version_ = content_version_;
+      cache_width_ = width;
+      cache_first_indent_ = first_line_indent;
+      cache_hang_indent_ = hanging_indent;
+      cache_word_wrap_ = word_wrap;
+    }
+    return cache_lines_;
+  }
+  std::vector<StyledChar> cache_stream_;
+
+  // Keyed on content_version_ (bumped by set_text/set_styled) + layout
+  // Keyed on content_version_ (bumped by set_text/set_styled) + layout
+  // inputs compared by value in wrapped_lines(). cache_stream_'s StyledChar
+  // entries hold pointers INTO styled_content's span vector — rebuilt on
+  // every version bump, so stale pointers are impossible. CONTRACT:
+  // content is mutated ONLY via set_text/set_styled; direct writes to the
+  // public `text`/`styled_content` fields bypass the bump and would paint
+  // a stale layout (grep-verified: nothing in this codebase does it; the
+  // fork README patch entry documents the rule).
+  size_t content_version_ = 1;
+  size_t cache_version_ = 0;
+  bool cache_valid_ = false;
+  int cache_width_ = -1;
+  int cache_first_indent_ = -1;
+  int cache_hang_indent_ = -1;
+  bool cache_word_wrap_ = false;
+  std::vector<std::vector<StyledChar>> cache_lines_;
+  std::vector<bool> cache_hardBreak_;
 };
 
 /// @brief List style for TextList widget
@@ -4539,6 +4585,21 @@ class Input : public Widget
   std::string password_char =
       "*";  ///< Character used to obscure input text when is_password is true
 
+  // nexus-tui patch (2026-09-29): multiline word-flow wrap. When true the
+  // value wraps GREEDILY at display-width boundaries instead of scrolling
+  // horizontally — a phone soft keyboard types past the visible edge
+  // otherwise. wrapped_line_count() feeds the app's prompt-box growth;
+  // cursor/selection math is per-CHAR (unchanged); only the VISUAL layout
+  // wraps. Cursor row/col recorded per char during wrap.
+  bool multiline = false;
+
+  // Visual rows the value wraps into at the last render width (1 when
+  // empty/single-line). Callers size their container from this.
+  int wrapped_line_count() const { return multiline_lines_; }
+  // Cursor position in wrapped coordinates (for tests).
+  int cursor_wrap_row() const { return cursor_wrap_row_; }
+  int cursor_wrap_col() const { return cursor_wrap_col_; }
+
   // Colors
   Color fg_color = Color();
   Color bg_color = Color();
@@ -4610,6 +4671,92 @@ class Input : public Widget
     // Pre-compute placeholder chars
     std::vector<CharInfo> placeholder_chars =
         TextHelper::prepare_text_for_render(placeholder);
+
+    // nexus-tui patch (2026-09-29): multiline wrap render. Wraps the
+    // value into visual rows at display-width boundaries; paints each row
+    // at y+line; records cursor (row, col); the solid cursor block lands
+    // on the right row. No horizontal scroll in multiline mode.
+    if (multiline) {
+      multiline_lines_ = 1;
+      cursor_wrap_row_ = 0;
+      cursor_wrap_col_ = 0;
+      // Background fill for the full box (grows with fixed_height set
+      // by the app from wrapped_line_count()).
+      for (int dy = 0; dy < height; ++dy)
+        for (int dx = 0; dx < width; ++dx) {
+          Cell cell;
+          cell.content = " ";
+          cell.fg_color = base_fg;
+          cell.bg_color = base_bg;
+          buffer.set(x + dx, y + dy, cell);
+        }
+      if (value_.empty()) {
+        // Placeholder on row 0, left-aligned.
+        int ph = 0;
+        for (size_t i = 0; i < placeholder_chars.size() && ph < width; ++i) {
+          const auto &ci = placeholder_chars[i];
+          Cell cell;
+          cell.bg_color = base_bg;
+          cell.content = ci.content;
+          cell.fg_color =
+              placeholder_color.resolve(Theme::current().input_placeholder);
+          buffer.set(x + ph, y, cell);
+          if (ci.display_width == 2 && ph + 1 < width) {
+            Cell skip;
+            skip.content = "";
+            skip.bg_color = base_bg;
+            buffer.set(x + ph + 1, y, skip);
+            ph++;
+          }
+          ph++;
+        }
+      } else {
+        // Greedy display-width wrap. Per-char (line, col) recorded.
+        int line = 0, col = 0;
+        size_t cursor_char = cursor_char_pos_;
+        for (size_t v_idx = 0; v_idx < value_chars.size(); ++v_idx) {
+          const auto &ci = value_chars[v_idx];
+          if (col + ci.display_width > width) { line++; col = 0; }
+          bool in_selection = selection_state_.is_selected((int)v_idx);
+          Cell cell;
+          cell.content = ci.content;
+          cell.bg_color = in_selection ? Theme::current().selection : text_bg;
+          cell.fg_color = in_selection
+                              ? Color::contrast_color(Theme::current().selection)
+                              : text_fg;
+          buffer.set(x + col, y + line, cell);
+          if (ci.display_width == 2 && col + 1 < width) {
+            Cell skip;
+            skip.content = "";
+            skip.bg_color = cell.bg_color;
+            buffer.set(x + col + 1, y + line, skip);
+          }
+          if (v_idx == cursor_char) { cursor_wrap_row_ = line; cursor_wrap_col_ = col; }
+          col += ci.display_width;
+        }
+        if (cursor_char >= value_chars.size()) {
+          cursor_wrap_row_ = line;
+          cursor_wrap_col_ = col;
+        }
+        multiline_lines_ = line + 1;
+        // Self-size: the widget's fixed_height tracks its wrapped rows so
+        // the parent container auto-grows without a pre-render callback
+        // (on_change fired BEFORE render always read the stale count —
+        // the box never grew; 2026-09-29 live incident).
+        fixed_height = std::max(1, multiline_lines_);
+        height = fixed_height;
+        // Cursor block on the wrapped row.
+        if (focused) {
+          Color cc = cursor_color.resolve(Theme::current().primary);
+          Cell c_cursor;
+          c_cursor.bg_color = cc;
+          c_cursor.fg_color = Theme::current().background;
+          c_cursor.content = " ";
+          buffer.set(x + cursor_wrap_col_, y + cursor_wrap_row_, c_cursor);
+        }
+      }
+      return;  // multiline path complete — skip the single-line renderer
+    }
 
     int text_y = height / 2;  // Vertical Center as requested for flexed inputs
 
@@ -5048,6 +5195,9 @@ class Input : public Widget
 
  private:
   std::string value_;
+  int multiline_lines_ = 1;
+  int cursor_wrap_row_ = 0;
+  int cursor_wrap_col_ = 0;
   size_t cursor_char_pos_ = 0;  // Cursor position in characters (not bytes)
   int view_offset_ = 0;         // Horizontal scroll offset (in visual cells)
 
@@ -5076,7 +5226,7 @@ class Input : public Widget
   void save_undo_state() { undo_history_.push(get_current_state()); }
 
   void update_view_offset() {
-    if (width <= 0) {
+    if (multiline || width <= 0) {
       view_offset_ = 0;
       return;
     }
@@ -6953,6 +7103,8 @@ class ScrollableVertical : public Container {
 
   int scroll_offset = 0;     ///< Current vertical scroll position
   int content_height = 0;    ///< Total height of content
+  bool scrollbar_visible_ = true;  ///< paint the thumb glyphs? (layout
+                                    ///< always reserves the column)
   bool is_dragging = false;  ///< Internal state for scrollbar dragging
 
   void render(Buffer &buffer) override {
@@ -6961,10 +7113,15 @@ class ScrollableVertical : public Container {
 
     Container::render(buffer);
 
-    // Draw Scrollbar if needed
+    // Draw Scrollbar if needed. scrollbar_visible=false hides the GLYPHS
+    // (2026-09-29 operator request) while the layout still reserves the
+    // column — fitPara's unconditional sb=1 reserve keeps measure/paint
+    // widths matched, the freed column is just slack.
     if (content_height > height && height > 0) {
-      render_scrollbar(buffer, x + width - 1, y, height, scroll_offset,
-                       content_height, true);
+      if (scrollbar_visible_) {
+        render_scrollbar(buffer, x + width - 1, y, height, scroll_offset,
+                         content_height, true);
+      }
     }
 
     buffer.pop_clip();
@@ -16383,6 +16540,13 @@ class App {
   /// @param interval_ms Interval in milliseconds
   /// @param callback Function to call
   /// @return Token identifier for the timer
+  // Timer callbacks: call this when the tick changed nothing visible and
+  // the forced repaint should be skipped (Paragraph re-wrap cost scales
+  // with transcript size; an idle tick must cost ZERO). Member (not a
+  // run()-local) so the public API can reach it; run() owns the reset.
+  std::atomic<bool> timer_render_suppressed_{false};
+  void mark_timer_no_render() { timer_render_suppressed_.store(true); }
+
   TimerId add_timer(int interval_ms, std::function<void()> callback) {
     Timer t;
     t.id = next_timer_id_++;
@@ -16466,6 +16630,10 @@ class App {
     bool running = true;
     quit_app = [&]() { running = false; };
     bool needs_render = true;
+    // Timer-callback render opt-out: run() RESETS the member each tick; a
+    // callback that changed nothing leaves it set and the loop skips the
+    // repaint it would otherwise force.
+    bool suppress_render = timer_render_suppressed_.exchange(false);
 
     auto size = term.getSize();
     update_screen_size(size.first, size.second);
@@ -16560,8 +16728,9 @@ class App {
             now - t.last_fire);
         if (elapsed >= t.interval) {
           if (t.callback) {
+            suppress_render = false;  // callback may opt out via App::method
             t.callback();
-            needs_render = true;
+            if (!suppress_render) needs_render = true;
           }
           t.last_fire = now;
           elapsed = std::chrono::milliseconds(0);

@@ -140,6 +140,17 @@ class JobRegistry {
   JobId startShellJob(const std::vector<std::vector<std::string>>& stages,
                       const std::string& label, std::string& error);
 
+  // Live read-fds (stdout/stderr capture pipes of Running/Stopping jobs)
+  // for the worker's single blocking wait — the event loop registers them
+  // as CURL_WAIT_POLLIN entries so job output wakes it the moment bytes
+  // land. No pump cadence: pumping happens on wake.
+  void collectWaitFds(std::vector<int>& out) const;
+
+  // Milliseconds until the earliest staged-kill grace expiry among
+  // Stopping jobs (TERM sent, KILL pending); 0 when none. The event loop
+  // folds this into its single wait as the escalation deadline.
+  long long nextKillDeadlineMs() const;
+
   // Pump every live shell job: drain pipes into rings, reap children,
   // settle finished ones (firing the settle sink for un-awaited settles).
   // Returns the number of jobs still running+stopping — the caller parks
@@ -203,6 +214,16 @@ class JobRegistry {
     // Settle-notice suppression (dsh `awaited`): a settle that releases a
     // live model wait skips the notice — the wait's read already carried it.
     int waiters = 0;
+
+    // Terminal first-cause facts, captured ON THE JOB at reap time (NOT
+    // per-pump-call locals): a child reaped in one pump iteration while its
+    // streams were still open would otherwise lose its exit status by the
+    // iteration that actually settles — a fast exit under load reported
+    // "exit code: 0" for a failing command (2026-09-25).
+    bool lastExitKnown = false;
+    bool lastBySignal = false;
+    int lastExitCode = 0;
+    int lastSignal = 0;
 
     bool resultDelivered = false;
     std::string result;           // unused by shell jobs (subagent #6)

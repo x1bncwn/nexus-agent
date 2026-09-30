@@ -392,14 +392,16 @@ int main(int argc, char** argv) {
   // (you-band, ●, ↳, ✻, ∴) share one alignment.
   auto convo_pad = std::make_shared<Horizontal>();
   auto left_pad = std::make_shared<Label>(StyledText(" "));
-  auto right_pad = std::make_shared<Label>(StyledText("  "));
+  auto right_pad = std::make_shared<Label>(StyledText(" "));
   left_pad->fixed_width = 1;
-  right_pad->fixed_width = 2;
+  right_pad->fixed_width = 1;  // 2026-09-29: 2->1 — reasoning clipped at
+                               // the right edge on narrow phones
   for (auto* pad : {left_pad.get()}) {
     pad->fixed_height = 0;  // stretches with the row; it's chrome
     pad->selectable = false;
     pad->focusable = false;
   }
+  transcript->scrollbar_visible_ = false;  // 2026-09-29: invisible
   convo_pad->add(left_pad);
   convo_pad->add(transcript);
   convo_pad->add(right_pad);
@@ -653,10 +655,34 @@ int main(int argc, char** argv) {
   auto input = std::make_shared<Input>();
   input->placeholder = " Message the agent…";
   input->cursor_color = theme.foreground;  // white cursor, not the orange accent
+  input->multiline = true;  // 2026-09-29: wrap long input instead of
+                            // scrolling off the right edge
   auto prompt_box = std::make_shared<Horizontal>();
-  prompt_box->fixed_height = 1;  // just the input row
+  // The box height tracks the wrapped input: computed DIRECTLY at
+  // on_change time (2026-09-29) — the render-set count was always one
+  // keystroke stale because on_change fires before render. The direct
+  // computation wraps the CURRENT value at the input's realized width.
+  prompt_box->fixed_height = 1;
   prompt_box->add(prompt_rail);
   prompt_box->add(input);
+
+  input->on_change = [&, input, prompt_box](const std::string& v) {
+    // Direct wrap: greedy display-width fill at the input's realized
+    // width — same math as the render path, no stale state.
+    if (v.empty() || input->width <= 0) {
+      prompt_box->fixed_height = 1;
+      return;
+    }
+    const std::vector<nexustui::CharInfo> chars =
+        nexustui::TextHelper::prepare_text_for_render(v);
+    int col = 0, rows = 1;
+    for (const auto& ci : chars) {
+      if (col + ci.display_width > input->width) { rows++; col = 0; }
+      col += ci.display_width;
+    }
+    prompt_box->fixed_height = std::max(1, rows);
+    input->fixed_height = std::max(1, rows);  // the layout reads THIS
+  };
 
   // Focus affordance: BOTH rails (input + status) follow input focus — the
   // connected-rail panel glows violet while typing, dims in dialogs.
@@ -714,8 +740,11 @@ int main(int argc, char** argv) {
                             : "●";  // filled circle when idle
     // Busy spinner is the one place motion + the signature violet accent
     // meet; idle settles to a calm green dot.
+    // One leading space: with the thinking-header spinner directly above
+    // (∴ frames at column 0), the status-bar glyph sits one cell in — a
+    // deliberate offset so the two motions don't collide visually.
     status->sections[0].styled_content =
-        StyledText().colored_bold(icon, busy ? th.primary : th.success);
+        StyledText().colored_bold(" " + icon, busy ? th.primary : th.success);
     if (busy && tickSpinner) spinPos++;
 
     // Provider/vendor + model, humanized ("deepseek-ai/deepseek-v4-pro-0813"
@@ -771,7 +800,12 @@ int main(int argc, char** argv) {
       if (s.substr(dot) == ".0K") s = s.substr(0, dot) + "K";
       return s;
     };
-    const long long used = u.lastInputTokens + u.lastCacheReadTokens;
+    // Monotonic occupancy: providers re-tokenize the same history
+    // differently (glm vs kimi vs deepseek), so the raw per-request count
+    // could DROP after a model switch and read like lost context. The
+    // gauge shows the session PEAK and only ever falls at compaction /
+    // model change / session switch (which reset the peak).
+    const long long used = u.peakWindowTokens;
     long long maxTok = agent.maxContextTokens();
     int pct = maxTok > 0 ? (int)(used * 100 / maxTok) : 0;
     if (pct > 99) pct = 99;
@@ -824,8 +858,11 @@ int main(int argc, char** argv) {
 
   // Collapsible thinking blocks (claudex pattern): while the model thinks the
   // block is a live header only; on turn end it collapses to a one-line
-  // "Thought for Xs · N tokens (Ctrl+T toggles)" summary with NO tail
-  // preview. Ctrl+T swaps that to the full body (expanded state is italic —
+  // MessageBuffer pattern (qt-irc-test): raw deltas append to the feed,
+  // `dirty` gates rendering to once-per-change, and the vendored Paragraph
+  // caches stream+wrap per content version — repaints cost zero. The
+  // settled block parks as "+ Thought: <title> · <duration>" (opencode
+  // ReasoningHeader); the keybind/command expand to the full body.
   // the italic rendering is the only thing that marks the body as thought
   // output, since the header and body share the dim placeholder tint).
   bool showThinking = false;
@@ -991,13 +1028,104 @@ int main(int argc, char** argv) {
       s = s.substr(0, dot) + "K";
     return s;
   };
-  // Collapse the live thinking block in place into a muted one-liner
-  // ("∴ Thought for Xs · N tokens (Ctrl+T toggles)") and park the SEGMENT
-  // in collapsedThink for Ctrl+T. Called at turn end AND at tool
-  // boundaries — opencode's segment flow: reasoning that streams after a
-  // tool batch lands in a FRESH block below the tool rows, so the
-  // transcript reads think → act → think → act. The reasoning buffer is
-  // CONSUMED here (cleared under the lock) so the next block starts empty.
+  // opencode reasoning-summary split (context/thinking.ts): a leading
+  // bolded title block "**Title**\n\n" is disclosure metadata styled in
+  // the header; the rest is the markdown body.
+  auto reasoningSummary = [](const std::string& text) {
+    std::string content = text;
+    // trim leading ws
+    size_t b = content.find_first_not_of(" \t\r\n");
+    if (b != std::string::npos) content = content.substr(b);
+    std::string title;
+    if (content.rfind("**", 0) == 0) {
+      size_t close = content.find("**", 2);
+      if (close != std::string::npos && close > 2) {
+        std::string t = content.substr(2, close - 2);
+        if (t.find_first_of("*\n") == std::string::npos) {
+          size_t after = close + 2;
+          // must be followed by blank line or end-of-text
+          if (after >= content.size() ||
+              content.compare(after, 2, "\n\n") == 0 ||
+              content.substr(after).find_first_not_of(" \t\r\n") ==
+                  std::string::npos) {
+            title = t;
+            size_t bodyStart = content.find("\n\n", after);
+            content = bodyStart == std::string::npos
+                          ? ""
+                          : content.substr(bodyStart + 2);
+          }
+        }
+      }
+    }
+    // trim trailing ws (trimEnd parity)
+    size_t e = content.find_last_not_of(" \t\r\n");
+    content = e == std::string::npos ? "" : content.substr(0, e + 1);
+    return std::make_pair(title, content);
+  };
+
+  // opencode duration (util/locale.ts): 999ms -> "999ms", 61_000 ->
+  // "1.0m"? no — "1m 1s". Exact thresholds below.
+  auto opencodeDuration = [](float sec) {
+    long long ms = (long long)(sec * 1000.0f);
+    if (ms < 1000) return std::to_string(ms) + "ms";
+    if (ms < 60000) {
+      char buf[24];
+      std::snprintf(buf, sizeof(buf), "%.1fs", ms / 1000.0);
+      return std::string(buf);
+    }
+    if (ms < 3600000) {
+      long long m = ms / 60000, r = (ms % 60000) / 1000;
+      return std::to_string(m) + "m " + std::to_string(r) + "s";
+    }
+    long long h = ms / 3600000, r = (ms % 3600000) / 60000;
+    return std::to_string(h) + "h " + std::to_string(r) + "m";
+  };
+
+  // Header line for the live/collapsed thinking block — opencode's
+  // ReasoningHeader: streaming -> "Thinking"/"Thinking: <title>"; settled ->
+  // "+ Thought: <title> · <duration>" (collapsed) or "- Thought: ..."
+  // (expanded). One nexus deviation per user request: the LIVE header
+  // carries a token gauge ("· 1.2K tok", bytes/4 estimate — the same
+  // heuristic opencode/kimi use before usage data lands).
+  // Parts: the animated icon (status-spinner braille frame) and the static
+  // label. paintLiveBlocks styles them separately: icon = colored_bold
+  // th.primary (same accent as the busy spinner), label = dim.
+  auto buildThinkHeaderLive = [&](const std::string& title, long long tok,
+                                  int frame) {
+    std::string gauge = " · " + prettyCount(tok) + " tok";
+    std::string icon = kBrailleFrames[frame % kBrailleN];
+    std::string label = title.empty() ? "Thinking" + gauge
+                                      : "Thinking: " + title + gauge;
+    return std::make_pair(icon + " ", label);
+  };
+  auto buildThinkHeaderDone = [&](const std::string& title, float sec,
+                                  bool open) {
+    std::string out = open ? "∴ - Thought" : "∴ + Thought";
+    std::string detail;
+    if (!title.empty()) detail = title;
+    std::string dur = opencodeDuration(sec);
+    detail = detail.empty() ? dur : detail + " · " + dur;
+    return detail.empty() ? out : out + ": " + detail;
+  };
+
+  // Finalize ("park") the live thinking block — opencode's
+  // `reasoning-end`: the header settles to "∴ ± Thought: <title> · <dur>"
+  // and the part keeps its POSITION and BODY (index.tsx:1633 renders the
+  // body whenever the mode isn't hide). In show mode the parked block
+  // keeps its full markdown body; in hide mode it folds to the header
+  // line only. Called at turn end AND at tool boundaries — opencode's
+  // part flow: reasoning that streams after a tool batch is a NEW part
+  // rendering below the tool rows (think → act → think → act). The
+  // reasoning buffer is CONSUMED here (cleared under the lock) and
+  // thinkingPara reset, so the next ReasonChunk opens a FRESH block.
+  // MessageBuffer incremental render state (2026-09-28, the 27% CPU
+  // incident): per-delta + per-tick full-body markdown passes on a 300KB
+  // reasoning stream burned the UI thread. Each CLOSED markdown block
+  // (blank-line separated) renders EXACTLY ONCE into cached spans; only
+  // the active tail block re-renders per paint. Reset at segment/turn
+  // boundaries (collapseThinking).
+  StyledText reasonSpansCache;
+  std::string reasonRenderedUpTo;   // the exact body prefix already cached
   auto collapseThinking = [&]() {
     if (!thinkingPara) return;
     std::string rt;
@@ -1009,14 +1137,34 @@ int main(int argc, char** argv) {
     float sec = std::chrono::duration<float>(
                     std::chrono::steady_clock::now() - segmentStart)
                     .count();
-    std::ostringstream summary;
-    summary << "∴ Thought for " << (int)sec << "s · "
-            << prettyCount((long long)((rt.size() + 3) / 4)) << " tokens";
-    thinkingPara->set_styled(StyledText().colored(
-        summary.str() + " (Ctrl+T toggles)", theme.input_placeholder));
+    // opencode done-header: "+ Thought: <title> · <duration>" (collapsed)
+    // / "- Thought: ..." (expanded). Title from the leading bold block;
+    // duration via the locale formatter. No token count, no binding hint.
+    const auto [title, body] = reasoningSummary(rt);
+    const std::string summary =
+        buildThinkHeaderDone(title, sec, showThinking);
+    // Park: header settles; the body STAYS rendered in show mode (opencode
+    // renders a finalized part's body whenever the mode isn't hide). Hide
+    // mode folds to the header line only.
+    StyledText st;
+    // Header + body share ONE paragraph: the separator newline must ride
+    // with the header span, exactly like the live paint's `header + "\n"`.
+    // Without it the done-header and the first body line merge into one
+    // row ("\u2202 - Thought: 1m 51sThe user is\u2026") at segment close.
+    const std::string doneHdr =
+        (showThinking && !body.empty()) ? summary + "\n" : summary;
+    st.colored(doneHdr, theme.input_placeholder);
+    if (showThinking && !body.empty())
+      nexus::appendSpans(st, nexus::renderMarkdown(body, miniTheme(),
+                                      theme.input_placeholder,
+                                      &theme.background, 0.6));
+    thinkingPara->set_styled(st);
     fitPara(thinkingPara);
-    collapsedThink.push_back({thinkingPara, rt, summary.str()});
+    collapsedThink.push_back({thinkingPara, rt, summary});
     thinkingPara.reset();
+    // Segment closed: the live-render cache is for the LIVE block only.
+    reasonSpansCache = StyledText();
+    reasonRenderedUpTo.clear();
     // Next segment (post-tool reasoning) counts from NOW.
     segmentStart = std::chrono::steady_clock::now();
   };
@@ -1124,10 +1272,23 @@ int main(int argc, char** argv) {
   //            child result row "  ↳  <first 3 lines> … +N more lines"
   auto renderToolEvent = [&](const agent::AgentEvent& ev) {
     if (ev.type == agent::AgentEvent::ToolCallStart) {
-      // opencode behavior: tool rows do NOT collapse the live thinking
-      // block — the header stays open above, tool rows append below it,
-      // and reasoning continues streaming after. (Collapsing at tool
-      // boundaries made every tool call look like a turn break.)
+      // opencode part flow: reasoning ends BEFORE the tool call runs
+      // (processor.ts: reasoning-end → tool-call). Park the live segment
+      // — the body stays rendered in show mode, the header settles —
+      // then tool rows append BELOW it and post-tool reasoning opens a
+      // FRESH block below those (think → act → think → act). No-op when
+      // no thinking block is live (collapseThinking early-returns).
+      collapseThinking();
+      // SETTLE the live reply row: its streamed content is final for
+      // this envelope (already processed by the operator). Consumed +
+      // handle-dropped so the turn's FINAL ReplyChunk never overwrites
+      // it and the NEXT envelope's stream opens a FRESH row — the settled
+      // row stays painted where it streamed (above the tool rows).
+      if (liveReplyPara) {
+        liveConsumed = true;
+        liveReplyPara.reset();
+        liveReplyRow.reset();
+      }
       StyledText st;
       st.bold(ev.toolName);
       const std::string marquee = toolArgMarquee(ev.toolName, ev.toolArg);
@@ -1183,19 +1344,20 @@ int main(int argc, char** argv) {
   // seconds (the two things that move with no content arriving).
 
 
-  // Header line for the live/collapsed thinking block.
-  auto buildThinkHeader = [&](size_t rlen) {
-    float elapsed = std::chrono::duration<float>(
-                        std::chrono::steady_clock::now() - segmentStart)
-                        .count();
-    return "∴ Thinking… " + std::to_string((int)elapsed) + "s · " +
-           prettyCount((rlen + 3) / 4) + " tok" +
-           (showThinking ? "" : " (Ctrl+T to expand)");
-  };
 
   // Paint the live blocks from the delta buffers. Runs ON THE UI THREAD via
-  // App::post (one post per delta; the loop coalesces the redraws).
+  // App::post (one post per delta; the loop coalesces the REDRAWS — but it
+  // still runs every queued callback). The app.post loop drains ALL queued
+  // paints before one render: without a gate, a reasoning burst that queued
+  // 50 posts runs 50 FULL renderMarkdown passes over the whole buffer —
+  // O(n²) work per frame, the 30%-CPU stall/hang on expanded reasoning.
+  // feed.dirty is set by the Reason/TextChunk sink and cleared by the LAST
+  // paint below; a queued post that finds nothing new bails immediately.
   auto paintLiveBlocks = [&]() {
+    {
+      std::lock_guard<std::mutex> lk(feed.m);
+      if (!feed.dirty) return;
+    }
     // Focus chrome: dialogs unfocus the Input; keep the rails honest.
     {
       bool focused = input->has_focus();
@@ -1253,17 +1415,65 @@ int main(int argc, char** argv) {
       {
         std::lock_guard<std::mutex> lk(feed.m);
         rlen = feed.reasoning.size();
+        // opencode parity: expanded mode renders the FULL markdown body as
+        // it streams (title split into the header). Perf rests on the
+        // Paragraph wrap cache (paint-side) + the dirty gate; the markdown
+        // pass per delta is the same cost opencode pays.
         if (showThinking) rt = feed.reasoning;
       }
+      // opencode live header: "Thinking" / "Thinking: <title>" — the title
+      // is the leading bold block of the FULL reasoning; probe just the
+      // head (constant work), never the whole buffer.
+      std::string headProbe;
+      {
+        std::lock_guard<std::mutex> lk(feed.m);
+        headProbe = feed.reasoning.substr(
+            0, std::min<size_t>(feed.reasoning.size(), 256));
+      }
+      const auto [liveTitle, liveBody] = reasoningSummary(rt);
       StyledText st;
-      st.colored(buildThinkHeader(rlen) + "\n", dimColor);
-      // Expanded body: opencode's "subtle" reasoning look — the body is
-      // markdown (models embed fenced code) rendered with every fg mixed
-      // 60% toward the background (thinkingOpacity). No italics.
-      if (showThinking)
-        nexus::appendSpans(st, nexus::renderMarkdown(rt, miniTheme(),
-                                        theme.input_placeholder,
-                                        &theme.background, 0.6));
+      // opencode parity: the live header IS a tinted spinner — icon in the
+      // primary accent (matches the busy status spinner), label dim. Token
+      // gauge = bytes/4 estimate until usage lands at turn end.
+      const auto [hdrIcon, hdrLabel] =
+          buildThinkHeaderLive(liveTitle, (long long)rlen / 4, spinPos);
+      st.colored_bold(hdrIcon, theme.primary);
+      st.colored(hdrLabel + "\n", dimColor);
+      // MessageBuffer incremental render: markdown blocks are
+      // blank-line separated; a closed block's rendered spans NEVER
+      // change, so cache them once and re-render only the ACTIVE tail.
+      // Per-delta cost = O(active block), amortized O(body) per turn —
+      // not O(body) PER DELTA (the 27%-CPU shape).
+      if (showThinking && !liveBody.empty()) {
+        if (liveBody.compare(0, reasonRenderedUpTo.size(),
+                             reasonRenderedUpTo) != 0) {
+          // Non-append (steer rewrite / title re-split / collapse reset):
+          // rebuild the cache from scratch.
+          reasonSpansCache = StyledText();
+          reasonRenderedUpTo.clear();
+        }
+        if ((std::size_t)liveBody.size() > reasonRenderedUpTo.size()) {
+          const std::string tail =
+              liveBody.substr(reasonRenderedUpTo.size());
+          const std::size_t cut = tail.rfind("\n\n");
+          if (cut != std::string::npos && cut > 0) {
+            // Close the finished block: render once, extend the cache.
+            const std::string closed = tail.substr(0, cut + 2);
+            nexus::appendSpans(reasonSpansCache,
+                nexus::renderMarkdown(closed, miniTheme(),
+                                      theme.input_placeholder,
+                                      &theme.background, 0.6));
+            reasonRenderedUpTo += closed;
+          }
+        }
+        nexus::appendSpans(st, reasonSpansCache);
+        // The active tail (open block) renders fresh each paint — small.
+        if (liveBody.size() > reasonRenderedUpTo.size())
+          nexus::appendSpans(st,
+              nexus::renderMarkdown(liveBody.substr(reasonRenderedUpTo.size()),
+                                    miniTheme(), theme.input_placeholder,
+                                    &theme.background, 0.6));
+      }
       thinkingPara->set_styled(st);
       fitPara(thinkingPara);
     }
@@ -1275,6 +1485,11 @@ int main(int argc, char** argv) {
         auto gr = addGutterRow("● ", theme.foreground, StyledText());
         liveReplyRow = gr.row;
         liveReplyPara = gr.body;
+        // Fresh envelope -> fresh live row: it re-earns overwrite rights.
+        // The ToolCallStart settlement consumed the PREVIOUS row; without
+        // this reset every round-2+ ReplyChunk took the addAgentRow path
+        // and double-rendered each envelope's text (live row + emit row).
+        liveConsumed = false;
       }
       StyledText liveBody;
       nexus::appendSpans(liveBody, nexus::renderMarkdown(liveReply, miniTheme(),
@@ -1292,16 +1507,18 @@ int main(int argc, char** argv) {
     refitOnResize();
     if (busyNow.load()) {
       setStatus(true, /*tickSpinner=*/true);
-      if (thinkingPara && !showThinking) {
-        size_t rlen = 0;
+      // The live header icon shares the spinner's frames — advance it on the
+      // same tick (feed.dirty funnels into the gated paint). No deltas means
+      // the header advances ONLY on this tick.
+      if (thinkingPara) {
         {
           std::lock_guard<std::mutex> lk(feed.m);
-          rlen = feed.reasoning.size();
+          feed.dirty = true;
         }
-        thinkingPara->set_styled(StyledText().colored(
-            buildThinkHeader(rlen) + "\n", theme.input_placeholder));
-        fitPara(thinkingPara);
+        paintLiveBlocks();
       }
+    } else {
+      app.mark_timer_no_render();  // spinner-only motion; content is static
     }
   };
   TimerId tickTimer{};
@@ -1338,6 +1555,7 @@ int main(int argc, char** argv) {
     }
     app.post([&app, &appendLine, &setStatus, &feed, &thinkingPara,
               &liveReplyPara, &liveReplyRow, &liveConsumed, &turnStart, &segmentStart,
+              &reasonSpansCache, &reasonRenderedUpTo,
               &fitPara, &theme, &transcript,
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
               &collapsedThink, &showThinking, &startTick, &stopTick,
@@ -1468,6 +1686,8 @@ int main(int argc, char** argv) {
             liveReplyRow.reset();
             liveToolRows.clear();
             liveConsumed = false;
+            reasonSpansCache = StyledText();
+            reasonRenderedUpTo.clear();
             turnStart = std::chrono::steady_clock::now();
             segmentStart = turnStart;
           } else {
@@ -1506,6 +1726,57 @@ int main(int argc, char** argv) {
     std::string usage;   // shown by /help
     std::function<void(const std::string&)> run;
   };
+  // Toggle "show thinking" (Ctrl+T): delegates to a parallel lambda that
+  // redoes the same paragraphs — call it so we land on a consistent state.
+  auto toggleThinking = [&]() {
+    showThinking = !showThinking;
+    for (auto& blk : collapsedThink) {
+      if (!blk.para) continue;
+      // opencode disclosure marker: "+ Thought: …" collapsed, "- Thought:
+      // …" expanded. Rebuild the parked header line with the flipped
+      // marker; the body renders below it when open.
+      StyledText st;
+      {
+        // "∴" is 3 UTF-8 bytes; the disclosure marker is the byte at
+        // index 4 ('+' collapsed / '-' expanded) — flip just that byte.
+        std::string hdr = blk.summary;
+        if (hdr.size() > 4 && hdr[0] == (char)0xE2) {
+          hdr[4] = showThinking ? '-' : '+';
+        }
+        blk.summary = hdr;
+        // Same one-paragraph contract as the live paint: the separator
+        // newline rides with the header span when the body renders below.
+        st.colored(showThinking ? hdr + "\n" : hdr,
+                   theme.input_placeholder);
+      }
+      if (showThinking) {
+        // Expanded: subtle markdown (0.6-alpha mix toward the background —
+        // opencode's thinkingOpacity). No italics anywhere.
+        nexus::appendSpans(st, nexus::renderMarkdown(blk.full, miniTheme(),
+                                       theme.input_placeholder,
+                                       &theme.background, 0.6));
+      } else {
+        // Collapsed: header only.
+      }
+      blk.para->set_styled(st);
+      fitPara(blk.para);
+    }
+    // The LIVE segment follows the new mode immediately (header-only vs
+    // header+tail) instead of waiting for the next reasoning delta. Mark
+    // dirty: the paint gate bails on a clean feed (no queued delta).
+    // Scope the lock to the flag ONLY — paintLiveBlocks re-locks feed.m
+    // (dirty check + buffer read), so holding it across the call is a
+    // self-deadlock on the UI thread that also wedges the worker's next
+    // ReasonChunk in the event sink (both threads queue on feed.m forever).
+    if (thinkingPara) {
+      {
+        std::lock_guard<std::mutex> lk(feed.m);
+        feed.dirty = true;
+      }
+      paintLiveBlocks();
+    }
+  };
+
   const std::vector<SlashCommand> kSlashCommands = {
       {"/init", "", "/init",
        [&](const std::string&) {
@@ -1516,6 +1787,14 @@ int main(int argc, char** argv) {
        [&](const std::string&) {
          agent.compactNow();
          appendLine("·cmd", "compacting conversation context…");
+       }},
+      {"/thinking", "", "/thinking",
+       [&](const std::string&) {
+         // opencode's thinking mode cycle: show -> hide -> show. The
+         // binding (Ctrl+T) and the command drive the same toggle; the
+         // choice persists in the agent's global KV so restarts keep it.
+         toggleThinking();  // the block re-render IS the feedback — no
+                            // command echo line (opencode shows none either)
        }},
       {"/models", "", "/models",
        [&](const std::string&) {
@@ -1532,6 +1811,10 @@ int main(int argc, char** argv) {
            return;
          }
          agent.setModel(arg);
+         // NO gauge reset here (operator rule, 2026-09-28): peak occupancy
+         // drops only at compaction. A smaller-window model switch triggers
+         // compaction at the next request build, which re-peaks naturally —
+         // resetting on switch would hide that overflow pressure.
          cfg.llama.model = arg;
          setStatus(busyNow.load(), /*tickSpinner=*/false);
          appendLine("·cmd", "model set to " + arg);
@@ -1850,29 +2133,6 @@ int main(int argc, char** argv) {
     scrollTail();
   }, /*ctrl=*/false);
 
-  // Toggle "show thinking" (Ctrl+T): delegates to a parallel lambda that
-  // redoes the same paragraphs — call it so we land on a consistent state.
-  auto toggleThinking = [&]() {
-    showThinking = !showThinking;
-    for (auto& blk : collapsedThink) {
-      if (!blk.para) continue;
-      StyledText st;
-      st.colored(blk.summary, theme.input_placeholder);
-      if (showThinking) {
-        // Expanded: subtle markdown (0.6-alpha mix toward the background —
-        // opencode's thinkingOpacity). No italics anywhere.
-        st.colored("\n(Ctrl+T to collapse)\n", theme.input_placeholder);
-        nexus::appendSpans(st, nexus::renderMarkdown(blk.full, miniTheme(),
-                                       theme.input_placeholder,
-                                       &theme.background, 0.6));
-      } else {
-        // Collapsed: header only.
-        st.colored(" (Ctrl+T toggles)", theme.input_placeholder);
-      }
-      blk.para->set_styled(st);
-      fitPara(blk.para);
-    }
-  };
   // Ctrl+T toggles thinking. nexustui decodes the Ctrl+T byte (20) into
   // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
   // 20, which never matches).

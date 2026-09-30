@@ -3,7 +3,7 @@
 // (the actor's pump loop does this in production). Real child processes
 // (echo / sleep / sh -c) — no network, no TUI.
 
-#include "core/job_registry.h"
+#include "tools/job_registry.h"
 
 #include <cassert>
 #include <chrono>

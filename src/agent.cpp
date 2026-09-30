@@ -5,9 +5,8 @@
 #include "core/context_compaction.h"
 #include "core/logger.hpp"
 #include "core/model_catalog.h"
-#include "core/skill_manager.h"
-#include "core/job_registry.h"
-#include "tools/agent_tools.h"
+#include "tools/skill_manager.h"
+#include "tools/job_registry.h"
 
 #include <cstdlib>
 #include <fstream>
@@ -28,7 +27,6 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   }
   ctx_ = std::make_shared<nexus::ContextManager>(cfg_.dbPath);
   tools_ = std::make_shared<nexus::ToolManager>();
-  nexus::registerBuiltinTools(*tools_);
   tools_->setContextManager(ctx_);
 
   // Skills (qt-irc-test port, deepseek catalog/body split): discover from
@@ -44,7 +42,7 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
     }
     skills_->setSkillsDir(".nexus/skills");
     skills_->loadAllFromDir();
-    nexus::registerSkillTool(*tools_, skills_);
+    tools_->setSkillManager(skills_);
   }
   if (!ctx_->ok()) {
     // DB failed to open (read-only fs, bad path, corruption): without the
@@ -82,9 +80,13 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   // threading contract in core/job_registry.h).
   jobs_ = std::make_shared<nexus::JobRegistry>();
   jobs_->setOwnerSession(sessionId_);
-  nexus::setShellJobRegistry(*tools_, jobs_);
-  nexus::registerJobTools(*tools_, jobs_);
+  tools_->setJobRegistry(jobs_);
   llama_->setJobPump([this] { return jobs_->pump(); });
+  llama_->setJobFdsCollector([this](std::vector<int>& fds) {
+    jobs_->collectWaitFds(fds);
+  });
+  llama_->setJobDeadlineProvider(
+      [this] { return jobs_->nextKillDeadlineMs(); });
   // Settle notice as a user message (dsh wakeup parity): an UN-awaited
   // settle enqueues a synthetic PromptRequest so the next turn carries it
   // to the model. Mailbox send is thread-safe; the sink fires on the
@@ -98,6 +100,51 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
             "[background job " + id + " finished] " + line +
                 "\nRead any remaining output with job_output."});
   });
+
+  // One-shot subagent fork runtime (dsh packages/subagent port): the child
+  // inherits the composed system prompt + the parent's completed-turn
+  // history; its ToolEvents ride the parent's UI lane.
+  subagents_ = std::make_shared<nexus::SubagentRunner>(
+      ctx_, skills_, cfg_.llama,
+      cfg_.toolsLibDir.empty() ? "tools/lib" : cfg_.toolsLibDir);
+  subagents_->setSession(sessionId_);
+  subagents_->setSystemPromptProvider(
+      [this] { return llama_->currentSystemPrompt(); });
+  subagents_->setToolEventForwarder(
+      [this](const nexus::LlamaClient::ToolEvent& te) { forwardToolEvent(te); });
+  tools_->setSubagentRunner(subagents_);
+
+  // === Plugin load: the ONLY tool path (qt-irc tool_manager port). The
+  // manifest ships in the repo (tools/tools.json); plugins live in
+  // tools/lib (CMake copies build output there). A failed manifest parse
+  // keeps the PREVIOUS set (reload()'s contract); a failed .so just drops
+  // that tool (reported in the report).
+  tools_->setSession(sessionId_);
+  tools_->setPluginLibDir(cfg_.toolsLibDir.empty() ? "tools/lib"
+                                                   : cfg_.toolsLibDir);
+  {
+    const std::string manifest =
+        cfg_.toolsConfigPath.empty() ? "tools/tools.json"
+                                     : cfg_.toolsConfigPath;
+    auto report = tools_->loadFromFile(manifest, /*force=*/true);
+    if (!report.ok)
+      Logger::log("tool manifest load FAILED: " + manifest,
+                  Logger::ERROR, "agent");
+    else
+      Logger::log("tools: " + std::to_string(report.loadedNames.size()) +
+                      "/" + std::to_string(report.totalAttempted) +
+                      " plugins loaded from " + manifest,
+                  Logger::INFO, "agent");
+  }
+
+  // ask_user channel: the plugin calls back through the C ABI; the
+  // trampoline parks the worker on the same promise as before.
+  tools_->setAskHandler(&Agent::askTrampoline, this);
+  // self_prompt channel: the plugin enqueues a follow-up turn onto this
+  // agent's own mailbox (FIFO — it runs as the NEXT turn after the
+  // current one drains). Mailbox send from the worker is thread-safe
+  // (same contract as the job settle sink).
+  tools_->setSelfPromptHandler(&Agent::selfPromptTrampoline, this);
 
   // Live streaming (SSE): reasoning + envelope-content deltas arrive on the
   // worker thread from the curl callback; the UI marshals via App::post on
@@ -122,41 +169,41 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   });
   // Structured tool events: the UI paints gutter-bullet rows directly from
   // these (see main.cpp ToolRow); they do NOT round-trip through Info text.
-  llama_->setToolEventSink([this](const nexus::LlamaClient::ToolEvent& te) {
-    if (!sink_) return;
-    AgentEvent ev;
-    ev.type = te.start ? AgentEvent::ToolCallStart : AgentEvent::ToolCallEnd;
-    ev.toolName = te.name;
-    ev.toolArg = te.argPreview;
-    ev.toolResult = te.resultPreview;
-    ev.resultBytes = te.resultBytes;
-    ev.resultMoreLines = te.resultMoreLines;
-    ev.isError = te.isError;
-    sink_(ev);
-  });
+  // The SAME lane carries forked-subagent child tool events (the runner's
+  // forwarder reuses forwardToolEvent).
+  llama_->setToolEventSink(
+      [this](const nexus::LlamaClient::ToolEvent& te) { forwardToolEvent(te); });
 
   // Wire the ask_user tool's question callback: it emits the question to the
   // UI, parks the worker on a promise, and resumes when the UI answers.
-  if (auto* ask = nexus::getAskUserTool(*tools_)) {
-    ask->setAskHandler([this](const std::string& q) -> std::string {
-      std::promise<std::string> p;
-      std::future<std::string> fut = p.get_future();
-      {
-        std::lock_guard<std::mutex> lk(askMutex_);
-        if (pendingAsk_) pendingAsk_->set_value("");  // supersede any older ask
-        pendingAsk_ = &p;
-        askPending_ = true;
-      }
-      if (sink_) sink_({AgentEvent::AskQuestion, q});
-      std::string ans = fut.get();
-      {
-        std::lock_guard<std::mutex> lk(askMutex_);
-        pendingAsk_ = nullptr;
-        askPending_ = false;
-      }
-      return ans;
-    });
+  // (ask_user is wired via setAskHandler above — the plugin calls
+  // askTrampoline, which parks the worker on the promise below.)
+}
+
+// ask_user plugin trampoline (tool_abi.h): emits the question, parks the
+// worker on a promise, resumes on answerAsk. Same promise body the old
+// in-registry tool used.
+int Agent::askTrampoline(const char* question, char* out, int outCap,
+                         void* userData) {
+  Agent* self = static_cast<Agent*>(userData);
+  std::promise<std::string> p;
+  std::future<std::string> fut = p.get_future();
+  {
+    std::lock_guard<std::mutex> lk(self->askMutex_);
+    if (self->pendingAsk_) self->pendingAsk_->set_value("");  // supersede
+    self->pendingAsk_ = &p;
+    self->askPending_ = true;
   }
+  if (self->sink_) self->sink_({AgentEvent::AskQuestion, question});
+  std::string ans = fut.get();
+  {
+    std::lock_guard<std::mutex> lk(self->askMutex_);
+    self->pendingAsk_ = nullptr;
+    self->askPending_ = false;
+  }
+  if (outCap <= 0) return 0;
+  std::snprintf(out, (std::size_t)outCap, "%s", ans.c_str());
+  return 0;
 }
 
 void Agent::answerAsk(const std::string& answer) {
@@ -169,6 +216,39 @@ void Agent::answerAsk(const std::string& answer) {
     askPending_ = false;
   }
   p->set_value(answer);
+}
+
+// self_prompt plugin trampoline (tool_abi.h): queue a follow-up turn for
+// this agent — the agentic self-improvement loop. Runs on the worker
+// INSIDE the current turn's tool execution; the mailbox enqueue lands
+// FIFO so the prompt becomes the NEXT turn after this one drains. Chain
+// cap: bounded consecutive self-prompts; the next operator submit()
+// resets the counter.
+int Agent::selfPromptTrampoline(const char* prompt, void* userData) {
+  Agent* self = static_cast<Agent*>(userData);
+  if (!prompt || !*prompt) return -1;
+  if (!self->running_.load()) return -1;  // stopping — don't queue
+  const int prev = self->selfPromptChain_.fetch_add(1);
+  if (prev >= self->kMaxSelfPromptChain) {
+    self->selfPromptChain_.store(self->kMaxSelfPromptChain);  // clamp
+    return -1;  // chain cap: operator input must intervene
+  }
+  // Operator-visible note so the queued turn isn't a mystery in the
+  // transcript (dim info row; carries the chain budget).
+  if (self->sink_) {
+    std::string preview = prompt;
+    if (preview.size() > 120) preview = preview.substr(0, 120) + "…";
+    self->sink_({AgentEvent::Info,
+                "self-prompt queued (chain " +
+                    std::to_string(prev + 1) + "/" +
+                    std::to_string(self->kMaxSelfPromptChain) +
+                    ", runs next turn): " + preview});
+  }
+  concurrency::send(
+      self->inferenceTid_,
+      nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt,
+                           std::string(prompt)});
+  return 0;
 }
 
 void Agent::resumeSession(const std::string& name) { setSession(name); }
@@ -208,9 +288,11 @@ void Agent::setSession(const std::string& name) {
   // shows its last-known real context occupancy instead of 0 until the
   // first request completes. Missing/corrupt keys leave counters at 0.
   seedUsageFromSnapshot();
-  if (auto* r = nexus::getRememberTool(*tools_))
-    r->setSessionScope(sessionId_);
+  tools_->setSession(sessionId_);  // remember + job fencing read this
+  tools_->pushStateToPlugins();
   if (jobs_) jobs_->setOwnerSession(sessionId_);
+  if (subagents_) subagents_->setSession(sessionId_);
+  llama_->resetWindowPeak();  // session switch: re-peak the occupancy gauge
   // Rebuild the system prompt with this session's memory block — before
   // any turns run. Caller expects refreshMemorySystemBlock to be available.
   refreshMemorySystemBlock();
@@ -223,14 +305,31 @@ void Agent::startWithSession(const std::string& name) {
   sessionId_ = name.empty() ? std::string(kDefaultSessionId) : name;
   ctx_->touchSession(sessionId_);
   llama_->setSessionId(sessionId_);
-  if (auto* r = nexus::getRememberTool(*tools_))
-    r->setSessionScope(sessionId_);
+  tools_->setSession(sessionId_);  // remember + job fencing read this
+  tools_->pushStateToPlugins();
   if (jobs_) jobs_->setOwnerSession(sessionId_);
+  if (subagents_) subagents_->setSession(sessionId_);
   refreshMemorySystemBlock();
   seedUsageFromSnapshot();  // same 0-gauge fix as setSession
 }
 
 std::string Agent::sessionName() const { return sessionId_; }
+
+// Parent UI lane for structured tool events — the engine's sink and the
+// subagent runner's forwarder both route here (child tool activity paints
+// the same gutter rows with the same shapes).
+void Agent::forwardToolEvent(const nexus::LlamaClient::ToolEvent& te) {
+  if (!sink_) return;
+  AgentEvent ev;
+  ev.type = te.start ? AgentEvent::ToolCallStart : AgentEvent::ToolCallEnd;
+  ev.toolName = te.name;
+  ev.toolArg = te.argPreview;
+  ev.toolResult = te.resultPreview;
+  ev.resultBytes = te.resultBytes;
+  ev.resultMoreLines = te.resultMoreLines;
+  ev.isError = te.isError;
+  sink_(ev);
+}
 
 // Build the system prompt that goes out over the wire:
 //   cfg.systemPrompt + skills catalog block + memory block for this session.
@@ -324,6 +423,7 @@ void Agent::stop() {
 
 bool Agent::submit(const std::string& text) {
   if (!running_.load()) return false;
+  selfPromptChain_.store(0);  // operator input resets the self-prompt chain
   return concurrency::send(
       inferenceTid_,
       nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt, text});
@@ -461,6 +561,36 @@ void Agent::onControlPayload(const std::string& verb) {
     return;
   }
 
+  if (verb == "cancelNudge") {
+    // Wake-and-perform carrier (2026-09-25): the operator cancel flag is
+    // honored by curl's XFERINFO callback, which only fires from
+    // curl_multi_perform. The event-driven loop performs on WAKE — during
+    // a silent provider stall the flag could sit unchecked forever and
+    // Esc/Ctrl+G would not interrupt. cancelCurrent() enqueues this verb;
+    // the doorbell wake guarantees a perform pass, the callback sees the
+    // flag, and the transfer aborts. The verb itself does nothing — the
+    // wake IS the fix.
+    return;
+  }
+  if (verb == "reloadTools") {
+    // In-flight tool reload (qt-irc @reloadtools port): force re-resolves
+    // every plugin symbol; a bad manifest keeps the previous set.
+    auto report = tools_->reload(/*force=*/true);
+    tools_->pushStateToPlugins();
+    if (sink_) {
+      std::string msg = report.ok
+          ? "tools reloaded: " + std::to_string(report.loadedNames.size()) +
+                "/" + std::to_string(report.totalAttempted)
+          : "tools reload FAILED — previous set kept";
+      if (!report.failedNames.empty()) {
+        msg += " (failed:";
+        for (const auto& f : report.failedNames) msg += " " + f;
+        msg += ")";
+      }
+      sink_({AgentEvent::Info, msg});
+    }
+    return;
+  }
   if (verb == "shutdown") {
     // Worker-thread teardown (Actor stop path): TERM wave, grace, KILL
     // wave, synchronous reap — no settle notices (no reader is left).

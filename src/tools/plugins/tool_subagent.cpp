@@ -1,0 +1,73 @@
+// subagent tool plugin — the ONLY tool path is dynamic (tool_abi.h +
+// tools/tools.json; qt-irc-test tool_manager port). Schema and description
+// live in tools/tools.json; this file carries execution only.
+#include "tool_abi.h"
+#include "schema_helpers.h"
+#include "tools/subagent.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <cstdlib>
+#include <ctime>
+#include <deque>
+#include <fstream>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <filesystem>
+#include <functional>
+#include <optional>
+
+#include <curl/curl.h>
+
+#include <json/json.h>
+#include "core/logger.hpp"
+
+namespace fs = std::filesystem;
+
+// POSIX process environment (child-spawn scrub target; global scope so the
+// extern binds to libc's symbol, not an anonymous-namespace one).
+extern char** environ;
+
+namespace {
+
+std::shared_ptr<nexus::SubagentRunner> g_runner;
+
+using namespace nexus;  // schema helpers + policy types
+class SubagentTool {
+ public:
+  std::string execute(const Json::Value& args) {
+    if (!args.isMember("description") || !args["description"].isString() ||
+        !args.isMember("prompt") || !args["prompt"].isString())
+      return "Error: description and prompt parameters required";
+    if (!g_runner) return "Error: subagent runtime unavailable";
+    const std::string model =
+        args.isMember("model") && args["model"].isString()
+            ? args["model"].asString() : std::string();
+    std::string err;
+    std::string result = g_runner->run(args["description"].asString(),
+                                      args["prompt"].asString(), model, err);
+    if (result.empty()) return "Error: " + err;
+    return result;
+  }
+};
+
+}  // namespace
+
+namespace {
+}  // namespace
+
+extern "C" void tool_set_subagent_runner(std::shared_ptr<nexus::SubagentRunner> runner) {
+  g_runner = std::move(runner);
+}
+
+extern "C" std::string tool_execute(const Json::Value& args) {
+  return SubagentTool().execute(args);
+}

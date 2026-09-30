@@ -2,7 +2,7 @@
 // catalog/body two-phase split. Pure logic: writes scratch SKILL.md files
 // under a temp dir; no network, no DB, no TUI.
 
-#include "core/skill_manager.h"
+#include "tools/skill_manager.h"
 
 #include <cassert>
 #include <cstdio>

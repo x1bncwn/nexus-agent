@@ -27,10 +27,11 @@
 #include "core/prompt_request.h"
 #include "core/context_manager.h"
 #include "core/llama_client.h"
-#include "core/skill_manager.h"
-#include "core/job_registry.h"
+#include "tools/skill_manager.h"
+#include "tools/job_registry.h"
+#include "tools/subagent.h"
 #include "core/messagequeue.hpp"
-#include "core/tool_manager.h"
+#include "tools/tool_manager.h"
 
 namespace agent {
 
@@ -145,7 +146,18 @@ class Agent {
 
   // Interrupt the currently-running LLM turn (ESC/Ctrl+G in the TUI). Sets
   // the cancel flag read by the curl progress callback; generate() unwinds.
-  void interrupt() { llama_->cancelCurrent(); }
+  // Operator interrupt (Esc/Ctrl+G): latch the cancel flag AND nudge the
+  // worker awake — the flag is only honored by curl's progress callback,
+  // which fires from curl_multi_perform inside the dispatch loop; a silent
+  // provider stall would otherwise leave it unchecked (2026-09-25).
+  void interrupt() {
+    llama_->cancelCurrent();
+    if (running_.load())
+      concurrency::send(
+          inferenceTid_,
+          nexus::PromptRequest{nexus::PromptRequest::Kind::Control,
+                               "cancelNudge"});
+  }
   // Steer operator text into the CURRENTLY RUNNING turn (kimi-code's Ctrl+S
   // "steer"). The text bypasses the mailbox (the worker may be deep inside
   // generate()) and lands in LlamaClient's steer queue: the tool loop drains
@@ -160,6 +172,20 @@ class Agent {
   // Control-kind mailbox handling (fetchModels / init / compact verbs).
   // Prompt-kind prompts never reach here — they become engine turns.
   void onControlPayload(const std::string& verb);
+
+  // Shared UI lane for structured tool events (engine sink + subagent
+  // forwarder). See agent.cpp.
+  void forwardToolEvent(const nexus::LlamaClient::ToolEvent& te);
+
+  // ask_user plugin trampoline (tool_abi.h): parks the worker on the
+  // promise until answerAsk fires. Static ABI shape, `this` in userData.
+  static int askTrampoline(const char* question, char* out, int outCap,
+                           void* userData);
+
+  // self_prompt plugin trampoline (tool_abi.h): queues a follow-up turn
+  // for this agent onto its own mailbox (the agentic self-improvement
+  // loop). Static ABI shape, `this` in userData.
+  static int selfPromptTrampoline(const char* prompt, void* userData);
 
   Config cfg_;
   std::shared_ptr<nexus::ContextManager> ctx_;
@@ -176,6 +202,10 @@ class Agent {
   // enqueues the notice PromptRequest (mailbox send is thread-safe, and
   // the sink itself fires on the worker anyway).
   std::shared_ptr<nexus::JobRegistry> jobs_;
+  // One-shot subagent fork runtime (dsh packages/subagent port): runner is
+  // worker-thread-owned; run() executes synchronously inside the subagent
+  // tool call. The ToolEvent forwarder reuses the parent's UI lane.
+  std::shared_ptr<nexus::SubagentRunner> subagents_;
 
   EventSink sink_;
   // Worker handle: spawn() gives us the routing Tid + the std::thread
@@ -196,6 +226,14 @@ class Agent {
   std::mutex askMutex_;
   std::promise<std::string>* pendingAsk_{nullptr};
   bool askPending_ = false;
+
+  // Self-prompt chain: consecutive self_prompt-queued turns with no
+  // operator input in between — bounds the agentic self-improvement loop
+  // so a self-directing model can't loop forever. submit() (operator
+  // input) resets it to 0. Worker increments (tool execution) + UI reset
+  // race harmlessly on the atomic.
+  static constexpr int kMaxSelfPromptChain = 8;
+  std::atomic<int> selfPromptChain_{0};
 
   // Set the ask handler on the AskUserTool that was registered at
   // construction. Called once in the ctor after built-ins are registered.

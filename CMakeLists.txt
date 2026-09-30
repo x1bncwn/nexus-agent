@@ -27,6 +27,53 @@ add_library(nexustui INTERFACE)
 add_library(nexustui::nexustui ALIAS nexustui)
 target_include_directories(nexustui INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nexus-tui)
 
+# === Tool plugins (the ONLY tool path — qt-irc tool_manager port) ========
+# One MODULE per tool, exporting tool_abi.h's `tool_execute`. Output goes to
+# build/tools/lib; a POST_BUILD copy mirrors them into <repo>/tools/lib (the
+# runtime search dir, gitignored) so the operator's repo-root run finds
+# them. Plugin TUs bundle their own support code (web_policy for the web
+# tools) — plugins never link app internals.
+set(TOOLS_LIB_DIR ${CMAKE_BINARY_DIR}/tools/lib)
+file(MAKE_DIRECTORY ${TOOLS_LIB_DIR})
+set(PLUGIN_LIBS "")
+function(nexus_tool_plugin name)
+  add_library(tool_${name} MODULE ${ARGN})
+  set_target_properties(tool_${name} PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${TOOLS_LIB_DIR}
+    PREFIX "lib" OUTPUT_NAME "tool_${name}")
+  target_include_directories(tool_${name} PRIVATE src src/tools)
+  target_link_libraries(tool_${name} PRIVATE jsoncpp_lib)
+  if(HAVE_VALIJSON)
+    target_compile_definitions(tool_${name} PRIVATE HAVE_VALIJSON)
+  endif()
+  add_custom_command(TARGET tool_${name} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      $<TARGET_FILE:tool_${name}> ${CMAKE_SOURCE_DIR}/tools/lib/)
+  list(APPEND PLUGIN_LIBS tool_${name})
+  set(PLUGIN_LIBS ${PLUGIN_LIBS} PARENT_SCOPE)
+endfunction()
+
+nexus_tool_plugin(shell    src/tools/plugins/tool_shell.cpp)
+nexus_tool_plugin(read_file   src/tools/plugins/tool_read_file.cpp)
+nexus_tool_plugin(write_file  src/tools/plugins/tool_write_file.cpp)
+nexus_tool_plugin(edit_file   src/tools/plugins/tool_edit_file.cpp)
+nexus_tool_plugin(glob     src/tools/plugins/tool_glob.cpp)
+nexus_tool_plugin(grep     src/tools/plugins/tool_grep.cpp)
+nexus_tool_plugin(web_search  src/tools/plugins/tool_web_search.cpp
+                             src/tools/web_policy.cpp)
+nexus_tool_plugin(web_fetch src/tools/plugins/tool_web_fetch.cpp
+                             src/tools/web_policy.cpp)
+nexus_tool_plugin(todo     src/tools/plugins/tool_todo.cpp)
+nexus_tool_plugin(think    src/tools/plugins/tool_think.cpp)
+nexus_tool_plugin(ask_user    src/tools/plugins/tool_ask_user.cpp)
+nexus_tool_plugin(remember    src/tools/plugins/tool_remember.cpp)
+nexus_tool_plugin(skill     src/tools/plugins/tool_skill.cpp)
+nexus_tool_plugin(job_output src/tools/plugins/tool_job_output.cpp)
+nexus_tool_plugin(job_list   src/tools/plugins/tool_job_list.cpp)
+nexus_tool_plugin(job_kill   src/tools/plugins/tool_job_kill.cpp)
+nexus_tool_plugin(subagent  src/tools/plugins/tool_subagent.cpp)
+nexus_tool_plugin(self_prompt src/tools/plugins/tool_self_prompt.cpp)
+
 add_executable(nexus-agent
   src/main.cpp
   src/core/api_key_rotator.cpp
@@ -36,18 +83,24 @@ add_executable(nexus-agent
   src/core/model_catalog.cpp
   src/core/context_manager.cpp
   src/core/tool_validator.cpp
-  src/core/tool_manager.cpp
+  src/tools/tool_manager.cpp
   src/core/sse_adapter.cpp
   src/core/llama_client.cpp
-  src/core/skill_manager.cpp
-  src/core/job_registry.cpp
-  src/tools/builtin_tools.cpp
-  src/tools/web_policy.cpp
+  src/tools/skill_manager.cpp
+  src/tools/job_registry.cpp
+  src/tools/subagent.cpp
   src/config.cpp
   src/agent.cpp
   src/tui/file_tree_sidebar.cpp
 )
 target_include_directories(nexus-agent PRIVATE src)
+# Plugins (dlopen'd .so modules) resolve host classes (JobRegistry,
+# SkillManager, SubagentRunner, ContextManager) at CALL time — the host
+# must export its symbols for RTLD_LAZY binding to find them
+# (2026-09-28 live incident: shell(background:true) -> undefined symbol
+# JobRegistry::startShellJob).
+set_target_properties(nexus-agent PROPERTIES ENABLE_EXPORTS ON)
+target_link_options(nexus-agent PRIVATE "-rdynamic")
 target_link_libraries(nexus-agent PRIVATE
   CURL::libcurl OpenSSL::SSL OpenSSL::Crypto
   jsoncpp_lib SQLite::SQLite3 nexustui::nexustui)
@@ -57,4 +110,8 @@ endif()
 
 enable_testing()
 add_subdirectory(tests)
+
+# The runtime needs the plugin .so set; tie them to the default build so a
+# plain `cmake --build build` produces a runnable app.
+add_custom_target(tool_plugins ALL DEPENDS ${PLUGIN_LIBS})
 

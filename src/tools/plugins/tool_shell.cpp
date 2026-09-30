@@ -1,0 +1,554 @@
+// shell tool plugin — the ONLY tool path is dynamic (tool_abi.h +
+// tools/tools.json; qt-irc-test tool_manager port). Schema and description
+// live in tools/tools.json; this file carries execution only.
+#include "tool_abi.h"
+#include "schema_helpers.h"
+#include "tools/job_registry.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <cstdlib>
+#include <ctime>
+#include <deque>
+#include <fstream>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <filesystem>
+#include <functional>
+#include <optional>
+
+#include <curl/curl.h>
+
+#include <json/json.h>
+#include "core/logger.hpp"
+
+namespace fs = std::filesystem;
+
+// POSIX process environment (child-spawn scrub target; global scope so the
+// extern binds to libc's symbol, not an anonymous-namespace one).
+extern char** environ;
+
+namespace {
+
+std::shared_ptr<nexus::JobRegistry> g_jobs;
+
+using namespace nexus;  // schema helpers + policy types
+constexpr int kShellTimeoutSeconds = 60;
+constexpr int kShellTermGraceSeconds = 2;
+constexpr std::size_t kShellStdoutCap = 256 * 1024;  // in-memory tail cap
+constexpr std::size_t kShellStderrCap = 64 * 1024;
+constexpr std::size_t kReadChunk = 16384;
+
+struct Stage { std::vector<std::string> argv; };
+
+// Production timeout is the kShellTimeoutSeconds constant (timeout is
+// deployment policy, NOT a model argument — dsh parity). The NEXUS_TEST_
+// prefix is the test-only override; the child env scrub means children
+// never even see it.
+int shellTimeoutSeconds() {
+  const char* t = std::getenv("NEXUS_TEST_SHELL_TIMEOUT_S");
+  if (t && *t) {
+    int v = std::atoi(t);
+    if (v > 0) return v;
+  }
+  return kShellTimeoutSeconds;
+}
+
+struct RunResult {
+  std::string out, err;             // tail text; "[output truncated...]" notice appended by ShellTool
+  bool outTruncated = false, errTruncated = false;
+  std::string outSpill, errSpill;   // spill paths, empty when under cap
+  int exit_code = -1;
+  // Per-stage exit codes, keyed by index, so the caller can see WHICH stage
+  // of a pipeline failed (the "how does the pipeline give feedback" gap).
+  std::vector<int> stageExitCodes;
+  bool timed_out = false;
+  long timed_out_ms = 0;
+  std::string signalName;           // e.g. "TERM"; empty when none
+  std::string error;
+};
+
+namespace {
+
+// Signal number -> harness-style short name ("TERM", "KILL", ...).
+std::string shellSignalName(int sig) {
+  switch (sig) {
+    case SIGHUP: return "HUP";    case SIGINT: return "INT";
+    case SIGQUIT: return "QUIT";  case SIGILL: return "ILL";
+    case SIGABRT: return "ABRT";  case SIGFPE: return "FPE";
+    case SIGKILL: return "KILL";  case SIGSEGV: return "SEGV";
+    case SIGPIPE: return "PIPE";  case SIGALRM: return "ALRM";
+    case SIGTERM: return "TERM";  case SIGUSR1: return "USR1";
+    case SIGUSR2: return "USR2";  case SIGBUS: return "BUS";
+    default: return "SIG" + std::to_string(sig);
+  }
+}
+
+// Tail-keeping stream capture with a complete-stream spill file. The spill
+// opens at the FIRST byte (so it holds the whole stream) and is unlinked at
+// completion when the run stayed under cap; a truncated run keeps the file
+// and the model gets its path (subprocess.md CollectedOutput parity).
+struct StreamCapture {
+  std::size_t cap;
+  std::string tail;
+  bool truncated = false;
+  std::size_t total = 0;
+  int spillFd = -1;
+  std::string spillPath;
+
+  explicit StreamCapture(std::size_t c) : cap(c) {}
+
+  void feed(const char* data, std::size_t n) {
+    total += n;
+    if (spillFd < 0 && n > 0) {
+      const char* dir = std::getenv("TMPDIR");
+      std::string tmpl = std::string(dir && *dir ? dir : "/tmp") +
+                         "/nexus-agent-shell-XXXXXX";
+      std::vector<char> buf(tmpl.begin(), tmpl.end());
+      buf.push_back('\0');
+      spillFd = mkstemp(buf.data());
+      if (spillFd >= 0) spillPath = buf.data();
+    }
+    if (spillFd >= 0) {
+      ssize_t w = write(spillFd, data, n);
+      (void)w;  // best-effort: a failed spill downgrades to tail-only
+    }
+    if (tail.size() + n > cap) truncated = true;
+    tail.append(data, n);
+    // Amortized tail window: drop the excess in >=32KiB chunks.
+    if (tail.size() > cap + 32 * 1024)
+      tail.erase(0, tail.size() - cap);
+  }
+
+  // Final text: tail, trimmed to the cap window.
+  std::string text() const {
+    if (tail.size() > cap) return tail.substr(tail.size() - cap);
+    return tail;
+  }
+
+  void finish() {
+    if (spillFd >= 0) {
+      close(spillFd);
+      spillFd = -1;
+      if (!truncated) {
+        unlink(spillPath.c_str());
+        spillPath.clear();
+      }
+    }
+  }
+};
+
+}  // namespace
+
+RunResult runPipeline(const std::vector<Stage>& stages) {
+  RunResult r;
+  const std::size_t n = stages.size();
+  if (n == 0) { r.error = "empty pipeline"; return r; }
+  r.stageExitCodes.assign(n, -1);
+
+  std::vector<std::array<int, 2>> inter(n > 0 ? n - 1 : 0);
+  std::array<int, 2> cap{-1, -1}, errcap{-1, -1};
+  auto closeAll = [&]() {
+    for (auto& p : inter) { if (p[0] >= 0) close(p[0]); if (p[1] >= 0) close(p[1]); }
+    if (cap[0] >= 0) close(cap[0]);
+    if (cap[1] >= 0) close(cap[1]);
+    if (errcap[0] >= 0) close(errcap[0]);
+    if (errcap[1] >= 0) close(errcap[1]);
+  };
+  for (auto& p : inter)
+    if (pipe(p.data()) != 0) { r.error = "pipe() failed"; return r; }
+  if (pipe(cap.data()) != 0) { closeAll(); r.error = "capture pipe failed"; return r; }
+  if (pipe(errcap.data()) != 0) { closeAll(); r.error = "stderr capture pipe failed"; return r; }
+
+  std::vector<pid_t> children;
+  children.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    pid_t pid = fork();
+    if (pid < 0) {
+      r.error = "fork() failed";
+      closeAll();
+      for (pid_t ch : children) { kill(ch, SIGKILL); waitpid(ch, nullptr, 0); }
+      return r;
+    }
+    if (pid == 0) {
+      setpgid(0, 0);
+      if (i > 0) dup2(inter[i - 1][0], STDIN_FILENO);
+      if (i + 1 < n) dup2(inter[i][1], STDOUT_FILENO);
+      else dup2(cap[1], STDOUT_FILENO);
+      dup2(errcap[1], STDERR_FILENO);
+      for (auto& p : inter) { close(p[0]); close(p[1]); }
+      close(cap[0]); close(cap[1]); close(errcap[0]); close(errcap[1]);
+      // NEXUS_* scrub (dsh DSH_* ambient-discard parity): agent-owned
+      // process facts never leak into child environments, so a stale
+      // fact can't be inherited and acted on. Child-side mutation only
+      // (copy-on-write; the parent env is untouched).
+      {
+        for (std::size_t k = 0; environ[k]; ) {
+          if (strncmp(environ[k], "NEXUS_", 6) == 0) {
+            const char* eq = strchr(environ[k], '=');
+            std::string name(environ[k],
+                             eq ? (std::size_t)(eq - environ[k])
+                                : strlen(environ[k]));
+            unsetenv(name.c_str());
+            k = 0;  // unsetenv compacts the array; rescan from the top
+          } else {
+            ++k;
+          }
+        }
+      }
+      std::vector<std::vector<char>> storage;
+      std::vector<char*> ptrs;
+      storage.reserve(stages[i].argv.size());
+      ptrs.reserve(stages[i].argv.size() + 1);
+      for (const auto& sa : stages[i].argv) {
+        storage.emplace_back(sa.begin(), sa.end());
+        storage.back().push_back('\0');
+        ptrs.push_back(storage.back().data());
+      }
+      ptrs.push_back(nullptr);
+      execvp(stages[i].argv.front().c_str(), ptrs.data());
+      std::string e = "execvp failed: " + std::string(strerror(errno));
+      ssize_t w = write(STDERR_FILENO, e.data(), e.size());
+      (void)w;
+      _exit(127);
+    }
+    children.push_back(pid);
+  }
+
+  for (auto& p : inter) { close(p[0]); close(p[1]); }
+  close(cap[1]); close(errcap[1]);
+  int cf = fcntl(cap[0], F_GETFL, 0);   if (cf >= 0) fcntl(cap[0], F_SETFL, cf | O_NONBLOCK);
+  int ef = fcntl(errcap[0], F_GETFL, 0); if (ef >= 0) fcntl(errcap[0], F_SETFL, ef | O_NONBLOCK);
+
+  StreamCapture outCap(kShellStdoutCap), errCap(kShellStderrCap);
+  auto drainFd = [](int fd, StreamCapture& c) -> bool {
+    std::array<char, kReadChunk> buf;
+    for (;;) {
+      ssize_t nrd = read(fd, buf.data(), buf.size());
+      if (nrd > 0) { c.feed(buf.data(), (std::size_t)nrd); continue; }
+      if (nrd == 0) return true;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
+      return true;
+    }
+  };
+
+  const int timeout_s = shellTimeoutSeconds();
+  const long timeout_ms = (long)timeout_s * 1000;
+  auto start = std::chrono::steady_clock::now();
+  bool timed_out = false, killed_hard = false, all_reaped = false;
+  auto term_at = start;  // armed when the TERM wave fires
+  int last_status = 0, last_signal = 0;
+  while (!all_reaped) {
+    std::vector<struct pollfd> pfds;
+    if (cap[0] >= 0) pfds.push_back({cap[0], POLLIN, 0});
+    if (errcap[0] >= 0) pfds.push_back({errcap[0], POLLIN, 0});
+    if (!pfds.empty()) {
+      int pret = poll(pfds.data(), pfds.size(), 1000);
+      if (pret >= 0) {
+        for (const auto& pfd : pfds) {
+          if (pfd.revents == 0) continue;
+          if (pfd.fd == cap[0] && cap[0] >= 0 && drainFd(cap[0], outCap)) { close(cap[0]); cap[0] = -1; }
+          else if (pfd.fd == errcap[0] && errcap[0] >= 0 && drainFd(errcap[0], errCap)) { close(errcap[0]); errcap[0] = -1; }
+        }
+      }
+    } else {
+      // No fds left to watch (all pipes closed, children still running):
+      // a pure deadline wait — poll(NULL, 0, remaining) sleeps until the
+      // timeout/kill deadline. No slice-sleep polling.
+      auto now = std::chrono::steady_clock::now();
+      int remainMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::seconds(timed_out && !killed_hard
+                                                  ? kShellTermGraceSeconds
+                                                  : timeout_s) -
+                         (now - start)).count();
+      if (timed_out) {
+        // In the staged-kill window: wait out the remaining grace.
+        auto graceLeft = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             term_at + std::chrono::seconds(kShellTermGraceSeconds) - now);
+        remainMs = (int)graceLeft.count();
+      }
+      if (remainMs > 0) poll(nullptr, 0, remainMs);
+    }
+    bool progressed = false;
+    for (std::size_t i = 0; i < children.size(); ++i) {
+      if (children[i] <= 0) continue;
+      int status;
+      pid_t wr = waitpid(children[i], &status, WNOHANG);
+      if (wr == children[i]) {
+        if (WIFEXITED(status)) r.stageExitCodes[i] = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status)) r.stageExitCodes[i] = -WTERMSIG(status);
+        if (i == children.size() - 1) {
+          if (WIFEXITED(status)) { last_status = WEXITSTATUS(status); last_signal = 0; }
+          else if (WIFSIGNALED(status)) { last_status = -WTERMSIG(status); last_signal = WTERMSIG(status); }
+        }
+        children[i] = -1; progressed = true;
+      } else if (wr < 0 && errno == ECHILD) { children[i] = -1; progressed = true; }
+    }
+    all_reaped = true;
+    for (pid_t cch : children) if (cch > 0) { all_reaped = false; break; }
+    if (all_reaped) break;
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - start);
+    if (!timed_out && elapsed.count() >= timeout_ms) {
+      timed_out = true;
+      term_at = std::chrono::steady_clock::now();
+      // Staged kill, wave 1: TERM the process GROUP (each child did
+      // setpgid(0,0), so pgid == child's own pid) — a trapping child gets
+      // its grace window to unwind.
+      for (pid_t cch : children) if (cch > 0) kill(-cch, SIGTERM);
+    }
+    if (timed_out && !killed_hard &&
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - term_at).count() >=
+            kShellTermGraceSeconds) {
+      killed_hard = true;
+      // Wave 2: grace expired; KILL the group.
+      for (pid_t cch : children) if (cch > 0) kill(-cch, SIGKILL);
+    }
+    // fd-driven: poll() above owns the wait; no progress-fallback sleep.
+  }
+  if (cap[0] >= 0) drainFd(cap[0], outCap);
+  if (errcap[0] >= 0) drainFd(errcap[0], errCap);
+  if (cap[0] >= 0) close(cap[0]);
+  if (errcap[0] >= 0) close(errcap[0]);
+  outCap.finish();
+  errCap.finish();
+
+  r.out = outCap.text();
+  r.err = errCap.text();
+  r.outTruncated = outCap.truncated;
+  r.errTruncated = errCap.truncated;
+  r.outSpill = outCap.spillPath;
+  r.errSpill = errCap.spillPath;
+
+  if (timed_out) {
+    r.timed_out = true;
+    r.timed_out_ms = timeout_ms;
+  }
+  if (last_signal != 0) r.signalName = shellSignalName(last_signal);
+  r.exit_code = last_status;
+  return r;
+}
+
+class ShellTool {
+public:
+  std::string execute(const Json::Value& args) {
+    // Legacy single-string shell form is REJECTED — that rejection IS the
+    // no-shell security model.
+    if (args.isMember("command")) {
+      return "Error: shell tool does not accept a free-form `command` string "
+             "(no shell). Emit {\"bin\":...,\"args\":[...]} or {\"pipeline\":[[...]]}";
+    }
+    // Exactly one of the three shapes may be set — models kept emitting
+    // TWO (e.g. bin+args AND pipeline both in one call) which either
+    // silently dropped half or double-ran parts of the command; now it
+    // fails loudly instead of guessing.
+    const bool hasBin = args.isMember("bin");
+    const bool hasPipeline = args.isMember("pipeline");
+    const bool hasSequence = args.isMember("sequence");
+    if ((int)hasBin + (int)hasPipeline + (int)hasSequence > 1) {
+      return "Error: shell tool takes exactly one of `bin`(+`args`), "
+             "`pipeline`, or `sequence` — multiple shapes were sent; split "
+             "them into separate tool calls.";
+    }
+    std::vector<Stage> stages;
+    if (args.isMember("pipeline")) {
+      if (!args["pipeline"].isArray() || args["pipeline"].empty())
+        return "Error: `pipeline` must be a non-empty JSON array of arrays";
+      for (const auto& stg : args["pipeline"]) {
+        Stage s;
+        if (!stg.isArray() || stg.empty())
+          return "Error: each pipeline stage must be a non-empty JSON array";
+        for (const auto& e : stg) {
+          if (!e.isString()) return "Error: each argv element must be a string";
+          s.argv.push_back(e.asString());
+        }
+        stages.push_back(std::move(s));
+      }
+    } else if (args.isMember("bin")) {
+      if (!args["bin"].isString() || args["bin"].asString().empty())
+        return "Error: `bin` must be a non-empty string";
+      Stage s;
+      s.argv.push_back(args["bin"].asString());
+      if (args.isMember("args") && args["args"].isArray())
+        for (const auto& a : args["args"]) {
+          if (!a.isString()) return "Error: each `args` element must be a string";
+          s.argv.push_back(a.asString());
+        }
+      stages.push_back(std::move(s));
+    } else if (!hasSequence) {
+      return "Error: shell tool requires one of `bin`+`args`, `pipeline`, "
+             "or `sequence`";
+    }
+
+    // background:true — register a background job instead of running the
+    // foreground pipeline (dsh tool-bash background parity). Returns the
+    // job id immediately; output flows through job_output.
+    if (args.isMember("background") && args["background"].isBool() &&
+        args["background"].asBool()) {
+      std::vector<std::vector<std::string>> stageArgv;
+      for (const auto& stg : stages)
+        stageArgv.push_back(stg.argv);
+      if (stageArgv.empty())
+        return "Error: background requires one of bin+args / pipeline";
+      if (!g_jobs)
+        return "Error: background jobs are not available in this session";
+      std::string jerr;
+      std::string id = g_jobs->startShellJob(stageArgv, std::string(), jerr);
+      if (id.empty()) return "Error: " + jerr;
+      std::ostringstream guid;
+      guid << "Background job " << id << " started.\n"
+              "The command keeps running in the background. You will be "
+              "notified when it finishes; read newer output with "
+              "job_output, stop it with job_kill.";
+      return guid.str();
+    }
+
+    // unix `&&`: run each stage to completion, in order, and stop at the
+    // first non-zero exit — each stage runs independently (no pipes between
+    // them). Output concatenates with a dim-ish per-stage banner.
+    Json::Value seqCodes(Json::arrayValue);
+    std::string aggOut, aggErr;
+    std::vector<std::string> outSpills, errSpills;
+    bool timedOut = false;
+    long timedOutMs = 0;
+    std::string signalName;  // first non-empty stage signal wins
+    int finalCode = 0;
+    if (hasSequence) {
+      for (const auto& stg : args["sequence"]) {
+        Stage s;
+        if (!stg.isArray() || stg.empty())
+          return "Error: each `sequence` stage must be a non-empty JSON array";
+        for (const auto& e : stg) {
+          if (!e.isString())
+            return "Error: each `sequence` argv element must be a string";
+          s.argv.push_back(e.asString());
+        }
+        auto res = runPipeline({s});
+        int code = (res.stageExitCodes.empty() ? res.exit_code
+                                               : res.stageExitCodes.front());
+        seqCodes.append(code);
+        // In-band truncation notices per stage (streamText parity) + spill
+        // path collection so the sequence envelope exposes recovery info.
+        if (res.outTruncated && !res.outSpill.empty())
+          outSpills.push_back(res.outSpill);
+        if (res.errTruncated && !res.errSpill.empty())
+          errSpills.push_back(res.errSpill);
+        if (!res.out.empty()) {
+          aggOut += res.outTruncated
+              ? res.out + "\n[output truncated; full output: " +
+                    (res.outSpill.empty() ? std::string("(unavailable)")
+                                           : res.outSpill) + "]"
+              : res.out;
+          if (aggOut.back() != '\n') aggOut += "\n";
+        }
+        if (!res.err.empty()) {
+          // Prefix stderr with a stage marker so the model can tell WHICH
+          // sub-command talked (no silent interleave).
+          aggErr += res.errTruncated
+              ? res.err + "\n[output truncated; full output: " +
+                    (res.errSpill.empty() ? std::string("(unavailable)")
+                                           : res.errSpill) + "]"
+              : res.err;
+          if (aggErr.back() != '\n') aggErr += "\n";
+        }
+        timedOut = timedOut || res.timed_out;
+        if (res.timed_out) timedOutMs = res.timed_out_ms;
+        if (signalName.empty()) signalName = res.signalName;
+        // Per-stage truncation notices stay in-band (streamText parity)
+        // — the sequence aggregation carries each stage's spill notice.
+        if (code != 0) { finalCode = code; break; }          // && semantics
+        if (res.timed_out) { finalCode = code; break; }
+      }
+      if (hasSequence) {
+        Json::StreamWriterBuilder wb;
+        wb["indentation"] = "";
+        Json::Value out(Json::objectValue);
+        out["exit_code"] = finalCode;
+        out["stage_exit_codes"] = Json::Value(Json::arrayValue);
+        for (const auto& c : seqCodes) out["stage_exit_codes"].append(c);
+        out["stdout"] = aggOut;
+        out["stderr"] = aggErr;
+        out["timed_out"] = timedOut;
+        out["timed_out_ms"] = timedOutMs;
+        out["signal"] = signalName;
+        if (!outSpills.empty()) {
+          std::string joined;
+          for (const auto& sp : outSpills) joined += (joined.empty() ? "" : ", ") + sp;
+          out["stdout_spill"] = joined;
+        }
+        if (!errSpills.empty()) {
+          std::string joined;
+          for (const auto& sp : errSpills) joined += (joined.empty() ? "" : ", ") + sp;
+          out["stderr_spill"] = joined;
+        }
+        out["shape"] = "sequence (&&-like: stages stop at first failure)";
+        return Json::writeString(wb, out);
+      }
+    }
+
+    auto res = runPipeline(stages);
+    if (!res.error.empty()) return "Error: " + res.error;
+    Json::StreamWriterBuilder wb;
+    wb["indentation"] = "";
+    Json::Value out(Json::objectValue);
+    out["exit_code"] = res.exit_code;
+    // Per-stage codes: index i -> stage i's exit. The model can then tell
+    // which stage of a pipeline failed/succeeded rather than inferring from
+    // the final stage only (the no-feedback gap).
+    Json::Value stageCodes(Json::arrayValue);
+    for (int code : res.stageExitCodes) stageCodes.append(code);
+    out["stage_exit_codes"] = std::move(stageCodes);
+    // First-cause fields (dsh ShellRunResult parity): timedOut/signal/exit
+    // are independent; a command that trapped TERM and exited 0 still
+    // reports timed_out + signal so a cut-short run never reads as clean.
+    out["timed_out"] = res.timed_out;
+    out["timed_out_ms"] = res.timed_out_ms;
+    out["signal"] = res.signalName;
+    out["stdout_truncated"] = res.outTruncated;
+    out["stderr_truncated"] = res.errTruncated;
+    if (!res.outSpill.empty()) out["stdout_spill"] = res.outSpill;
+    if (!res.errSpill.empty()) out["stderr_spill"] = res.errSpill;
+    // streamText parity: append the in-band truncation notice so the
+    // model sees the recovery path without parsing envelope fields.
+    out["stdout"] = res.outTruncated
+        ? res.out + "\n[output truncated; full output: " +
+              (res.outSpill.empty() ? std::string("(unavailable)") : res.outSpill) + "]"
+        : res.out;
+    out["stderr"] = res.errTruncated
+        ? res.err + "\n[output truncated; full output: " +
+              (res.errSpill.empty() ? std::string("(unavailable)") : res.errSpill) + "]"
+        : res.err;
+    // render.ts marker parity (no sandbox/stopped here): timeout marker
+    // first, signal marker, then the exit marker LAST.
+    Json::Value markers(Json::arrayValue);
+    if (res.timed_out)
+      markers.append("[timed out after " + std::to_string(res.timed_out_ms) + "ms]");
+    if (!res.signalName.empty()) {
+      markers.append("[killed by signal: " + res.signalName + "]");
+    } else if (res.exit_code != 0) {
+      markers.append("[exit code: " + std::to_string(res.exit_code) + "]");
+    }
+    out["markers"] = std::move(markers);
+    return Json::writeString(wb, out);
+  }
+};
+
+}  // namespace
+
+extern "C" void tool_set_job_registry(std::shared_ptr<nexus::JobRegistry> jobs) {
+  g_jobs = std::move(jobs);
+}
+
+extern "C" std::string tool_execute(const Json::Value& args) {
+  return ShellTool().execute(args);
+}

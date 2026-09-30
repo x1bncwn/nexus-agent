@@ -15,13 +15,27 @@ add_test(NAME context_manager COMMAND test_context_manager)
 
 add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
   ../src/core/context_manager.cpp
-  ../src/core/skill_manager.cpp
-  ../src/core/job_registry.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
   ../src/core/tool_validator.cpp
-  ../src/core/tool_manager.cpp
-  ../src/tools/builtin_tools.cpp
-  ../src/tools/web_policy.cpp)
+  ../src/tools/tool_manager.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/llm_rate_limiter.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp)
+# The plugin .so files must exist before the test executes.
+add_dependencies(test_tools tool_shell tool_read_file tool_write_file
+  tool_edit_file tool_glob tool_grep tool_web_search tool_web_fetch
+  tool_todo tool_think tool_ask_user tool_remember tool_skill
+  tool_job_output tool_job_list tool_job_kill tool_subagent
+  tool_self_prompt)
 target_include_directories(test_tools PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_tools PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(test_tools PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl)
 if(HAVE_VALIJSON)
   target_compile_definitions(test_tools PRIVATE HAVE_VALIJSON)
@@ -105,7 +119,7 @@ add_test(NAME clickable_paragraph COMMAND test_clickable_paragraph)
 # Skill registry (qt-irc-test port): frontmatter parsing, normalization,
 # autoload gating, catalog/body two-phase. Temp-dir scratch files only.
 add_executable(test_skill_manager EXCLUDE_FROM_ALL test_skill_manager.cpp
-  ../src/core/skill_manager.cpp)
+  ../src/tools/skill_manager.cpp)
 target_include_directories(test_skill_manager PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME skill_manager COMMAND test_skill_manager)
 
@@ -122,13 +136,44 @@ add_test(NAME web_policy COMMAND test_web_policy)
 # owner fence, kill + staged escalation, settle-notice suppression. Real
 # child processes driven by hand-pumped pump() calls — no threads.
 add_executable(test_job_registry EXCLUDE_FROM_ALL test_job_registry.cpp
-  ../src/core/job_registry.cpp)
+  ../src/tools/job_registry.cpp)
 target_include_directories(test_job_registry PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_job_registry PRIVATE Threads::Threads)
 add_test(NAME job_registry COMMAND test_job_registry)
+
+# Subagent fork (dsh packages/subagent port): history boundary + seed
+# copy, KV depth plumbing, child tool-registry composition. Pure logic.
+add_executable(test_subagent EXCLUDE_FROM_ALL test_subagent.cpp
+  ../src/core/context_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/llm_rate_limiter.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp)
+add_dependencies(test_subagent tool_shell tool_read_file tool_write_file
+  tool_edit_file tool_glob tool_grep tool_web_search tool_web_fetch
+  tool_todo tool_think tool_ask_user tool_remember tool_skill
+  tool_job_output tool_job_list tool_job_kill tool_subagent tool_self_prompt)
+# Plugins resolve host classes at call time — export test-binary symbols.
+target_link_options(test_subagent PRIVATE "-rdynamic")
+target_include_directories(test_subagent PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_subagent PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_subagent PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_subagent PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME subagent COMMAND test_subagent)
 
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mini_highlight
   test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_clickable_paragraph test_skill_manager test_web_policy
-  test_job_registry)
+  test_job_registry test_subagent)

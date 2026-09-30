@@ -17,18 +17,18 @@
         "api_key": "nvapi-YOUR_KEY_HERE",
         "model": "openai/gpt-oss-120b",
         "role": "assistant",
-
         "comment_reasoning": "DeepSeek/NIM reasoning knobs (stream reasoning_content)",
         "enable_thinking": true,
         "disable_thinking": false,
         "reasoning_effort": "medium",
         "reasoning_budget_tokens": 4096,
-
         "comment_starved": "NIM streaming: send_stream (true) + SSE adapter; native tools only if the model supports them:",
         "send_stream": true,
         "send_native_tools": false,
         "sse_adapter": "openai"
       }
     ]
-  }
+  },
+  "tools_config_path": "tools/tools.json",
+  "tools_lib_dir": "tools/lib"
 }

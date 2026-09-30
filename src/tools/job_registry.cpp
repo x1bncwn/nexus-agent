@@ -1,7 +1,7 @@
 // job_registry.cpp — see job_registry.h for the port contract. Worker-
 // thread-only by design (actor rule); no locks anywhere in this file.
 
-#include "core/job_registry.h"
+#include "tools/job_registry.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -260,6 +260,29 @@ void JobRegistry::drainStream(ShellJob& j, int& fd, bool& open, JobChannel ch) {
   }
 }
 
+void JobRegistry::collectWaitFds(std::vector<int>& out) const {
+  for (const auto& j : jobs_) {
+    if (j->status != JobStatus::Running && j->status != JobStatus::Stopping)
+      continue;
+    if (j->outFd >= 0) out.push_back(j->outFd);
+    if (j->errFd >= 0) out.push_back(j->errFd);
+  }
+}
+
+long long JobRegistry::nextKillDeadlineMs() const {
+  long long best = 0;
+  auto now = std::chrono::steady_clock::now();
+  for (const auto& j : jobs_) {
+    if (j->status != JobStatus::Stopping) continue;
+    long long ms = (long long)std::chrono::duration_cast<
+        std::chrono::milliseconds>(now - j->termAt).count();
+    ms = (long long)kTermGraceSeconds * 1000 - ms;
+    if (ms < 1) ms = 1;
+    if (best == 0 || ms < best) best = ms;
+  }
+  return best;
+}
+
 int JobRegistry::pump() {
   int live = 0;
   for (auto& jptr : jobs_) {
@@ -270,10 +293,10 @@ int JobRegistry::pump() {
       if (!j.outOpen && j.outFd >= 0) { close(j.outFd); j.outFd = -1; }
       if (!j.errOpen && j.errFd >= 0) { close(j.errFd); j.errFd = -1; }
 
-      // Reap children; capture the LAST stage's first-cause on its way out
-      // (exit code / signal) — the settle detail rides on it.
-      bool sawLastExit = false, lastBySignal = false;
-      int lastExit = 0, lastSig = 0;
+      // Reap children; the LAST stage's first-cause (exit code / signal)
+      // is persisted ON THE JOB at reap time — pump iterations may be
+      // separated from the settling one by a drain gap, and per-call
+      // locals lost the facts across that gap (2026-09-25).
       for (std::size_t i = 0; i < j.children.size(); ++i) {
         if (j.children[i] <= 0) continue;
         int status;
@@ -281,13 +304,13 @@ int JobRegistry::pump() {
         if (wr == j.children[i]) {
           j.children[i] = -1;
           if (i == j.children.size() - 1) {
-            sawLastExit = true;
+            j.lastExitKnown = true;
             if (WIFEXITED(status)) {
-              lastExit = WEXITSTATUS(status);
-              lastBySignal = false;
+              j.lastExitCode = WEXITSTATUS(status);
+              j.lastBySignal = false;
             } else if (WIFSIGNALED(status)) {
-              lastBySignal = true;
-              lastSig = WTERMSIG(status);
+              j.lastBySignal = true;
+              j.lastSignal = WTERMSIG(status);
             }
           }
         } else if (wr < 0 && errno == ECHILD) {
@@ -311,16 +334,17 @@ int JobRegistry::pump() {
           // Signal beats reason wording when we saw one; dsh keeps the kill
           // reason merged: "[status: killed, <reason>]".
           std::string detail = j.pendingReason;
-          if (lastBySignal && lastSig != SIGKILL)
+          if (j.lastBySignal && j.lastSignal != SIGKILL)
             detail += (detail.empty() ? std::string() : std::string(", ")) +
-                      "killed by signal: " + shellSignalName(lastSig);
+                      "killed by signal: " + shellSignalName(j.lastSignal);
           settle(j, JobStatus::Killed, detail);
-        } else if (sawLastExit && lastBySignal) {
+        } else if (j.lastExitKnown && j.lastBySignal) {
           settle(j, JobStatus::Failed,
-                 "killed by signal: " + shellSignalName(lastSig));
+                 "killed by signal: " + shellSignalName(j.lastSignal));
         } else {
           settle(j, JobStatus::Completed,
-                 "exit code: " + std::to_string(sawLastExit ? lastExit : 0));
+                 "exit code: " + std::to_string(j.lastExitKnown
+                                                    ? j.lastExitCode : 0));
         }
       }
     }
@@ -425,14 +449,28 @@ bool JobRegistry::readJobWait(const std::string& caller, const JobId& id,
   for (;;) {
     pump();
     j = find(id, caller, error);  // re-lookup: pump may have settled it
-    if (!j) { --j->waiters; return false; }  // unreachable (no removal), kept for shape
+    if (!j) return false;  // defensive: never deref a null here
     bool terminal = j->status == JobStatus::Completed ||
                     j->status == JobStatus::Killed ||
                     j->status == JobStatus::Failed;
     if (terminal) break;
-    if (std::chrono::steady_clock::now() >= deadline) break;
-    struct timespec ts{0, 10 * 1000000};
-    nanosleep(&ts, nullptr);
+    auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    // Event-driven wait: this job's pipes + the escalation deadline. poll
+    // wakes on fd readiness (new output, EOF) or the remaining time — no
+    // slice-sleep polling.
+    std::vector<int> fds;
+    if (j->outFd >= 0) fds.push_back(j->outFd);
+    if (j->errFd >= 0) fds.push_back(j->errFd);
+    std::vector<struct pollfd> pfds;
+    for (int fd : fds) pfds.push_back({fd, POLLIN, 0});
+    int remainMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                       deadline - now).count();
+    if (!pfds.empty()) {
+      poll(pfds.data(), (nfds_t)pfds.size(), remainMs);
+    } else {
+      poll(nullptr, 0, remainMs);  // pure deadline wait (pipes closed, child alive)
+    }
   }
   --j->waiters;
   return readJob(caller, id, out, error);
@@ -467,21 +505,63 @@ void JobRegistry::killAll() {
   }
   auto deadline = std::chrono::steady_clock::now() +
                   std::chrono::seconds(kTermGraceSeconds + 1);
-  while (std::chrono::steady_clock::now() < deadline) {
+  for (;;) {
     pump();
     bool any = false;
-    for (const auto& j : jobs_)
-      if (j->status == JobStatus::Running || j->status == JobStatus::Stopping)
+    std::vector<int> fds;
+    for (const auto& j : jobs_) {
+      if (j->status == JobStatus::Running || j->status == JobStatus::Stopping) {
         any = true;
+        if (j->outFd >= 0) fds.push_back(j->outFd);
+        if (j->errFd >= 0) fds.push_back(j->errFd);
+      }
+    }
     if (!any) return;
-    struct timespec ts{0, 50 * 1000000};
-    nanosleep(&ts, nullptr);
+    auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    int remainMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                       deadline - now).count();
+    std::vector<struct pollfd> pfds;
+    for (int fd : fds) pfds.push_back({fd, POLLIN, 0});
+    if (!pfds.empty()) {
+      poll(pfds.data(), (nfds_t)pfds.size(), remainMs);
+    } else {
+      poll(nullptr, 0, remainMs);
+    }
+  }
+  // Final phase: SIGKILL wave (both the group and the direct child — a
+  // trapping child's GRANDCHILDREN die with the group; the direct child
+  // dies either way), then a BLOCKING reap — WNOHANG right after the kill
+  // can miss the just-dead child under load and leave a transient
+  // Stopping that callers read as a failed teardown — then a bounded
+  // settle pass so statuses are terminal when killAll returns.
+  for (auto& j : jobs_) {
+    if (j->status == JobStatus::Running || j->status == JobStatus::Stopping) {
+      j->killSent = true;
+      for (pid_t ch : j->children) {
+        if (ch > 0) {
+          kill(-ch, SIGKILL);
+          kill(ch, SIGKILL);
+        }
+      }
+    }
   }
   for (auto& j : jobs_) {
     if (j->status == JobStatus::Running || j->status == JobStatus::Stopping) {
-      for (pid_t ch : j->children) if (ch > 0) kill(-ch, SIGKILL);
-      pump();
+      for (pid_t ch : j->children) {
+        if (ch > 0) {
+          int st;
+          while (waitpid(ch, &st, 0) < 0 && errno == EINTR) {
+          }
+        }
+      }
     }
+  }
+  auto settleDeadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(1);
+  while (pump() > 0 &&
+         std::chrono::steady_clock::now() < settleDeadline) {
+    poll(nullptr, 0, 10);
   }
 }
 

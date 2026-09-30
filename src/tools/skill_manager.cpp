@@ -3,7 +3,7 @@
 // parse + registry + catalog + tagged body only. See the header for the
 // file format and the two-phase rationale.
 
-#include "core/skill_manager.h"
+#include "tools/skill_manager.h"
 
 #include "core/logger.hpp"
 
