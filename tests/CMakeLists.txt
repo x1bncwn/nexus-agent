@@ -42,6 +42,26 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME tools COMMAND test_tools)
 
+# ---- MCP serve-mode protocol (Stage 1 outbound, plans/2026-09-30-*) -----------
+add_executable(test_mcp_server EXCLUDE_FROM_ALL test_mcp_server.cpp
+  ../src/mcp/mcp_server.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/core/tool_validator.cpp)
+add_dependencies(test_mcp_server tool_read_file tool_glob tool_grep
+  tool_shell tool_think tool_todo)
+target_include_directories(test_mcp_server PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_mcp_server PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_mcp_server PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl)
+set_target_properties(test_mcp_server PROPERTIES ENABLE_EXPORTS ON)
+target_link_options(test_mcp_server PRIVATE "-rdynamic")
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_mcp_server PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME mcp_server COMMAND test_mcp_server)
+
 # ---- Pure-logic ports from qt-irc-test (safe: header-only or small TU) --------
 
 # Header-only parse gate for tool_calls entries.
@@ -172,7 +192,7 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME subagent COMMAND test_subagent)
 
-add_custom_target(tests DEPENDS test_context_manager test_tools test_mini_highlight
+add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mini_highlight
   test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_clickable_paragraph test_skill_manager test_web_policy
