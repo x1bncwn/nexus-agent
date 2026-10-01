@@ -38,6 +38,14 @@ src/
   main.cpp                    TUI entry point (cpp-tui); PickerDialog, key routing
   agent.{h,cpp}               Orchestration core (actor; see below)
   config.{h,cpp}              config.json loader (agent::Config -> nexus::LlamaConfig)
+  mcp/
+    mcp_server.{h,cpp}        Stage-1 outbound MCP server (--mcp-serve):
+                              ndjson JSON-RPC over stdio exposing the SAME
+                              dlopen plugin path as the TUI (initialize /
+                              tools/list / tools/call, serial loop, JobRegistry
+                              pumped at request boundaries). Curated 13-tool
+                              surface; config mcp.expose REPLACES it. No DB, no
+                              LLM client, no keys on the serve path.
   core/
     llama_client.{h,cpp}      LLM HTTP client: request loop, tool-call loop, SSE,
                               async curl-multi batch processor, usage counters
@@ -208,5 +216,6 @@ plans/                        Design/plan documents
 
 - **Never commit API keys.** Real keys go in the gitignored overlay config (`config.local.json`); `config.json` / `config.example.json` must stay key-free. `.gitignore` covers `config.local.json`, `*.db*`, `build/`, `.cache/`, `compile_commands.json`.
 - Tools execute with the user's privileges and no sandbox; the `shell` tool's no-shell-string design (argv-only execvp) is a deliberate security boundary — do not regress it.
+- `--mcp-serve` exposes those same user-privilege tools to whatever process spawned us (stdio trust boundary = the parent client; it is operator-installed, same posture as the TUI). Serve mode opens no DB and constructs no LLM client; `mcp.expose` exists so an operator can ship a read-only surface if they choose.
 - `ContextManager::backupDatabase` must succeed before destructive operations; treat a failed backup as a veto.
 - API keys are sensitive in logs/UI: `listApiKeys()`/`listProviders()` return full values and callers must mask before display.

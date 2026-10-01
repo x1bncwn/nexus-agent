@@ -90,6 +90,7 @@ add_executable(nexus-agent
   src/tools/job_registry.cpp
   src/tools/subagent.cpp
   src/config.cpp
+  src/mcp/mcp_server.cpp
   src/agent.cpp
   src/tui/file_tree_sidebar.cpp
 )

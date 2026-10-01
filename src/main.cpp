@@ -11,8 +11,11 @@
 #include <thread>
 #include <vector>
 
+#include <csignal>
+
 #include "agent.h"
 #include "config.h"
+#include "mcp/mcp_server.h"
 #include "core/logger.hpp"
 #include "tui/theme.h"
 #include "tui/mini_highlight.h"
@@ -284,6 +287,13 @@ class TailScroll : public ScrollableVertical {
 // App::post from the worker thread (nexustui guarantees thread-safe post).
 // The look comes from nexus::themeFromName(cfg.theme) (src/tui/theme.h) —
 // data, not a hardcoded block — and can be switched live with `/theme`.
+// SIGTERM trampoline for serve mode: McpServer::setStopRequested is
+// async-signal-safe (volatile sig_atomic_t store).
+static mcp::McpServer* g_mcpServe = nullptr;
+static void mcpServeTermHandler(int) {
+  if (g_mcpServe) g_mcpServe->setStopRequested();
+}
+
 int main(int argc, char** argv) {
   Logger::log("nexus-agent starting", Logger::INFO, "main");
 
@@ -298,6 +308,7 @@ int main(int argc, char** argv) {
   bool resumeLast = false;
   std::string configPath = "config.json";
   std::string configOverlay = "config.local.json";
+  bool serveMode = false;
   for (size_t i = 0; i < argsView.size(); ++i) {
     const std::string& a = argsView[i];
     if (a == "--session" && i + 1 < argsView.size()) {
@@ -314,7 +325,42 @@ int main(int argc, char** argv) {
     } else if (a.rfind("--config=", 0) == 0) {
       configPath = a.substr(9);
       configOverlay = configPath + ".local.json";
+    } else if (a == "--mcp-serve") {
+      serveMode = true;
     }
+  }
+
+  // --- MCP serve mode (Stage 1 outbound, plans/2026-09-30-mcp-bridge-*
+  // design.md) ----------------------------------------------------------
+  // Speak the Model Context Protocol over stdio instead of booting the
+  // TUI/actor: same dlopen tool path, curated surface (mcp.expose), NO
+  // database, NO LLM client, NO API keys on this path. stdout carries only
+  // protocol ndjson; diagnostics go to the per-run log. Serial loop; the
+  // spawning client owns the process group (SIGINT ignored, stdin EOF is
+  // the primary shutdown; SIGTERM is honored at the next line boundary).
+  if (serveMode) {
+    signal(SIGINT, SIG_IGN);
+    agent::Config mcfg;
+    if (!agent::loadConfig(configPath, configOverlay, mcfg)) {
+      Logger::log("config invalid; serve mode refused", Logger::ERROR,
+                  "main");
+      return 1;
+    }
+    auto tm = std::make_shared<nexus::ToolManager>();
+    tm->setPluginLibDir(mcfg.toolsLibDir);
+    if (!tm->loadFromFile(mcfg.toolsConfigPath, /*force=*/true).ok) {
+      Logger::log("tools manifest load failed; serve mode refused",
+                  Logger::ERROR, "main");
+      return 1;
+    }
+    mcp::McpServer server(tm, mcfg.mcpExpose);
+    g_mcpServe = &server;
+    signal(SIGTERM, mcpServeTermHandler);
+    Logger::log("mcp serve mode: " +
+                    std::to_string(tm->getToolsJson(false).size()) +
+                    " tools available; surface per mcp.expose",
+                Logger::INFO, "mcp");
+    return server.run(std::cin, std::cout);
   }
 
   agent::Config cfg;
