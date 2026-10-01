@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 #include <json/json.h>
 
 #include "mcp/mcp_server.h"
@@ -125,6 +127,50 @@ int main() {
     Json::Value r = call(server,
         R"({"jsonrpc":"2.0","id":4,"method":"ping"})");
     CHECK(r["result"] == Json::Value(Json::objectValue));
+  }
+
+  // --- 8. tools/call happy path: read_file on a temp file --------------
+  {
+    const std::string tmpPath =
+        (std::filesystem::temp_directory_path() /
+         ("mcp_server_test_" + std::to_string(::getpid()) + ".txt"))
+            .string();
+    { std::ofstream out(tmpPath); out << "mcp stage1 hello\n"; }
+    std::ostringstream req;
+    req << R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read_file","arguments":{"path":")"
+        << tmpPath << R"("}}})";
+    Json::Value r = call(server, req.str());
+    CHECK(!r["result"]["isError"].asBool());
+    const Json::Value& content = r["result"]["content"];
+    CHECK(content.isArray() && content.size() > 0);
+    CHECK(jstr(content[0]["type"]) == "text");
+    CHECK(jstr(content[0]["text"]).find("mcp stage1 hello") !=
+          std::string::npos);
+  }
+
+  // --- 9. tools/call on a missing path -> isError ------------------------
+  {
+    Json::Value r = call(server,
+        R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/nonexistent-file-xyz"}}})");
+    CHECK(r["result"]["isError"].asBool());
+    CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
+  }
+
+  // --- 10. tools/call failing schema validation -> isError ---------------
+  {
+    Json::Value r = call(server,
+        R"({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"read_file","arguments":{"bogus_key":1}}})");
+    CHECK(r["result"]["isError"].asBool());
+    CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
+  }
+
+  // --- 11. tools/call with unknown tool name -> isError ------------------
+  {
+    Json::Value r = call(server,
+        R"({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"not_a_tool","arguments":{}}})");
+    CHECK(r["result"]["isError"].asBool());
+    CHECK(jstr(r["result"]["content"][0]["text"]).find("tool not loaded") !=
+          std::string::npos);
   }
 
   if (failures > 0) {

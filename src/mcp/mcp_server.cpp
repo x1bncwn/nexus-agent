@@ -162,6 +162,38 @@ std::optional<std::string> McpServer::handleLine(const std::string& line) {
     return serialize(resp);
   }
 
+  if (method == "tools/call") {
+    if (!initialized_) {
+      return serialize(errorResult(id, -32002, "Server not initialized"));
+    }
+    const Json::Value name = params.get("name", Json::Value());
+    if (!name.isString() || name.asString().empty()) {
+      return serialize(errorResult(id, -32602, "Invalid params: name"));
+    }
+    // arguments is optional per MCP; anything absent or non-object
+    // becomes {} and flows into schema validation (which produces the
+    // model-facing "Error:" for missing required fields).
+    Json::Value args = params.get("arguments", Json::Value(Json::objectValue));
+    if (!args.isObject()) args = Json::Value(Json::objectValue);
+
+    const std::string result = tm_->executeTool(name.asString(), args);
+    const bool isError = result.rfind("Error:", 0) == 0;
+
+    Json::Value textBlock;
+    textBlock["type"] = "text";
+    textBlock["text"] = result;  // envelope JSON or "Error: ..." — verbatim
+    Json::Value content(Json::arrayValue);
+    content.append(std::move(textBlock));
+    Json::Value out;
+    out["content"] = std::move(content);
+    out["isError"] = isError;
+    Json::Value resp;
+    resp["jsonrpc"] = "2.0";
+    resp["id"] = id;
+    resp["result"] = std::move(out);
+    return serialize(resp);
+  }
+
   return serialize(errorResult(id, -32601, "Method not found: " + method));
 }
 
