@@ -173,6 +173,56 @@ int main() {
           std::string::npos);
   }
 
+  // --- 12. request before initialize -> -32002, state intact -------------
+  {
+    mcp::McpServer fresh(tm, {});
+    Json::Value r = call(fresh,
+        R"({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc/hostname"}}})");
+    CHECK(r["error"]["code"].asInt() == -32002);
+    Json::Value ok = call(fresh,
+        R"({"jsonrpc":"2.0","id":21,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})");
+    CHECK(ok["result"].isMember("serverInfo"));
+  }
+
+  // --- 13. unknown method (with id) -> -32601 -----------------------------
+  {
+    Json::Value r = call(server,
+        R"({"jsonrpc":"2.0","id":22,"method":"resources/list","params":{}})");
+    CHECK(r["error"]["code"].asInt() == -32601);
+  }
+
+  // --- 14. malformed line -> -32600 with id null, loop survives -----------
+  {
+    Json::Value r = call(server, "{not json");
+    CHECK(r["error"]["code"].asInt() == -32600);
+    CHECK(r["id"].isNull());
+    Json::Value ok = call(server,
+        R"({"jsonrpc":"2.0","id":23,"method":"ping"})");
+    CHECK(ok["result"].isObject());
+  }
+
+  // --- 15. unknown notification (no id) -> silence ------------------------
+  {
+    auto resp = server.handleLine(
+        R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}})");
+    CHECK(!resp.has_value());
+  }
+
+  // --- 16. tools/call with NO arguments member -> validation isError ------
+  {
+    Json::Value r = call(server,
+        R"({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"read_file"}})");
+    CHECK(r["result"]["isError"].asBool());
+    CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
+  }
+
+  // --- 17. tools/call with STRING arguments -> same coercion path ---------
+  {
+    Json::Value r = call(server,
+        R"({"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"read_file","arguments":"foo"}})");
+    CHECK(r["result"]["isError"].asBool());
+  }
+
   if (failures > 0) {
     std::printf("mcp_server core: %d failure(s)\n", failures);
     return 1;
