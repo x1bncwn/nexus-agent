@@ -22,7 +22,12 @@ std::string executeAsk(const Json::Value& args) {
       (args.isMember("question") && args["question"].isString())
           ? args["question"].asString() : std::string();
   if (q.empty()) return "Error: empty question";
-  if (!g_ask) return "(no user interface registered — the question went unanswered)";
+  // Error:-prefixed per the model-facing failure convention: this fires
+  // only when no ask handler is seeded — MCP serve mode (no TUI), where
+  // ask_user must surface as a tool error, not a phantom "answer".
+  if (!g_ask)
+    return "Error: no user interface registered — ask_user is unavailable "
+           "in this mode";
   char buf[4096];
   int rc = g_ask(q.c_str(), buf, sizeof(buf), g_askUserData);
   if (rc != 0 || buf[0] == '\0') return "(no answer)";

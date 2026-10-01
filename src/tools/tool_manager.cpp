@@ -337,6 +337,10 @@ const ToolDefinition* ToolManager::getTool(const std::string& name) const {
   return it == tools_.end() ? nullptr : &it->second;
 }
 
+bool ToolManager::isToolLoaded(const std::string& name) const {
+  return loaded_.find(name) != loaded_.end();
+}
+
 void ToolManager::setContextManager(std::shared_ptr<ContextManager> ctx) {
   ctxManager_ = std::move(ctx);
 }

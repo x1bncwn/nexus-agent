@@ -348,10 +348,22 @@ int main(int argc, char** argv) {
     }
     auto tm = std::make_shared<nexus::ToolManager>();
     tm->setPluginLibDir(mcfg.toolsLibDir);
-    if (!tm->loadFromFile(mcfg.toolsConfigPath, /*force=*/true).ok) {
+    const auto serveReport =
+        tm->loadFromFile(mcfg.toolsConfigPath, /*force=*/true);
+    if (!serveReport.ok) {
       Logger::log("tools manifest load failed; serve mode refused",
                   Logger::ERROR, "main");
       return 1;
+    }
+    if (!serveReport.failedNames.empty()) {
+      // Not fatal — the surface filter already hides unloadable tools —
+      // but a half-broken tools/lib must be loud in the log.
+      std::string failed;
+      for (const auto& n : serveReport.failedNames) failed += " " + n;
+      Logger::log("mcp serve mode: " +
+                      std::to_string(serveReport.failedNames.size()) +
+                      " plugin(s) failed to load:" + failed,
+                  Logger::WARN, "mcp");
     }
     mcp::McpServer server(tm, mcfg.mcpExpose);
     g_mcpServe = &server;

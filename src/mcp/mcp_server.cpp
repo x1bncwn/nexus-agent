@@ -37,6 +37,14 @@ std::string serialize(const Json::Value& v) {
   return Json::writeString(b, v);
 }
 
+// Method extraction that tolerates non-string `method` members (a
+// non-string method is a malformed request, never a throw site — jsoncpp
+// asString() throws on array/object).
+std::string methodAsString(const Json::Value& msg) {
+  const Json::Value m = msg.get("method", Json::Value(""));
+  return m.isString() ? m.asString() : std::string();
+}
+
 Json::Value errorResult(Json::Value id, int code, const std::string& msg) {
   Json::Value err;
   err["code"] = code;
@@ -87,10 +95,13 @@ McpServer::McpServer(std::shared_ptr<nexus::ToolManager> tm,
   std::vector<std::string> keep;
   keep.reserve(exposed_.size());
   for (const auto& name : exposed_) {
-    if (tm_ && tm_->getTool(name)) {
+    // Loaded, not just manifest-listed: a tool whose .so failed to dlopen
+    // must not be advertised (honest tools/list beats a dead surface).
+    if (tm_ && tm_->isToolLoaded(name)) {
       keep.push_back(name);
     } else {
-      Logger::log("[mcp] expose: dropping unknown tool name '" + name + "'",
+      Logger::log("[mcp] expose: dropping tool '" + name +
+                      "' (not in manifest or plugin failed to load)",
                   Logger::WARN, "mcp");
     }
   }
@@ -108,9 +119,13 @@ std::optional<std::string> McpServer::handleLine(const std::string& line) {
     return serialize(errorResult(Json::Value(), -32600, "Invalid Request"));
   }
 
+  // Backstop: ANY residual jsoncpp throw (a malformed shape we failed to
+  // pre-guard) degrades to -32600 instead of aborting the serve process —
+  // one bad line must never take the server down.
+  try {
   // JSON-RPC: no `id` member -> notification; never answered.
   if (!msg.isMember("id")) {
-    const std::string method = msg.get("method", "").asString();
+    const std::string method = methodAsString(msg);
     if (method == "notifications/initialized") {
       // The client's half of the handshake; initialize already flipped
       // our state — accept and stay silent.
@@ -121,8 +136,12 @@ std::optional<std::string> McpServer::handleLine(const std::string& line) {
   }
 
   const Json::Value id = msg["id"];
-  const std::string method = msg.get("method", "").asString();
-  const Json::Value params = msg.get("params", Json::Value(Json::objectValue));
+  const std::string method = methodAsString(msg);
+  // Non-object params (number/array/string/bool) degrade to {} — the
+  // request then fails schema-shaped (e.g. tools/call -32602 name
+  // missing), never a throw. Mirrors the arguments coercion.
+  Json::Value params = msg.get("params", Json::Value(Json::objectValue));
+  if (!params.isObject()) params = Json::Value(Json::objectValue);
 
   if (method == "initialize") {
     initialized_ = true;
@@ -164,7 +183,8 @@ std::optional<std::string> McpServer::handleLine(const std::string& line) {
     Json::Value tools(Json::arrayValue);
     for (const auto& name : exposed_) {
       const nexus::ToolDefinition* def = tm_ ? tm_->getTool(name) : nullptr;
-      if (!def) continue;  // dropped from the manifest after construction
+      if (!def || !tm_->isToolLoaded(name))
+        continue;  // dropped or unloadable after construction
       Json::Value entry;
       entry["name"] = def->name;
       entry["description"] = def->description;
@@ -213,6 +233,11 @@ std::optional<std::string> McpServer::handleLine(const std::string& line) {
   }
 
   return serialize(errorResult(id, -32601, "Method not found: " + method));
+  } catch (const Json::Exception&) {
+    return serialize(errorResult(Json::Value(), -32600, "Invalid Request"));
+  } catch (...) {
+    return serialize(errorResult(Json::Value(), -32600, "Invalid Request"));
+  }
 }
 
 int McpServer::run(std::istream& in, std::ostream& out) {

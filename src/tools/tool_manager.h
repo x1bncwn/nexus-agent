@@ -84,6 +84,9 @@ class ToolManager {
   Json::Value getToolsJson(bool isAdmin) const;
 
   const ToolDefinition* getTool(const std::string& name) const;
+  // True only when the manifest entry ALSO dlopen'd successfully (tools_
+  // is manifest-populated regardless of load; loaded_ is the callable set).
+  bool isToolLoaded(const std::string& name) const;
   bool isAdminOnly(const std::string& toolName) const;
 
   ToolValidator* getValidator() { return validator_.get(); }

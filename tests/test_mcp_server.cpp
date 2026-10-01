@@ -364,6 +364,68 @@ int main() {
     CHECK(jstr(tools[0]["name"]) == "read_file");
   }
 
+  // --- 29-32. malformed params/method shapes must not kill the server ----
+  // (review C1: non-object params / non-string method previously threw
+  // Json::LogicError -> std::terminate -> SIGABRT on the real binary)
+  {
+    Json::Value r = call(server,
+        R"({"jsonrpc":"2.0","id":40,"method":"tools/call","params":5})");
+    CHECK(r["error"]["code"].asInt() == -32602);  // coerced {}: name missing
+    Json::Value ok = call(server,
+        R"({"jsonrpc":"2.0","id":41,"method":"ping"})");
+    CHECK(ok["result"].isObject());  // loop survived
+  }
+  {
+    Json::Value r = call(server,
+        R"({"jsonrpc":"2.0","id":42,"method":"initialize","params":5})");
+    CHECK(r["result"]["protocolVersion"].asString() == "2025-06-18");
+  }
+  {
+    auto resp = server.handleLine(
+        R"({"jsonrpc":"2.0","method":{"x":1}})");
+    CHECK(!resp.has_value());  // malformed notification: silence, no death
+  }
+  {
+    Json::Value r = call(server,
+        R"({"jsonrpc":"2.0","id":43,"method":["x"]})");
+    CHECK(r["error"]["code"].asInt() == -32601);
+  }
+
+  // --- 33. exposed ask_user must answer isError (review I1) ---------------
+  {
+    mcp::McpServer askServer(tm, {"ask_user"});
+    (void)call(askServer,
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})");
+    Json::Value r = call(askServer,
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ask_user","arguments":{"question":"hi"}}})");
+    CHECK(r["result"]["isError"].asBool());
+    CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
+  }
+
+  // --- 34. surface filters on LOADED plugins, not the manifest (I2) -------
+  {
+    // findLibraryPath falls back to CWD-relative tools/lib — park in an
+    // empty dir so every resolution path misses and dlopens genuinely fail.
+    const auto preCwd = std::filesystem::current_path();
+    const auto emptyDir =
+        std::filesystem::temp_directory_path() /
+        ("mcp_empty_cwd_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(emptyDir);
+    std::filesystem::current_path(emptyDir);
+    auto tmBroken = std::make_shared<nexus::ToolManager>();
+    tmBroken->setPluginLibDir("/nonexistent-lib-dir");
+    (void)tmBroken->loadFromFile(NEXUS_SOURCE_DIR "/tools/tools.json",
+                                 /*force=*/true);
+    mcp::McpServer deadSurface(tmBroken, {});
+    (void)call(deadSurface,
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})");
+    Json::Value list = call(deadSurface,
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
+    CHECK(list["result"]["tools"].size() == 0);  // dead .so must not be advertised
+    std::filesystem::current_path(preCwd);
+    std::filesystem::remove_all(emptyDir);
+  }
+
   if (failures > 0) {
     std::printf("mcp_server core: %d failure(s)\n", failures);
     return 1;
