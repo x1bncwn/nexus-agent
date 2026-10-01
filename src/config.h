@@ -5,6 +5,7 @@
 // section shape.
 
 #include <string>
+#include <vector>
 
 #include "core/llama_client.h"
 
@@ -19,6 +20,10 @@ struct Config {
   std::string toolsConfigPath = "tools/tools.json";
   std::string toolsLibDir = "tools/lib";
   std::string theme = "claude";  // friendly name → nexus::themeFromName
+  // MCP serve-mode surface (Stage 1 outbound): when non-empty, REPLACES
+  // the curated default tool list exposed over --mcp-serve (see
+  // plans/2026-09-30-mcp-bridge-stage1-design.md). Empty = defaults.
+  std::vector<std::string> mcpExpose;
 };
 
 // Load `path`, then apply `overlayPath` on top when it exists (overlay is

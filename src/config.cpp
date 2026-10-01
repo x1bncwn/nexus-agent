@@ -347,6 +347,17 @@ bool loadConfig(const std::string& path, const std::string& overlayPath, Config&
   if (merged.isMember("tools_lib_dir"))
     out.toolsLibDir = merged["tools_lib_dir"].asString();
   out.theme = merged.get("theme", out.theme).asString();
+  // MCP serve surface: non-empty array REPLACES the curated defaults;
+  // absent or empty leaves the curated list (empty vector = defaults).
+  if (merged.isMember("mcp") && merged["mcp"].isObject()) {
+    const Json::Value& expose = merged["mcp"].get("expose", Json::Value());
+    if (expose.isArray()) {
+      out.mcpExpose.clear();
+      for (const auto& name : expose) {
+        if (name.isString()) out.mcpExpose.push_back(name.asString());
+      }
+    }
+  }
   applyInference(merged.get("inference", Json::Value()), out.llama);
   return true;
 }

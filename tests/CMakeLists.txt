@@ -45,6 +45,7 @@ add_test(NAME tools COMMAND test_tools)
 # ---- MCP serve-mode protocol (Stage 1 outbound, plans/2026-09-30-*) -----------
 add_executable(test_mcp_server EXCLUDE_FROM_ALL test_mcp_server.cpp
   ../src/mcp/mcp_server.cpp
+  ../src/config.cpp
   ../src/tools/tool_manager.cpp
   ../src/tools/job_registry.cpp
   ../src/tools/skill_manager.cpp

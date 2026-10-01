@@ -15,6 +15,7 @@
 
 #include <json/json.h>
 
+#include "config.h"
 #include "mcp/mcp_server.h"
 #include "tools/tool_manager.h"
 
@@ -312,6 +313,55 @@ int main() {
       }
       CHECK(n == 2);
     }
+  }
+
+  // --- 25-27. config: mcp.expose parsing (schema-validated) --------------
+  {
+    // chdir to the source root so the loader's schema check is ACTIVE
+    // (schemas/ is CWD-relative; root schema is additionalProperties:false,
+    // so these tests also pin the schema's mcp entry).
+    const auto oldCwd = std::filesystem::current_path();
+    std::filesystem::current_path(NEXUS_SOURCE_DIR);
+    const std::string cfgPath =
+        (std::filesystem::temp_directory_path() /
+         ("mcp_cfg_" + std::to_string(::getpid()) + ".json"))
+            .string();
+    {
+      std::ofstream o(cfgPath);
+      o << R"({"mcp":{"expose":["read_file","glob"]}})";
+    }
+    agent::Config cfg;
+    CHECK(agent::loadConfig(cfgPath, "", cfg));
+    CHECK(cfg.mcpExpose.size() == 2);
+    CHECK(cfg.mcpExpose[0] == "read_file");
+    CHECK(cfg.mcpExpose[1] == "glob");
+
+    {  // 26. absent mcp key -> curated defaults (empty vector)
+      { std::ofstream o(cfgPath); o << R"({})"; }  // flush on scope exit
+      agent::Config cfg2;
+      CHECK(agent::loadConfig(cfgPath, "", cfg2));
+      CHECK(cfg2.mcpExpose.empty());
+    }
+    {  // 27. non-array expose -> schema rejects, loadConfig false
+      { std::ofstream o(cfgPath); o << R"({"mcp":{"expose":"x"}})"; }
+      agent::Config cfg3;
+      CHECK(!agent::loadConfig(cfgPath, "", cfg3));
+    }
+    std::filesystem::remove(cfgPath);
+    std::filesystem::current_path(oldCwd);
+  }
+
+  // --- 28. exposeList replaces the default surface ------------------------
+  {
+    mcp::McpServer one(tm, {"read_file"});
+    Json::Value r = call(one,
+        R"({"jsonrpc":"2.0","id":30,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})");
+    (void)r;
+    Json::Value list = call(one,
+        R"({"jsonrpc":"2.0","id":31,"method":"tools/list"})");
+    const Json::Value& tools = list["result"]["tools"];
+    CHECK(tools.size() == 1);
+    CHECK(jstr(tools[0]["name"]) == "read_file");
   }
 
   if (failures > 0) {

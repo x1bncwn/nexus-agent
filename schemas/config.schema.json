@@ -12,6 +12,15 @@
     "theme": {
       "type": "string"
     },
+    "mcp": {
+      "type": "object",
+      "properties": {
+        "expose": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
     "inference": {
       "type": "object",
       "properties": {

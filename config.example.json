@@ -30,5 +30,22 @@
     ]
   },
   "tools_config_path": "tools/tools.json",
-  "tools_lib_dir": "tools/lib"
+  "tools_lib_dir": "tools/lib",
+  "mcp": {
+    "expose": [
+      "edit_file",
+      "glob",
+      "grep",
+      "job_kill",
+      "job_list",
+      "job_output",
+      "read_file",
+      "shell",
+      "think",
+      "todo",
+      "web_fetch",
+      "web_search",
+      "write_file"
+    ]
+  }
 }
