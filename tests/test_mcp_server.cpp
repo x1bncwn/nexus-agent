@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <json/json.h>
@@ -221,6 +222,96 @@ int main() {
     Json::Value r = call(server,
         R"({"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"read_file","arguments":"foo"}})");
     CHECK(r["result"]["isError"].asBool());
+  }
+
+  // --- 18/19/20/21. run() loop: EOF, jobs, lifecycle, oversized lines ----
+  {
+    // 18. empty stdin -> exit 0, nothing written
+    mcp::McpServer emptyRun(tm, {});
+    std::istringstream in;
+    std::ostringstream out;
+    CHECK(emptyRun.run(in, out) == 0);
+    CHECK(out.str().empty());
+
+    // 19. background shell + job_output (ids are <kind>-N: first is shell-1)
+    {
+      mcp::McpServer jobsServer(tm, {});
+      std::istringstream jin(
+          R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})"
+          "\n"
+          R"({"jsonrpc":"2.0","method":"notifications/initialized"})"
+          "\n"
+          R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell","arguments":{"bin":"echo","args":["hello-from-job"],"background":true}}})"
+          "\n"
+          R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"job_output","arguments":{"job_id":"shell-1","wait":true,"timeout_ms":4000}}})"
+          "\n");
+      std::ostringstream jout;
+      CHECK(jobsServer.run(jin, jout) == 0);
+      std::istringstream lines(jout.str());
+      std::string l;
+      std::vector<Json::Value> rs;
+      while (std::getline(lines, l)) {
+        Json::CharReaderBuilder b;
+        std::unique_ptr<Json::CharReader> r(b.newCharReader());
+        Json::Value v;
+        CHECK(r->parse(l.data(), l.data() + l.size(), &v, nullptr));
+        rs.push_back(v);
+      }
+      CHECK(rs.size() == 3);  // notification produced no line
+      CHECK(rs[0]["id"].asInt() == 1);
+      CHECK(rs[1]["id"].asInt() == 2);
+      CHECK(jstr(rs[1]["result"]["content"][0]["text"]).find(
+                "Background job shell-1 started") != std::string::npos);
+      CHECK(rs[2]["id"].asInt() == 3);
+      CHECK(!rs[2]["result"]["isError"].asBool());
+      CHECK(jstr(rs[2]["result"]["content"][0]["text"]).find(
+                "hello-from-job") != std::string::npos);
+    }
+
+    // 20. EOF kills live jobs: spawn sleep 30, close stdin, assert reaped
+    {
+      mcp::McpServer killServer(tm, {});
+      std::istringstream kin(
+          R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})"
+          "\n"
+          R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell","arguments":{"bin":"sleep","args":["30"],"background":true}}})"
+          "\n");
+      std::ostringstream kout;
+      CHECK(killServer.run(kin, kout) == 0);
+      // killAll (blocking reap) ran at EOF: no unreaped child remains. A
+      // still-running orphan would show up as waitpid > 0 here.
+      int st = 0;
+      CHECK(waitpid(-1, &st, WNOHANG) == -1);
+    }
+
+    // 21. oversized line (>1MiB) -> -32600, loop survives
+    {
+      mcp::McpServer bigServer(tm, {});
+      const std::string filler(1 << 20, 'x');
+      std::istringstream bin(
+          "{" + filler + "\n" +
+          R"({"jsonrpc":"2.0","id":1,"method":"ping"})" + "\n");
+      std::ostringstream bout;
+      CHECK(bigServer.run(bin, bout) == 0);
+      std::istringstream lines(bout.str());
+      std::string l;
+      int n = 0;
+      while (std::getline(lines, l)) {
+        Json::CharReaderBuilder b;
+        std::unique_ptr<Json::CharReader> r(b.newCharReader());
+        Json::Value v;
+        CHECK(r->parse(l.data(), l.data() + l.size(), &v, nullptr));
+        if (n == 0) {
+          CHECK(v["error"]["code"].asInt() == -32600);
+          CHECK(v["id"].isNull());
+        } else {
+          CHECK(v["id"].asInt() == 1);
+          CHECK(v["result"].isObject());
+        }
+        ++n;
+      }
+      CHECK(n == 2);
+    }
   }
 
   if (failures > 0) {

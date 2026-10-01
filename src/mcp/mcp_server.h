@@ -23,12 +23,15 @@
 //   - Lifetime: the ToolManager must outlive this object; both are
 //     typically owned by the serve-mode entry in main.cpp.
 
+#include <csignal>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace nexus {
+class JobRegistry;
+class SkillManager;
 class ToolManager;
 }
 
@@ -46,6 +49,21 @@ class McpServer {
   explicit McpServer(std::shared_ptr<nexus::ToolManager> tm,
                      const std::vector<std::string>& exposeList);
 
+  // The serve loop: reads ndjson lines from `in` until EOF or
+  // setStopRequested(), answers each request line on `out` (one JSON
+  // object per line, flushed), pumps the JobRegistry at every request
+  // boundary, and at exit kills + reaps any live jobs (JobRegistry
+  // killAll is blocking). Lines larger than 1 MiB are drained and
+  // answered -32600 (memory fence). Returns the process exit code (0).
+  // NOTE: a stop request arriving while blocked on a read with no
+  // inbound data is honored at the next line boundary — stdin EOF is
+  // the primary shutdown path (stdio MCP clients close stdin first).
+  int run(std::istream& in, std::ostream& out);
+
+  // Marks the loop for exit; safe to call from a signal handler
+  // (writes a volatile sig_atomic_t).
+  void setStopRequested() { stopRequested_ = 1; }
+
   // Handle one ndjson line. Returns the serialized JSON-RPC response
   // (compact, WITHOUT trailing newline) for requests, or std::nullopt for
   // notifications and unknown notifications. Never throws; malformed
@@ -59,6 +77,9 @@ class McpServer {
   std::shared_ptr<nexus::ToolManager> tm_;
   std::vector<std::string> exposed_;  // effective surface, sorted
   bool initialized_ = false;
+  volatile std::sig_atomic_t stopRequested_ = 0;
+  std::shared_ptr<nexus::JobRegistry> jobs_;
+  std::shared_ptr<nexus::SkillManager> skills_;
 };
 
 }  // namespace mcp

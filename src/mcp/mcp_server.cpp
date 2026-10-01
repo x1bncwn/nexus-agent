@@ -13,7 +13,12 @@
 
 #include <json/json.h>
 
+#include <istream>
+#include <ostream>
+
 #include "core/logger.hpp"
+#include "tools/job_registry.h"
+#include "tools/skill_manager.h"
 #include "tools/tool_manager.h"
 
 namespace mcp {
@@ -55,7 +60,20 @@ const std::vector<std::string>& McpServer::defaultExpose() {
 
 McpServer::McpServer(std::shared_ptr<nexus::ToolManager> tm,
                      const std::vector<std::string>& exposeList)
-    : tm_(std::move(tm)) {
+    : tm_(std::move(tm)),
+      jobs_(std::make_shared<nexus::JobRegistry>()),
+      skills_(std::make_shared<nexus::SkillManager>()) {
+  // Serve-mode state seeding: jobs (pumped at request boundaries in
+  // run()), the real skill registry (read-only disk discovery — ready
+  // if `skill` is ever exposed), and the fixed owner-session fence.
+  // NOT seeded: ContextManager (no DB in serve mode), ask handler,
+  // self-prompt handler, subagent runner — the actor-coupled paths.
+  if (tm_) {
+    tm_->setJobRegistry(jobs_);
+    tm_->setSkillManager(skills_);
+    tm_->setSession("mcp");
+    tm_->pushStateToPlugins();
+  }
   if (exposeList.empty()) {
     exposed_ = defaultExpose();
   } else {
@@ -195,6 +213,48 @@ std::optional<std::string> McpServer::handleLine(const std::string& line) {
   }
 
   return serialize(errorResult(id, -32601, "Method not found: " + method));
+}
+
+int McpServer::run(std::istream& in, std::ostream& out) {
+  // Memory fence: a single line is capped at 1 MiB. Accumulation stops
+  // at the cap but the rest of the line is drained to its newline so
+  // the next message stays in frame.
+  static constexpr size_t kMaxLineBytes = 1 << 20;
+  for (;;) {
+    if (stopRequested_) break;
+    std::string line;
+    bool oversized = false;
+    bool sawEof = false;
+    int c = std::char_traits<char>::eof();
+    while ((c = in.rdbuf()->sbumpc()) != std::char_traits<char>::eof()) {
+      if (c == '\n') break;
+      if (line.size() < kMaxLineBytes) {
+        line.push_back(static_cast<char>(c));
+      } else {
+        oversized = true;
+      }
+    }
+    if (c == std::char_traits<char>::eof()) sawEof = true;
+    if (line.empty() && !oversized && sawEof) break;  // clean EOF
+
+    if (oversized) {
+      out << serialize(errorResult(Json::Value(), -32600,
+                                   "Invalid Request: line exceeds 1 MiB"))
+          << '\n';
+      out.flush();
+    } else {
+      if (jobs_) jobs_->pump();  // request boundary: settle job state
+      auto resp = handleLine(line);
+      if (resp.has_value()) {
+        out << *resp << '\n';
+        out.flush();
+      }
+      if (jobs_) jobs_->pump();  // post-request: settle just-exited jobs
+    }
+    if (sawEof) break;
+  }
+  if (jobs_) jobs_->killAll();  // blocking TERM->KILL reap; dtor parity
+  return 0;
 }
 
 }  // namespace mcp
