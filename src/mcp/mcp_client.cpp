@@ -114,18 +114,22 @@ std::string McpClient::normalizeServerName(const std::string& raw) {
 namespace {
 
 // Drain the child's stderr when poll reports it readable (capped tail).
+// The fd is NONBLOCKING (set after fork, JobRegistry capture parity): a
+// sustained firehose (npm/npx servers are loud) must surface as EAGAIN
+// here, never as an infinite loop of full blocking reads — the request
+// deadline lives in readLine's caller, and a blocking fd would defeat it
+// (review I2: the worker wedged with no Esc path).
 void drainStderr(int fd, std::string& tail) {
   char buf[4096];
   for (;;) {
     const ssize_t n = ::read(fd, buf, sizeof(buf));
-    if (n <= 0) break;
+    if (n <= 0) break;  // EAGAIN (drained) / EOF / error: done this wake
     if (tail.size() < kStderrCap) {
       const std::size_t room = kStderrCap - tail.size();
       tail.append(buf, static_cast<std::size_t>(n) < room
                            ? static_cast<std::size_t>(n)
                            : room);
     }
-    if (n < static_cast<ssize_t>(sizeof(buf))) break;
   }
 }
 
@@ -371,6 +375,10 @@ bool McpClient::connect(int connectTimeoutMs) {
   stdinFd_ = inPipe[1];
   stdoutFd_ = outPipe[0];
   stderrFd_ = errPipe[0];
+  // Nonblocking stderr: drainStderr's EAGAIN break IS the deadline
+  // backstop (see drainStderr's comment).
+  const int fl = ::fcntl(stderrFd_, F_GETFL, 0);
+  ::fcntl(stderrFd_, F_SETFL, fl | O_NONBLOCK);
   childPid_ = pid;
   spawned_ = true;
 
@@ -518,8 +526,14 @@ std::vector<ConnResult> McpClientManager::connectAll(
 }
 
 void McpClientManager::shutdownAll() {
+  // NOTE: clients are NOT destroyed here. The registered virtuals'
+  // dispatchers capture raw client pointers, and the header contract
+  // promises "a dispatcher call after shutdownAll() returns 'Error: ...
+  // not connected', never UB — client state stays valid until MANAGER
+  // destruction". Shutting down closes pipes + reaps children (the
+  // resource-freeing half); the objects stay alive so that contract
+  // holds. ~McpClientManager frees them.
   for (auto& c : clients_) c->shutdown();
-  clients_.clear();
 }
 
 }  // namespace mcp

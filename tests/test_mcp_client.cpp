@@ -193,14 +193,35 @@ static void testMcpClientProtocol() {
     CHECK(r.find("not connected") != std::string::npos);
   }
 
-  // 10. never-answers server: callTool times out, child NOT killed
+  // 10. mid-session stall: tools/call times out, child NOT killed,
+  // connection still usable for the next request (spec failure
+  // semantic 4 — the "(server left running)" path).
   {
-    mcp::McpClient c("sleeper", pyArgv("import sys,time\n"
-                                       "[sys.stdin.readline() for _ in range(9)]\n"
-                                       "time.sleep(300)\n"),
-                     {});
-    CHECK(c.connect(1000) == false || true);  // connect() may fail on handshake timeout — either way:
-    if (!c.alive()) { c.shutdown(); }
+    const char* script =
+        "import sys,json,threading,time\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    if req.get('method')=='tools/call':\n"
+        "        time.sleep(300)  # stall this call; never answer it\n"
+        "        continue\n"
+        "    if req.get('method')=='tools/list':\n"
+        "        send({'jsonrpc':'2.0','id':req['id'],'result':{'tools':[]}})\n"
+        "    else:\n"
+        "        send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
+    mcp::McpClient c("staller", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("anything", args, 1500);
+    CHECK(r.rfind("Error:", 0) == 0);
+    CHECK(r.find("timed out") != std::string::npos);
+    CHECK(c.alive());  // timed-out call must NOT kill the child
+    auto tools = c.listTools(10000);  // connection usable afterwards
+    CHECK(tools.empty());
+    c.shutdown();
   }
 
   // 11. notification + garbage interleave before the response
@@ -271,6 +292,36 @@ static void testMcpClientProtocol() {
     CHECK(r.find("1 MiB") != std::string::npos);
     CHECK(c.alive());
     CHECK(c.listTools(20000).empty());  // 'tools' absent -> parsed as none, no Error
+    c.shutdown();
+  }
+
+  // 10b. stderr firehose must not wedge the client (review I2): a
+  // server spamming stderr sustainably during a stalled tools/call —
+  // callTool must still return within its budget (nonblocking stderr
+  // drain, JobRegistry parity), not loop forever on full 4096-byte reads.
+  {
+    const char* script =
+        "import sys,json,threading,time\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "def spam():\n"
+        "    pad='x'*4096\n"
+        "    while True: sys.stderr.write(pad); sys.stderr.flush()\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    if req.get('method')=='tools/call':\n"
+        "        threading.Thread(target=spam,daemon=True).start()\n"
+        "        time.sleep(300)\n"
+        "        continue\n"
+        "    send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
+    mcp::McpClient c("firehose", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("anything", args, 2500);
+    CHECK(r.rfind("Error:", 0) == 0);
+    CHECK(r.find("timed out") != std::string::npos);
     c.shutdown();
   }
 
@@ -503,11 +554,19 @@ static void testManager() {
   }
 
   // 22. shutdownAll: no orphaned children (Stage-1 test-20 parity).
-  // Shutdown the test-18 manager too: its fixture child is still live
-  // until its scope ends (the lifetime contract: post-shutdown tool
-  // calls return "Error: ... not connected", never UB).
+  // Shutdown the test-18 manager here AND pin its lifetime contract:
+  // its registered virtual must answer "Error: ... not connected"
+  // after shutdownAll, repeatedly (objects stay valid; no freed state).
   {
+    CHECK(tm->isToolLoaded("mcp__fixture__read_file"));
     mgr.shutdownAll();
+    Json::Value args(Json::objectValue);
+    args["path"] = "/etc/hostname";
+    const std::string r1 = tm->executeTool("mcp__fixture__read_file", args);
+    const std::string r2 = tm->executeTool("mcp__fixture__read_file", args);
+    CHECK(r1.rfind("Error:", 0) == 0);
+    CHECK(r1.find("not connected") != std::string::npos);
+    CHECK(r2 == r1);
   }
   {
     mcp::McpClientManager mgr5;
