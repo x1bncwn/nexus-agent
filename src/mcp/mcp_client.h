@@ -32,6 +32,7 @@
 
 #include <json/json.h>
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -77,7 +78,7 @@ class McpClient {
   std::string callTool(const std::string& name, const Json::Value& args,
                        int timeoutMs);
 
-  bool alive() const;
+  bool alive();       // child process up (pre- or post-handshake)
   void shutdown();  // stdin EOF, TERM, 2s KILL grace, reap (idempotent)
 
   const std::string& name() const { return name_; }  // RAW server name
@@ -87,6 +88,20 @@ class McpClient {
   static std::string normalizeServerName(const std::string& raw);
 
  private:
+  // Internals (all caller-thread; no locking — single-threaded-by-
+  // convention per the class contract).
+  static int64_t nowMs();
+  bool writeLine(const std::string& line);
+  // One line from the child's stdout. False on EOF/death; timedOut when
+  // the budget expired; oversized when the line exceeded 1 MiB (rest
+  // drained — the connection stays in frame).
+  bool readLine(int timeoutMs, bool* timedOut, bool* oversized,
+                std::string* out);
+  // One serial JSON-RPC exchange: send, skip unsolicited/mismatched
+  // lines, match the id. ok=false fills `error` with an "Error: ..." text.
+  bool request(const std::string& method, const Json::Value& params,
+               int timeoutMs, Json::Value* result, std::string* error);
+
   std::string name_;
   std::vector<std::string> argv_;
   std::map<std::string, std::string> envOverrides_;
@@ -98,6 +113,9 @@ class McpClient {
   int nextRequestId_ = 1;
   bool connected_ = false;
   bool spawned_ = false;
+  std::string lineBuf_;     // partial stdout bytes between readLine calls
+  bool overBudget_ = false; // lineBuf_ hit the cap: drain to newline
+  std::string stderrTail_;  // capped child-stderr tail (logged at shutdown)
 };
 
 // One entry per configured server after connectAll (operator-facing: RAW

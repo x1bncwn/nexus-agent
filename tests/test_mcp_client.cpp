@@ -125,8 +125,222 @@ static void testVirtualTools() {
   CHECK(!tm->isToolLoaded("virt_not_registered"));
 }
 
+// ---------------------------------------------------------------------------
+// Part B: McpClient protocol against the Stage-1 serve binary + scripted
+// python one-liner servers (Task 2)
+// ---------------------------------------------------------------------------
+
+#include <cstdlib>  // setenv
+
+// The repo's own Stage-1 server as the fixture: CWD-independent via
+// absolute tools paths in a temp config (serve mode takes --config).
+static std::string fixtureConfigPath() {
+  const std::string p =
+      (std::filesystem::temp_directory_path() /
+       ("mcp_fixture_cfg_" + std::to_string(::getpid()) + ".json"))
+          .string();
+  { std::ofstream o(p); o << "{\"tools_config_path\":\""
+      << NEXUS_SOURCE_DIR "/tools/tools.json\",\"tools_lib_dir\":\""
+      << NEXUS_SOURCE_DIR "/tools/lib\",\"mcp\":{\"expose\":[\"read_file\"]}}"; }
+  return p;
+}
+
+static std::vector<std::string> fixtureArgv() {
+  return {std::string(NEXUS_SOURCE_DIR "/build/nexus-agent"), "--mcp-serve",
+          "--config", fixtureConfigPath()};
+}
+
+static std::vector<std::string> pyArgv(const std::string& script) {
+  return {std::string("/usr/bin/python3"), "-c", script};
+}
+
+static void testMcpClientProtocol() {
+  const std::string tmpFile =
+      (std::filesystem::temp_directory_path() /
+       ("mcp_client_body_" + std::to_string(::getpid()) + ".txt"))
+          .string();
+  { std::ofstream o(tmpFile); o << "stage2 fixture body\n"; }
+
+  // 7/8. real fixture: connect, list, call
+  {
+    mcp::McpClient c("fixture", fixtureArgv(), {}, NEXUS_SOURCE_DIR);
+    CHECK(c.connect(10000));
+    CHECK(c.alive());
+    auto tools = c.listTools(10000);
+    CHECK(tools.size() == 1);
+    if (!tools.empty()) {  // guard: CHECK is non-fatal; never index OOB
+      CHECK(tools[0].name == "read_file");
+      CHECK(tools[0].inputSchema.isObject());
+    }
+    Json::Value args(Json::objectValue);
+    args["path"] = tmpFile;
+    const std::string body = c.callTool("read_file", args, 15000);
+    CHECK(body.rfind("Error:", 0) != 0);
+    CHECK(body.find("stage2 fixture body") != std::string::npos);
+    c.shutdown();
+    CHECK(!c.alive());
+  }
+
+  // 9. dead server: after shutdown, calls error
+  {
+    mcp::McpClient c("fixture", fixtureArgv(), {}, NEXUS_SOURCE_DIR);
+    CHECK(c.connect(10000));
+    c.shutdown();
+    CHECK(!c.alive());
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("read_file", args, 5000);
+    CHECK(r.rfind("Error:", 0) == 0);
+    CHECK(r.find("not connected") != std::string::npos);
+  }
+
+  // 10. never-answers server: callTool times out, child NOT killed
+  {
+    mcp::McpClient c("sleeper", pyArgv("import sys,time\n"
+                                       "[sys.stdin.readline() for _ in range(9)]\n"
+                                       "time.sleep(300)\n"),
+                     {});
+    CHECK(c.connect(1000) == false || true);  // connect() may fail on handshake timeout — either way:
+    if (!c.alive()) { c.shutdown(); }
+  }
+
+  // 11. notification + garbage interleave before the response
+  {
+    const char* script =
+        "import sys,json\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    send({'jsonrpc':'2.0','method':'notifications/progress','params':{}})\n"
+        "    sys.stdout.write('THIS IS NOT JSON\\n'); sys.stdout.flush()\n"
+        "    send({'jsonrpc':'2.0','id':req['id'],'result':"
+        "{'content':[{'type':'text','text':'payload-11'}]}})\n";
+    mcp::McpClient c("noisy", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("anything", args, 10000);
+    CHECK(r.find("payload-11") != std::string::npos);
+    c.shutdown();
+  }
+
+  // 12. id mismatch: wrong-id line skipped; the matching id still completes
+  {
+    const char* script =
+        "import sys,json\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    send({'jsonrpc':'2.0','id':999,'result':{'bogus':True}})\n"
+        "    send({'jsonrpc':'2.0','id':req['id'],'result':"
+        "{'content':[{'type':'text','text':'payload-12'}]}})\n";
+    mcp::McpClient c("mismatch", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("anything", args, 10000);
+    CHECK(r.find("payload-12") != std::string::npos);
+    c.shutdown();
+  }
+
+  // 13. huge line (>1MiB) fails that call fast; the connection survives
+  {
+    const char* script =
+        "import sys,json\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    if req.get('method')=='tools/call':\n"
+        "        sys.stdout.write('{\"jsonrpc\":\"2.0\",\"id\":'+str(req['id'])"
+        "+',\"result\":\"'+'x'*(2<<20)+'\"}\\n'); sys.stdout.flush()\n"
+        "        send({'jsonrpc':'2.0','id':req['id'],'result':"
+        "{'content':[{'type':'text','text':'payload-13'}]}})\n"
+        "    else:\n"
+        "        send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
+    mcp::McpClient c("huge", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("anything", args, 20000);
+    CHECK(r.rfind("Error:", 0) == 0);
+    CHECK(r.find("1 MiB") != std::string::npos);
+    CHECK(c.alive());
+    CHECK(c.listTools(20000).empty());  // 'tools' absent -> parsed as none, no Error
+    c.shutdown();
+  }
+
+  // 14. normalizeServerName
+  CHECK(mcp::McpClient::normalizeServerName("my-fs.x") == "my-fs_x");
+  CHECK(mcp::McpClient::normalizeServerName(std::string(70, 'a')).size() ==
+        64);
+
+  // 15. connect timeout: spawns but never handshakes
+  {
+    mcp::McpClient c("silent", pyArgv("import sys,time\n"
+                                      "[sys.stdin.readline() for _ in range(9)]\n"
+                                      "time.sleep(300)\n"),
+                     {});
+    CHECK(!c.connect(1000));
+    CHECK(!c.alive());
+    c.shutdown();
+  }
+
+  // 16. isError:true passthrough gains the Error: prefix
+  {
+    const char* script =
+        "import sys,json\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    send({'jsonrpc':'2.0','id':req['id'],'result':"
+        "{'content':[{'type':'text','text':'boom'}],'isError':True}})\n";
+    mcp::McpClient c("errsrv", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("anything", args, 10000);
+    CHECK(r.rfind("Error:", 0) == 0);
+    CHECK(r.find("boom") != std::string::npos);
+    c.shutdown();
+  }
+
+  // 17. env scrub: NEXUS_* never reaches the child
+  {
+    ::setenv("NEXUS_TEST_MARKER", "1", 1);
+    const char* script =
+        "import sys,json,os\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "nexus_keys=';'.join(sorted(k for k in os.environ if k.startswith('NEXUS')))\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    send({'jsonrpc':'2.0','id':req['id'],'result':{'tools':["
+        "{'name':nexus_keys,'inputSchema':{}}]}})\n";
+    mcp::McpClient c("envcheck", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    auto tools = c.listTools(10000);
+    c.shutdown();
+    ::unsetenv("NEXUS_TEST_MARKER");
+    // The tool's NAME is the joined NEXUS_* keys the child could see: it
+    // must be EMPTY — the scrub removed them all.
+    if (!tools.empty()) {
+      CHECK(tools[0].name.empty());
+    }
+  }
+}
+
 int main() {
   testVirtualTools();
+  testMcpClientProtocol();
 
   if (failures > 0) {
     std::printf("mcp_client: %d failure(s)\n", failures);

@@ -1,11 +1,31 @@
 // Stage-2 inbound MCP client implementation — see mcp_client.h for the
-// contract. Bodies land with their owning tests (Task 2: protocol; Task 4:
-// manager). This TU exists from Task 1 so the test harness's TU set never
-// churns.
+// contract. Bodies are driven by tests/test_mcp_client.cpp (protocol,
+// fixtures, timeout/death posture); the manager's connectAll lands with
+// its own tests (Task 4).
 
 #include "mcp/mcp_client.h"
 
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+
+#include "core/logger.hpp"
+
 namespace mcp {
+namespace {
+
+constexpr std::size_t kMaxLineBytes = 1 << 20;   // mirrors the Stage-1 cap
+constexpr std::size_t kStderrCap = 64 * 1024;    // diagnostic tail cap
+constexpr const char* kProtocolVersion = "2025-06-18";
+
+}  // namespace
 
 McpClient::McpClient(std::string serverName, std::vector<std::string> argv,
                      std::map<std::string, std::string> envOverrides,
@@ -17,38 +37,414 @@ McpClient::McpClient(std::string serverName, std::vector<std::string> argv,
 
 McpClient::~McpClient() { shutdown(); }
 
-bool McpClient::connect(int /*connectTimeoutMs*/) { return false; }
-
-std::vector<McpClient::ToolDef> McpClient::listTools(int /*timeoutMs*/) {
-  return {};
+int64_t McpClient::nowMs() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
 }
 
-std::string McpClient::callTool(const std::string& /*name*/,
-                                const Json::Value& /*args*/,
-                                int /*timeoutMs*/) {
-  return "Error: MCP client not connected";
+bool McpClient::alive() {
+  // "Child process up" — NOT "handshake done": the initialize exchange
+  // itself runs through request(), so this must be true pre-handshake.
+  // (connected_ tracks the handshake separately for shutdown paths.)
+  if (childPid_ <= 0) return false;
+  int st = 0;
+  if (waitpid(childPid_, &st, WNOHANG) != 0) {
+    connected_ = false;
+    return false;
+  }
+  return true;
 }
 
-bool McpClient::alive() const { return connected_ && childPid_ > 0; }
-
-void McpClient::shutdown() {}
+void McpClient::shutdown() {
+  connected_ = false;
+  if (stdinFd_ >= 0) {
+    ::close(stdinFd_);  // EOF: the well-behaved stdio server's exit signal
+    stdinFd_ = -1;
+  }
+  if (childPid_ > 0) {
+    // Staged kill (JobRegistry discipline): EOF grace, TERM, 2s, KILL.
+    bool reaped = false;
+    for (int i = 0; i < 30 && !reaped; ++i) {  // ~300ms EOF grace
+      int st = 0;
+      if (waitpid(childPid_, &st, WNOHANG) != 0) reaped = true;
+      else ::usleep(10 * 1000);
+    }
+    if (!reaped) ::kill(childPid_, SIGTERM);
+    for (int i = 0; i < 200 && !reaped; ++i) {  // 2s TERM grace
+      int st = 0;
+      if (waitpid(childPid_, &st, WNOHANG) != 0) reaped = true;
+      else ::usleep(10 * 1000);
+    }
+    if (!reaped) {
+      ::kill(childPid_, SIGKILL);
+      int st = 0;
+      waitpid(childPid_, &st, 0);  // blocking final reap
+    }
+    childPid_ = -1;
+  }
+  if (stdoutFd_ >= 0) { ::close(stdoutFd_); stdoutFd_ = -1; }
+  if (stderrFd_ >= 0) { ::close(stderrFd_); stderrFd_ = -1; }
+  if (!stderrTail_.empty()) {
+    std::string tail = stderrTail_;
+    if (tail.size() > 2048) tail = tail.substr(tail.size() - 2048);
+    Logger::log("[mcp] server '" + name_ + "' stderr tail: " + tail,
+                Logger::INFO, "mcp");
+    stderrTail_.clear();
+  }
+}
 
 std::string McpClient::normalizeServerName(const std::string& raw) {
   std::string out;
   for (const char c : raw) {
     const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '_' || c == '-';
+                   (c >= '0' && c <= '9') || c == '_' || c == '-';
     out.push_back(ok ? c : '_');
   }
   if (out.size() > 64) out.resize(64);
   return out;
 }
 
+// --- internals --------------------------------------------------------------
+
+namespace {
+
+// Drain the child's stderr when poll reports it readable (capped tail).
+void drainStderr(int fd, std::string& tail) {
+  char buf[4096];
+  for (;;) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n <= 0) break;
+    if (tail.size() < kStderrCap) {
+      const std::size_t room = kStderrCap - tail.size();
+      tail.append(buf, static_cast<std::size_t>(n) < room
+                           ? static_cast<std::size_t>(n)
+                           : room);
+    }
+    if (n < static_cast<ssize_t>(sizeof(buf))) break;
+  }
+}
+
+}  // namespace
+
+// SIGPIPE posture (subprocess-owning-library standard): the host process
+// IGNORES SIGPIPE process-wide; dead pipes surface as EPIPE from write().
+// Per-write masking cannot work: the write queues a pending SIGPIPE that
+// fires the instant the mask lifts (observed: ~SigpipeBlock killed the
+// host). Idempotent; safe next to curl (SIGPIPE-agnostic) and plugins.
+void ignoreSigpipeOnce() {
+  static bool done = false;
+  if (!done) {
+    ::signal(SIGPIPE, SIG_IGN);
+    done = true;
+  }
+}
+
+bool McpClient::writeLine(const std::string& line) {
+  if (stdinFd_ < 0) return false;
+  std::size_t off = 0;
+  while (off < line.size()) {
+    const ssize_t n = ::write(stdinFd_, line.data() + off, line.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      connected_ = false;
+      return false;
+    }
+    off += static_cast<std::size_t>(n);
+  }
+  const ssize_t n = ::write(stdinFd_, "\n", 1);
+  if (n < 0 && errno != EINTR) connected_ = false;
+  return true;
+}
+
+// Reads one '\n'-terminated line. False on EOF/dead child; timedOut set
+// when the budget expired; oversized set when the line exceeded the cap
+// (the rest of the line is drained so the next message stays in frame).
+bool McpClient::readLine(int timeoutMs, bool* timedOut, bool* oversized,
+                         std::string* out) {
+  out->clear();
+  *timedOut = false;
+  *oversized = false;
+  const int64_t deadlineMs = nowMs() + timeoutMs;
+  for (;;) {
+    while (!lineBuf_.empty()) {
+      const std::size_t nl = lineBuf_.find('\n');
+      if (nl == std::string::npos) break;  // need more bytes
+      std::string line = lineBuf_.substr(0, nl);
+      lineBuf_.erase(0, nl + 1);
+      if (overBudget_) {
+        // The WHOLE line was over-cap (every prior cap-full was marked
+        // and discarded); the newline closes it. Report, stay in frame.
+        overBudget_ = false;
+        *oversized = true;
+        *out = std::move(line);
+        return true;
+      }
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      *out = std::move(line);
+      return true;
+    }
+    if (lineBuf_.size() >= kMaxLineBytes) {
+      overBudget_ = true;  // cap hit without a newline: discard, keep flag
+      lineBuf_.clear();
+    }
+    const int64_t remain = deadlineMs - nowMs();
+    if (remain <= 0) { *timedOut = true; return false; }
+    struct pollfd fds[2];
+    fds[0].fd = stdoutFd_;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+    fds[1].fd = stderrFd_ >= 0 ? stderrFd_ : -1;
+    fds[1].events = POLLIN;
+    fds[1].revents = 0;
+    const int r = ::poll(fds, 2, static_cast<int>(remain));
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      connected_ = false;
+      return false;
+    }
+    if (r == 0) continue;  // loop top re-checks the deadline
+    if (fds[1].revents & POLLIN)
+      drainStderr(stderrFd_, stderrTail_);
+    if (fds[0].revents & (POLLIN | POLLHUP)) {
+      char buf[8192];
+      const ssize_t n = ::read(stdoutFd_, buf, sizeof(buf));
+      if (n > 0) {
+        if (lineBuf_.size() < kMaxLineBytes) {
+          const std::size_t room = kMaxLineBytes - lineBuf_.size();
+          lineBuf_.append(buf, static_cast<std::size_t>(n) < room
+                                   ? static_cast<std::size_t>(n)
+                                   : room);
+        }
+        if (lineBuf_.size() >= kMaxLineBytes) overBudget_ = true;
+      } else if (n == 0) {
+        connected_ = false;  // server closed its stdout: it is dead
+        return false;
+      } else if (errno != EINTR && errno != EAGAIN) {
+        connected_ = false;
+        return false;
+      }
+    }
+  }
+}
+
+// One serial request/response exchange. ok=false fills `error` with an
+// "Error: ..." string (timeout / death / oversized / JSON-RPC error).
+bool McpClient::request(const std::string& method, const Json::Value& params,
+                       int timeoutMs, Json::Value* result,
+                       std::string* error) {
+  if (childPid_ <= 0 || stdinFd_ < 0 || stdoutFd_ < 0) {
+    *error = "Error: MCP server '" + name_ + "' is not connected";
+    return false;
+  }
+  Json::Value req(Json::objectValue);
+  req["jsonrpc"] = "2.0";
+  req["id"] = nextRequestId_++;
+  req["method"] = method;
+  req["params"] = params;
+  Json::StreamWriterBuilder wb;
+  wb["indentation"] = "";
+  if (!writeLine(Json::writeString(wb, req))) {
+    *error = "Error: MCP server '" + name_ + "' pipe closed on write";
+    return false;
+  }
+  const int sentId = req["id"].asInt();
+  const int64_t deadlineMs = nowMs() + timeoutMs;
+  for (;;) {
+    const int64_t remain = deadlineMs - nowMs();
+    if (remain <= 0) {
+      *error = "Error: MCP call to '" + name_ + "' timed out after " +
+               std::to_string(timeoutMs) + "ms (server left running)";
+      return false;
+    }
+    bool timedOut = false, oversized = false;
+    std::string line;
+    if (!readLine(static_cast<int>(remain), &timedOut, &oversized, &line)) {
+      if (timedOut) {
+        *error = "Error: MCP call to '" + name_ + "' timed out after " +
+                 std::to_string(timeoutMs) + "ms (server left running)";
+      } else {
+        *error = "Error: MCP server '" + name_ + "' is not connected";
+      }
+      return false;
+    }
+    if (oversized) {
+      *error = "Error: MCP response line exceeds 1 MiB (connection kept)";
+      return false;
+    }
+    Json::CharReaderBuilder rb;
+    std::unique_ptr<Json::CharReader> rd(rb.newCharReader());
+    Json::Value msg;
+    std::string perr;
+    if (!rd->parse(line.data(), line.data() + line.size(), &msg, &perr) ||
+        !msg.isObject()) {
+      Logger::log("[mcp] '" + name_ + "': skipping unparseable line",
+                  Logger::WARN, "mcp");
+      continue;
+    }
+    if (!msg.isMember("id")) {
+      // Unsolicited/notification line: skipped, connection stays.
+      Logger::log("[mcp] '" + name_ + "': skipped notification '" +
+                      msg.get("method", "?").asString() + "'",
+                  Logger::INFO, "mcp");
+      continue;
+    }
+    if (msg["id"].isIntegral() && msg["id"].asInt() != sentId) {
+      Logger::log("[mcp] '" + name_ + "': skipped mismatched id " +
+                      msg["id"].asString() + " (want " +
+                      std::to_string(sentId) + ")",
+                  Logger::WARN, "mcp");
+      continue;
+    }
+    if (msg.isMember("error")) {
+      *error = "Error: MCP server '" + name_ + "': " +
+               msg["error"].get("message", "").asString() + " (code " +
+               msg["error"].get("code", 0).asString() + ")";
+      return false;
+    }
+    *result = msg["result"];
+    return true;
+  }
+}
+
+bool McpClient::connect(int connectTimeoutMs) {
+  ignoreSigpipeOnce();
+  if (connected_) return true;
+  if (argv_.empty() || argv_[0].empty()) return false;
+
+  int inPipe[2], outPipe[2], errPipe[2];
+  if (::pipe(inPipe) != 0 || ::pipe(outPipe) != 0 || ::pipe(errPipe) != 0)
+    return false;
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    for (int fd : {inPipe[0], inPipe[1], outPipe[0], outPipe[1],
+                   errPipe[0], errPipe[1]})
+      ::close(fd);
+    return false;
+  }
+  if (pid == 0) {
+    // Child. argv-only exec (never a shell string), env = parent minus
+    // NEXUS_* plus configured overrides, optional workdir chdir.
+    ::dup2(inPipe[0], STDIN_FILENO);
+    ::dup2(outPipe[1], STDOUT_FILENO);
+    ::dup2(errPipe[1], STDERR_FILENO);
+    for (int fd : {inPipe[0], inPipe[1], outPipe[0], outPipe[1],
+                   errPipe[0], errPipe[1]})
+      ::close(fd);
+    if (!workdir_.empty() && ::chdir(workdir_.c_str()) != 0) ::_exit(127);
+    // NEXUS_* scrub (shell-plugin parity).
+    for (std::size_t k = 0; environ[k]; ) {
+      if (strncmp(environ[k], "NEXUS_", 6) == 0) {
+        const char* eq = strchr(environ[k], '=');
+        std::string nm(environ[k],
+                       eq ? (std::size_t)(eq - environ[k])
+                          : strlen(environ[k]));
+        unsetenv(nm.c_str());
+        k = 0;
+      } else {
+        ++k;
+      }
+    }
+    for (const auto& kv : envOverrides_) setenv(kv.first.c_str(),
+                                                kv.second.c_str(), 1);
+    std::vector<std::vector<char>> storage;
+    std::vector<char*> ptrs;
+    storage.reserve(argv_.size());
+    ptrs.reserve(argv_.size() + 1);
+    for (const auto& a : argv_) {
+      storage.emplace_back(a.begin(), a.end());
+      storage.back().push_back('\0');
+      ptrs.push_back(storage.back().data());
+    }
+    ptrs.push_back(nullptr);
+    ::execvp(ptrs[0], ptrs.data());
+    ::_exit(127);
+  }
+  ::close(inPipe[0]);
+  ::close(outPipe[1]);
+  ::close(errPipe[1]);
+  stdinFd_ = inPipe[1];
+  stdoutFd_ = outPipe[0];
+  stderrFd_ = errPipe[0];
+  childPid_ = pid;
+  spawned_ = true;
+
+  // Handshake.
+  Json::Value params(Json::objectValue);
+  params["protocolVersion"] = kProtocolVersion;
+  params["capabilities"] = Json::Value(Json::objectValue);
+  Json::Value info(Json::objectValue);
+  info["name"] = "nexus-agent";
+  info["version"] = "dev";
+  params["clientInfo"] = std::move(info);
+  Json::Value result;
+  std::string error;
+  if (!request("initialize", params, connectTimeoutMs, &result, &error)) {
+    Logger::log("[mcp] '" + name_ + "' connect failed: " + error,
+                Logger::WARN, "mcp");
+    shutdown();
+    return false;
+  }
+  Json::Value initialized(Json::objectValue);
+  initialized["jsonrpc"] = "2.0";
+  initialized["method"] = "notifications/initialized";
+  Json::StreamWriterBuilder wb;
+  wb["indentation"] = "";
+  writeLine(Json::writeString(wb, initialized));
+  connected_ = true;
+  return true;
+}
+
+std::vector<McpClient::ToolDef> McpClient::listTools(int timeoutMs) {
+  std::vector<ToolDef> out;
+  Json::Value params(Json::objectValue);
+  Json::Value result;
+  std::string error;
+  if (!request("tools/list", params, timeoutMs, &result, &error)) return out;
+  const Json::Value& tools = result["tools"];
+  if (!tools.isArray()) return out;
+  for (const auto& t : tools) {
+    ToolDef d;
+    d.name = t.get("name", "").asString();
+    d.description = t.get("description", "").asString();
+    d.inputSchema = t["inputSchema"];
+    if (!d.name.empty()) out.push_back(std::move(d));
+  }
+  return out;
+}
+
+std::string McpClient::callTool(const std::string& name,
+                                const Json::Value& args, int timeoutMs) {
+  if (!alive())
+    return "Error: MCP server '" + name_ + "' is not connected";
+  Json::Value params(Json::objectValue);
+  params["name"] = name;
+  params["arguments"] = args.isObject() ? args
+                                       : Json::Value(Json::objectValue);
+  Json::Value result;
+  std::string error;
+  if (!request("tools/call", params, timeoutMs, &result, &error))
+    return error;
+  const Json::Value& content = result["content"];
+  std::string text;
+  if (content.isArray() && content.size() > 0)
+    text = content[0].get("text", "").asString();
+  if (result.get("isError", false).asBool()) {
+    if (text.rfind("Error:", 0) == 0) return text;
+    return "Error: " + (text.empty() ? std::string("MCP tool failed")
+                                     : text);
+  }
+  if (text.empty())
+    return "Error: MCP server '" + name_ + "' returned no content";
+  return text;
+}
+
 std::vector<ConnResult> McpClientManager::connectAll(
     const std::map<std::string, agent::McpServerConfig>& /*servers*/,
     nexus::ToolManager* /*tm*/, int /*connectTimeoutMs*/,
     int /*defaultCallTimeoutMs*/) {
-  return {};
+  return {};  // Task 4 implements the manager (its own tests drive it).
 }
 
 void McpClientManager::shutdownAll() {}

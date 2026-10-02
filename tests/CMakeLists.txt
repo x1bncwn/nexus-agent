@@ -72,7 +72,7 @@ add_executable(test_mcp_client EXCLUDE_FROM_ALL test_mcp_client.cpp
   ../src/tools/skill_manager.cpp
   ../src/core/tool_validator.cpp)
 add_dependencies(test_mcp_client tool_read_file tool_glob tool_grep
-  tool_shell tool_think tool_todo)
+  tool_shell tool_think tool_todo nexus-agent)  # app = the Stage-1 serve fixture
 target_include_directories(test_mcp_client PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_mcp_client PRIVATE
   NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
