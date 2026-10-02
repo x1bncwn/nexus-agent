@@ -21,6 +21,21 @@
         }
       }
     },
+    "mcp_servers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["command"],
+        "properties": {
+          "command": { "type": "string" },
+          "args": { "type": "array", "items": { "type": "string" } },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "enabled": { "type": "boolean" },
+          "allow": { "type": "array", "items": { "type": "string" } },
+          "timeout_ms": { "type": "integer" }
+        }
+      }
+    },
     "inference": {
       "type": "object",
       "properties": {

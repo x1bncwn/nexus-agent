@@ -358,8 +358,55 @@ bool loadConfig(const std::string& path, const std::string& overlayPath, Config&
       }
     }
   }
+  // MCP inbound servers (Stage 2): keyed objects; `command` required
+  // (schema-enforced), the rest defaulted in the struct.
+  if (merged.isMember("mcp_servers") && merged["mcp_servers"].isObject()) {
+    for (const auto& key : merged["mcp_servers"].getMemberNames()) {
+      const Json::Value& sc = merged["mcp_servers"][key];
+      if (!sc.isObject()) continue;
+      McpServerConfig cfg;
+      cfg.command = sc.get("command", "").asString();
+      const Json::Value& args = sc.get("args", Json::Value());
+      if (args.isArray())
+        for (const auto& a : args)
+          if (a.isString()) cfg.args.push_back(a.asString());
+      const Json::Value& env = sc.get("env", Json::Value());
+      if (env.isObject())
+        for (const auto& k : env.getMemberNames())
+          if (env[k].isString()) cfg.env[k] = env[k].asString();
+      cfg.enabled = sc.get("enabled", true).asBool();
+      const Json::Value& allow = sc.get("allow", Json::Value());
+      if (allow.isArray())
+        for (const auto& a : allow)
+          if (a.isString()) cfg.allow.push_back(a.asString());
+      if (sc.isMember("timeout_ms") && sc["timeout_ms"].isIntegral())
+        cfg.timeoutMs = sc["timeout_ms"].asInt();
+      out.mcpServers[key] = std::move(cfg);
+    }
+  }
   applyInference(merged.get("inference", Json::Value()), out.llama);
   return true;
+}
+
+std::string expandEnvRefs(const std::string& in) {
+  std::string out;
+  std::size_t i = 0;
+  while (i < in.size()) {
+    if (in[i] == '$' && i + 1 < in.size() && in[i + 1] == '{') {
+      const std::size_t close = in.find('}', i + 2);
+      if (close == std::string::npos) {
+        out.append(in, i, std::string::npos);
+        break;
+      }
+      const std::string name = in.substr(i + 2, close - (i + 2));
+      const char* v = std::getenv(name.c_str());
+      if (v) out += v;  // unset -> empty (documented semantics)
+      i = close + 1;
+    } else {
+      out += in[i++];
+    }
+  }
+  return out;
 }
 
 }  // namespace agent

@@ -338,9 +338,86 @@ static void testMcpClientProtocol() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Part C: mcp_servers config + schema + env expansion (Task 3)
+// ---------------------------------------------------------------------------
+
+static void testMcpServersConfig() {
+  const auto preCwd = std::filesystem::current_path();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);  // schema-active
+  const std::string cfgPath =
+      (std::filesystem::temp_directory_path() /
+       ("mcp_srv_cfg_" + std::to_string(::getpid()) + ".json"))
+          .string();
+
+  // 23. full entry parses field-by-field
+  {
+    { std::ofstream o(cfgPath); o << R"({"mcp_servers":{"srv":{
+      "command":"npx","args":["-y","pkg"],"env":{"K":"V"},
+      "enabled":false,"allow":["read_file"],"timeout_ms":12345}}})"; }
+    agent::Config cfg;
+    CHECK(agent::loadConfig(cfgPath, "", cfg));
+    CHECK(cfg.mcpServers.size() == 1);
+    if (!cfg.mcpServers.empty()) {
+      const auto& sc = cfg.mcpServers.begin()->second;
+      CHECK(sc.command == "npx");
+      CHECK(sc.args.size() == 2 && sc.args[1] == "pkg");
+      CHECK(sc.env.count("K") == 1 && sc.env.at("K") == "V");
+      CHECK(sc.enabled == false);
+      CHECK(sc.allow.size() == 1 && sc.allow[0] == "read_file");
+      CHECK(sc.timeoutMs == 12345);
+    }
+  }
+
+  // 24. missing command rejected; wrong-typed args rejected (schema)
+  {
+    { std::ofstream o(cfgPath); o << R"({"mcp_servers":{"srv":{
+      "args":["x"]}}})"; }
+    agent::Config cfg;
+    CHECK(!agent::loadConfig(cfgPath, "", cfg));
+  }
+  {
+    { std::ofstream o(cfgPath); o << R"({"mcp_servers":{"srv":{
+      "command":"x","args":"not-an-array"}}})"; }
+    agent::Config cfg;
+    CHECK(!agent::loadConfig(cfgPath, "", cfg));
+  }
+
+  // 25. defaults: enabled=true, allow empty, timeout 60000
+  {
+    { std::ofstream o(cfgPath); o << R"({"mcp_servers":{"srv":{
+      "command":"/bin/true"}}})"; }
+    agent::Config cfg;
+    CHECK(agent::loadConfig(cfgPath, "", cfg));
+    if (!cfg.mcpServers.empty()) {
+      const auto& sc = cfg.mcpServers.begin()->second;
+      CHECK(sc.enabled);
+      CHECK(sc.allow.empty());
+      CHECK(sc.timeoutMs == 60000);
+    }
+  }
+
+  // 27. empty map loads fine
+  {
+    { std::ofstream o(cfgPath); o << R"({"mcp_servers":{}})"; }
+    agent::Config cfg;
+    CHECK(agent::loadConfig(cfgPath, "", cfg));
+    CHECK(cfg.mcpServers.empty());
+    std::filesystem::remove(cfgPath);
+    std::filesystem::current_path(preCwd);
+  }
+}
+
 int main() {
   testVirtualTools();
   testMcpClientProtocol();
+  testMcpServersConfig();
+  // 26. expandEnvRefs
+  {
+    const std::string user = agent::expandEnvRefs("pre-${USER}-post");
+    CHECK(user.find("-post") != std::string::npos);
+    CHECK(agent::expandEnvRefs("${NEXUS_DEFINITELY_UNSET_XYZ}") == "");
+  }
 
   if (failures > 0) {
     std::printf("mcp_client: %d failure(s)\n", failures);

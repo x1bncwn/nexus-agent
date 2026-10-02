@@ -47,5 +47,19 @@
       "web_search",
       "write_file"
     ]
+  },
+  "mcp_servers": {
+    "example-fs": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/home"
+      ],
+      "env": {},
+      "enabled": true,
+      "allow": [],
+      "timeout_ms": 60000
+    }
   }
 }

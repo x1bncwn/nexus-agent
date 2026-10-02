@@ -4,12 +4,24 @@
 // config.json → LlamaConfig loader. Provider blocks are the `inference`
 // section shape.
 
+#include <map>
 #include <string>
 #include <vector>
 
 #include "core/llama_client.h"
 
 namespace agent {
+
+// One configured external MCP server (config key = RAW name; logs and
+// rows use it — normalization is internal to tool names).
+struct McpServerConfig {
+  std::string command;                     // REQUIRED (schema-enforced)
+  std::vector<std::string> args;
+  std::map<std::string, std::string> env;  // ${VAR} expanded at spawn
+  bool enabled = true;
+  std::vector<std::string> allow;          // empty = all tools
+  int timeoutMs = 60000;                    // per tools/call budget
+};
 
 struct Config {
   nexus::LlamaConfig llama;
@@ -24,7 +36,16 @@ struct Config {
   // the curated default tool list exposed over --mcp-serve (see
   // plans/2026-09-30-mcp-bridge-stage1-design.md). Empty = defaults.
   std::vector<std::string> mcpExpose;
+
+  // MCP inbound servers (Stage 2): external stdio MCP servers this agent
+  // connects to at startup; their tools register as
+  // mcp__<normalized-server>__<tool> virtuals. Empty = none.
+  std::map<std::string, McpServerConfig> mcpServers;
 };
+
+// Expand ${VAR} references from the current environment; unset -> empty
+// (Claude Code envExpansion parity). Test-visible.
+std::string expandEnvRefs(const std::string& in);
 
 // Load `path`, then apply `overlayPath` on top when it exists (overlay is
 // where live keys go — the committed file stays key-free). Returns false
