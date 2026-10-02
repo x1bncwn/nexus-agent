@@ -54,6 +54,13 @@ bool McpClient::alive() {
   if (childPid_ <= 0) return false;
   int st = 0;
   if (waitpid(childPid_, &st, WNOHANG) != 0) {
+    if (connected_) {
+      /// M6: first dead-server detection gets one WARN — operators should
+      /// not have to read the model transcript to notice the death.
+      Logger::log("[mcp] server '" + name_ +
+                      "' died (reaped); calls will return 'not connected'",
+                  Logger::WARN, "mcp");
+    }
     connected_ = false;
     return false;
   }
@@ -161,7 +168,10 @@ bool McpClient::writeLine(const std::string& line) {
     off += static_cast<std::size_t>(n);
   }
   const ssize_t n = ::write(stdinFd_, "\n", 1);
-  if (n < 0 && errno != EINTR) connected_ = false;
+  if (n < 0 && errno != EINTR) {
+    connected_ = false;
+    return false;  // the trailing newline write failing IS a failed write
+  }
   return true;
 }
 
@@ -212,8 +222,15 @@ bool McpClient::readLine(int timeoutMs, bool* timedOut, bool* oversized,
       return false;
     }
     if (r == 0) continue;  // loop top re-checks the deadline
-    if (fds[1].revents & POLLIN)
+    if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+      /// M1: level-triggered POLLHUP on a closed stderr would spin the
+      /// poll loop hot until the deadline — drain once and retire the fd.
       drainStderr(stderrFd_, stderrTail_);
+      if (fds[1].revents & (POLLHUP | POLLERR)) {
+        ::close(stderrFd_);
+        stderrFd_ = -1;
+      }
+    }
     if (fds[0].revents & (POLLIN | POLLHUP)) {
       char buf[8192];
       const ssize_t n = ::read(stdoutFd_, buf, sizeof(buf));
@@ -297,8 +314,10 @@ bool McpClient::request(const std::string& method, const Json::Value& params,
                   Logger::INFO, "mcp");
       continue;
     }
-    if (msg["id"].isIntegral() && msg["id"].asInt() != sentId) {
-      Logger::log("[mcp] '" + name_ + "': skipped mismatched id " +
+    /// M3: OUR ids are integers — any other id shape (string ids are
+    /// legal JSON-RPC) is a foreign line: skip it, keep waiting.
+    if (!msg["id"].isIntegral() || msg["id"].asInt() != sentId) {
+      Logger::log("[mcp] '" + name_ + "': skipped non-matching id " +
                       msg["id"].asString() + " (want " +
                       std::to_string(sentId) + ")",
                   Logger::WARN, "mcp");
@@ -320,9 +339,14 @@ bool McpClient::connect(int connectTimeoutMs) {
   if (connected_) return true;
   if (argv_.empty() || argv_[0].empty()) return false;
 
-  int inPipe[2], outPipe[2], errPipe[2];
-  if (::pipe(inPipe) != 0 || ::pipe(outPipe) != 0 || ::pipe(errPipe) != 0)
+  int inPipe[2] = {-1, -1}, outPipe[2] = {-1, -1}, errPipe[2] = {-1, -1};
+  /// M7: a partial pipe() failure must not leak the earlier pipes' fds.
+  if (::pipe(inPipe) != 0 || ::pipe(outPipe) != 0 || ::pipe(errPipe) != 0) {
+    for (int fd : {inPipe[0], inPipe[1], outPipe[0], outPipe[1],
+                   errPipe[0], errPipe[1]})
+      if (fd >= 0) ::close(fd);
     return false;
+  }
 
   const pid_t pid = ::fork();
   if (pid < 0) {
@@ -375,6 +399,13 @@ bool McpClient::connect(int connectTimeoutMs) {
   stdinFd_ = inPipe[1];
   stdoutFd_ = outPipe[0];
   stderrFd_ = errPipe[0];
+  /// M8: CLOEXEC on the parent-side trio so later forks (shell tool,
+  /// background jobs) cannot inherit a server's pipe ends — EOF
+  /// discipline stays intact while any child lives.
+  for (int fd : {stdinFd_, stdoutFd_, stderrFd_}) {
+    const int f = ::fcntl(fd, F_GETFD);
+    ::fcntl(fd, F_SETFD, f | FD_CLOEXEC);
+  }
   // Nonblocking stderr: drainStderr's EAGAIN break IS the deadline
   // backstop (see drainStderr's comment).
   const int fl = ::fcntl(stderrFd_, F_GETFL, 0);
@@ -403,7 +434,15 @@ bool McpClient::connect(int connectTimeoutMs) {
   initialized["method"] = "notifications/initialized";
   Json::StreamWriterBuilder wb;
   wb["indentation"] = "";
-  writeLine(Json::writeString(wb, initialized));
+  /// M2: a server dying between its initialize response and this write
+  /// must surface as connect()==false (EPIPE), not a phantom "connected".
+  if (!writeLine(Json::writeString(wb, initialized))) {
+    Logger::log("[mcp] '" + name_ + "' died before initialized "
+                "(pipe closed)",
+                Logger::WARN, "mcp");
+    shutdown();
+    return false;
+  }
   connected_ = true;
   return true;
 }
@@ -438,10 +477,18 @@ std::string McpClient::callTool(const std::string& name,
   std::string error;
   if (!request("tools/call", params, timeoutMs, &result, &error))
     return error;
-  const Json::Value& content = result["content"];
+  /// M4: the FIRST TEXT block wins (content[0] may be an image or other
+  /// non-text block; the spec says first text).
   std::string text;
-  if (content.isArray() && content.size() > 0)
-    text = content[0].get("text", "").asString();
+  const Json::Value& content = result["content"];
+  if (content.isArray()) {
+    for (const auto& block : content) {
+      if (block.get("type", "").asString() == "text") {
+        text = block.get("text", "").asString();
+        break;
+      }
+    }
+  }
   if (result.get("isError", false).asBool()) {
     if (text.rfind("Error:", 0) == 0) return text;
     return "Error: " + (text.empty() ? std::string("MCP tool failed")

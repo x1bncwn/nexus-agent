@@ -325,6 +325,107 @@ static void testMcpClientProtocol() {
     c.shutdown();
   }
 
+  // 10c. review M2: server dying right after the initialize response —
+  // connect() must report FALSE (the initialized-write failure must not
+  // be clobbered into "connected").
+  {
+    const char* script =
+        "import sys,json,os,time\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    os.close(0)\n"  // close the read end BEFORE responding: the
+        "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':req['id'],"
+        "'result':{}})+'\\n'); sys.stdout.flush()\n"  // client's next
+        "    time.sleep(5)\n";  // write is GUARANTEED EPIPE, no race
+    mcp::McpClient c("diehard", pyArgv(script), {});
+    CHECK(!c.connect(10000));
+    c.shutdown();
+  }
+
+  // 10d. review M3: a STRING-id response line must be skipped, not
+  // consumed as ours; the matching integral id completes the call.
+  {
+    const char* script =
+        "import sys,json\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    if not isinstance(req['id'], int): continue\n"
+        "    if req.get('method')=='tools/call':\n"
+        "        send({'jsonrpc':'2.0','id':'not-an-int','result':"
+        "{'content':[{'type':'text','text':'WRONG-M3'}]}})\n"
+        "        send({'jsonrpc':'2.0','id':req['id'],'result':"
+        "{'content':[{'type':'text','text':'RIGHT-M3'}]}})\n"
+        "    else:\n"
+        "        send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
+    mcp::McpClient c("strid", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("anything", args, 10000);
+    CHECK(r.find("RIGHT-M3") != std::string::npos);
+    CHECK(r.find("WRONG-M3") == std::string::npos);
+    c.shutdown();
+  }
+
+  // 10e. review M4: first TEXT content block wins, not content[0] — a
+  // server returning [image, text] must surface the text.
+  {
+    const char* script =
+        "import sys,json\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    if req.get('method')=='tools/call':\n"
+        "        send({'jsonrpc':'2.0','id':req['id'],'result':{'content':["
+        "{'type':'image','data':'AAAA'},"
+        "{'type':'text','text':'payload-M4'}]}})\n"
+        "    else:\n"
+        "        send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
+    mcp::McpClient c("imgfirst", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("anything", args, 10000);
+    CHECK(r.rfind("Error:", 0) != 0);
+    CHECK(r.find("payload-M4") != std::string::npos);
+    c.shutdown();
+  }
+
+  // 10f. review M1 pin: a server that CLOSED its stderr and stalls the
+  // call — POLLHUP on the stderr fd must not wedge/spin the wait; the
+  // call times out on budget and the connection stays usable.
+  {
+    const char* script =
+        "import sys,json,os,time\n"
+        "def send(o): sys.stdout.write(json.dumps(o)+'\\n'); sys.stdout.flush()\n"
+        "os.close(2)\n"
+        "while True:\n"
+        "    l=sys.stdin.readline()\n"
+        "    if not l: break\n"
+        "    req=json.loads(l)\n"
+        "    if 'id' not in req: continue\n"
+        "    if req.get('method')=='tools/call':\n"
+        "        time.sleep(300)\n"
+        "        continue\n"
+        "    send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
+    mcp::McpClient c("quieterr", pyArgv(script), {});
+    CHECK(c.connect(10000));
+    Json::Value args(Json::objectValue);
+    const std::string r = c.callTool("anything", args, 1500);
+    CHECK(r.rfind("Error:", 0) == 0);
+    CHECK(r.find("timed out") != std::string::npos);
+    CHECK(c.listTools(10000).empty());  // connection usable
+    c.shutdown();
+  }
+
   // 14. normalizeServerName
   CHECK(mcp::McpClient::normalizeServerName("my-fs.x") == "my-fs_x");
   CHECK(mcp::McpClient::normalizeServerName(std::string(70, 'a')).size() ==
