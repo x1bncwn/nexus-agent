@@ -16,7 +16,11 @@
 #include <cstring>
 #include <cstdlib>
 
+#include <algorithm>
+
+#include "config.h"
 #include "core/logger.hpp"
+#include "tools/tool_manager.h"
 
 namespace mcp {
 namespace {
@@ -441,12 +445,81 @@ std::string McpClient::callTool(const std::string& name,
 }
 
 std::vector<ConnResult> McpClientManager::connectAll(
-    const std::map<std::string, agent::McpServerConfig>& /*servers*/,
-    nexus::ToolManager* /*tm*/, int /*connectTimeoutMs*/,
-    int /*defaultCallTimeoutMs*/) {
-  return {};  // Task 4 implements the manager (its own tests drive it).
+    const std::map<std::string, agent::McpServerConfig>& servers,
+    nexus::ToolManager* tm, int connectTimeoutMs, int defaultCallTimeoutMs) {
+  std::vector<ConnResult> rows;
+  for (const auto& kv : servers) {
+    const std::string& rawName = kv.first;
+    const agent::McpServerConfig& sc = kv.second;
+    ConnResult row;
+    row.server = rawName;  // operator-facing: RAW name
+    if (!sc.enabled) {
+      row.reason = "disabled";
+      rows.push_back(std::move(row));
+      continue;
+    }
+    if (sc.command.empty()) {
+      row.reason = "no command configured";
+      rows.push_back(std::move(row));
+      continue;
+    }
+    // ${VAR} expansion happens here (config values, spawn time).
+    std::map<std::string, std::string> env;
+    for (const auto& e : sc.env)
+      env[e.first] = agent::expandEnvRefs(e.second);
+    std::vector<std::string> argv{sc.command};
+    argv.insert(argv.end(), sc.args.begin(), sc.args.end());
+    auto client = std::make_unique<McpClient>(rawName, argv, env);
+    if (!client->connect(connectTimeoutMs)) {
+      row.reason = "connect failed (see log)";
+      rows.push_back(std::move(row));
+      continue;  // the client reaped itself in connect's failure path
+    }
+    const std::string prefix =
+        "mcp__" + McpClient::normalizeServerName(rawName) + "__";
+    auto tools = client->listTools(connectTimeoutMs);
+    McpClient* raw = client.get();
+    int registered = 0, skipped = 0;
+    for (auto& t : tools) {
+      if (!sc.allow.empty() &&
+          std::find(sc.allow.begin(), sc.allow.end(), t.name) ==
+              sc.allow.end()) {
+        ++skipped;
+        continue;  // allowlist: match on the RAW tool name
+      }
+      const std::string toolName = prefix + t.name;
+      const std::string desc =
+          "MCP server '" + rawName + "': " + t.description;
+      const int callMs = sc.timeoutMs > 0 ? sc.timeoutMs
+                                          : defaultCallTimeoutMs;
+      if (!tm || !tm->registerVirtualTool(
+                     toolName, desc, t.inputSchema,
+                     [raw, toolName, callMs,
+                      name = t.name](const Json::Value& args) {
+                       (void)toolName;
+                       return raw->callTool(name, args, callMs);
+                     })) {
+        ++skipped;  // duplicate/collision: first registration wins
+        Logger::log("[mcp] '" + rawName + "': registration rejected for '" +
+                        toolName + "'",
+                    Logger::WARN, "mcp");
+        continue;
+      }
+      ++registered;
+    }
+    row.ok = true;
+    row.toolCount = registered;
+    if (skipped > 0)
+      row.reason = std::to_string(skipped) + " tool(s) skipped";
+    clients_.push_back(std::move(client));
+    rows.push_back(std::move(row));
+  }
+  return rows;
 }
 
-void McpClientManager::shutdownAll() {}
+void McpClientManager::shutdownAll() {
+  for (auto& c : clients_) c->shutdown();
+  clients_.clear();
+}
 
 }  // namespace mcp

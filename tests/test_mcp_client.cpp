@@ -408,9 +408,125 @@ static void testMcpServersConfig() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Part D: McpClientManager — connectAll + registration (Task 4)
+// ---------------------------------------------------------------------------
+
+static void testManager() {
+  auto tm = loadedToolManager();
+  mcp::McpClientManager mgr;
+
+  // 18. one fixture server -> registered + bridgeable end-to-end
+  std::map<std::string, agent::McpServerConfig> servers;
+  {
+    agent::McpServerConfig sc;
+    sc.command = std::string(NEXUS_SOURCE_DIR "/build/nexus-agent");
+    sc.args = {"--mcp-serve", "--config", fixtureConfigPath()};
+    servers["fixture"] = std::move(sc);
+  }
+  auto rows = mgr.connectAll(servers, tm.get(), 10000, 15000);
+  CHECK(rows.size() == 1);
+  if (!rows.empty()) {
+    CHECK(rows[0].server == "fixture");
+    CHECK(rows[0].ok);
+    CHECK(rows[0].toolCount == 1);
+  }
+  {
+    Json::Value cat = tm->getToolsJson(false);
+    const Json::Value* entry = nullptr;
+    for (const auto& t : cat)
+      if (t["function"]["name"].asString() ==
+          "mcp__fixture__read_file")
+        entry = &t;
+    CHECK(entry != nullptr);
+    if (entry) CHECK((*entry)["function"]["parameters"].isObject());
+  }
+  {
+    Json::Value args(Json::objectValue);
+    args["path"] = "/etc/hostname";
+    const std::string r = tm->executeTool("mcp__fixture__read_file", args);
+    CHECK(r.rfind("Error:", 0) != 0);
+  }
+
+  // 19. allowlist filters (glob not exposed by the fixture)
+  {
+    auto tm2 = loadedToolManager();
+    mcp::McpClientManager mgr2;
+    std::map<std::string, agent::McpServerConfig> srv2;
+    agent::McpServerConfig sc2;
+    sc2.command = std::string(NEXUS_SOURCE_DIR "/build/nexus-agent");
+    sc2.args = {"--mcp-serve", "--config", fixtureConfigPath()};
+    sc2.allow = {"glob"};
+    srv2["fixture"] = std::move(sc2);
+    auto rows2 = mgr2.connectAll(srv2, tm2.get(), 10000, 15000);
+    CHECK(rows2.size() == 1 && rows2[0].ok && rows2[0].toolCount == 0);
+    mgr2.shutdownAll();
+  }
+
+  // 20. nonexistent command -> ok=false, no crash, continues
+  {
+    auto tm3 = loadedToolManager();
+    mcp::McpClientManager mgr3;
+    std::map<std::string, agent::McpServerConfig> srv3;
+    agent::McpServerConfig sc3;
+    sc3.command = "/nonexistent-binary-xyz";
+    srv3["ghost"] = std::move(sc3);
+    auto rows3 = mgr3.connectAll(srv3, tm3.get(), 10000, 15000);
+    CHECK(rows3.size() == 1 && !rows3[0].ok && rows3[0].toolCount == 0);
+    if (!rows3.empty()) CHECK(!rows3[0].reason.empty());
+  }
+
+  // 21. same RAW name twice -> second registration rejected, first stays
+  {
+    auto tm4 = loadedToolManager();
+    mcp::McpClientManager mgr4;
+    std::map<std::string, agent::McpServerConfig> srv4;
+    agent::McpServerConfig a, b;
+    a.command = std::string(NEXUS_SOURCE_DIR "/build/nexus-agent");
+    a.args = {"--mcp-serve", "--config", fixtureConfigPath()};
+    b = a;
+    srv4["dupe"] = std::move(a);   // map key collapses; the collision is
+    srv4["dupe"] = std::move(b);   // at REGISTRATION: two tools, one name
+    auto rows4 = mgr4.connectAll(srv4, tm4.get(), 10000, 15000);
+    CHECK(rows4.size() == 1);
+    // Registration-level collision: same tool name from the same server
+    // twice is impossible via one server; pin the manager's tolerance by
+    // re-running connectAll against the SAME tm (duplicate virtual).
+    auto rows5 = mgr4.connectAll(srv4, tm4.get(), 10000, 15000);
+    // Duplicate registration is a SKIP (connection fine, registration
+    // rejected): row stays ok with the skip noted — plan test 21 wording.
+    CHECK(rows5.size() == 1 && rows5[0].ok && rows5[0].toolCount == 0);
+    if (!rows5.empty()) CHECK(rows5[0].reason.find("skipped") !=
+                              std::string::npos);
+    CHECK(tm4->isToolLoaded("mcp__dupe__read_file"));  // first stays
+    mgr4.shutdownAll();
+  }
+
+  // 22. shutdownAll: no orphaned children (Stage-1 test-20 parity).
+  // Shutdown the test-18 manager too: its fixture child is still live
+  // until its scope ends (the lifetime contract: post-shutdown tool
+  // calls return "Error: ... not connected", never UB).
+  {
+    mgr.shutdownAll();
+  }
+  {
+    mcp::McpClientManager mgr5;
+    std::map<std::string, agent::McpServerConfig> srv5;
+    agent::McpServerConfig sc5;
+    sc5.command = std::string(NEXUS_SOURCE_DIR "/build/nexus-agent");
+    sc5.args = {"--mcp-serve", "--config", fixtureConfigPath()};
+    srv5["fixture"] = std::move(sc5);
+    (void)mgr5.connectAll(srv5, tm.get(), 10000, 15000);
+    mgr5.shutdownAll();
+    int st = 0;
+    CHECK(waitpid(-1, &st, WNOHANG) == -1);
+  }
+}
+
 int main() {
   testVirtualTools();
   testMcpClientProtocol();
+  testManager();
   testMcpServersConfig();
   // 26. expandEnvRefs
   {
