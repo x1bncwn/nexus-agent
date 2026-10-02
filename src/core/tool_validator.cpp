@@ -43,24 +43,7 @@ bool ToolValidator::loadSchemas(const Json::Value& toolsConfig) {
       continue;
     }
 
-    ToolSchema schema;
-    schema.schema = parameters;
-
-    // Extract required fields
-    if (parameters.isMember("required") && parameters["required"].isArray()) {
-      for (const auto& req : parameters["required"]) {
-        if (req.isString()) {
-          schema.required.push_back(req.asString());
-        }
-      }
-    }
-
-    // Extract properties
-    if (parameters.isMember("properties") && parameters["properties"].isObject()) {
-      schema.properties = parameters["properties"];
-    }
-
-    schemas_[name] = std::move(schema);
+    schemas_[name] = extractSchema(parameters);
     loaded++;
   }
 
@@ -68,17 +51,29 @@ bool ToolValidator::loadSchemas(const Json::Value& toolsConfig) {
   return true;
 }
 
-std::string ToolValidator::validate(const std::string& toolName, const Json::Value& args) const {
-  if (!isAvailable()) {
-    return ""; // Validation disabled
+ToolValidator::ToolSchema ToolValidator::extractSchema(const Json::Value& parameters) const {
+  ToolSchema schema;
+  schema.schema = parameters;
+
+  // Extract required fields
+  if (parameters.isMember("required") && parameters["required"].isArray()) {
+    for (const auto& req : parameters["required"]) {
+      if (req.isString()) {
+        schema.required.push_back(req.asString());
+      }
+    }
   }
 
-  auto it = schemas_.find(toolName);
-  if (it == schemas_.end()) {
-    return ""; // No schema for this tool, skip validation
+  // Extract properties
+  if (parameters.isMember("properties") && parameters["properties"].isObject()) {
+    schema.properties = parameters["properties"];
   }
+  return schema;
+}
 
-  const ToolSchema& schema = it->second;
+std::string ToolValidator::validateAgainst(const std::string& toolName,
+                                           const ToolSchema& schema,
+                                           const Json::Value& args) const {
   std::string error;
 
   // Check required fields
@@ -127,8 +122,29 @@ std::string ToolValidator::validate(const std::string& toolName, const Json::Val
     // Fall back to basic validation above
   }
 #endif
-
   return "";
+}
+
+std::string ToolValidator::validate(const std::string& toolName, const Json::Value& args) const {
+  if (!isAvailable()) {
+    return ""; // Validation disabled
+  }
+
+  auto it = schemas_.find(toolName);
+  if (it == schemas_.end()) {
+    return ""; // No schema for this tool, skip validation
+  }
+
+  return validateAgainst(toolName, it->second, args);
+}
+
+std::string ToolValidator::validateWithSchema(const std::string& toolName,
+                                              const Json::Value& parameters,
+                                              const Json::Value& args) const {
+  if (!isAvailable() || !parameters.isObject()) {
+    return ""; // Validation disabled / no schema to check against
+  }
+  return validateAgainst(toolName, extractSchema(parameters), args);
 }
 
 bool ToolValidator::isAvailable() const {

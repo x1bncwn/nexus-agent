@@ -263,10 +263,41 @@ std::string ToolManager::executeTool(const std::string& toolName,
                                      const Json::Value& args) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = loaded_.find(toolName);
-  if (it == loaded_.end())
+  auto vit = virtuals_.find(toolName);
+  if (it == loaded_.end() && vit == virtuals_.end())
     return "Error: tool not loaded: " + toolName;
-  if (!it->second.execute)
+  if (it != loaded_.end() && !it->second.execute)
     return "Error: tool function pointer is null for: " + toolName;
+
+  // Virtual dispatch path (Stage-2 MCP externals): ad-hoc schema
+  // validation, then the host-side dispatcher in the same guard posture
+  // as a plugin body. Virtuals have no session auto-inject (no plugin
+  // ABI; externals never see our session).
+  if (it == loaded_.end()) {
+    if (validator_ && validator_->isAvailable()) {
+      const std::string vErr = validator_->validateWithSchema(
+          toolName, vit->second.parameters, args);
+      if (!vErr.empty()) {
+        Logger::log("Virtual tool arg validation failed for " + toolName +
+                        ": " + vErr,
+                    Logger::WARN, "toolmanager");
+        return "Error: " + vErr;
+      }
+    }
+    try {
+      return vit->second.dispatcher(args);
+    } catch (const std::exception& e) {
+      Logger::log("Virtual tool '" + toolName +
+                      "' threw: " + std::string(e.what()),
+                  Logger::ERROR, "toolmanager");
+      return "Error: tool '" + toolName + "' raised an exception: " +
+             std::string(e.what());
+    } catch (...) {
+      Logger::log("Virtual tool '" + toolName + "' threw an unknown exception",
+                  Logger::ERROR, "toolmanager");
+      return "Error: tool '" + toolName + "' raised an unknown exception";
+    }
+  }
 
   // Session auto-inject: any tool whose schema declares a `session`
   // property gets the manager's current session when the caller didn't
@@ -324,6 +355,14 @@ Json::Value ToolManager::getToolsJson(bool /*isAdmin*/) const {
     tool["function"]["parameters"] = def.parameters;
     toolsArray.append(tool);
   }
+  for (const auto& pair : virtuals_) {
+    Json::Value tool;
+    tool["type"] = "function";
+    tool["function"]["name"] = pair.first;
+    tool["function"]["description"] = pair.second.description;
+    tool["function"]["parameters"] = pair.second.parameters;
+    toolsArray.append(tool);
+  }
   return toolsArray;
 }
 
@@ -338,7 +377,34 @@ const ToolDefinition* ToolManager::getTool(const std::string& name) const {
 }
 
 bool ToolManager::isToolLoaded(const std::string& name) const {
-  return loaded_.find(name) != loaded_.end();
+  return loaded_.find(name) != loaded_.end() ||
+         virtuals_.find(name) != virtuals_.end();
+}
+
+bool ToolManager::registerVirtualTool(
+    const std::string& name, const std::string& description,
+    const Json::Value& parameters,
+    std::function<std::string(const Json::Value&)> dispatcher) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (name.empty() || !parameters.isObject() || !dispatcher) {
+    Logger::log("registerVirtualTool rejected (empty name/schema/null "
+                "dispatcher): '" + name + "'",
+                Logger::WARN, "toolmanager");
+    return false;
+  }
+  if (virtuals_.count(name) || tools_.count(name) ||
+      loaded_.count(name)) {
+    Logger::log("registerVirtualTool rejected — name '" + name +
+                    "' already in use (virtual/plugin/manifest)",
+                Logger::WARN, "toolmanager");
+    return false;
+  }
+  VirtualTool v;
+  v.description = description;
+  v.parameters = parameters;
+  v.dispatcher = std::move(dispatcher);
+  virtuals_[name] = std::move(v);
+  return true;
 }
 
 void ToolManager::setContextManager(std::shared_ptr<ContextManager> ctx) {

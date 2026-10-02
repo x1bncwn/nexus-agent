@@ -15,6 +15,7 @@
 // keeps the loaded-set swap atomic against concurrent calls.
 
 #include <json/json.h>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -87,6 +88,21 @@ class ToolManager {
   // True only when the manifest entry ALSO dlopen'd successfully (tools_
   // is manifest-populated regardless of load; loaded_ is the callable set).
   bool isToolLoaded(const std::string& name) const;
+
+  // --- Virtual tools (Stage-2 MCP externals) ---------------------------------
+  // Host-side dispatch path for tools that are NOT compiled plugins — the
+  // MCP bridge registers each external server tool here. Virtuals appear
+  // in getToolsJson(), executeTool() (schema-validated before dispatch,
+  // same "Error:" convention), and isToolLoaded(). Validation uses the
+  // ad-hoc schema via ToolValidator::validateWithSchema.
+  // REJECTS: duplicate names, names shadowing a manifest (tools_) or
+  // loaded plugin (loaded_) — a virtual may never masquerade as a plugin.
+  // Threading: same contract as executeTool (worker thread / owner).
+  bool registerVirtualTool(const std::string& name,
+                           const std::string& description,
+                           const Json::Value& parameters,
+                           std::function<std::string(const Json::Value&)>
+                               dispatcher);
   bool isAdminOnly(const std::string& toolName) const;
 
   ToolValidator* getValidator() { return validator_.get(); }
@@ -111,6 +127,12 @@ class ToolManager {
   std::string session_;
   std::map<std::string, ToolDefinition> tools_;
   std::map<std::string, LoadedTool> loaded_;
+  struct VirtualTool {
+    std::string description;
+    Json::Value parameters;  // JSON-Schema, model-facing
+    std::function<std::string(const Json::Value&)> dispatcher;
+  };
+  std::map<std::string, VirtualTool> virtuals_;
   std::shared_ptr<ContextManager> ctxManager_;
   std::shared_ptr<JobRegistry> jobs_;
   std::shared_ptr<SkillManager> skills_;

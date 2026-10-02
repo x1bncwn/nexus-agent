@@ -21,6 +21,14 @@ public:
     // Returns empty string if valid, error message if invalid
     std::string validate(const std::string& toolName, const Json::Value& args) const;
 
+    // Validate arguments against an AD-HOC schema (virtual tools — MCP
+    // externals whose parameters never pass through loadSchemas). Same
+    // semantics: empty = valid. The parameters shape is the tools.json
+    // "parameters" object (JSON-Schema).
+    std::string validateWithSchema(const std::string& toolName,
+                                   const Json::Value& parameters,
+                                   const Json::Value& args) const;
+
     // Check if validator is available
     bool isAvailable() const;
 
@@ -36,6 +44,16 @@ private:
     };
 
     std::unordered_map<std::string, ToolSchema> schemas_;
+
+    // Build a ToolSchema from a tools.json "parameters" object (the
+    // shared extraction behind loadSchemas and validateWithSchema).
+    ToolSchema extractSchema(const Json::Value& parameters) const;
+
+    // Core validation over an extracted schema (shared by validate and
+    // validateWithSchema).
+    std::string validateAgainst(const std::string& toolName,
+                                const ToolSchema& schema,
+                                const Json::Value& args) const;
 
     // Helper: validate a value against a schema type
     std::string validateValue(const Json::Value& value, const Json::Value& propSchema, const std::string& path) const;
