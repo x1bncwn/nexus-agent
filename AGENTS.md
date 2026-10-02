@@ -185,6 +185,12 @@ plans/                        Design/plan documents
 
 ## Code style
 
+- **Documentation comments are Doxygen-style (`///` or `/** */`) ONLY** (operator
+  decision, 2026-10-02). New/edited doc comments use `///` for members and
+  `/** */` for file/method banners; free-form `//` remains fine for inline
+  rationale but NOT for interface documentation. Existing comments convert
+  opportunistically when their file is touched for other reasons — no
+  bulk-rewrite commits.
 - Follow the existing style: 2-space indent, `#ifndef` include guards (`NEXUS_*_H` / `AGENT_*_H`), Google-ish naming (classes `CamelCase`, methods `camelCase`, members `trailing_underscore_`).
 - Heavy header comments are the norm — every non-trivial file and most public methods carry a contract comment (thread-safety, ownership, units). When you change behavior, update the comment; when you add a method, document its thread-safety and lifetime contract.
 - Concurrency rules are documented inline (mutex guards, snapshot-at-entry patterns). Preserve them: e.g. curl/network calls must not be made while holding `LlamaClient::mutex_`.
