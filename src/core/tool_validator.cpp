@@ -144,7 +144,22 @@ std::string ToolValidator::validateWithSchema(const std::string& toolName,
   if (!isAvailable() || !parameters.isObject()) {
     return ""; // Validation disabled / no schema to check against
   }
-  return validateAgainst(toolName, extractSchema(parameters), args);
+  // M11: virtual schemas come from EXTERNAL MCP servers — untrusted
+  // input. Regex `pattern` keywords are dropped for them: std::regex on a
+  // hostile pattern (catastrophic backtracking) stalls the worker with no
+  // deadline. Type/required/properties checks still apply; plugin
+  // (manifest) schemas keep full validation — they ship with the repo.
+  Json::Value sanitized = parameters;
+  if (sanitized.isObject() && sanitized.isMember("properties") &&
+      sanitized["properties"].isObject()) {
+    for (const auto& propName :
+         sanitized["properties"].getMemberNames()) {
+      Json::Value& prop = sanitized["properties"][propName];
+      if (prop.isObject() && prop.isMember("pattern"))
+        prop.removeMember("pattern");
+    }
+  }
+  return validateAgainst(toolName, extractSchema(sanitized), args);
 }
 
 bool ToolValidator::isAvailable() const {

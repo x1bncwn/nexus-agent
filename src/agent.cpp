@@ -146,9 +146,13 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
     for (const auto& row : mcpClients_->connectAll(cfg_.mcpServers,
                                                    tools_.get(), 5000,
                                                    60000)) {
+      const std::string noun = row.toolCount == 1 ? " tool" : " tools";
       const std::string text =
           row.ok ? "MCP '" + row.server + "': " +
-                       std::to_string(row.toolCount) + " tools"
+                       std::to_string(row.toolCount) + noun +
+                       (row.reason.empty()
+                            ? ""
+                            : " (" + row.reason + ")")
                      : "MCP '" + row.server + "': " + row.reason +
                            " — 0 tools";
       Logger::log(text, row.ok ? Logger::INFO : Logger::WARN, "agent");

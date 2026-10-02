@@ -57,7 +57,7 @@
         "/home"
       ],
       "env": {},
-      "enabled": true,
+      "enabled": false,
       "allow": [],
       "timeout_ms": 60000
     }

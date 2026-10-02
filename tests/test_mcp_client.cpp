@@ -123,6 +123,27 @@ static void testVirtualTools() {
   // 6. isToolLoaded sees virtuals
   CHECK(tm->isToolLoaded("virt_echo"));
   CHECK(!tm->isToolLoaded("virt_not_registered"));
+
+  // 7. review M11: virtual (external/untrusted) schemas do NOT get
+  // regex-pattern enforcement — std::regex on hostile patterns is a
+  // worker-stall surface. Type/required/properties checks still apply.
+  {
+    Json::Value hostile = objectSchema();
+    Json::Value& props = hostile["properties"];
+    props["path"]["pattern"] = "^(a+)+$";  // classic ReDoS bomb
+    CHECK(tm->registerVirtualTool(
+        "virt_patterned", "untrusted", hostile,
+        [](const Json::Value& args) -> std::string {
+          return "ok:" + args.get("path", "").asString();
+        }));
+    Json::Value args(Json::objectValue);
+    args["path"] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+    const std::string r = tm->executeTool("virt_patterned", args);
+    CHECK(r.rfind("Error:", 0) != 0);  // pattern NOT enforced for virtuals
+    CHECK(r == "ok:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+               "aaaaaa!");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +568,22 @@ static void testMcpServersConfig() {
       CHECK(sc.allow.empty());
       CHECK(sc.timeoutMs == 60000);
     }
+  }
+
+  // 24b. review M12: per-server additionalProperties:false — a typo'd key
+  // ("alow") is rejected, not silently meaning "all tools".
+  {
+    { std::ofstream o(cfgPath); o << R"({"mcp_servers":{"srv":{
+      "command":"/bin/true","alow":["x"]}}})"; }
+    agent::Config cfg;
+    CHECK(!agent::loadConfig(cfgPath, "", cfg));
+  }
+  // 24c. review M12: negative timeout_ms rejected by the schema.
+  {
+    { std::ofstream o(cfgPath); o << R"({"mcp_servers":{"srv":{
+      "command":"/bin/true","timeout_ms":-5}}})"; }
+    agent::Config cfg;
+    CHECK(!agent::loadConfig(cfgPath, "", cfg));
   }
 
   // 27. empty map loads fine

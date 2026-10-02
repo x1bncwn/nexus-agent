@@ -117,7 +117,6 @@ class McpClient {
   int stderrFd_ = -1;
   int nextRequestId_ = 1;
   bool connected_ = false;
-  bool spawned_ = false;
   std::string lineBuf_;     // partial stdout bytes between readLine calls
   bool overBudget_ = false; // lineBuf_ hit the cap: drain to newline
   std::string stderrTail_;  // capped child-stderr tail (logged at shutdown)

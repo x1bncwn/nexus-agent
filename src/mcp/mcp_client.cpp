@@ -421,7 +421,6 @@ bool McpClient::connect(int connectTimeoutMs) {
   const int fl = ::fcntl(stderrFd_, F_GETFL, 0);
   ::fcntl(stderrFd_, F_SETFL, fl | O_NONBLOCK);
   childPid_ = pid;
-  spawned_ = true;
 
   // Handshake.
   Json::Value params(Json::objectValue);
