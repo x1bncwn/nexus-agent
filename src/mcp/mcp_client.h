@@ -17,6 +17,11 @@
 //     system()/sh -c (the shell-plugin security boundary). Child env =
 //     parent env minus NEXUS_* entries, overlaid with `envOverrides`
 //     (${VAR} references already expanded by the caller).
+//   - PRECONDITION: connect() must run BEFORE the process has spawned any
+//     thread (fork of a threaded process is async-signal-unsafe even with
+//     the malloc-free child path — inherited arena locks can deadlock).
+//     The Agent ctor satisfies this: connectAll on main, worker spawns
+//     after.
 //   - Framing: ndjson JSON-RPC 2.0 on the child's stdin/stdout (the
 //     mirror of our Stage-1 server). One request in flight at a time;
 //     responses matched by id; unsolicited/notification/garbage lines

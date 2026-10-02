@@ -348,6 +348,41 @@ bool McpClient::connect(int connectTimeoutMs) {
     return false;
   }
 
+  // M9: EVERYTHING the child needs is built HERE, pre-fork — the stretch
+  // between fork() and execvp() performs no allocation (async-signal-
+  // safety; a forked child of a threaded process deadlocks on an
+  // inherited arena lock, and the old scrub loop built std::strings
+  // child-side). Env = parent minus NEXUS_* plus configured overrides,
+  // snapshotted into "K=V" strings now.
+  std::vector<std::vector<char>> argvStorage;
+  std::vector<char*> argvPtrs;
+  argvStorage.reserve(argv_.size());
+  argvPtrs.reserve(argv_.size() + 1);
+  for (const auto& a : argv_) {
+    argvStorage.emplace_back(a.begin(), a.end());
+    argvStorage.back().push_back('\0');
+    argvPtrs.push_back(argvStorage.back().data());
+  }
+  argvPtrs.push_back(nullptr);
+
+  std::vector<std::string> envStrings;
+  for (std::size_t k = 0; environ[k]; ++k) {
+    if (strncmp(environ[k], "NEXUS_", 6) == 0) continue;  // scrub
+    envStrings.emplace_back(environ[k]);
+  }
+  for (const auto& kv : envOverrides_)
+    envStrings.push_back(kv.first + "=" + kv.second);
+  std::vector<std::vector<char>> envStorage;
+  std::vector<char*> envPtrs;
+  envStorage.reserve(envStrings.size());
+  envPtrs.reserve(envStrings.size() + 1);
+  for (const auto& e : envStrings) {
+    envStorage.emplace_back(e.begin(), e.end());
+    envStorage.back().push_back('\0');
+    envPtrs.push_back(envStorage.back().data());
+  }
+  envPtrs.push_back(nullptr);
+
   const pid_t pid = ::fork();
   if (pid < 0) {
     for (int fd : {inPipe[0], inPipe[1], outPipe[0], outPipe[1],
@@ -356,8 +391,7 @@ bool McpClient::connect(int connectTimeoutMs) {
     return false;
   }
   if (pid == 0) {
-    // Child. argv-only exec (never a shell string), env = parent minus
-    // NEXUS_* plus configured overrides, optional workdir chdir.
+    // Child: dup2/close/chdir/environ-swap/execvp only — no malloc.
     ::dup2(inPipe[0], STDIN_FILENO);
     ::dup2(outPipe[1], STDOUT_FILENO);
     ::dup2(errPipe[1], STDERR_FILENO);
@@ -365,32 +399,8 @@ bool McpClient::connect(int connectTimeoutMs) {
                    errPipe[0], errPipe[1]})
       ::close(fd);
     if (!workdir_.empty() && ::chdir(workdir_.c_str()) != 0) ::_exit(127);
-    // NEXUS_* scrub (shell-plugin parity).
-    for (std::size_t k = 0; environ[k]; ) {
-      if (strncmp(environ[k], "NEXUS_", 6) == 0) {
-        const char* eq = strchr(environ[k], '=');
-        std::string nm(environ[k],
-                       eq ? (std::size_t)(eq - environ[k])
-                          : strlen(environ[k]));
-        unsetenv(nm.c_str());
-        k = 0;
-      } else {
-        ++k;
-      }
-    }
-    for (const auto& kv : envOverrides_) setenv(kv.first.c_str(),
-                                                kv.second.c_str(), 1);
-    std::vector<std::vector<char>> storage;
-    std::vector<char*> ptrs;
-    storage.reserve(argv_.size());
-    ptrs.reserve(argv_.size() + 1);
-    for (const auto& a : argv_) {
-      storage.emplace_back(a.begin(), a.end());
-      storage.back().push_back('\0');
-      ptrs.push_back(storage.back().data());
-    }
-    ptrs.push_back(nullptr);
-    ::execvp(ptrs[0], ptrs.data());
+    environ = envPtrs.data();  // direct swap (putenv-style; no alloc)
+    ::execvp(argvPtrs[0], argvPtrs.data());
     ::_exit(127);
   }
   ::close(inPipe[0]);
