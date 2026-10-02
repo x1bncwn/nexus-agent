@@ -137,6 +137,25 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
                   Logger::INFO, "agent");
   }
 
+  // MCP inbound servers (Stage 2): eager connect on THIS (main) thread,
+  // before the worker spawns — the only cross-thread interaction is the
+  // worker calling dispatcher closures later (each closure touches its
+  // own client, serially). Failures are never fatal: one row per server.
+  if (!cfg_.mcpServers.empty()) {
+    mcpClients_ = std::make_unique<mcp::McpClientManager>();
+    for (const auto& row : mcpClients_->connectAll(cfg_.mcpServers,
+                                                   tools_.get(), 5000,
+                                                   60000)) {
+      const std::string text =
+          row.ok ? "MCP '" + row.server + "': " +
+                       std::to_string(row.toolCount) + " tools"
+                     : "MCP '" + row.server + "': " + row.reason +
+                           " — 0 tools";
+      Logger::log(text, row.ok ? Logger::INFO : Logger::WARN, "agent");
+      mcpPendingRows_.push_back(text);
+    }
+  }
+
   // ask_user channel: the plugin calls back through the C ABI; the
   // trampoline parks the worker on the same promise as before.
   tools_->setAskHandler(&Agent::askTrampoline, this);
@@ -377,7 +396,18 @@ void Agent::refreshMemorySystemBlock() {
   }
 }
 
-Agent::~Agent() { stop(); }
+Agent::~Agent() {
+  stop();  // worker drains first: no dispatcher can run after this point
+  if (mcpClients_) mcpClients_->shutdownAll();  // staged kill + reap
+}
+
+void Agent::emitInfo(const std::string& text) {
+  if (!sink_) return;
+  AgentEvent ev;
+  ev.type = AgentEvent::Info;
+  ev.text = text;
+  sink_(ev);
+}
 
 // Start the agent-inference worker via concurrency::spawn — the worker's
 // mailbox (inferenceTid_) is the incoming work queue.

@@ -25,6 +25,7 @@
 
 #include "config.h"
 #include "core/prompt_request.h"
+#include "mcp/mcp_client.h"
 #include "core/context_manager.h"
 #include "core/llama_client.h"
 #include "tools/skill_manager.h"
@@ -72,7 +73,14 @@ class Agent {
 
   // UI wiring. The sink is invoked ON THE WORKER THREAD — recipients must
   // marshal onto their own thread (nexustui::App::post does exactly this).
-  void setEventSink(EventSink sink) { sink_ = std::move(sink); }
+  // Installs the UI sink and FLUSHES any MCP boot rows queued before the
+  // sink existed (the Agent ctor runs connectAll before main.cpp wires
+  // the UI; the rows wait here).
+  void setEventSink(EventSink sink) {
+    sink_ = std::move(sink);
+    for (const auto& row : mcpPendingRows_) emitInfo(row);
+    mcpPendingRows_.clear();
+  }
 
   // -> mailbox, /compact -> mailbox). Deferred-init fetching and manual-init
   // turn both ride the same queue so ordering with user prompts is preserved.
@@ -191,6 +199,8 @@ class Agent {
   std::shared_ptr<nexus::ContextManager> ctx_;
   std::shared_ptr<nexus::ToolManager> tools_;
   std::unique_ptr<nexus::LlamaClient> llama_;
+  std::unique_ptr<mcp::McpClientManager> mcpClients_;  // null = none configured
+  std::vector<std::string> mcpPendingRows_;  // boot rows awaiting the sink
   // Skill registry (QT-IRC port + deepseek catalog/body split, see
   // src/core/skill_manager.h). Discovery happens once at construction;
   // the catalog block is composed into EVERY system-prompt rebuild via
@@ -219,6 +229,7 @@ class Agent {
   // /session in the TUI can switch. Loaded with the session's history at
   // start() / setSession().
   std::string sessionId_;
+  void emitInfo(const std::string& text);  // Info event via sink_ (any thread)
 
   // Ask-user plumbing: the worker thread that asked the question parks on
   // this promise. The UI thread fulfills it via answerAsk(). Only one

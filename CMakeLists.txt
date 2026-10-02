@@ -91,6 +91,7 @@ add_executable(nexus-agent
   src/tools/subagent.cpp
   src/config.cpp
   src/mcp/mcp_server.cpp
+  src/mcp/mcp_client.cpp
   src/agent.cpp
   src/tui/file_tree_sidebar.cpp
 )
