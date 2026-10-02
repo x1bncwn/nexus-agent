@@ -2385,8 +2385,12 @@ std::string LlamaClient::generate(const std::string& prompt) {
           toolSink({/*start=*/true, tool_name, preview, "", 0, 0, false});
         }
 
-        const ToolDefinition* toolDef = toolManager_->getTool(tool_name);
-        if (!toolDef) {
+        // Callable check spans BOTH tool paths: manifest plugins
+        // (getTool) and Stage-2 MCP virtuals (isToolLoaded ORs loaded_ +
+        // virtuals_) — executeTool dispatches either.
+        const bool toolCallable = toolManager_->getTool(tool_name) != nullptr ||
+                                  toolManager_->isToolLoaded(tool_name);
+        if (!toolCallable) {
           tool_result = "Error: Unknown tool: " + tool_name;
         } else if (false) {  // adminOnly gating (unused port): local operator is admin
           tool_result = "Error: tool unavailable";
@@ -4265,8 +4269,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           toolSink({/*start=*/true, tool_name, preview, "", 0, 0, false});
         }
 
-        const ToolDefinition* toolDef = toolManager_->getTool(tool_name);
-        if (!toolDef) {
+        // Callable check spans BOTH tool paths: manifest plugins
+        // (getTool) and Stage-2 MCP virtuals (isToolLoaded ORs loaded_ +
+        // virtuals_) — executeTool dispatches either.
+        const bool toolCallable = toolManager_->getTool(tool_name) != nullptr ||
+                                  toolManager_->isToolLoaded(tool_name);
+        if (!toolCallable) {
           tool_result = "Error: Unknown tool: " + tool_name;
         } else if (false) {  // adminOnly gating (unused port)
           // (kept for structure parity; unreachable)

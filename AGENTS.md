@@ -46,6 +46,15 @@ src/
                               pumped at request boundaries). Curated 13-tool
                               surface; config mcp.expose REPLACES it. No DB, no
                               LLM client, no keys on the serve path.
+    mcp_client.{h,cpp}       Stage-2 inbound MCP client (config
+                              mcp_servers): eager connectAll at Agent startup
+                              (main thread, 5s/server cap), tools register as
+                              mcp__<server>__<tool> VIRTUALS via
+                              ToolManager::registerVirtualTool (host-side
+                              dispatch; argv-only spawn, NEXUS_* env scrub,
+                              SIGPIPE-ignored posture, staged kill teardown).
+                              The engine's tool gate accepts both paths
+                              (getTool OR isToolLoaded).
   core/
     llama_client.{h,cpp}      LLM HTTP client: request loop, tool-call loop, SSE,
                               async curl-multi batch processor, usage counters
@@ -217,5 +226,7 @@ plans/                        Design/plan documents
 - **Never commit API keys.** Real keys go in the gitignored overlay config (`config.local.json`); `config.json` / `config.example.json` must stay key-free. `.gitignore` covers `config.local.json`, `*.db*`, `build/`, `.cache/`, `compile_commands.json`.
 - Tools execute with the user's privileges and no sandbox; the `shell` tool's no-shell-string design (argv-only execvp) is a deliberate security boundary — do not regress it.
 - `--mcp-serve` exposes those same user-privilege tools to whatever process spawned us (stdio trust boundary = the parent client; it is operator-installed, same posture as the TUI). Serve mode opens no DB and constructs no LLM client; `mcp.expose` exists so an operator can ship a read-only surface if they choose.
+- Inbound `mcp_servers` (Stage 2) spawn operator-configured processes with the user's privileges — argv-only execvp, never a shell string; child env = parent minus NEXUS_* plus configured entries. `allow` gates which external tools reach the model; `enabled:false` skips a server wholesale. No keys, no DB writes on this path.
+- Tool-path invariant: dlopen is the ONLY path for compiled tools (.so via tools.json); `ToolManager::registerVirtualTool` is the ONLY host-side path (MCP externals). No third path may appear.
 - `ContextManager::backupDatabase` must succeed before destructive operations; treat a failed backup as a veto.
 - API keys are sensitive in logs/UI: `listApiKeys()`/`listProviders()` return full values and callers must mask before display.

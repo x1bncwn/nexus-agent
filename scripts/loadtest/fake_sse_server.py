@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get('PORT', '8077'))
 MODEL = 'loadtest/fake'
+_mcpcall_pass = 0
 _length_pass = 0
 _tool_pass = 0
 _skillcall_pass = 0
@@ -181,6 +182,42 @@ class Handler(BaseHTTPRequestHandler):
                     ]})
             else:
                 call = envelope('child reply %d' % which)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'mcpcall':
+            # Stage-2 inbound live check (plans/2026-10-01-...): pass 0 ->
+            # envelope invoking the registered VIRTUAL tool mcp__fixture__
+            # read_file (the app boots with mcp_servers pointing at the
+            # repo's own Stage-1 serve binary); pass 1 -> final reply.
+            # DUMP_REQ shows the fixture's file body in the tool result.
+            global _mcpcall_pass
+            which = _mcpcall_pass
+            _mcpcall_pass += 1
+            if which == 0:
+                call = json.dumps({
+                    'messages': [{'message': 'Calling the MCP tool now.'}],
+                    'tool_calls': [
+                        {'id': 'call_mcp', 'name': 'mcp__fixture__read_file',
+                         'arguments': json.dumps({
+                             'path': 'scripts/loadtest/README'})}
+                    ]})
+            else:
+                call = envelope('Done after the mcp call.')
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')

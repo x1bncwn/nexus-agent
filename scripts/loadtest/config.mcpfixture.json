@@ -1,0 +1,5 @@
+{
+  "tools_config_path": "/home/x1bncwn/claude/nexus-agent/tools/tools.json",
+  "tools_lib_dir": "/home/x1bncwn/claude/nexus-agent/tools/lib",
+  "mcp": {"expose": ["read_file"]}
+}
