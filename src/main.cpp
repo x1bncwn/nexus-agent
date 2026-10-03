@@ -913,6 +913,13 @@ int main(int argc, char** argv) {
   // per-part durations too).
   std::chrono::steady_clock::time_point segmentStart;
   bool liveConsumed = false;  // final ReplyChunk overwrote the live block
+  // Verbatim re-emit suppression (2026-10-02): GLM sometimes restates its
+  // own pre-tool commentary as the turn's final message — the operator sees
+  // the same paragraph twice. While the live stream stays a byte-prefix of
+  // the previous round's SETTLED reply, painting is held; an exact match at
+  // settle suppresses the block entirely. Divergence paints everything held.
+  std::string lastSettledReply;
+  bool dupHold = false;
 
   // Collapsible thinking blocks (claudex pattern): while the model thinks the
   // block is a live header only; on turn end it collapses to a one-line
@@ -1535,7 +1542,7 @@ int main(int argc, char** argv) {
       thinkingPara->set_styled(st);
       fitPara(thinkingPara);
     }
-    if (!liveReply.empty()) {
+    if (!liveReply.empty() && !dupHold) {
       if (!liveReplyPara) {
         // Live reply stream paints inside a "● " gutter row; only the body
         // paragraph updates per delta. Markdown roles render live too —
@@ -1603,6 +1610,13 @@ int main(int argc, char** argv) {
           feed.reasoning += ev.text;
         } else {
           feed.content += ev.text;
+          // dupHold while the extracted stream is a prefix of the previous
+          // settled reply (compare on the extracted message text — the raw
+          // buffer carries envelope framing).
+          const std::string cand = liveReplyText(feed.content);
+          dupHold = !lastSettledReply.empty() &&
+                    cand.size() <= lastSettledReply.size() &&
+                    lastSettledReply.compare(0, cand.size(), cand) == 0;
         }
         feed.dirty = true;
         app.post([&paintLiveBlocks]() { paintLiveBlocks(); });
@@ -1619,9 +1633,21 @@ int main(int argc, char** argv) {
               &collapsedThink, &showThinking, &startTick, &stopTick,
               &queuedPrompts, &renderToolEvent, &addAgentRow, &liveToolRows,
               &collapseThinking, &miniTheme,
-              &reflectFocus, &lastFocused, ev]() {
+              &reflectFocus, &lastFocused, &lastSettledReply, &dupHold,
+              ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
+          if (!lastSettledReply.empty() && ev.text == lastSettledReply) {
+            // Verbatim re-emit of an already-rendered message (this turn):
+            // suppressed. Consume the held stream so the next round starts
+            // clean; nothing was painted for this round.
+            std::lock_guard<std::mutex> lk(feed.m);
+            feed.content.clear();
+            dupHold = false;
+            appendLine("·info", "duplicate re-emission suppressed");
+            break;
+          }
+          lastSettledReply = ev.text;
           if (!liveConsumed && liveReplyPara) {
             // The live-streamed row already painted; the first final chunk
             // overwrites its body (accurate final text), the rest append as
@@ -1744,6 +1770,8 @@ int main(int argc, char** argv) {
             liveReplyRow.reset();
             liveToolRows.clear();
             liveConsumed = false;
+            lastSettledReply.clear();
+            dupHold = false;
             reasonSpansCache = StyledText();
             reasonRenderedUpTo.clear();
             turnStart = std::chrono::steady_clock::now();
