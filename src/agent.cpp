@@ -169,6 +169,15 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   // (same contract as the job settle sink).
   tools_->setSelfPromptHandler(&Agent::selfPromptTrampoline, this);
 
+  // Deliver the full held state (ctx/jobs/skills/ask/self-prompt/subagents/
+  // session) into the loaded plugins' globals NOW: the ctor must be self-
+  // sufficient. Previously the ONLY push lived in setSession/
+  // startWithSession — a boot WITHOUT --session/--resume (default session)
+  // never pushed, leaving actor-coupled plugins unwired (the live
+  // "no self-prompt channel wired" failure: ask_user, background jobs,
+  // skills, remember all dead in session-less boots).
+  tools_->pushStateToPlugins();
+
   // Live streaming (SSE): reasoning + envelope-content deltas arrive on the
   // worker thread from the curl callback; the UI marshals via App::post on
   // its side of the sink. Tool activity surfaces as structured
