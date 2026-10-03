@@ -2971,17 +2971,22 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
       }
     };
 
-    // 1. Admission is CONSUME-ONLY: the doorbell byte posted by send() is
-    // the wake event in the wait below, so by the time we're here after a
-    // doorbell wake the queue holds messages. drainCurrentEvent clears the
-    // byte; tryReceive pops what arrived. Zero polling — no timed receive
-    // anywhere (2026-09-24: the receiveTimeout(0)/150ms-park loop was the
-    // idle-CPU spin).
-    concurrency::MessageQueue::drainCurrentEvent();
-    while (inflight.size() < kMaxInflight) {
-      PromptRequest req;
-      if (!concurrency::MessageQueue::instance().tryReceive(req)) break;
-      enqueueRequest(req);
+    // 1. Admission is CONSUME-ONLY — and the doorbell is eaten ONLY when
+    // we can actually pop: the byte posted by send() is the wake event in
+    // the wait below. Draining it while a message sits queued behind a
+    // FULL inflight window is a lost wakeup (live 2026-10-02: a
+    // mid-turn self_prompt enqueued while iter-1 streamed waited 3m44s
+    // after turn close for an unrelated wake). Leaving the byte set when
+    // we have no capacity makes the post-completion pass wake immediately
+    // and pop. Zero polling — no timed receive anywhere (2026-09-24: the
+    // receiveTimeout(0)/150ms-park loop was the idle-CPU spin).
+    if (inflight.size() < kMaxInflight) {
+      concurrency::MessageQueue::drainCurrentEvent();
+      while (inflight.size() < kMaxInflight) {
+        PromptRequest req;
+        if (!concurrency::MessageQueue::instance().tryReceive(req)) break;
+        enqueueRequest(req);
+      }
     }
 
     // 3. Kick off any requests still at BuildingBody. stepInflight for a
