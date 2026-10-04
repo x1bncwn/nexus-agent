@@ -2,6 +2,13 @@
 
 #include "tools/subagent.h"
 
+#include <poll.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
 #include "core/context_manager.h"
 #include "core/logger.hpp"
 #include "tools/skill_manager.h"
@@ -146,6 +153,231 @@ std::string SubagentRunner::run(const std::string& description,
   // Tool result (dsh tool-subagent render parity, compacted): label the
   // output with the delegation's description so the parent can attribute it.
   return "Subagent '" + description + "' completed.\n\n" + result;
+}
+
+
+// === P3 parallel children ====================================================
+//
+// One union pump over externally-driven child instances (see
+// LlamaClient's external-drive API): waves of maxParallel_, zero new
+// threads, no mailbox admission. The caller (the engine's tool round)
+// blocks for the whole call — same posture as the sequential run().
+
+namespace {
+
+/// Build one child engine + begin its turn (the run() construction path,
+/// parameterized). Returns null + `error` on infrastructure failure.
+std::unique_ptr<LlamaClient> beginChild(
+    SubagentRunner::ChildRequest req, const LlamaConfig& parentConfig,
+    const std::shared_ptr<ContextManager>& ctx,
+    const std::shared_ptr<SkillManager>& skills,
+    const std::string& pluginLibDir, const std::string& session,
+    const std::function<std::string()>& systemPromptProvider,
+    const std::function<void(const LlamaClient::ToolEvent&)>& forwarder,
+    const std::string& childSession, std::string* error) {
+  ctx->touchSession(childSession);
+  ctx->setMemory(childSession, "subagent.depth", "depth-marker");
+
+  auto childTools = std::make_shared<ToolManager>();
+  childTools->setContextManager(ctx);
+  childTools->setSkillManager(skills);
+  childTools->setJobRegistry(nullptr);
+  childTools->setPluginLibDir(pluginLibDir);
+  childTools->loadFromFile(pluginLibDir + "/../child-tools.json",
+                          /*force=*/true);
+
+  auto client = std::make_unique<LlamaClient>();
+  LlamaConfig cfg = parentConfig;
+  if (!req.testApiUrl.empty()) cfg.apiUrl = req.testApiUrl;
+  client->init(cfg);
+  client->loadSchema("schemas/default.json");
+  client->applySchema("default");
+  client->setContextManager(ctx);
+  client->setToolManager(childTools);
+  client->setSessionId(childSession);
+  if (systemPromptProvider) client->setSystemPrompt(systemPromptProvider());
+  if (forwarder) client->setToolEventSink(forwarder);
+  if (!client->beginTurn(req.prompt)) {
+    if (error) *error = "child turn could not begin";
+    return nullptr;
+  }
+  return client;
+}
+
+}  // namespace
+
+std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
+    std::vector<ChildRequest> children, const std::atomic<bool>& cancel) {
+  std::vector<ChildResult> out;
+  if (children.empty()) return out;
+  const int childDepth = parentDepth() + 1;
+
+  // Depth refusal for every child, no dispatch.
+  if (childDepth > maxDepth_) {
+    for (const auto& c : children) {
+      ChildResult r;
+      r.callId = c.callId;
+      r.body = "Error: subagent delegation depth exceeded (max " +
+               std::to_string(maxDepth_) + ")";
+      out.push_back(std::move(r));
+    }
+    return out;
+  }
+  // Infrastructure guard (run() parity): no ctx/session = every child
+  // errors without dispatch.
+  if (!ctx_ || session_.empty()) {
+    for (const auto& c : children) {
+      ChildResult r;
+      r.callId = c.callId;
+      r.body = "Error: no active session";
+      out.push_back(std::move(r));
+    }
+    return out;
+  }
+  // Pre-cancelled: refuse all without any network work.
+  if (cancel.load()) {
+    for (const auto& c : children) {
+      ChildResult r;
+      r.callId = c.callId;
+      r.body = "Error: cancelled by operator";
+      out.push_back(std::move(r));
+    }
+    return out;
+  }
+
+  // Wave loop: ceil(N / maxParallel_) waves of bounded concurrency.
+  std::size_t next = 0;
+  while (next < children.size()) {
+    const std::size_t waveEnd =
+        std::min(children.size(), next + (std::size_t)maxParallel_);
+    // Begin the wave.
+    struct LiveChild {
+      ChildRequest req;
+      std::unique_ptr<LlamaClient> client;
+      std::string childSession;
+      bool done = false;
+    };
+    std::vector<LiveChild> wave;
+    for (std::size_t i = next; i < waveEnd; ++i) {
+      std::string err;
+      std::string childSession = "sub-" + session_ + "-p" +
+                                 std::to_string(i) + "-" +
+                                 std::to_string(::getpid() % 100000);
+      auto client = beginChild(children[i], parentConfig_, ctx_, skills_,
+                               pluginLibDir_, session_, systemPromptProvider_,
+                               toolEventForwarder_, childSession, &err);
+      // Depth marker value (setMemory above wrote a placeholder).
+      if (client && ctx_)
+        ctx_->setMemory(childSession, "subagent.depth",
+                        std::to_string(childDepth));
+      LiveChild lc;
+      lc.req = children[i];
+      lc.childSession = childSession;
+      lc.client = std::move(client);
+      if (!lc.client) {
+        ChildResult r;
+        r.callId = lc.req.callId;
+        r.body = "Error: " + err;
+        out.push_back(std::move(r));
+      }
+      wave.push_back(std::move(lc));
+    }
+    next = waveEnd;
+
+    // Union pump until every live child finishes (or cancel fires).
+    for (;;) {
+      if (cancel.load()) {
+        for (auto& lc : wave) {
+          if (lc.done || !lc.client) continue;
+          ChildResult r;
+          r.callId = lc.req.callId;
+          r.body = "Error: cancelled by operator";
+          out.push_back(std::move(r));
+          lc.done = true;
+        }
+        break;
+      }
+      bool anyLive = false;
+      for (auto& lc : wave)
+        if (lc.client && !lc.done) anyLive = true;
+      if (!anyLive) break;
+
+      pollfd fds[64];
+      int n = 0;
+      int timeout = 250;  // safety cadence; real wakes are fd/deadline
+      for (auto& lc : wave) {
+        if (!lc.client || lc.done) continue;
+        const int got = lc.client->collectWaitFds(fds + n, 64 - n);
+        if (got < 0) break;
+        n += got;
+      }
+      long long minDl = -1;
+      for (auto& lc : wave) {
+        if (!lc.client || lc.done) continue;
+        const long long d = lc.client->nextDeadlineMs();
+        if (d >= 0 && (minDl < 0 || d < minDl)) minDl = d;
+      }
+      if (minDl >= 0 && minDl < timeout) timeout = (int)minDl;
+      if (n > 0) {
+        const int rc = poll(fds, n, timeout);
+        (void)rc;
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+      }
+      // Pump every child with activity or an expired deadline — the
+      // pump itself is the state machine drive; an extra pump after a
+      // spurious poll wake is harmless (non-blocking).
+      for (auto& lc : wave) {
+        if (!lc.client || lc.done) continue;
+        if (!lc.client->pumpActiveTurn()) {
+          // Turn finished: capture the result.
+          const std::string body = lc.client->takeTurnResult();
+          const auto usage = lc.client->usageTotals();
+          ChildResult r;
+          r.callId = lc.req.callId;
+          // ok parity with run(): infra failures surface as
+          // "Error: ..."-prefixed strings; the strict envelope (a
+          // non-Error body) is a successful child.
+          // The async path WRAPS infra errors in the strict envelope
+          // (the sync path returns raw "Error: ..." strings) — extract
+          // messages[0].message and check its prefix either way.
+          std::string msg = body;
+          {
+            Json::CharReaderBuilder rb;
+            std::unique_ptr<Json::CharReader> rd(rb.newCharReader());
+            Json::Value env;
+            if (rd->parse(body.data(), body.data() + body.size(), &env,
+                          nullptr) &&
+                env.isObject() && env["messages"].isArray() &&
+                env["messages"].size() > 0) {
+              msg = env["messages"][0].get("message", "").asString();
+            }
+          }
+          // Terminal-failure prefixes the engine emits (sync raw +
+          // async envelope-wrapped): Error:, CURL error:, HTTP error:.
+          const bool failed =
+              msg.empty() || msg.rfind("Error: ", 0) == 0 ||
+              msg.rfind("CURL error", 0) == 0 ||
+              msg.rfind("HTTP error", 0) == 0;
+          r.ok = !failed;
+          r.body = r.ok ? "Subagent '" + lc.req.description +
+                                 "' completed." + std::string("\n\n") + body
+                       : (msg.empty() ? "Error: child produced no output"
+                                      : msg);
+          r.tokensIn = usage.inputTokens;
+          r.tokensOut = usage.outputTokens;
+          out.push_back(std::move(r));
+          lc.done = true;
+        }
+      }
+    }
+  }
+  // Order results by the request order (waves complete out of order).
+  std::sort(out.begin(), out.end(),
+            [](const ChildResult& a, const ChildResult& b) {
+              return a.callId < b.callId;
+            });
+  return out;
 }
 
 }  // namespace nexus

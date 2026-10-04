@@ -40,7 +40,9 @@
 //     are suppressed (the parent sees one final result, not the child's
 //     streaming chatter).
 
+#include <atomic>
 #include <functional>
+#include <vector>
 #include <memory>
 #include <string>
 
@@ -86,6 +88,41 @@ class SubagentRunner {
   std::string run(const std::string& description, const std::string& prompt,
                   const std::string& modelOverride, std::string& error);
 
+  // === P3 parallel children =================================================
+  // One delegated request/result pair. callId maps results back to the
+  // caller's envelope tool-call id. testApiUrl overrides the child's
+  // provider endpoint (TEST-ONLY — production leaves it empty).
+  struct ChildRequest {
+    std::string callId;
+    std::string description;
+    std::string prompt;
+    std::string testApiUrl;
+  };
+  /// Per-child outcome. `body` is the child's final envelope text (the
+  /// takeTurnResult contract) or the refusal/error text when !ok.
+  /// tokensIn/Out come from the child instance's usage counters.
+  struct ChildResult {
+    std::string callId;
+    std::string body;
+    bool ok = false;
+    long long tokensIn = 0;
+    long long tokensOut = 0;
+  };
+
+  /// Bounds (config subagent.max_parallel / max_depth via Agent).
+  void setMaxParallel(int n) { maxParallel_ = n > 0 ? n : 1; }
+  void setMaxDepth(int d) { maxDepth_ = d; }
+
+  /// Run N children concurrently on the CALLER'S thread (the worker, inside
+  /// the parent's subagent tool round): waves of maxParallel_, one union
+  /// poll over all live children's fds/deadlines, one pump per wake. No
+  /// new threads; no mailbox admission (children are externally driven).
+  /// `cancel` is checked every pump cycle: aborts with !ok results for
+  /// every unfinished child. Depth refusal produces !ok bodies per child
+  /// without any dispatch.
+  std::vector<ChildResult> runParallel(std::vector<ChildRequest> children,
+                                       const std::atomic<bool>& cancel);
+
  private:
   int parentDepth() const;         // KV subagent.depth; 0 when absent
   std::string nextChildSession(std::string& error);
@@ -97,6 +134,10 @@ class SubagentRunner {
   std::function<std::string()> systemPromptProvider_;
   std::function<void(const LlamaClient::ToolEvent&)> toolEventForwarder_;
   std::string session_;
+  int maxParallel_ = 3;   // config subagent.max_parallel
+  int maxDepth_ = 1;      // config subagent.max_depth (replaces the
+                          // hardcoded cap for parallel; run() keeps the
+                          // static constant for its own gate parity)
 };
 
 }  // namespace nexus

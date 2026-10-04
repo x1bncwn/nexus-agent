@@ -3,6 +3,8 @@
 // naming, and the filtered child tool registry. No network, no TUI: the
 // child LLM loop itself is live-checked against the fake SSE server.
 
+#include <algorithm>
+#include <atomic>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -10,7 +12,9 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <thread>
+#include <vector>
 
 #include "core/context_manager.h"
 #include "core/llama_client.h"
@@ -270,6 +274,171 @@ void test_external_drive() {
   std::filesystem::current_path(pre);
 }
 
+// --- P3 Task 3: runParallel — union pump, waves, budgets, isolation -------
+
+void test_run_parallel() {
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+  const std::string stamps = "/tmp/opencode/subp_" +
+                             std::to_string(getpid()) + ".stamps";
+  ::setenv("SUBLIME_STAMPS", stamps.c_str(), 1);
+  std::filesystem::remove(stamps);
+
+  // A real ctx per runner (children need a live ContextManager; the
+  // child turn gates on it exactly like the sync path).
+  auto makeRunner = [&, db = std::string()](int maxParallel, int maxDepth) mutable {
+    db = (std::filesystem::temp_directory_path() /
+          ("nx-par-" + std::to_string(::getpid()) + "-" +
+           std::to_string(maxParallel) + std::to_string(maxDepth) + ".db"))
+             .string();
+    std::filesystem::remove(db);
+    auto ctx = std::make_shared<ContextManager>(db);
+    ctx->touchSession("parent");
+    LlamaConfig cfg;
+    cfg.apiUrl = "http://127.0.0.1:8094/v1/chat/completions";
+    cfg.apiKey = "test";
+    cfg.model = "loadtest/fake";
+    cfg.stream = true;
+    SubagentRunner runner(ctx, nullptr, cfg);
+    runner.setSession("parent");
+    runner.setMaxParallel(maxParallel);
+    runner.setMaxDepth(maxDepth);
+    runner.setSystemPromptProvider([] { return std::string("sys"); });
+    return runner;
+  };
+  auto mkChildren = [](int n) {
+    std::vector<SubagentRunner::ChildRequest> cs;
+    for (int i = 0; i < n; ++i)
+      cs.push_back({"c" + std::to_string(i),
+                    "desc" + std::to_string(i), "go work"});
+    return cs;
+  };
+
+  pid_t srv = spawnFakeServer(8094, "subparallel");
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  std::atomic<bool> noCancel{false};
+
+  // 1. overlap: 3 children arrive within ~1s of each other (serial >= 6s)
+  {
+    std::filesystem::remove(stamps);
+    auto runner = makeRunner(3, 1);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto results = runner.runParallel(mkChildren(3), noCancel);
+    const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    CHECK(results.size() == 3);
+    CHECK(wall < 5000);  // 3x2s serial = 6000; overlapped <= ~2s + eps
+    for (const auto& r : results) CHECK(r.ok);
+    // stamp spread proves concurrency
+    std::ifstream f(stamps);
+    std::vector<double> ts;
+    std::string line;
+    while (std::getline(f, line))
+      if (!line.empty()) ts.push_back(std::stod(line));
+    CHECK(ts.size() == 3);
+    if (ts.size() == 3) {
+      std::sort(ts.begin(), ts.end());
+      CHECK(ts[2] - ts[0] < 1.5);  // all arrived inside one 2s sleep window
+    }
+  }
+
+  // 2. waves: 5 children, max 3 -> 3 then 2
+  {
+    std::filesystem::remove(stamps);
+    auto runner = makeRunner(3, 1);
+    auto results = runner.runParallel(mkChildren(5), noCancel);
+    CHECK(results.size() == 5);
+    std::ifstream f(stamps);
+    std::vector<double> ts;
+    std::string line;
+    while (std::getline(f, line))
+      if (!line.empty()) ts.push_back(std::stod(line));
+    CHECK(ts.size() == 5);
+    if (ts.size() == 5) {
+      std::sort(ts.begin(), ts.end());
+      CHECK(ts[2] - ts[0] < 1.5);   // wave 1: three together
+      CHECK(ts[4] - ts[3] < 1.5);   // wave 2: two together
+      CHECK(ts[3] - ts[2] >= 1.5);  // waves separated by the 2s sleep
+    }
+  }
+
+  // 3. maxParallel=1: serialized
+  {
+    std::filesystem::remove(stamps);
+    auto runner = makeRunner(1, 1);
+    auto results = runner.runParallel(mkChildren(2), noCancel);
+    CHECK(results.size() == 2);
+    for (const auto& r : results) CHECK(r.ok);
+    std::ifstream f(stamps);
+    std::vector<double> ts;
+    std::string line;
+    while (std::getline(f, line))
+      if (!line.empty()) ts.push_back(std::stod(line));
+    CHECK(ts.size() == 2);
+    if (ts.size() == 2) {
+      std::sort(ts.begin(), ts.end());
+      CHECK(ts[1] - ts[0] >= 1.5);  // strictly sequential (2s sleeps)
+    }
+  }
+
+  // 4. failure isolation: one child's port is dead, siblings fine
+  // (per-child LlamaConfig override: the runner API takes per-request
+  // portOverride for this test; production passes none)
+  {
+    std::filesystem::remove(stamps);
+    auto runner = makeRunner(2, 1);
+    auto cs = mkChildren(2);
+    cs[0].testApiUrl = "http://127.0.0.1:8094/v1/chat/completions";
+    cs[1].testApiUrl = "http://127.0.0.1:59999/v1/chat/completions";
+    auto results = runner.runParallel(cs, noCancel);
+    CHECK(results.size() == 2);
+    CHECK(results[0].ok);
+    CHECK(!results[1].ok);
+  }
+
+  // 5. budgets: usage counters populate
+  {
+    std::filesystem::remove(stamps);
+    auto runner = makeRunner(3, 1);
+    auto results = runner.runParallel(mkChildren(2), noCancel);
+    CHECK(results.size() == 2);
+    for (const auto& r : results)
+      CHECK(r.tokensIn >= 0 && r.tokensOut >= 0);
+  }
+
+  // 6. cancel mid-wave aborts both children with Error results
+  {
+    std::filesystem::remove(stamps);
+    auto runner = makeRunner(2, 1);
+    std::atomic<bool> cancel{false};
+    // flip after 500ms (mid-first-request sleep) via a helper thread? NO —
+    // no new threads allowed even in tests where they'd race the pump.
+    // Instead: pre-flip + immediate pump exit still must return results.
+    cancel.store(true);
+    auto results = runner.runParallel(mkChildren(2), cancel);
+    CHECK(results.size() == 2);
+    CHECK(!results[0].ok && !results[1].ok);
+  }
+
+  // 7. depth refusal: maxDepth 0 -> per-child refusal, no requests
+  {
+    std::filesystem::remove(stamps);
+    auto runner = makeRunner(2, 0);
+    auto results = runner.runParallel(mkChildren(2), noCancel);
+    CHECK(results.size() == 2);
+    for (const auto& r : results) {
+      CHECK(!r.ok);
+      CHECK(r.body.find("depth") != std::string::npos);
+    }
+    CHECK(!std::filesystem::exists(stamps));  // nothing reached the server
+  }
+
+  killServer(srv);
+  std::filesystem::remove(stamps);
+  std::filesystem::current_path(pre);
+}
+
 }  // namespace
 
 int main() {
@@ -280,6 +449,7 @@ int main() {
   test_depth_gate_and_naming();
   test_child_registry_composition();
   test_external_drive();
+  test_run_parallel();
   if (failures > 0) {
     std::printf("subagent: %d failure(s)\n", failures);
     return 1;

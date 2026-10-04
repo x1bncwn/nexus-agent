@@ -201,6 +201,32 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        if mode == 'subparallel':
+            # P3 overlap proof: stamp EVERY request arrival to
+            # $SUBLIME_STAMPS (append "ts_requestid") then sleep 2s so
+            # serialized vs concurrent arrival is unambiguous.
+            stamp = os.environ.get('SUBLIME_STAMPS', '/tmp/opencode/subp.stamps')
+            with open(stamp, 'a') as f:
+                f.write('%.3f\n' % time.time())
+            time.sleep(2)
+            call = envelope('subchild reply')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if mode == 'toolloop':
             # P3 iteration-cap pin: EVERY request returns a tool_calls
             # envelope (cheap think tool) — never a final. The external
