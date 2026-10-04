@@ -747,11 +747,11 @@ int main() {
     CHECK(cfg2.subagent.maxDepth == 1);
 
     { std::ofstream o(cp); o << R"({"subagent":{"max_parallel":"x"}})"; }
-    CHECK(!agent::loadConfig(cp, "", agent::Config{}));  // wrong type
+    { agent::Config bad; CHECK(!agent::loadConfig(cp, "", bad)); }  // type
     { std::ofstream o(cp); o << R"({"subagent":{"max_parallel":0}})"; }
-    CHECK(!agent::loadConfig(cp, "", agent::Config{}));  // below minimum
+    { agent::Config bad; CHECK(!agent::loadConfig(cp, "", bad)); }  // min
     { std::ofstream o(cp); o << R"({"subagent":{"max_depth":-1}})"; }
-    CHECK(!agent::loadConfig(cp, "", agent::Config{}));
+    { agent::Config bad; CHECK(!agent::loadConfig(cp, "", bad)); }
 
     std::filesystem::remove(cp);
     std::filesystem::current_path(pre);
