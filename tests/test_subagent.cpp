@@ -3,9 +3,28 @@
 // naming, and the filtered child tool registry. No network, no TUI: the
 // child LLM loop itself is live-checked against the fake SSE server.
 
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
 #include "core/context_manager.h"
+#include "core/llama_client.h"
 #include "tools/subagent.h"
 #include "tools/tool_manager.h"
+
+static int failures = 0;
+#define CHECK(cond)                                                   \
+  do {                                                                \
+    if (!(cond)) {                                                    \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+      ++failures;                                                     \
+    }                                                                 \
+  } while (0)
 
 #include <cassert>
 #include <cstdio>
@@ -119,6 +138,138 @@ void test_child_registry_composition() {
            (std::string("child must NOT have ") + lacks).c_str());
 }
 
+// --- P3 Task 2: engine external-drive API (live, fake-server) --------------
+// (lives in the same anonymous namespace as the tests above)
+
+/// Fork+exec a fake SSE server on `port`; returns the pid (0 = failed).
+pid_t spawnFakeServer(int port, const char* mode) {
+  const pid_t pid = fork();
+  if (pid != 0) return pid;  // parent (or -1)
+  std::string p = std::to_string(port);
+  std::string m = mode;
+  std::string script = std::string(NEXUS_SOURCE_DIR) +
+                       "/scripts/loadtest/fake_sse_server.py";
+  const char* argv[] = {"/usr/bin/python3", script.c_str(), nullptr};
+  setenv("PORT", p.c_str(), 1);
+  setenv("MODE", m.c_str(), 1);
+  execvp(argv[0], const_cast<char* const*>(argv));
+  _exit(127);
+}
+
+void killServer(pid_t pid) {
+  if (pid <= 0) return;
+  kill(pid, SIGTERM);
+  int st = 0;
+  for (int i = 0; i < 40 && waitpid(pid, &st, WNOHANG) == 0; ++i)
+    usleep(50 * 1000);
+  kill(pid, SIGKILL);
+  waitpid(pid, &st, 0);
+}
+
+/// Child-engine construction mirror of SubagentRunner::run().
+struct ChildHarness {
+  std::shared_ptr<ContextManager> ctx;
+  std::shared_ptr<ToolManager> tools;
+  LlamaClient client;
+  ChildHarness(const std::string& db, int port) {
+    ctx = std::make_shared<ContextManager>(db);
+    ctx->touchSession("childtest");
+    tools = std::make_shared<ToolManager>();
+    tools->setContextManager(ctx);
+    tools->setPluginLibDir(NEXUS_SOURCE_DIR "/tools/lib");
+    tools->loadFromFile(NEXUS_SOURCE_DIR "/tools/child-tools.json", true);
+    LlamaConfig cfg;
+    cfg.apiUrl = "http://127.0.0.1:" + std::to_string(port) +
+                 "/v1/chat/completions";
+    cfg.apiKey = "test";
+    cfg.model = "loadtest/fake";
+    cfg.stream = true;
+    client.init(cfg);
+    client.loadSchema("schemas/default.json");
+    client.applySchema("default");
+    client.setContextManager(ctx);
+    client.setToolManager(tools);
+    client.setSessionId("childtest");
+  }
+};
+
+/// Drive one external turn to completion (the union pump of Task 3, in
+/// miniature for a single child).
+std::string driveTurn(LlamaClient& c) {
+  while (c.turnActive()) {
+    pollfd fds[32];
+    const int n = c.collectWaitFds(fds, 32);
+    int timeout = 200;
+    const long long dl = c.nextDeadlineMs();
+    if (dl >= 0 && dl < timeout) timeout = (int)dl;
+    if (n > 0) poll(fds, n, timeout);
+    else std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+    c.pumpActiveTurn();
+  }
+  return c.takeTurnResult();
+}
+
+void test_external_drive() {
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);  // schema paths
+
+  // 1/2. parity + multi-iteration vs the sync path, one server each.
+  pid_t srvA = spawnFakeServer(8091, "tool");
+  pid_t srvB = spawnFakeServer(8092, "tool");
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  {
+    const std::string db = (std::filesystem::temp_directory_path() /
+                            ("nx-ext-a-" + std::to_string(getpid()) + ".db"))
+                               .string();
+    ChildHarness h(db, 8091);
+    std::filesystem::current_path(NEXUS_SOURCE_DIR);  // after ctor chdir deps
+    CHECK(h.client.beginTurn("hello external"));
+    CHECK(h.client.turnActive());
+    const std::string ext = driveTurn(h.client);
+    CHECK(ext.find("Tool ran.") != std::string::npos);
+    CHECK(!h.client.turnActive());
+
+    ChildHarness h2(db, 8092);
+    const std::string sync = h2.client.generate("hello sync");
+    CHECK(sync.find("Tool ran.") != std::string::npos);
+    std::filesystem::remove(db);
+  }
+  killServer(srvA);
+  killServer(srvB);
+
+  // 3. iteration cap: never-final envelopes surface the bound error.
+  pid_t srvC = spawnFakeServer(8093, "toolloop");
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  {
+    const std::string db = (std::filesystem::temp_directory_path() /
+                            ("nx-ext-c-" + std::to_string(getpid()) + ".db"))
+                               .string();
+    ChildHarness h(db, 8093);
+    CHECK(h.client.beginTurn("loop forever"));
+    const std::string r = driveTurn(h.client);
+    // takeTurnResult returns the strict-ENVELOPE string (the async Done
+    // contract); the cap error rides inside its messages[] text.
+    CHECK(r.find("Error:") != std::string::npos);
+    CHECK(r.find("maximum iterations") != std::string::npos);
+    std::filesystem::remove(db);
+  }
+  killServer(srvC);
+
+  // 4/5. fds + deadline preconditions.
+  {
+    const std::string db = (std::filesystem::temp_directory_path() /
+                            ("nx-ext-d-" + std::to_string(getpid()) + ".db"))
+                               .string();
+    ChildHarness h(db, 8091);  // port unused here — no turn begun
+    CHECK(!h.client.turnActive());
+    pollfd fds[8];
+    CHECK(h.client.collectWaitFds(fds, 8) == 0);
+    CHECK(h.client.nextDeadlineMs() == -1);
+    std::filesystem::remove(db);
+  }
+  std::filesystem::current_path(pre);
+}
+
 }  // namespace
 
 int main() {
@@ -128,6 +279,11 @@ int main() {
   test_boundary_and_copy();
   test_depth_gate_and_naming();
   test_child_registry_composition();
+  test_external_drive();
+  if (failures > 0) {
+    std::printf("subagent: %d failure(s)\n", failures);
+    return 1;
+  }
   std::printf("subagent: all passed\n");
   return 0;
 }

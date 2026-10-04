@@ -201,6 +201,33 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        if mode == 'toolloop':
+            # P3 iteration-cap pin: EVERY request returns a tool_calls
+            # envelope (cheap think tool) — never a final. The external
+            # drive must hit MAX_TOOL_ITERATIONS and surface the cap error.
+            call = json.dumps({
+                'messages': [],
+                'tool_calls': [
+                    {'id': 'call_lp', 'name': 'think',
+                     'arguments': json.dumps({'thought': 'loop'})}
+                ]})
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if mode == 'dupemit':
             # Verbatim re-emit suppression check (2026-10-02): pass 0 ->
             # pre-tool commentary + a tool call; pass 1 -> the SAME text

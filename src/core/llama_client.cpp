@@ -2714,6 +2714,478 @@ long long appdataStallDeadlineMs(const std::list<Req>& inflight) {
 }
 }  // namespace
 
+static std::atomic<uint64_t> sNextReqId{1};
+
+LlamaClient::InflightRequest::~InflightRequest() = default;
+LlamaClient::InflightRequest::InflightRequest(InflightRequest&&) noexcept
+    = default;
+
+LlamaClient::~LlamaClient() {
+  // External-drive cleanup (P3): the multi handle + any residual
+  // inflight state die with the instance.
+  if (externalMulti_) {
+    curl_multi_cleanup(externalMulti_);
+    externalMulti_ = nullptr;
+  }
+}
+
+void LlamaClient::pumpCore(CURLM* multi, const ReplySink& replySink,
+                            const TurnSink& turnSink) {
+// 3. Kick off any requests still at BuildingBody. stepInflight for a
+// BuildingBody request does the first buildAndStartAttempt + transitions
+// to InflightHTTP (returning true so we curl_multi_add_handle here). It
+// can also reach Done immediately (e.g. curl_easy_init failed inside
+// stepInflight, or perRequestRotator couldn't be instantiated) in which
+// case we emit + cleanup here.
+//
+// We walk this every outer iteration because the drain loop above can add
+// 0..kMaxInflight new BuildingBody requests per cycle; without this kick
+// path they'd never see their first HTTP flight fire.
+for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
+  if (it->phase != InflightPhase::BuildingBody) { ++it; continue; }
+  bool reAdd = false;
+  try {
+    reAdd = stepInflight(*it);
+  } catch (const std::bad_alloc& e) {
+    Logger::log(std::string("[dispatch] BuildingBody kick stepInflight "
+                "threw bad_alloc: ") + e.what() +
+                " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration),
+                Logger::ERROR, "llama_client");
+    it->phase = InflightPhase::Done;
+    it->finalContent = makeErrorEnvelopeString(
+        std::string("Error: bad_alloc in BuildingBody phase (") + e.what() + ")");
+  } catch (const std::exception& e) {
+    Logger::log(std::string("[dispatch] BuildingBody kick stepInflight threw: ")
+                + e.what() + " session=" + it->sessionIdSnap,
+                Logger::ERROR, "llama_client");
+    it->phase = InflightPhase::Done;
+    it->finalContent = makeErrorEnvelopeString(
+        std::string("Error: ") + e.what() + " (BuildingBody phase)");
+  }
+  if (it->phase == InflightPhase::Done) {
+    try {
+      if (it->external) externalResult_ = it->finalContent;
+      emitReplyAndLog(*it, replySink);
+    } catch (const std::exception& e) {
+      // emitReplyAndLog points the reply-sink emit + ctxManager row-write
+      // tail; a length_error or bad_alloc there MUST NOT take the
+      // inference thread down. We log the offender + skip the emit/db tail
+      // for this one request (the response is already computed on
+      // it->finalContent; the operator will see a partial or no reply for
+      // this single turn, but the thread keeps serving other inflight_
+      // requests).
+      Logger::log(std::string("[dispatch] BuildingBody emitReplyAndLog threw: ")
+                  + e.what() + " session=" + it->sessionIdSnap,
+                  Logger::ERROR, "llama_client");
+    }
+    if (it->easy) { curl_easy_cleanup(it->easy); it->easy = nullptr; }
+    it = inflight_.erase(it);
+    inFlightCount_.store(inflight_.size());
+    // Turn-end edge: busy=0 only when the lane actually drained.
+    if (inflight_.empty() && turnSink) turnSink(false);
+  } else {
+    if (reAdd) curl_multi_add_handle(multi, it->easy);
+    ++it;
+  }
+}
+
+// 3.5 Drive the multi: the wait returned because fds moved (or a
+// deadline fired) — curl_multi_perform progresses every live transfer
+// and queues completion messages for block 4. Without this the request
+// sits unsent in the multi (the 2026-09-25 missing-perform hang).
+{
+  int stillRunning = 0;
+  curl_multi_perform(multi, &stillRunning);
+}
+
+// 4. Pull completions. Each CURLMSG_DONE drives one stepInflight call for
+// the request bound to that easy handle. stepInflight's return value
+// tells the loop whether to re-add the easy handle (a new HTTP attempt:
+// InflightHTTP, AwaitingRetryBackoff elapsed, or a tool-loop iteration
+// re-arming with tool results) or to keep it parked (AwaitingRetryBackoff
+// not yet elapsed — the backoff timer drives this in step 5 below). Done
+// requests emit + cleanup here.
+CURLMsg* msg = nullptr;
+int msgsLeft = 0;
+while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
+  if (msg->msg != CURLMSG_DONE) continue;
+  CURL* easy = msg->easy_handle;
+  CURLcode result = msg->data.result;
+  auto it = std::find_if(inflight_.begin(), inflight_.end(),
+                          [&](const InflightRequest& r){ return r.easy == easy; });
+  if (it == inflight_.end()) continue;
+  curl_multi_remove_handle(multi, easy);
+  it->lastCurlRes = result;
+  curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &it->lastHttpCode);
+  bool reAdd = false;
+  try {
+    reAdd = stepInflight(*it);
+  } catch (const std::bad_alloc& e) {
+    Logger::log(std::string("[dispatch] completion-pull stepInflight threw "
+                "bad_alloc: ") + e.what() +
+                " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration) +
+                " httpCode=" + std::to_string(it->lastHttpCode),
+                Logger::ERROR, "llama_client");
+    it->phase = InflightPhase::Done;
+    it->finalContent = makeErrorEnvelopeString(
+        std::string("Error: bad_alloc in post-HTTP phase (") + e.what() + ")");
+  } catch (const std::exception& e) {
+    Logger::log(std::string("[dispatch] completion-pull stepInflight threw: ")
+                + e.what() + " session=" + it->sessionIdSnap +
+                " httpCode=" + std::to_string(it->lastHttpCode),
+                Logger::ERROR, "llama_client");
+    it->phase = InflightPhase::Done;
+    it->finalContent = makeErrorEnvelopeString(
+        std::string("Error: ") + e.what() + " (post-HTTP phase)");
+  }
+  if (it->phase == InflightPhase::Done) {
+    try {
+      if (it->external) externalResult_ = it->finalContent;
+      emitReplyAndLog(*it, replySink);
+    } catch (const std::exception& e) {
+      // See BuildingBody-emit catch above: emitReplyAndLog's reply-sink
+      // emit + ctxManager row-write tail can throw (string length_error
+      // during envelope concat, or db-write bad_alloc). Localize the
+      // damage: log + skip just this request's reply tail.
+      Logger::log(std::string("[dispatch] completion-pull emitReplyAndLog threw: ")
+                  + e.what() + " session=" + it->sessionIdSnap +
+                  " httpCode=" + std::to_string(it->lastHttpCode),
+                  Logger::ERROR, "llama_client");
+    }
+    // Free the post-I/O header list and reset the easy handle's HTTPHEADER
+    // binding so no stale pointer survives into a future attempt (since
+    // the easy is cleaned up here, this is purely hygiene).
+    if (it->attemptHeaders) {
+      curl_slist_free_all(it->attemptHeaders);
+      it->attemptHeaders = nullptr;
+    }
+    curl_easy_cleanup(it->easy);
+    it->easy = nullptr;
+    inflight_.erase(it);
+    inFlightCount_.store(inflight_.size());
+    if (inflight_.empty() && turnSink) turnSink(false);  // lane drained
+  } else if (reAdd) {
+    curl_multi_add_handle(multi, easy);
+  }
+}
+
+// 5. Re-arm retry-backoff timers that have elapsed. stepInflight's
+// AwaitingRetryBackoff→BuildingBody transition (when the per-request
+// perRequestRotator says "pool-wide cooldown elapsed") re-runs
+// buildAndStartAttempt + sets phase to InflightHTTP. We own the multi
+// re-add here.
+auto now = std::chrono::steady_clock::now();
+// Iterator loop (not range-for) so the catch paths below can ERASE the
+// request on Done. The old code `continue`d with a Done entry still in
+// inflight_: nothing ever matched it again (BuildingBody kick skips it,
+// completion-pull needs a live easy, this block skips Done), so inflight_
+// never emptied and the wait-selection above fell into the 10ms poll
+// fallback forever — a permanent ~100Hz spin (~5% idle CPU after any
+// backoff-path throw).
+for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
+  auto& r = *it;
+  if (r.phase == InflightPhase::AwaitingRetryBackoff &&
+      r.retryReadyAt <= now) {
+    // stepInflight from AwaitingRetryBackoff rotates to the next provider
+    // + rebuilds the attempt body + transitions to InflightHTTP, returning
+    // true to indicate the easy should be re-added to multi.
+    bool reAdd = false;
+    try {
+      reAdd = stepInflight(r);
+    } catch (const std::bad_alloc& e) {
+      Logger::log(std::string("[dispatch] backoff re-arm stepInflight threw "
+                  "bad_alloc: ") + e.what() +
+                  " session=" + r.sessionIdSnap + " iter=" + std::to_string(r.iteration),
+                  Logger::ERROR, "llama_client");
+      r.phase = InflightPhase::Done;
+      r.finalContent = makeErrorEnvelopeString(
+          std::string("Error: bad_alloc in backoff re-arm phase (") + e.what() + ")");
+      try {
+        if (r.external) externalResult_ = r.finalContent;
+        emitReplyAndLog(r, replySink);
+      } catch (const std::exception& ee) {
+        Logger::log(std::string("[dispatch] backoff re-arm (bad_alloc path) "
+                    "emitReplyAndLog threw: ") + ee.what() + " session=" + r.sessionIdSnap,
+                    Logger::ERROR, "llama_client");
+      }
+      if (r.easy) {
+        curl_multi_remove_handle(multi, r.easy);
+        curl_slist_free_all(r.attemptHeaders);
+        r.attemptHeaders = nullptr;
+        curl_easy_cleanup(r.easy);
+        r.easy = nullptr;
+      }
+      it = inflight_.erase(it);
+      inFlightCount_.store(inflight_.size());
+      if (inflight_.empty() && turnSink) turnSink(false);
+      continue;
+    } catch (const std::exception& e) {
+      Logger::log(std::string("[dispatch] backoff re-arm stepInflight threw: ")
+                  + e.what() + " session=" + r.sessionIdSnap,
+                  Logger::ERROR, "llama_client");
+      r.phase = InflightPhase::Done;
+      r.finalContent = makeErrorEnvelopeString(
+          std::string("Error: ") + e.what() + " (backoff re-arm phase)");
+      try {
+        if (r.external) externalResult_ = r.finalContent;
+        emitReplyAndLog(r, replySink);
+      } catch (const std::exception& ee) {
+        Logger::log(std::string("[dispatch] backoff re-arm (std::exception path) "
+                    "emitReplyAndLog threw: ") + ee.what() + " session=" + r.sessionIdSnap,
+                    Logger::ERROR, "llama_client");
+      }
+      if (r.easy) {
+        curl_multi_remove_handle(multi, r.easy);
+        curl_slist_free_all(r.attemptHeaders);
+        r.attemptHeaders = nullptr;
+        curl_easy_cleanup(r.easy);
+        r.easy = nullptr;
+      }
+      it = inflight_.erase(it);
+      inFlightCount_.store(inflight_.size());
+      if (inflight_.empty() && turnSink) turnSink(false);
+      continue;
+    }
+    if (reAdd) curl_multi_add_handle(multi, r.easy);
+  }
+  ++it;
+}
+
+// 5.5 Drive the multi before sleeping, then DRAIN completions: handles
+// added/re-armed this iteration start connecting immediately, so the
+// wait blocks on REAL fd activity — and a transfer that already FAILED
+// (dead-port connect refused in milliseconds) must not sit unread in
+// curl's queue through the whole wait (the dead-pool E2E, 2026-09-28:
+// each rotation silently waited out the 60s appdata budget because
+// block 4 only drains after the 3.5 perform). NEVER enter the wait
+// with unprocessed completions.
+{
+  int stillRunning = 0;
+  curl_multi_perform(multi, &stillRunning);
+  CURLMsg* dm = nullptr;
+  int dLeft = 0;
+  while ((dm = curl_multi_info_read(multi, &dLeft)) != nullptr) {
+    if (dm->msg != CURLMSG_DONE) continue;
+    CURL* deasy = dm->easy_handle;
+    auto dit = std::find_if(inflight_.begin(), inflight_.end(),
+                             [&](const InflightRequest& r) {
+                               return r.easy == deasy;
+                             });
+    if (dit == inflight_.end()) continue;
+    curl_multi_remove_handle(multi, deasy);
+    dit->lastCurlRes = dm->data.result;
+    long dcode = 0;
+    curl_easy_getinfo(deasy, CURLINFO_RESPONSE_CODE, &dcode);
+    dit->lastHttpCode = dcode;
+    bool dReAdd = false;
+    try {
+      dReAdd = stepInflight(*dit);
+    } catch (const std::exception& e) {
+      Logger::log(std::string("[dispatch] pre-wait drain stepInflight "
+                  "threw: ") + e.what() + " session=" + dit->sessionIdSnap,
+                  Logger::ERROR, "llama_client");
+      dit->phase = InflightPhase::Done;
+      dit->finalContent = makeErrorEnvelopeString(
+          std::string("Error: ") + e.what() + " (pre-wait drain)");
+    }
+    if (dit->phase == InflightPhase::Done) {
+      try {
+        if (dit->external) externalResult_ = dit->finalContent;
+        emitReplyAndLog(*dit, replySink);
+      } catch (const std::exception& e) {
+        Logger::log(std::string("[dispatch] pre-wait drain emit threw: ")
+                    + e.what(), Logger::ERROR, "llama_client");
+      }
+      if (dit->easy) { curl_easy_cleanup(dit->easy); dit->easy = nullptr; }
+      inflight_.erase(dit);
+      inFlightCount_.store(inflight_.size());
+      if (inflight_.empty() && turnSink) turnSink(false);
+    } else {
+      if (dReAdd) curl_multi_add_handle(multi, dit->easy);
+    }
+  }
+}
+}
+
+void LlamaClient::handleAppdataExpiry(CURLM* multi,
+                                     const ReplySink& replySink,
+                                     const TurnSink& turnSink) {
+// 0.5 Appdata-stall expiry (the 08:20 kimi-k3 case): the wait budgeted
+// the deadline; on expiry the stalled streaming request takes the SAME
+// rotate-once/honest-error chain as the curl LOW_SPEED zombie guard —
+// the watchdog exists because keepalives defeat that guard.
+if (appdataStallDeadlineMs(inflight_) <= 1) {
+  for (auto reqIt = inflight_.begin(); reqIt != inflight_.end(); ++reqIt) {
+    auto& r = *reqIt;
+    if (r.phase != InflightPhase::InflightHTTP || !r.streamRequest ||
+        !r.sseState)
+      continue;
+    const auto last = std::max(r.sseState->armedAt, r.sseState->lastTouch);
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - last)
+            .count() < 60000)
+      continue;  // a different request expired; only the oldest fires
+    Logger::log("[async-http] appdata stall (req=" +
+                    std::to_string(r.reqId) +
+                    " no visible data for 60s) — rotating",
+                Logger::WARN, "llama_client");
+    // Operator rule (2026-09-28): walk ALL providers before erroring —
+    // each 60s silence advances to the next one; the honest envelope
+    // comes only when the rotator has exhausted the pool. A stalled
+    // provider is not a verdict on the pool.
+    ++r.sseZombieRotations;
+    const bool tryNext = r.perRequestRotator->onRateLimited(std::nullopt);
+    if (tryNext) {
+      curl_multi_remove_handle(multi, r.easy);
+      Provider p = r.perRequestRotator->currentProvider();
+      buildAndStartAttempt(r, p);  // re-arms the per-request stall clock
+      r.phase = InflightPhase::InflightHTTP;
+      curl_multi_add_handle(multi, r.easy);
+      break;
+    }
+    // Pool exhausted: honest envelope, never a truncated reply-as-success.
+    // DRAIN INLINE (2026-09-28, the 23-minute hang): a request killed
+    // OUTSIDE the completion-pull never generates a CURLMSG_DONE, so a
+    // bare phase=Done parks it in `inflight_` forever — no appdata
+    // deadline, no wait wake, the UI spins until the 1h safety cap.
+    // Emit + cleanup + erase here, mirroring the pre-wait drain.
+    curl_multi_remove_handle(multi, r.easy);
+    r.phase = InflightPhase::Done;
+    r.finalContent = makeErrorEnvelopeString(
+        "stream stalled (no data for 60s); all providers "
+        "exhausted");
+    try {
+      if (r.external) externalResult_ = r.finalContent;
+      emitReplyAndLog(r, replySink);
+    } catch (const std::exception& e) {
+      Logger::log(std::string("[dispatch] stall-drain emit threw: ") +
+                      e.what(),
+                  Logger::ERROR, "llama_client");
+    }
+    if (r.easy) {
+      curl_easy_cleanup(r.easy);
+      r.easy = nullptr;
+    }
+    inflight_.erase(reqIt);
+    inFlightCount_.store(inflight_.size());
+    if (inflight_.empty() && turnSink) turnSink(false);
+    break;
+  }
+}
+}
+
+void LlamaClient::enqueueRequestImpl(PromptRequest& req, CURLM* multi,
+                                       const ControlSink& controlSink,
+                                       const TurnSink& turnSink,
+                                       bool external) {
+
+  // Control messages (kind=Control) are control-plane verbs — route them
+  // to the caller's ControlSink in mailbox order (synchronous, in-line;
+  // they never become inflight_ HTTP turns). Prompts proceed to the
+  // turn admission below.
+  if (req.kind == PromptRequest::Kind::Control) {
+    if (controlSink) {
+      controlSink(req.prompt);
+    } else {
+      Logger::log("[async-batch] control message dropped (no controlSink): " +
+                      req.prompt,
+                  Logger::WARN, "llama_client");
+    }
+    return;
+  }
+  if (req.prompt.empty()) return;
+
+  // === Per-request setup is wrapped in try/catch ========================
+  // Prompt assembly below runs at enqueue time (spec §3.7). A length_error
+  // or bad_alloc from any of it MUST NOT take the inference thread down —
+  // we drop just THIS PromptRequest and let the next enqueue re-enter with
+  // a clean slate. The easy handle is allocated before the try and freed
+  // on the throw path; on the no-throw path ownership moves into ireq.
+  CURL* rawEasy = curl_easy_init();
+  if (!rawEasy) {
+    Logger::log("processAsyncBatch: curl_easy_init failed; dropping req",
+                Logger::WARN, "llama_client");
+    return;
+  }
+  try {
+    // Per-request setup mirroring the synchronous generate() inline work.
+    //
+    // === Step 5 SNAPSHOT, NOT SETTER ========================================
+    // The synchronous path mutated `this` (currentSessionId_,
+    // currentUser_) before each generate() call so the LLM call could read them
+    // off the LlamaClient globals. Under N=4 concurrency a request B's setters
+    // firing between request A's setup and A's HTTP flight would clobber A's
+    // perspective. Instead we snapshot everything the coroutine needs onto
+    // `ireq.*Snap` and the coroutine reads ONLY off `req.*Snap`. The LlamaClient
+    // globals stay untouched mid-flight; setter calls from the caller's admin
+    // command path land on the next dispatch cycle, never on a mid-flight req.
+    InflightRequest ireq;
+    ireq.reqId = sNextReqId.fetch_add(1, std::memory_order_relaxed);
+    ireq.sessionIdSnap = currentSessionId_;
+    ireq.prompt = req.prompt;
+    ireq.easy = rawEasy;
+    rawEasy = nullptr;  // ownership transferred to ireq
+    ireq.multi = multi;
+
+    // === Freeze the mutable config snapshot under mutex_ ==================
+    // Same snapshot generate() takes (llama_client.cpp:911-924) — concurrent
+    // admin setters can't race with our reads; the lock is released
+    // immediately, never held across curl multi work.
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ireq.cfgSnap = config_;
+      ireq.systemPromptSnap = systemPrompt_;
+      ireq.responseFormatSnap = responseFormat_;
+      // StreamSink snapshot: the SseState's sink pointer must survive the
+      // whole turn, so it's frozen onto the request (like cfgSnap) rather
+      // than reading this->streamSink_ at delta-arrival time.
+      ireq.streamSinkSnap = streamSink_;
+    }
+
+    // A prompt turn carries the user's text AS-IS (the qt-irc-test
+    // "User: <nick>" envelope sidebar was IRC-specific; the model should
+    // see the operator's raw text in this role).
+    ireq.fullPrompt = req.prompt;
+
+    ireq.phase = InflightPhase::BuildingBody;
+    ireq.external = external;  // P3: external turns capture at Done
+    inflight_.push_back(std::move(ireq));
+    inFlightCount_.store(inflight_.size());
+    Logger::log("[async-batch] inflight_ add size=" +
+                    std::to_string(inflight_.size()),
+                Logger::DEBUG, "llama_client");
+    if (turnSink) turnSink(true);  // turn admitted → UI busy
+    // CRITICAL: a fresh turn must CLEAR any latched operator cancel —
+    // generate() does this at entry (resetCancel()), but the async
+    // admission path never did, so one Esc permanently poisoned the
+    // progress callback: every subsequent request aborted at its first
+    // progress tick with "CURL error: request failed". The steer-abort
+    // latch is cleared here too (paired guard to steer()'s live-flight
+    // check).
+    resetCancel();
+
+    // Step 5: the request is now in `inflight_` at phase BuildingBody. The
+    // completion-pull loop below calls stepInflight for it on the very next
+    // iteration, which fires buildAndStartAttempt + curl_multi_add_handle
+    // and transitions to InflightHTTP. The synchronous-continuation seam
+    // from Step 4 is gone — multi is the only HTTP dispatcher now.
+  } catch (const std::bad_alloc& e) {
+    Logger::log(std::string("[drain] per-request setup threw bad_alloc: ")
+                + e.what() + " — dropping this one PromptRequest, thread continues",
+                Logger::ERROR, "llama_client");
+    if (rawEasy) { curl_easy_cleanup(rawEasy); }
+    // Sleep 100ms so a runaway OOM-per-prompt loop doesn't hot-spin.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  } catch (const std::exception& e) {
+    Logger::log(std::string("[drain] per-request setup threw: ") + e.what()
+                + " — dropping this one PromptRequest, thread continues",
+                Logger::ERROR, "llama_client");
+    if (rawEasy) { curl_easy_cleanup(rawEasy); }
+    // Sleep 100ms so a runaway length_error-per-prompt loop doesn't hot-spin.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+
+}
 void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
                                     const std::atomic<bool>& running,
                                     std::size_t kMaxInflight,
@@ -2730,7 +3202,6 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
   // error paths can print so the operator can correlate multi-line logs
   // (drain → BuildingBody kick → InflightHTTP error → InflightRetryBackoff
   // → Done) to a single request under kMaxInflight=4 concurrency.
-  static std::atomic<uint64_t> sNextReqId{1};
 
   CURLM* multi = curl_multi_init();
 
@@ -2767,7 +3238,12 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
   // (llama_client.h:~L359) prescribed std::list specifically for this —
   // it was relaxing to std::vector in the Step 5 push that introduced the
   // SEGV-under-concurrency bug.
-  std::list<InflightRequest> inflight;
+  // P3: the inflight list is instance state now (shared with the
+  // external-drive path). Cleared here for parity with the old call-local
+  // list: a fresh processAsyncBatch call starts empty (residue can only
+  // exist after a stopped loop).
+  inflight_.clear();
+  std::list<InflightRequest>& inflight = inflight_;
   // [wait] diagnostic state: the gate in block 6 emits on live-stream
   // transitions, not every return (per-return logging flooded ~25/sec).
   bool prevLiveStream = false;
@@ -2781,68 +3257,8 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
     // polling: an idle job costs zero wakeups.
     if (jobPump) jobPump();
 
-    // 0.5 Appdata-stall expiry (the 08:20 kimi-k3 case): the wait budgeted
-    // the deadline; on expiry the stalled streaming request takes the SAME
-    // rotate-once/honest-error chain as the curl LOW_SPEED zombie guard —
-    // the watchdog exists because keepalives defeat that guard.
-    if (appdataStallDeadlineMs(inflight) <= 1) {
-      for (auto reqIt = inflight.begin(); reqIt != inflight.end(); ++reqIt) {
-        auto& r = *reqIt;
-        if (r.phase != InflightPhase::InflightHTTP || !r.streamRequest ||
-            !r.sseState)
-          continue;
-        const auto last = std::max(r.sseState->armedAt, r.sseState->lastTouch);
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - last)
-                .count() < 60000)
-          continue;  // a different request expired; only the oldest fires
-        Logger::log("[async-http] appdata stall (req=" +
-                        std::to_string(r.reqId) +
-                        " no visible data for 60s) — rotating",
-                    Logger::WARN, "llama_client");
-        // Operator rule (2026-09-28): walk ALL providers before erroring —
-        // each 60s silence advances to the next one; the honest envelope
-        // comes only when the rotator has exhausted the pool. A stalled
-        // provider is not a verdict on the pool.
-        ++r.sseZombieRotations;
-        const bool tryNext = r.perRequestRotator->onRateLimited(std::nullopt);
-        if (tryNext) {
-          curl_multi_remove_handle(multi, r.easy);
-          Provider p = r.perRequestRotator->currentProvider();
-          buildAndStartAttempt(r, p);  // re-arms the per-request stall clock
-          r.phase = InflightPhase::InflightHTTP;
-          curl_multi_add_handle(multi, r.easy);
-          break;
-        }
-        // Pool exhausted: honest envelope, never a truncated reply-as-success.
-        // DRAIN INLINE (2026-09-28, the 23-minute hang): a request killed
-        // OUTSIDE the completion-pull never generates a CURLMSG_DONE, so a
-        // bare phase=Done parks it in `inflight` forever — no appdata
-        // deadline, no wait wake, the UI spins until the 1h safety cap.
-        // Emit + cleanup + erase here, mirroring the pre-wait drain.
-        curl_multi_remove_handle(multi, r.easy);
-        r.phase = InflightPhase::Done;
-        r.finalContent = makeErrorEnvelopeString(
-            "stream stalled (no data for 60s); all providers "
-            "exhausted");
-        try {
-          emitReplyAndLog(r, replySink);
-        } catch (const std::exception& e) {
-          Logger::log(std::string("[dispatch] stall-drain emit threw: ") +
-                          e.what(),
-                      Logger::ERROR, "llama_client");
-        }
-        if (r.easy) {
-          curl_easy_cleanup(r.easy);
-          r.easy = nullptr;
-        }
-        inflight.erase(reqIt);
-        inFlightCount_.store(inflight.size());
-        if (inflight.empty() && turnSink) turnSink(false);
-        break;
-      }
-    }
-
+    // 0.5 Appdata-stall expiry (shared with the external-drive path).
+    handleAppdataExpiry(multi, replySink, turnSink);
     // 1. Drain mailbox while we have headroom under kMaxInflight.
     //
     // Idle path: when NOTHING is in flight, block on the mailbox condvar via
@@ -2865,110 +3281,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
     // enqueued here — silently discarding it was the request-loss bug where a
     // prompt submitted during a 429/5xx backoff vanished without a reply.
     auto enqueueRequest = [&](PromptRequest& req) {
-      // Control messages (kind=Control) are control-plane verbs — route them
-      // to the caller's ControlSink in mailbox order (synchronous, in-line;
-      // they never become inflight HTTP turns). Prompts proceed to the
-      // turn admission below.
-      if (req.kind == PromptRequest::Kind::Control) {
-        if (controlSink) {
-          controlSink(req.prompt);
-        } else {
-          Logger::log("[async-batch] control message dropped (no controlSink): " +
-                          req.prompt,
-                      Logger::WARN, "llama_client");
-        }
-        return;
-      }
-      if (req.prompt.empty()) return;
-
-      // === Per-request setup is wrapped in try/catch ========================
-      // Prompt assembly below runs at enqueue time (spec §3.7). A length_error
-      // or bad_alloc from any of it MUST NOT take the inference thread down —
-      // we drop just THIS PromptRequest and let the next enqueue re-enter with
-      // a clean slate. The easy handle is allocated before the try and freed
-      // on the throw path; on the no-throw path ownership moves into ireq.
-      CURL* rawEasy = curl_easy_init();
-      if (!rawEasy) {
-        Logger::log("processAsyncBatch: curl_easy_init failed; dropping req",
-                    Logger::WARN, "llama_client");
-        return;
-      }
-      try {
-        // Per-request setup mirroring the synchronous generate() inline work.
-        //
-        // === Step 5 SNAPSHOT, NOT SETTER ========================================
-        // The synchronous path mutated `this` (currentSessionId_,
-        // currentUser_) before each generate() call so the LLM call could read them
-        // off the LlamaClient globals. Under N=4 concurrency a request B's setters
-        // firing between request A's setup and A's HTTP flight would clobber A's
-        // perspective. Instead we snapshot everything the coroutine needs onto
-        // `ireq.*Snap` and the coroutine reads ONLY off `req.*Snap`. The LlamaClient
-        // globals stay untouched mid-flight; setter calls from the caller's admin
-        // command path land on the next dispatch cycle, never on a mid-flight req.
-        InflightRequest ireq;
-        ireq.reqId = sNextReqId.fetch_add(1, std::memory_order_relaxed);
-        ireq.sessionIdSnap = currentSessionId_;
-        ireq.prompt = req.prompt;
-        ireq.easy = rawEasy;
-        rawEasy = nullptr;  // ownership transferred to ireq
-        ireq.multi = multi;
-
-        // === Freeze the mutable config snapshot under mutex_ ==================
-        // Same snapshot generate() takes (llama_client.cpp:911-924) — concurrent
-        // admin setters can't race with our reads; the lock is released
-        // immediately, never held across curl multi work.
-        {
-          std::lock_guard<std::mutex> lock(mutex_);
-          ireq.cfgSnap = config_;
-          ireq.systemPromptSnap = systemPrompt_;
-          ireq.responseFormatSnap = responseFormat_;
-          // StreamSink snapshot: the SseState's sink pointer must survive the
-          // whole turn, so it's frozen onto the request (like cfgSnap) rather
-          // than reading this->streamSink_ at delta-arrival time.
-          ireq.streamSinkSnap = streamSink_;
-        }
-
-        // A prompt turn carries the user's text AS-IS (the qt-irc-test
-        // "User: <nick>" envelope sidebar was IRC-specific; the model should
-        // see the operator's raw text in this role).
-        ireq.fullPrompt = req.prompt;
-
-        ireq.phase = InflightPhase::BuildingBody;
-        inflight.push_back(std::move(ireq));
-        inFlightCount_.store(inflight.size());
-        Logger::log("[async-batch] inflight add size=" +
-                        std::to_string(inflight.size()),
-                    Logger::DEBUG, "llama_client");
-        if (turnSink) turnSink(true);  // turn admitted → UI busy
-        // CRITICAL: a fresh turn must CLEAR any latched operator cancel —
-        // generate() does this at entry (resetCancel()), but the async
-        // admission path never did, so one Esc permanently poisoned the
-        // progress callback: every subsequent request aborted at its first
-        // progress tick with "CURL error: request failed". The steer-abort
-        // latch is cleared here too (paired guard to steer()'s live-flight
-        // check).
-        resetCancel();
-
-        // Step 5: the request is now in `inflight` at phase BuildingBody. The
-        // completion-pull loop below calls stepInflight for it on the very next
-        // iteration, which fires buildAndStartAttempt + curl_multi_add_handle
-        // and transitions to InflightHTTP. The synchronous-continuation seam
-        // from Step 4 is gone — multi is the only HTTP dispatcher now.
-      } catch (const std::bad_alloc& e) {
-        Logger::log(std::string("[drain] per-request setup threw bad_alloc: ")
-                    + e.what() + " — dropping this one PromptRequest, thread continues",
-                    Logger::ERROR, "llama_client");
-        if (rawEasy) { curl_easy_cleanup(rawEasy); }
-        // Sleep 100ms so a runaway OOM-per-prompt loop doesn't hot-spin.
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      } catch (const std::exception& e) {
-        Logger::log(std::string("[drain] per-request setup threw: ") + e.what()
-                    + " — dropping this one PromptRequest, thread continues",
-                    Logger::ERROR, "llama_client");
-        if (rawEasy) { curl_easy_cleanup(rawEasy); }
-        // Sleep 100ms so a runaway length_error-per-prompt loop doesn't hot-spin.
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
+      enqueueRequestImpl(req, multi, controlSink, turnSink, /*external=*/false);
     };
 
     // 1. Admission is CONSUME-ONLY — and the doorbell is eaten ONLY when
@@ -2989,276 +3302,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
       }
     }
 
-    // 3. Kick off any requests still at BuildingBody. stepInflight for a
-    // BuildingBody request does the first buildAndStartAttempt + transitions
-    // to InflightHTTP (returning true so we curl_multi_add_handle here). It
-    // can also reach Done immediately (e.g. curl_easy_init failed inside
-    // stepInflight, or perRequestRotator couldn't be instantiated) in which
-    // case we emit + cleanup here.
-    //
-    // We walk this every outer iteration because the drain loop above can add
-    // 0..kMaxInflight new BuildingBody requests per cycle; without this kick
-    // path they'd never see their first HTTP flight fire.
-    for (auto it = inflight.begin(); it != inflight.end(); /* bumped in body */) {
-      if (it->phase != InflightPhase::BuildingBody) { ++it; continue; }
-      bool reAdd = false;
-      try {
-        reAdd = stepInflight(*it);
-      } catch (const std::bad_alloc& e) {
-        Logger::log(std::string("[dispatch] BuildingBody kick stepInflight "
-                    "threw bad_alloc: ") + e.what() +
-                    " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration),
-                    Logger::ERROR, "llama_client");
-        it->phase = InflightPhase::Done;
-        it->finalContent = makeErrorEnvelopeString(
-            std::string("Error: bad_alloc in BuildingBody phase (") + e.what() + ")");
-      } catch (const std::exception& e) {
-        Logger::log(std::string("[dispatch] BuildingBody kick stepInflight threw: ")
-                    + e.what() + " session=" + it->sessionIdSnap,
-                    Logger::ERROR, "llama_client");
-        it->phase = InflightPhase::Done;
-        it->finalContent = makeErrorEnvelopeString(
-            std::string("Error: ") + e.what() + " (BuildingBody phase)");
-      }
-      if (it->phase == InflightPhase::Done) {
-        try {
-          emitReplyAndLog(*it, replySink);
-        } catch (const std::exception& e) {
-          // emitReplyAndLog points the reply-sink emit + ctxManager row-write
-          // tail; a length_error or bad_alloc there MUST NOT take the
-          // inference thread down. We log the offender + skip the emit/db tail
-          // for this one request (the response is already computed on
-          // it->finalContent; the operator will see a partial or no reply for
-          // this single turn, but the thread keeps serving other inflight
-          // requests).
-          Logger::log(std::string("[dispatch] BuildingBody emitReplyAndLog threw: ")
-                      + e.what() + " session=" + it->sessionIdSnap,
-                      Logger::ERROR, "llama_client");
-        }
-        if (it->easy) { curl_easy_cleanup(it->easy); it->easy = nullptr; }
-        it = inflight.erase(it);
-        inFlightCount_.store(inflight.size());
-        // Turn-end edge: busy=0 only when the lane actually drained.
-        if (inflight.empty() && turnSink) turnSink(false);
-      } else {
-        if (reAdd) curl_multi_add_handle(multi, it->easy);
-        ++it;
-      }
-    }
-
-    // 3.5 Drive the multi: the wait returned because fds moved (or a
-    // deadline fired) — curl_multi_perform progresses every live transfer
-    // and queues completion messages for block 4. Without this the request
-    // sits unsent in the multi (the 2026-09-25 missing-perform hang).
-    {
-      int stillRunning = 0;
-      curl_multi_perform(multi, &stillRunning);
-    }
-
-    // 4. Pull completions. Each CURLMSG_DONE drives one stepInflight call for
-    // the request bound to that easy handle. stepInflight's return value
-    // tells the loop whether to re-add the easy handle (a new HTTP attempt:
-    // InflightHTTP, AwaitingRetryBackoff elapsed, or a tool-loop iteration
-    // re-arming with tool results) or to keep it parked (AwaitingRetryBackoff
-    // not yet elapsed — the backoff timer drives this in step 5 below). Done
-    // requests emit + cleanup here.
-    CURLMsg* msg = nullptr;
-    int msgsLeft = 0;
-    while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
-      if (msg->msg != CURLMSG_DONE) continue;
-      CURL* easy = msg->easy_handle;
-      CURLcode result = msg->data.result;
-      auto it = std::find_if(inflight.begin(), inflight.end(),
-                              [&](const InflightRequest& r){ return r.easy == easy; });
-      if (it == inflight.end()) continue;
-      curl_multi_remove_handle(multi, easy);
-      it->lastCurlRes = result;
-      curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &it->lastHttpCode);
-      bool reAdd = false;
-      try {
-        reAdd = stepInflight(*it);
-      } catch (const std::bad_alloc& e) {
-        Logger::log(std::string("[dispatch] completion-pull stepInflight threw "
-                    "bad_alloc: ") + e.what() +
-                    " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration) +
-                    " httpCode=" + std::to_string(it->lastHttpCode),
-                    Logger::ERROR, "llama_client");
-        it->phase = InflightPhase::Done;
-        it->finalContent = makeErrorEnvelopeString(
-            std::string("Error: bad_alloc in post-HTTP phase (") + e.what() + ")");
-      } catch (const std::exception& e) {
-        Logger::log(std::string("[dispatch] completion-pull stepInflight threw: ")
-                    + e.what() + " session=" + it->sessionIdSnap +
-                    " httpCode=" + std::to_string(it->lastHttpCode),
-                    Logger::ERROR, "llama_client");
-        it->phase = InflightPhase::Done;
-        it->finalContent = makeErrorEnvelopeString(
-            std::string("Error: ") + e.what() + " (post-HTTP phase)");
-      }
-      if (it->phase == InflightPhase::Done) {
-        try {
-          emitReplyAndLog(*it, replySink);
-        } catch (const std::exception& e) {
-          // See BuildingBody-emit catch above: emitReplyAndLog's reply-sink
-          // emit + ctxManager row-write tail can throw (string length_error
-          // during envelope concat, or db-write bad_alloc). Localize the
-          // damage: log + skip just this request's reply tail.
-          Logger::log(std::string("[dispatch] completion-pull emitReplyAndLog threw: ")
-                      + e.what() + " session=" + it->sessionIdSnap +
-                      " httpCode=" + std::to_string(it->lastHttpCode),
-                      Logger::ERROR, "llama_client");
-        }
-        // Free the post-I/O header list and reset the easy handle's HTTPHEADER
-        // binding so no stale pointer survives into a future attempt (since
-        // the easy is cleaned up here, this is purely hygiene).
-        if (it->attemptHeaders) {
-          curl_slist_free_all(it->attemptHeaders);
-          it->attemptHeaders = nullptr;
-        }
-        curl_easy_cleanup(it->easy);
-        it->easy = nullptr;
-        inflight.erase(it);
-        inFlightCount_.store(inflight.size());
-        if (inflight.empty() && turnSink) turnSink(false);  // lane drained
-      } else if (reAdd) {
-        curl_multi_add_handle(multi, easy);
-      }
-    }
-
-    // 5. Re-arm retry-backoff timers that have elapsed. stepInflight's
-    // AwaitingRetryBackoff→BuildingBody transition (when the per-request
-    // perRequestRotator says "pool-wide cooldown elapsed") re-runs
-    // buildAndStartAttempt + sets phase to InflightHTTP. We own the multi
-    // re-add here.
-    auto now = std::chrono::steady_clock::now();
-    // Iterator loop (not range-for) so the catch paths below can ERASE the
-    // request on Done. The old code `continue`d with a Done entry still in
-    // inflight: nothing ever matched it again (BuildingBody kick skips it,
-    // completion-pull needs a live easy, this block skips Done), so inflight
-    // never emptied and the wait-selection above fell into the 10ms poll
-    // fallback forever — a permanent ~100Hz spin (~5% idle CPU after any
-    // backoff-path throw).
-    for (auto it = inflight.begin(); it != inflight.end(); /* bumped in body */) {
-      auto& r = *it;
-      if (r.phase == InflightPhase::AwaitingRetryBackoff &&
-          r.retryReadyAt <= now) {
-        // stepInflight from AwaitingRetryBackoff rotates to the next provider
-        // + rebuilds the attempt body + transitions to InflightHTTP, returning
-        // true to indicate the easy should be re-added to multi.
-        bool reAdd = false;
-        try {
-          reAdd = stepInflight(r);
-        } catch (const std::bad_alloc& e) {
-          Logger::log(std::string("[dispatch] backoff re-arm stepInflight threw "
-                      "bad_alloc: ") + e.what() +
-                      " session=" + r.sessionIdSnap + " iter=" + std::to_string(r.iteration),
-                      Logger::ERROR, "llama_client");
-          r.phase = InflightPhase::Done;
-          r.finalContent = makeErrorEnvelopeString(
-              std::string("Error: bad_alloc in backoff re-arm phase (") + e.what() + ")");
-          try {
-            emitReplyAndLog(r, replySink);
-          } catch (const std::exception& ee) {
-            Logger::log(std::string("[dispatch] backoff re-arm (bad_alloc path) "
-                        "emitReplyAndLog threw: ") + ee.what() + " session=" + r.sessionIdSnap,
-                        Logger::ERROR, "llama_client");
-          }
-          if (r.easy) {
-            curl_multi_remove_handle(multi, r.easy);
-            curl_slist_free_all(r.attemptHeaders);
-            r.attemptHeaders = nullptr;
-            curl_easy_cleanup(r.easy);
-            r.easy = nullptr;
-          }
-          it = inflight.erase(it);
-          inFlightCount_.store(inflight.size());
-          if (inflight.empty() && turnSink) turnSink(false);
-          continue;
-        } catch (const std::exception& e) {
-          Logger::log(std::string("[dispatch] backoff re-arm stepInflight threw: ")
-                      + e.what() + " session=" + r.sessionIdSnap,
-                      Logger::ERROR, "llama_client");
-          r.phase = InflightPhase::Done;
-          r.finalContent = makeErrorEnvelopeString(
-              std::string("Error: ") + e.what() + " (backoff re-arm phase)");
-          try {
-            emitReplyAndLog(r, replySink);
-          } catch (const std::exception& ee) {
-            Logger::log(std::string("[dispatch] backoff re-arm (std::exception path) "
-                        "emitReplyAndLog threw: ") + ee.what() + " session=" + r.sessionIdSnap,
-                        Logger::ERROR, "llama_client");
-          }
-          if (r.easy) {
-            curl_multi_remove_handle(multi, r.easy);
-            curl_slist_free_all(r.attemptHeaders);
-            r.attemptHeaders = nullptr;
-            curl_easy_cleanup(r.easy);
-            r.easy = nullptr;
-          }
-          it = inflight.erase(it);
-          inFlightCount_.store(inflight.size());
-          if (inflight.empty() && turnSink) turnSink(false);
-          continue;
-        }
-        if (reAdd) curl_multi_add_handle(multi, r.easy);
-      }
-      ++it;
-    }
-
-    // 5.5 Drive the multi before sleeping, then DRAIN completions: handles
-    // added/re-armed this iteration start connecting immediately, so the
-    // wait blocks on REAL fd activity — and a transfer that already FAILED
-    // (dead-port connect refused in milliseconds) must not sit unread in
-    // curl's queue through the whole wait (the dead-pool E2E, 2026-09-28:
-    // each rotation silently waited out the 60s appdata budget because
-    // block 4 only drains after the 3.5 perform). NEVER enter the wait
-    // with unprocessed completions.
-    {
-      int stillRunning = 0;
-      curl_multi_perform(multi, &stillRunning);
-      CURLMsg* dm = nullptr;
-      int dLeft = 0;
-      while ((dm = curl_multi_info_read(multi, &dLeft)) != nullptr) {
-        if (dm->msg != CURLMSG_DONE) continue;
-        CURL* deasy = dm->easy_handle;
-        auto dit = std::find_if(inflight.begin(), inflight.end(),
-                                 [&](const InflightRequest& r) {
-                                   return r.easy == deasy;
-                                 });
-        if (dit == inflight.end()) continue;
-        curl_multi_remove_handle(multi, deasy);
-        dit->lastCurlRes = dm->data.result;
-        long dcode = 0;
-        curl_easy_getinfo(deasy, CURLINFO_RESPONSE_CODE, &dcode);
-        dit->lastHttpCode = dcode;
-        bool dReAdd = false;
-        try {
-          dReAdd = stepInflight(*dit);
-        } catch (const std::exception& e) {
-          Logger::log(std::string("[dispatch] pre-wait drain stepInflight "
-                      "threw: ") + e.what() + " session=" + dit->sessionIdSnap,
-                      Logger::ERROR, "llama_client");
-          dit->phase = InflightPhase::Done;
-          dit->finalContent = makeErrorEnvelopeString(
-              std::string("Error: ") + e.what() + " (pre-wait drain)");
-        }
-        if (dit->phase == InflightPhase::Done) {
-          try {
-            emitReplyAndLog(*dit, replySink);
-          } catch (const std::exception& e) {
-            Logger::log(std::string("[dispatch] pre-wait drain emit threw: ")
-                        + e.what(), Logger::ERROR, "llama_client");
-          }
-          if (dit->easy) { curl_easy_cleanup(dit->easy); dit->easy = nullptr; }
-          inflight.erase(dit);
-          inFlightCount_.store(inflight.size());
-          if (inflight.empty() && turnSink) turnSink(false);
-        } else {
-          if (dReAdd) curl_multi_add_handle(multi, dit->easy);
-        }
-      }
-    }
-
+    pumpCore(multi, replySink, turnSink);
     // 6. THE single blocking wait — the ONLY place this thread ever parks.
     // Wake sources, all fd- or deadline-driven (zero polling):
     //   * mailbox doorbell (eventfd; send() posts a byte after enqueue)
@@ -4659,6 +4703,100 @@ void LlamaClient::emitReplyAndLog(
     // No prune: let the db grow. The context bound is model-driven (token
     // budget at fetch time). See the rationale in generate().
   }
+}
+
+
+// === External-drive turn API (P3 parallel subagents) ========================
+//
+// One turn per instance, driven by the caller's thread (see the header
+// contract). No mailbox admission anywhere on this path — the caller's
+// thread-local mailbox is never read, drained, or doorbelled.
+
+bool LlamaClient::beginTurn(const std::string& prompt) {
+  if (turnActive()) return false;  // one active turn per instance
+  if (prompt.empty()) return false;
+  if (!externalMulti_) {
+    externalMulti_ = curl_multi_init();
+    if (!externalMulti_) return false;
+  }
+  PromptRequest req;
+  req.kind = PromptRequest::Kind::Prompt;
+  req.prompt = prompt;
+  externalResult_.clear();
+  // Null sinks: children stream nowhere (sync-path parity); the turn
+  // completion is captured via the external flag at the Done sites.
+  enqueueRequestImpl(req, externalMulti_, ControlSink(), TurnSink(),
+                      /*external=*/true);
+  return turnActive();
+}
+
+int LlamaClient::collectWaitFds(struct pollfd* out, int max) {
+  if (!externalMulti_ || max <= 0) return 0;
+  fd_set rd, wr, ex;
+  FD_ZERO(&rd);
+  FD_ZERO(&wr);
+  FD_ZERO(&ex);
+  int maxfd = -1;
+  const CURLMcode rc =
+      curl_multi_fdset(externalMulti_, &rd, &wr, &ex, &maxfd);
+  if (rc != CURLM_OK || maxfd < 0) return 0;
+  int n = 0;
+  for (int fd = 0; fd <= maxfd && n < max; ++fd) {
+    short events = 0;
+    if (FD_ISSET(fd, &rd)) events |= POLLIN;
+    if (FD_ISSET(fd, &wr)) events |= POLLOUT;
+    if (events) {
+      out[n].fd = fd;
+      out[n].events = events;
+      out[n].revents = 0;
+      ++n;
+    }
+  }
+  return n;
+}
+
+long long LlamaClient::nextDeadlineMs() {
+  if (inflight_.empty() || !externalMulti_) return -1;
+  const auto now = std::chrono::steady_clock::now();
+  long long best = -1;
+  for (const auto& r : inflight_) {
+    if (r.phase == InflightPhase::AwaitingRetryBackoff &&
+        r.retryReadyAt > now) {
+      const long long ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              r.retryReadyAt - now)
+              .count();
+      if (best < 0 || ms < best) best = ms > 0 ? ms : 1;
+    }
+  }
+  const long long sd = appdataStallDeadlineMs(inflight_);  // 0 = none
+  if (sd > 0 && (best < 0 || sd < best)) best = sd;
+  long curlMs = -1;
+  if (curl_multi_timeout(externalMulti_, &curlMs) == CURLM_OK &&
+      curlMs >= 0 && (best < 0 || curlMs < best))
+    best = curlMs;
+  return best;
+}
+
+bool LlamaClient::pumpActiveTurn() {
+  if (!turnActive() || !externalMulti_) return false;
+  ReplySink replySink;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    replySink = replySink_;
+  }
+  // Null turnSink: no UI busy semantics for external children.
+  handleAppdataExpiry(externalMulti_, replySink, TurnSink());
+  pumpCore(externalMulti_, replySink, TurnSink());
+  return turnActive();
+}
+
+bool LlamaClient::turnActive() const { return !inflight_.empty(); }
+
+std::string LlamaClient::takeTurnResult() {
+  std::string out = std::move(externalResult_);
+  externalResult_.clear();
+  return out;
 }
 
 } // namespace nexus

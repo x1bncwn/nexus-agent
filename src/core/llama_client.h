@@ -6,12 +6,14 @@
 #include <deque>
 #include <functional>
 #include <string>
+#include <list>
 #include <mutex>
 #include <memory>
 #include <vector>
 #include <map>
 #include <json/json.h>
 #include <curl/curl.h>
+#include <poll.h>
 #include "context_manager.h"
 #include "tools/tool_manager.h"
 #include "llm_rate_limiter.h"
@@ -95,6 +97,10 @@ struct LlamaConfig {
 
 class LlamaClient {
 public:
+  /// Out-of-line (P3): the inflight_ list member would otherwise force
+  /// ~InflightRequest — and unique_ptr<SseState>'s dtor — into every TU
+  /// that includes this header, but SseState is deliberately .cpp-opaque.
+  ~LlamaClient();
   bool init(const LlamaConfig& config);
   std::string generate(const std::string& prompt);
   // Raw one-shot LLM call through the main provider pool. Bypasses the
@@ -357,6 +363,35 @@ public:
                          std::size_t kMaxInflight,
                          ControlSink controlSink, TurnSink turnSink);
 
+  // === External-drive turn API (P3 parallel subagents) ==================
+  // Run ONE turn on the CALLER'S thread through the same async state
+  // machine processAsyncBatch drives — WITHOUT mailbox admission (the
+  // caller's thread-local mailbox is never touched: children pumping on
+  // the worker thread must not steal parent messages). The caller (the
+  // SubagentRunner union pump) multiplexes many instances: it unions
+  // collectWaitFds() across children, polls once, and calls
+  // pumpActiveTurn() for every child with activity or an expired
+  // nextDeadlineMs(). All engine guards (zombie-SSE low-speed, appdata
+  // visible-delta watchdog, 429/5xx retry rotation, length-continue)
+  // apply natively — this is the same machinery as the parent's turns.
+  // Lifetime: one active turn per instance (beginTurn returns false if
+  // turnActive()); the multi handle is owned by the instance, freed when
+  // it is destroyed or a new beginTurn starts after the last turn ended.
+  bool beginTurn(const std::string& prompt);
+  /// Active curl sockets for the external turn (poll(2) ready); 0 when
+  /// nothing is in flight. NEVER includes a mailbox fd.
+  int collectWaitFds(struct pollfd* out, int max);
+  /// Milliseconds until the next engine deadline (retry backoff,
+  /// appdata-stall, curl timer), or -1 when nothing is pending.
+  long long nextDeadlineMs();
+  /// One non-blocking drive of the turn state machine (kick, perform,
+  /// completions, retry re-arm). Returns true while the turn is live.
+  bool pumpActiveTurn();
+  bool turnActive() const;  // a beginTurn'd turn has not finished
+  /// The finished turn's final content ("" while active). Captured from
+  /// the Done path when the request was begun externally.
+  std::string takeTurnResult();
+
   // API key-pool management for 429 rotation. The pool is hot-swappable: a
   // call rebuilds the rotator atomically. The active key (config_.apiKey)
   // is always present in the pool; addApiKey/removeApiKey keep it in sync.
@@ -384,6 +419,23 @@ public:
 private:
   LlamaConfig config_;
   mutable std::mutex mutex_;
+
+  // === External-drive state (P3) ==========================================
+  CURLM* externalMulti_ = nullptr;  // owned; freed on destruction
+  std::string externalResult_;      // captured at the external Done sites
+
+  /// Blocks 3..5.5 of the dispatch loop (kick, perform, completions,
+  /// retry re-arm, pre-wait drain) — everything except admission and the
+  /// blocking wait. Called by processAsyncBatch and pumpActiveTurn.
+  void pumpCore(CURLM* multi, const ReplySink& replySink,
+                const TurnSink& turnSink);
+  /// Block 0.5: appdata-stall expiry (rotate-once chain). Shared by both.
+  void handleAppdataExpiry(CURLM* multi, const ReplySink& replySink,
+                           const TurnSink& turnSink);
+  /// Per-request setup (the enqueueRequest lambda body, extracted).
+  void enqueueRequestImpl(PromptRequest& req, CURLM* multi,
+                          const ControlSink& controlSink,
+                          const TurnSink& turnSink, bool external);
 
   // === Context compaction summary cache (context_compaction.h) ==========
   // Keyed by session id; an entry survives until the overflow it covers
@@ -528,6 +580,15 @@ public:
 private:
 
   struct InflightRequest {
+    /// Out-of-line dtor + move (P3): the inflight_ list member makes
+    /// ~InflightRequest odr-reachable from every TU that includes this
+    /// header — unique_ptr<SseState>'s dtor must stay .cpp-only (opaque).
+    /// The out-of-line move keeps push_back(std::move(ireq)) working
+    /// (a user-declared dtor would otherwise delete the implicit move).
+    InflightRequest() = default;
+    ~InflightRequest();
+    InflightRequest(InflightRequest&&) noexcept;
+
     // The original PromptRequest, captured by value at construction.
     std::string prompt;
 
@@ -688,6 +749,8 @@ private:
 
     bool nudged = false;              // set on first nudge; never re-nudge
     std::string finalContent;         // set when phase == Done
+    bool external = false;  // P3: begun via beginTurn (result captured
+                            // into externalResult_ at Done)
 
     // Step 4 back-compat: when the Step-4 synchronous-continuation seam
     // fires (now removed in Step 5, but kept as a flag so emitReplyAndLog
@@ -721,6 +784,10 @@ private:
 
     InflightPhase phase = InflightPhase::BuildingBody;
   };
+
+  // P3: the inflight list (shared by the mailbox loop and the external
+  // drive path; processAsyncBatch clears it at entry for parity).
+  std::list<InflightRequest> inflight_;
 
   // Step the state machine for one InflightRequest. Called by
   // processAsyncBatch on every curl_multi_info_read completion AND
