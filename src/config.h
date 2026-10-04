@@ -23,6 +23,14 @@ struct McpServerConfig {
   int timeoutMs = 60000;                    // per tools/call budget
 };
 
+/// Subagent runtime knobs (P3 parallel children): maxParallel bounds
+/// concurrent child streams (waves above it); maxDepth is the delegation
+/// depth cap (replaces the hardcoded default-1).
+struct SubagentConfig {
+  int maxParallel = 3;
+  int maxDepth = 1;
+};
+
 struct Config {
   nexus::LlamaConfig llama;
   std::string systemPrompt;
@@ -41,6 +49,7 @@ struct Config {
   // connects to at startup; their tools register as
   // mcp__<normalized-server>__<tool> virtuals. Empty = none.
   std::map<std::string, McpServerConfig> mcpServers;
+  SubagentConfig subagent;
 };
 
 // Expand ${VAR} references from the current environment; unset -> empty

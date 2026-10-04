@@ -384,6 +384,13 @@ bool loadConfig(const std::string& path, const std::string& overlayPath, Config&
       out.mcpServers[key] = std::move(cfg);
     }
   }
+  if (merged.isMember("subagent") && merged["subagent"].isObject()) {
+    const Json::Value& sa = merged["subagent"];
+    if (sa.isMember("max_parallel") && sa["max_parallel"].isIntegral())
+      out.subagent.maxParallel = sa["max_parallel"].asInt();
+    if (sa.isMember("max_depth") && sa["max_depth"].isIntegral())
+      out.subagent.maxDepth = sa["max_depth"].asInt();
+  }
   applyInference(merged.get("inference", Json::Value()), out.llama);
   return true;
 }

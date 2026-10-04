@@ -725,6 +725,38 @@ int main() {
   testMcpClientProtocol();
   testManager();
   testMcpServersConfig();
+  // --- Subagent config knobs (P3 Task 1) -------------------------------------
+  {
+    const auto pre = std::filesystem::current_path();
+    std::filesystem::current_path(NEXUS_SOURCE_DIR);  // schema-active
+    const std::string cp =
+        (std::filesystem::temp_directory_path() /
+         ("subagent_cfg_" + std::to_string(::getpid()) + ".json"))
+            .string();
+
+    { std::ofstream o(cp); o << R"({"subagent":{"max_parallel":5,"max_depth":2}})"; }
+    agent::Config cfg;
+    CHECK(agent::loadConfig(cp, "", cfg));
+    CHECK(cfg.subagent.maxParallel == 5);
+    CHECK(cfg.subagent.maxDepth == 2);
+
+    { std::ofstream o(cp); o << R"({})"; }
+    agent::Config cfg2;
+    CHECK(agent::loadConfig(cp, "", cfg2));
+    CHECK(cfg2.subagent.maxParallel == 3);  // defaults
+    CHECK(cfg2.subagent.maxDepth == 1);
+
+    { std::ofstream o(cp); o << R"({"subagent":{"max_parallel":"x"}})"; }
+    CHECK(!agent::loadConfig(cp, "", agent::Config{}));  // wrong type
+    { std::ofstream o(cp); o << R"({"subagent":{"max_parallel":0}})"; }
+    CHECK(!agent::loadConfig(cp, "", agent::Config{}));  // below minimum
+    { std::ofstream o(cp); o << R"({"subagent":{"max_depth":-1}})"; }
+    CHECK(!agent::loadConfig(cp, "", agent::Config{}));
+
+    std::filesystem::remove(cp);
+    std::filesystem::current_path(pre);
+  }
+
   // 26. expandEnvRefs
   {
     const std::string user = agent::expandEnvRefs("pre-${USER}-post");

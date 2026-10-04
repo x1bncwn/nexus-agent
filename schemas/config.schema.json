@@ -273,6 +273,19 @@
     },
     "tools_lib_dir": {
       "type": "string"
+    },
+    "subagent": {
+      "type": "object",
+      "properties": {
+        "max_parallel": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
   },
   "additionalProperties": false
