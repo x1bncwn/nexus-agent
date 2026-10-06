@@ -345,6 +345,43 @@ void test_run_parallel() {
     }
   }
 
+  // C1 (review): children inherit the parent's completed-turn history.
+  {
+    std::filesystem::remove(stamps);
+    const std::string db = (std::filesystem::temp_directory_path() /
+                            ("nx-hist-" + std::to_string(getpid()) + ".db"))
+                               .string();
+    std::filesystem::remove(db);
+    auto ctx = std::make_shared<ContextManager>(db);
+    ctx->touchSession("parent");
+    addRow(*ctx, "parent", "user", "first question");
+    addRow(*ctx, "parent", "assistant", "first answer");
+    addRow(*ctx, "parent", "user", "second question");  // opener
+    LlamaConfig cfg;
+    cfg.apiUrl = "http://127.0.0.1:8094/v1/chat/completions";
+    cfg.apiKey = "test"; cfg.model = "loadtest/fake"; cfg.stream = true;
+    SubagentRunner runner(ctx, nullptr, cfg);
+    runner.setSession("parent");
+    runner.setMaxParallel(2);
+    runner.setMaxDepth(1);
+    runner.setSystemPromptProvider([] { return std::string("sys"); });
+    std::vector<SubagentRunner::ChildRequest> cs;
+    cs.push_back({"c0", "hist probe", "go"});
+    cs.push_back({"c1", "hist probe b", "go"});
+    auto results = runner.runParallel(cs, noCancel);
+    CHECK(results.size() == 2);
+    // Both child sessions must carry the seeded completed turn: find
+    // any child session with the boundary copy present.
+    bool foundSeeded = false;
+    for (const auto& [sess, ts_] : ctx->listSessions()) {
+      if (sess.find("sub") == std::string::npos) continue;
+      for (const auto& m : ctx->getHistory(sess, 10))
+        if (m.content == "first question") foundSeeded = true;
+    }
+    CHECK(foundSeeded);
+    std::filesystem::remove(db);
+  }
+
   // 2. waves: 5 children, max 3 -> 3 then 2
   {
     std::filesystem::remove(stamps);
@@ -405,19 +442,64 @@ void test_run_parallel() {
     auto runner = makeRunner(3, 1);
     auto results = runner.runParallel(mkChildren(2), noCancel);
     CHECK(results.size() == 2);
-    for (const auto& r : results)
-      CHECK(r.tokensIn >= 0 && r.tokensOut >= 0);
+    for (const auto& r : results) {
+      CHECK(r.tokensIn > 0);   // fake server usage payload: 1200/300
+      CHECK(r.tokensOut > 0);
+    }
   }
 
-  // 6. cancel mid-wave aborts both children with Error results
+  // 6. cancel MID-WAVE (review I5): flip the atomic from inside the
+  // ToolEvent forwarder — it fires on the worker inside the pump, so no
+  // extra thread is needed. Both children must return Error results.
+  {
+    // The forwarder fires only when a child RUNS A TOOL — use a MODE=tool
+    // server (child turn = shell+glob calls) so the flip lands mid-pump.
+    pid_t srvT = spawnFakeServer(8098, "toolslow");
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    const std::string db = (std::filesystem::temp_directory_path() /
+                            ("nx-cancel-" + std::to_string(getpid()) + ".db"))
+                               .string();
+    std::filesystem::remove(db);
+    auto ctx = std::make_shared<ContextManager>(db);
+    ctx->touchSession("parent");
+    LlamaConfig cfg;
+    cfg.apiUrl = "http://127.0.0.1:8098/v1/chat/completions";
+    cfg.apiKey = "test"; cfg.model = "loadtest/fake"; cfg.stream = true;
+    SubagentRunner runner(ctx, nullptr, cfg);
+    runner.setSession("parent");
+    runner.setMaxParallel(2);
+    runner.setMaxDepth(1);
+    runner.setSystemPromptProvider([] { return std::string("sys"); });
+    std::shared_ptr<std::atomic<bool>> cancel =
+        std::make_shared<std::atomic<bool>>(false);
+    runner.setToolEventForwarder([cancel](const LlamaClient::ToolEvent& ev) {
+      if (ev.start) cancel->store(true);  // first child event: abort now
+    });
+    std::vector<SubagentRunner::ChildRequest> cs;
+    cs.push_back({"c0", "cancel probe", "go"});
+    cs.push_back({"c1", "cancel probe b", "go"});
+    auto results = runner.runParallel(cs, *cancel);
+    CHECK(results.size() == 2);
+    CHECK((int)cancel->load() == 1);  // the flip fired MID-pump
+    // Mid-wave teardown contract: the cancel arrives DURING the wave, so
+    // any child still running aborts ("Error: cancelled by operator");
+    // a child that already finished keeps its real result. At least one
+    // cancelled = the mid-wave path actually ran (vs a pre-cancelled
+    // short-circuit, pinned separately below).
+    CHECK(!(results[0].ok && results[1].ok));
+    bool sawCancelled = false;
+    for (const auto& r : results)
+      if (!r.ok && r.body.find("cancelled") != std::string::npos)
+        sawCancelled = true;
+    CHECK(sawCancelled);
+    std::filesystem::remove(db);
+    killServer(srvT);
+  }
+  // 6b. pre-cancelled: refuse all without any network work (the old pin).
   {
     std::filesystem::remove(stamps);
     auto runner = makeRunner(2, 1);
-    std::atomic<bool> cancel{false};
-    // flip after 500ms (mid-first-request sleep) via a helper thread? NO —
-    // no new threads allowed even in tests where they'd race the pump.
-    // Instead: pre-flip + immediate pump exit still must return results.
-    cancel.store(true);
+    std::atomic<bool> cancel{true};
     auto results = runner.runParallel(mkChildren(2), cancel);
     CHECK(results.size() == 2);
     CHECK(!results[0].ok && !results[1].ok);
@@ -510,7 +592,10 @@ void test_engine_grouping() {
   CHECK(ts.size() == 3);
   if (ts.size() >= 2) {
     std::sort(ts.begin(), ts.end());
-    CHECK(ts[1] - ts[0] < 5.0);
+    // I6: with the 2s server-side hold, sequential per-call execution
+    // would space the children >= 2s apart; the grouped wave overlaps
+    // them. 1.5s threshold = unambiguous.
+    CHECK(ts[1] - ts[0] < 1.5);
   }
 
   std::filesystem::remove(db);

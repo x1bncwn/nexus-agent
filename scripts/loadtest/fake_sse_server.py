@@ -24,6 +24,7 @@ _mcpcall_pass = 0
 _selfcall_pass = 0
 _dupe_pass = 0
 _mixed_pass = 0
+_toolslow_pass = 0
 _length_pass = 0
 _tool_pass = 0
 _skillcall_pass = 0
@@ -202,6 +203,40 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        if mode == 'toolslow':
+            # P3 mid-wave-cancel pin: tool-calls envelope on pass 0 (child
+            # emits tool events), then a 2s-held final reply — the flip
+            # fires mid-tool, the child stays live long enough to abort.
+            global _toolslow_pass
+            which = _toolslow_pass
+            _toolslow_pass += 1
+            if which == 0:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_ts', 'name': 'think',
+                         'arguments': json.dumps({'thought': 'x'})}
+                    ]})
+            else:
+                time.sleep(2)
+                call = envelope('toolslow final %d' % which)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if mode == 'mixedcall':
             # P3 grouping: pass 0 -> ONE envelope with [think, subagent A,
             # subagent B]; pass 1 -> final. Child subagent requests land
@@ -213,6 +248,10 @@ class Handler(BaseHTTPRequestHandler):
                 stampf = os.environ.get('SUBLIME_STAMPS', '/tmp/opencode/mixed.stamps')
                 with open(stampf, 'a') as f:
                     f.write('%.3f\n' % time.time())
+                # 2s server-side hold: makes grouped-vs-sequential
+                # unambiguous (serial plugin-path execution would space the
+                # two child arrivals by >= 2s; the grouped wave overlaps).
+                time.sleep(2)
             if which == 0:
                 call = json.dumps({
                     'messages': [],

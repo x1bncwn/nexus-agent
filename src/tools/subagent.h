@@ -124,6 +124,11 @@ class SubagentRunner {
                                        const std::atomic<bool>& cancel);
 
  private:
+  /// Shared child-session prep (run() + runParallel): durable seq-named
+  /// session, depth KV, boundary history copy. Empty string + `error`
+  /// set on failure; `seeded` reports copied rows for logging.
+  std::string prepChildSession(int childDepth, long long& seeded,
+                               const std::string& tag, std::string& error);
   int parentDepth() const;         // KV subagent.depth; 0 when absent
   std::string nextChildSession(std::string& error);
 

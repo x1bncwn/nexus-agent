@@ -2722,9 +2722,24 @@ LlamaClient::InflightRequest::InflightRequest(InflightRequest&&) noexcept
     = default;
 
 LlamaClient::~LlamaClient() {
-  // External-drive cleanup (P3): the multi handle + any residual
-  // inflight state die with the instance.
+  // External-drive cleanup (P3): in-flight requests must be detached and
+  // freed BEFORE the multi dies (libcurl requires removing easies first;
+  // a cancel mid-wave destroys clients with live turns — review I4: the
+  // easy handles, their header slists, and any multi membership leak
+  // otherwise).
   if (externalMulti_) {
+    for (auto& r : inflight_) {
+      if (r.easy) {
+        curl_multi_remove_handle(externalMulti_, r.easy);
+        if (r.attemptHeaders) {
+          curl_slist_free_all(r.attemptHeaders);
+          r.attemptHeaders = nullptr;
+        }
+        curl_easy_cleanup(r.easy);
+        r.easy = nullptr;
+      }
+    }
+    inflight_.clear();
     curl_multi_cleanup(externalMulti_);
     externalMulti_ = nullptr;
   }
@@ -4398,23 +4413,57 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
 
     // Pass 2b: the subagent wave.
     if (!subagentEntries.empty()) {
-      if (subagentEntries.size() >= 2 && subagentRunner_) {
+      // I2: the grouped path bypasses the per-call callable gate — apply
+      // the SAME manifest gate here: a hallucinated subagent call (the
+      // tool curated out of the surface) must NOT spawn children.
+      const bool subagentCallable =
+          subagentRunner_ != nullptr &&
+          (toolManager_->getTool("subagent") != nullptr ||
+           toolManager_->isToolLoaded("subagent"));
+      if (subagentEntries.size() >= 2 && subagentCallable) {
         std::vector<nexus::SubagentRunner::ChildRequest> children;
         for (auto* e : subagentEntries) {
           nexus::SubagentRunner::ChildRequest cr;
           cr.callId = e->call.id;
-          cr.description = e->call.args.get("description", "").asString();
-          cr.prompt = e->call.args.get("prompt", "").asString();
+          // I2: argument validation parity with the plugin (its
+          // instructive rejection beats the runner's opaque begin
+          // failure). Non-string/missing fields reject per entry.
+          const Json::Value& d = e->call.args.isObject()
+                                     ? e->call.args : Json::Value(Json::objectValue);
+          if (!d.get("description", "").isString() ||
+              d.get("description", "").asString().empty() ||
+              !d.get("prompt", "").isString() ||
+              d.get("prompt", "").asString().empty()) {
+            cr.prompt.clear();  // flag: rejected below per entry
+            cr.description = d.get("description", "").isString()
+                                 ? d.get("description", "").asString()
+                                 : std::string();
+          } else {
+            cr.description = d.get("description", "").asString();
+            cr.prompt = d.get("prompt", "").asString();
+          }
           children.push_back(std::move(cr));
         }
         auto toolSink = toolEventSinkSnapshot();
         for (const auto& cr : children)
           if (toolSink) toolSink({true, "subagent",
                                   cr.description, "", 0, 0, false});
-        auto waveResults =
-            subagentRunner_->runParallel(children, cancelRequested_);
         std::map<std::string, std::string> byId;
-        for (auto& wr : waveResults) byId[wr.callId] = wr.body;
+        std::vector<nexus::SubagentRunner::ChildRequest> dispatch;
+        for (auto& cr : children) {
+          if (cr.prompt.empty()) {
+            byId[cr.callId] =
+                "Error: subagent requires non-empty 'description' and "
+                "'prompt' parameters";
+          } else {
+            dispatch.push_back(cr);
+          }
+        }
+        if (!dispatch.empty()) {
+          auto waveResults =
+              subagentRunner_->runParallel(dispatch, cancelRequested_);
+          for (auto& wr : waveResults) byId[wr.callId] = wr.body;
+        }
         for (auto* e : subagentEntries) {
           const std::string body = byId.count(e->call.id)
                                        ? byId[e->call.id]

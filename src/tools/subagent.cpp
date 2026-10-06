@@ -55,6 +55,60 @@ std::string SubagentRunner::nextChildSession(std::string& error) {
   return session_ + "-sub-" + std::to_string(seq);
 }
 
+std::string SubagentRunner::prepChildSession(int childDepth,
+                                            long long& seeded,
+                                            const std::string& tag,
+                                            std::string& error) {
+  // Durable seq-named child session (C2: round-unique), depth KV, and the
+  // boundary history copy (C1: children inherit the parent's completed
+  // turns — shared by run() and the P3 wave path).
+  const std::string child = nextChildSession(error);
+  if (child.empty()) return {};
+  ctx_->touchSession(child);
+  ctx_->setMemory(child, "subagent.depth", std::to_string(childDepth));
+  const long long boundary = ctx_->lastUserPromptRowId(session_);
+  seeded = 0;
+  if (boundary > 0) {
+    seeded = ctx_->copyHistoryToSession(session_, child, boundary);
+    if (seeded < 0) {
+      error = "history seed copy failed";
+      return {};
+    }
+  }
+  Logger::log("[subagent] child session " + child + " (" + tag +
+                  ", depth " + std::to_string(childDepth) + ", seeded " +
+                  std::to_string(seeded) + " rows)",
+              Logger::INFO, "subagent");
+  return child;
+}
+
+namespace {
+
+/// Child outcome classification shared by run() (sync) and runParallel()
+/// (P3): the sync path returns RAW "Error: ..." strings for some
+/// failures and WRAPPED strict envelopes for others (HTTP/JSON/cap);
+/// the async path wraps infra errors. Decode messages[0].message when
+/// the body parses as an envelope, then check the terminal-failure
+/// prefixes the engine emits (Error:/CURL error:/HTTP error:).
+bool childOutcomeOk(const std::string& body, std::string* msgOut) {
+  std::string msg = body;
+  Json::CharReaderBuilder rb;
+  std::unique_ptr<Json::CharReader> rd(rb.newCharReader());
+  Json::Value env;
+  if (rd->parse(body.data(), body.data() + body.size(), &env, nullptr) &&
+      env.isObject() && env["messages"].isArray() &&
+      env["messages"].size() > 0) {
+    msg = env["messages"][0].get("message", "").asString();
+  }
+  if (msgOut) *msgOut = msg;
+  const bool failed =
+      msg.empty() || msg.rfind("Error: ", 0) == 0 ||
+      msg.rfind("CURL error", 0) == 0 || msg.rfind("HTTP error", 0) == 0;
+  return !failed;
+}
+
+}  // namespace
+
 std::string SubagentRunner::run(const std::string& description,
                                 const std::string& prompt,
                                 const std::string& modelOverride,
@@ -74,25 +128,17 @@ std::string SubagentRunner::run(const std::string& description,
 
   // --- depth gate (dsh assertSubagentMaxDepth / resolveChildDepth) ------
   const int childDepth = parentDepth() + 1;
-  if (childDepth > kMaxSubagentDepth) {
+  if (childDepth > maxDepth_) {
     error = "subagent delegation depth exceeded (max " +
-            std::to_string(kMaxSubagentDepth) + ")";
+            std::to_string(maxDepth_) + ")";
     return {};
   }
 
   // --- child session + history seed (fork provider parity) --------------
-  const std::string child = nextChildSession(error);
-  ctx_->touchSession(child);
-  ctx_->setMemory(child, "subagent.depth", std::to_string(childDepth));
-  const long long boundary = ctx_->lastUserPromptRowId(session_);
   long long seeded = 0;
-  if (boundary > 0) {
-    seeded = ctx_->copyHistoryToSession(session_, child, boundary);
-    if (seeded < 0) {
-      error = "history seed copy failed";
-      return {};
-    }
-  }
+  const std::string child =
+      prepChildSession(childDepth, seeded, "run", error);
+  if (child.empty()) return {};
   Logger::log("[subagent] child session " + child + " (depth " +
               std::to_string(childDepth) + ", seeded " +
               std::to_string(seeded) + " rows, model '" +
@@ -142,9 +188,15 @@ std::string SubagentRunner::run(const std::string& description,
     error = "child produced no output";
     return {};
   }
-  if (result.rfind("Error: ", 0) == 0) {
-    error = "child engine failed: " + result.substr(7);
-    return {};
+  {
+    std::string msg;
+    if (!childOutcomeOk(result, &msg)) {
+      // I3 parity with runParallel: wrapped envelopes (HTTP/cap errors)
+      // surface as failures here too — the raw-prefix check missed them.
+      error = msg.empty() ? std::string("child produced no output")
+                          : "child engine failed: " + msg;
+      return {};
+    }
   }
   Logger::log("[subagent] child " + child + " finished (" +
               std::to_string(result.size()) + " chars)",
@@ -175,8 +227,8 @@ std::unique_ptr<LlamaClient> beginChild(
     const std::function<std::string()>& systemPromptProvider,
     const std::function<void(const LlamaClient::ToolEvent&)>& forwarder,
     const std::string& childSession, std::string* error) {
-  ctx->touchSession(childSession);
-  ctx->setMemory(childSession, "subagent.depth", "depth-marker");
+  // Session prep (touch/seq/depth/history copy) happened in
+  // prepChildSession — the caller owns it (C1/C2 fix).
 
   auto childTools = std::make_shared<ToolManager>();
   childTools->setContextManager(ctx);
@@ -270,16 +322,22 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
     std::vector<LiveChild> wave;
     for (std::size_t i = next; i < waveEnd; ++i) {
       std::string err;
-      std::string childSession = "sub-" + session_ + "-p" +
-                                 std::to_string(i) + "-" +
-                                 std::to_string(::getpid() % 100000);
+      long long seeded = 0;
+      // C1+C2: the SAME session prep as run() — durable seq name +
+      // boundary history copy (parallel children inherit the parent's
+      // completed turns like sequential ones always did).
+      const std::string childSession =
+          prepChildSession(childDepth, seeded, "parallel", err);
+      if (childSession.empty()) {
+        ChildResult r;
+        r.callId = children[i].callId;
+        r.body = "Error: " + err;
+        out.push_back(std::move(r));
+        continue;
+      }
       auto client = beginChild(children[i], parentConfig_, ctx_, skills_,
                                pluginLibDir_, session_, systemPromptProvider_,
                                toolEventForwarder_, childSession, &err);
-      // Depth marker value (setMemory above wrote a placeholder).
-      if (client && ctx_)
-        ctx_->setMemory(childSession, "subagent.depth",
-                        std::to_string(childDepth));
       LiveChild lc;
       lc.req = children[i];
       lc.childSession = childSession;
@@ -351,25 +409,8 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
           // The async path WRAPS infra errors in the strict envelope
           // (the sync path returns raw "Error: ..." strings) — extract
           // messages[0].message and check its prefix either way.
-          std::string msg = body;
-          {
-            Json::CharReaderBuilder rb;
-            std::unique_ptr<Json::CharReader> rd(rb.newCharReader());
-            Json::Value env;
-            if (rd->parse(body.data(), body.data() + body.size(), &env,
-                          nullptr) &&
-                env.isObject() && env["messages"].isArray() &&
-                env["messages"].size() > 0) {
-              msg = env["messages"][0].get("message", "").asString();
-            }
-          }
-          // Terminal-failure prefixes the engine emits (sync raw +
-          // async envelope-wrapped): Error:, CURL error:, HTTP error:.
-          const bool failed =
-              msg.empty() || msg.rfind("Error: ", 0) == 0 ||
-              msg.rfind("CURL error", 0) == 0 ||
-              msg.rfind("HTTP error", 0) == 0;
-          r.ok = !failed;
+          std::string msg;
+          r.ok = childOutcomeOk(body, &msg);
           r.body = r.ok
               ? "Subagent '" + lc.req.description + "' completed. " +
                     lc.req.description + " · " +
