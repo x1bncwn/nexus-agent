@@ -23,6 +23,7 @@ MODEL = 'loadtest/fake'
 _mcpcall_pass = 0
 _selfcall_pass = 0
 _dupe_pass = 0
+_mixed_pass = 0
 _length_pass = 0
 _tool_pass = 0
 _skillcall_pass = 0
@@ -184,6 +185,49 @@ class Handler(BaseHTTPRequestHandler):
                     ]})
             else:
                 call = envelope('child reply %d' % which)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'mixedcall':
+            # P3 grouping: pass 0 -> ONE envelope with [think, subagent A,
+            # subagent B]; pass 1 -> final. Child subagent requests land
+            # as later passes and get plain final envelopes.
+            global _mixed_pass
+            which = _mixed_pass
+            _mixed_pass += 1
+            if which >= 1:  # child subagent requests (pass 0 is the parent)
+                stampf = os.environ.get('SUBLIME_STAMPS', '/tmp/opencode/mixed.stamps')
+                with open(stampf, 'a') as f:
+                    f.write('%.3f\n' % time.time())
+            if which == 0:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_think', 'name': 'think',
+                         'arguments': json.dumps({'thought': 'x'})},
+                        {'id': 'call_sa', 'name': 'subagent',
+                         'arguments': json.dumps({'description': 'child A',
+                                                  'prompt': 'do A'})},
+                        {'id': 'call_sb', 'name': 'subagent',
+                         'arguments': json.dumps({'description': 'child B',
+                                                  'prompt': 'do B'})}
+                    ]})
+            else:
+                call = envelope('Done mixed %d' % which)
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')

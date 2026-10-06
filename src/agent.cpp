@@ -113,6 +113,11 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   subagents_->setToolEventForwarder(
       [this](const nexus::LlamaClient::ToolEvent& te) { forwardToolEvent(te); });
   tools_->setSubagentRunner(subagents_);
+  // P3: the engine groups same-round subagent calls through the same
+  // runner; the knobs come from config (subagent.max_parallel/max_depth).
+  subagents_->setMaxParallel(cfg_.subagent.maxParallel);
+  subagents_->setMaxDepth(cfg_.subagent.maxDepth);
+  llama_->setSubagentRunner(subagents_.get());
 
   // === Plugin load: the ONLY tool path (qt-irc tool_manager port). The
   // manifest ships in the repo (tools/tools.json); plugins live in

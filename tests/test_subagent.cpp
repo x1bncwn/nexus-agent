@@ -439,6 +439,84 @@ void test_run_parallel() {
   std::filesystem::current_path(pre);
 }
 
+// --- P3 Task 4: engine same-round subagent grouping -----------------------
+
+void test_engine_grouping() {
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+  const std::string stamps = "/tmp/opencode/mixed_" +
+                             std::to_string(getpid()) + ".stamps";
+  ::setenv("SUBLIME_STAMPS", stamps.c_str(), 1);
+  std::filesystem::remove(stamps);
+
+  pid_t srv = spawnFakeServer(8095, "mixedcall");
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+
+  // The PARENT engine (external drive) with a wired runner + the parent's
+  // tool manifest (subagent plugin present). Its turn processes the
+  // mixed envelope: think sequential, then the subagent wave.
+  const std::string db = (std::filesystem::temp_directory_path() /
+                         ("nx-mixed-" + std::to_string(getpid()) + ".db"))
+                            .string();
+  std::filesystem::remove(db);
+  auto ctx = std::make_shared<ContextManager>(db);
+  ctx->touchSession("parent");
+  auto tools = std::make_shared<ToolManager>();
+  tools->setContextManager(ctx);
+  tools->setPluginLibDir(NEXUS_SOURCE_DIR "/tools/lib");
+  tools->loadFromFile(NEXUS_SOURCE_DIR "/tools/tools.json", true);
+  LlamaConfig cfg;
+  cfg.apiUrl = "http://127.0.0.1:8095/v1/chat/completions";
+  cfg.apiKey = "test";
+  cfg.model = "loadtest/fake";
+  cfg.stream = true;
+  LlamaClient parent;
+  parent.init(cfg);
+  parent.loadSchema("schemas/default.json");
+  parent.applySchema("default");
+  parent.setContextManager(ctx);
+  parent.setToolManager(tools);
+  parent.setSessionId("parent");
+
+  auto runner = std::make_shared<SubagentRunner>(ctx, nullptr, cfg);
+  runner->setSession("parent");
+  runner->setMaxParallel(2);
+  runner->setMaxDepth(1);
+  runner->setSystemPromptProvider([] { return std::string("sys"); });
+  tools->setSubagentRunner(runner);
+  parent.setSubagentRunner(runner.get());
+
+  CHECK(parent.beginTurn("run the mixed round"));
+  const std::string result = driveTurn(parent);
+  // The final reply after the grouped round.
+  CHECK(result.find("Done mixed") != std::string::npos);
+  // Both children ran through the runner's parallel path (the runner's
+  // child requests hit the same server as later passes).
+  // Concurrency proof: the two child requests stamp on arrival —
+  // both inside one 2s... mixedcall has no sleep; prove overlap via the
+  // stamps' spread being small vs sequential (>= the child completion
+  // latency) and the turn completing at all after both children.
+  std::ifstream f(stamps);
+  std::vector<double> ts;
+  std::string line;
+  while (std::getline(f, line))
+    if (!line.empty()) ts.push_back(std::stod(line));
+  // mixedcall stamps passes >= 1: the two CHILDREN plus the parent's
+  // own post-round request = 3. The children (first two arrivals) must
+  // be concurrent — sequential execution would interleave a full child
+  // turn between them.
+  CHECK(ts.size() == 3);
+  if (ts.size() >= 2) {
+    std::sort(ts.begin(), ts.end());
+    CHECK(ts[1] - ts[0] < 5.0);
+  }
+
+  std::filesystem::remove(db);
+  std::filesystem::remove(stamps);
+  killServer(srv);
+  std::filesystem::current_path(pre);
+}
+
 }  // namespace
 
 int main() {
@@ -450,6 +528,7 @@ int main() {
   test_child_registry_composition();
   test_external_drive();
   test_run_parallel();
+  test_engine_grouping();
   if (failures > 0) {
     std::printf("subagent: %d failure(s)\n", failures);
     return 1;

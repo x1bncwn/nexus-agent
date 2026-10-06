@@ -5,6 +5,7 @@
 #include "prompt_request.h"
 #include "build_request_body.h"
 #include "tools/tool_manager.h"
+#include "tools/subagent.h"
 #include "tool_call_parse.h"
 #include "context_compaction.h"
 #include "http_retry.h"
@@ -4281,22 +4282,41 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
     }
 
-    // Execute each tool call. Mirrors generate():1544-1591.
-    Json::Value resultsMsg;
-    resultsMsg["role"] = "user";
-    std::string resultsBody;
-    for (Json::ArrayIndex i = 0; i < toolCallsArray.size(); ++i) {
-      const Json::Value& tc = toolCallsArray[i];
-      // Structural gate — mirrors generate():1816+ (see tool_call_parse.h).
+    // Execute the round's tool calls (P3: two-pass with subagent
+    // GROUPING). Pass 1: structural-parse every entry up front. Pass 2a:
+    // non-subagent calls execute sequentially IN ENVELOPE ORDER (spec's
+    // pinned rule); pass 2b: >= 2 subagent calls run as ONE
+    // SubagentRunner::runParallel wave (results merged per call id,
+    // appended after the sequential results); exactly 1 subagent call
+    // keeps the per-call plugin path (spec parity).
+    struct ParsedEntry {
+      Json::ArrayIndex idx;
+      bool ok;
       nexus::ParsedToolCall call;
-      std::string callErr;
-      std::string tool_name;
-      std::string tool_id;
-      std::string tool_result;
-      if (!nexus::parseToolCallEntry(tc, call, callErr)) {
-        Logger::log("Malformed tool_call[" + std::to_string(i) +
-                        "] rejected: " + callErr,
-                    Logger::WARN, "llama");
+      std::string err;
+    };
+    std::vector<ParsedEntry> entries;
+    for (Json::ArrayIndex i = 0; i < toolCallsArray.size(); ++i) {
+      ParsedEntry e;
+      e.idx = i;
+      nexus::ParsedToolCall call;
+      e.ok = nexus::parseToolCallEntry(toolCallsArray[i], call, e.err) == 1;
+      if (e.ok) e.call = std::move(call);
+      entries.push_back(std::move(e));
+    }
+
+    // Lambda: the per-call execution body shared by sequential + single
+    // paths (toolSink gutter events, the callable gate, executeTool).
+    auto runOneCall = [&](nexus::ParsedToolCall& call,
+                          const std::string& callErr,
+                          Json::ArrayIndex /*order Unused*/) {
+      std::string tool_name, tool_id, tool_result;
+      if (callErr.empty() == false) {
+        Logger::log("Malformed tool_call[" + std::to_string(callErr.size()) +
+                        "] context",
+                    Logger::DEBUG, "llama");
+      }
+      if (!callErr.empty()) {
         tool_name = "(unparsed)";
         tool_result = "Error: malformed tool call rejected: " + callErr +
                       ". Re-emit the tool_calls entry as "
@@ -4305,33 +4325,23 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       } else {
         tool_name = call.name;
         tool_id = call.id;
-
-        // Structured ToolEvents for the UI — same payload shape the sync
-        // path emits (gutter rows: ● start / ↳ result on end).
         auto toolSink = toolEventSinkSnapshot();
         if (toolSink) {
           Json::StreamWriterBuilder wb;
           wb["indentation"] = "";
-          std::string preview = call.args.isNull() ? std::string()
-                                                  : Json::writeString(wb, call.args);
+          std::string preview = call.args.isNull()
+                                    ? std::string()
+                                    : Json::writeString(wb, call.args);
           if (preview.size() > 65536) preview = preview.substr(0, 65536);
           toolSink({/*start=*/true, tool_name, preview, "", 0, 0, false});
         }
-
-        // Callable check spans BOTH tool paths: manifest plugins
-        // (getTool) and Stage-2 MCP virtuals (isToolLoaded ORs loaded_ +
-        // virtuals_) — executeTool dispatches either.
         const bool toolCallable = toolManager_->getTool(tool_name) != nullptr ||
                                   toolManager_->isToolLoaded(tool_name);
         if (!toolCallable) {
           tool_result = "Error: Unknown tool: " + tool_name;
-        } else if (false) {  // adminOnly gating (unused port)
-          // (kept for structure parity; unreachable)
-          tool_result = "Error: tool unavailable";
         } else {
           tool_result = toolManager_->executeTool(tool_name, call.args);
         }
-
         if (toolSink) {
           constexpr std::size_t kPreviewCap = 8192;
           std::string prev = tool_result.size() > kPreviewCap
@@ -4348,13 +4358,87 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                     tool_result.size(), droppedLines, isErr});
         }
       }
+      return std::make_pair(tool_name + (tool_id.empty() ? "" :
+                    " (id=" + tool_id + ")"), tool_result);
+    };
 
-      if (i > 0) resultsBody += "\n";
-      resultsBody += "Tool result for " + tool_name;
-      if (!tool_id.empty()) {
-        resultsBody += " (id=" + tool_id + ")";
+    Json::Value resultsMsg;
+    resultsMsg["role"] = "user";
+    std::string resultsBody;
+
+    // Pass 2a: sequential (non-subagent) calls, envelope order.
+    std::vector<ParsedEntry*> subagentEntries;
+    for (auto& e : entries) {
+      const bool isSubagent =
+          e.ok && e.call.name == "subagent" && !e.call.name.empty();
+      if (isSubagent) {
+        subagentEntries.push_back(&e);
+        continue;
       }
-      resultsBody += ": " + tool_result;
+      const std::string callErr = e.ok ? std::string() : e.err;
+      std::string label, tool_result;
+      if (!e.ok) {
+        // Preserve the malformed-entry diagnostics of the old loop.
+        label = "(unparsed)";
+        tool_result = "Error: malformed tool call rejected: " + e.err +
+                      ". Re-emit the tool_calls entry as "
+                      "{\"id\":\"call_1\",\"name\":\"<tool>\","
+                      "\"arguments\":\"{...}\"}";
+        auto toolSink = toolEventSinkSnapshot();
+        if (toolSink)
+          toolSink({true, label, "", "", 0, 0, false});
+        if (toolSink)
+          toolSink({false, label, "", tool_result, tool_result.size(), 0, true});
+      } else {
+        std::tie(label, tool_result) = runOneCall(e.call, std::string(), e.idx);
+      }
+      if (!resultsBody.empty()) resultsBody += "\n";
+      resultsBody += "Tool result for " + label + ": " + tool_result;
+    }
+
+    // Pass 2b: the subagent wave.
+    if (!subagentEntries.empty()) {
+      if (subagentEntries.size() >= 2 && subagentRunner_) {
+        std::vector<nexus::SubagentRunner::ChildRequest> children;
+        for (auto* e : subagentEntries) {
+          nexus::SubagentRunner::ChildRequest cr;
+          cr.callId = e->call.id;
+          cr.description = e->call.args.get("description", "").asString();
+          cr.prompt = e->call.args.get("prompt", "").asString();
+          children.push_back(std::move(cr));
+        }
+        auto toolSink = toolEventSinkSnapshot();
+        for (const auto& cr : children)
+          if (toolSink) toolSink({true, "subagent",
+                                  cr.description, "", 0, 0, false});
+        auto waveResults =
+            subagentRunner_->runParallel(children, cancelRequested_);
+        std::map<std::string, std::string> byId;
+        for (auto& wr : waveResults) byId[wr.callId] = wr.body;
+        for (auto* e : subagentEntries) {
+          const std::string body = byId.count(e->call.id)
+                                       ? byId[e->call.id]
+                                       : "Error: missing subagent result";
+          const std::string label =
+              "subagent" + (e->call.id.empty() ? "" : " (id=" +
+                                                       e->call.id + ")");
+          if (!resultsBody.empty()) resultsBody += "\n";
+          resultsBody += "Tool result for " + label + ": " + body;
+          if (toolSink)
+            toolSink({false, "subagent", "", body,
+                      body.size(), 0,
+                      body.rfind("Error", 0) == 0});
+        }
+      } else {
+        // 0/1 call or no runner wired: per-call plugin path (parity).
+        for (auto* e : subagentEntries) {
+          std::string label, tool_result;
+          std::tie(label, tool_result) =
+              runOneCall(e->call, e->ok ? std::string() : e->err, e->idx);
+          if (!resultsBody.empty()) resultsBody += "\n";
+          resultsBody += "Tool result for " + label + ": " + tool_result;
+        }
+      }
     }
 
     // Append assistant echo (the raw envelope JSON string the model emitted)

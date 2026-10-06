@@ -30,6 +30,7 @@ namespace nexus {
 struct PromptRequest;
 class SkillManager;
 struct SseState;  // per-attempt SSE fold state; defined in llama_client.cpp
+class SubagentRunner;  // P3: the engine groups same-round subagent calls
 
 struct LlamaConfig {
   std::string apiUrl;
@@ -113,6 +114,14 @@ public:
   void setSessionId(const std::string& sessionId) { currentSessionId_ = sessionId; }
   void setContextManager(std::shared_ptr<ContextManager> mgr) { ctxManager_ = mgr; }
   void setToolManager(std::shared_ptr<ToolManager> toolManager);
+
+  /// P3: same-round subagent GROUPING. When one envelope carries >= 2
+  /// subagent tool_calls, the engine executes them via ONE
+  /// SubagentRunner::runParallel (union pump, waves) instead of the
+  /// per-call plugin path; a single subagent call keeps the plugin path
+  /// (spec parity). Non-owning: the Agent owns the runner; must outlive
+  /// the engine's inflight turns.
+  void setSubagentRunner(SubagentRunner* r) { subagentRunner_ = r; }
   void reloadTools();
   void setSystemPrompt(const std::string& prompt);
 
@@ -141,6 +150,7 @@ public:
   // the cancel flag; the in-flight curl progress callback sees it on its next
   // dispatcher tick and aborts the transfer cleanly).
   std::atomic<bool> cancelRequested_{false};
+  SubagentRunner* subagentRunner_ = nullptr;  // P3 grouping (non-owning)
   void cancelCurrent() { cancelRequested_.store(true); }
   void resetCancel() { cancelRequested_.store(false); }
   bool isCancelRequested() const { return cancelRequested_.load(); }
