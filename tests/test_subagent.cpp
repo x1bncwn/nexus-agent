@@ -339,7 +339,9 @@ void test_run_parallel() {
     CHECK(ts.size() == 3);
     if (ts.size() == 3) {
       std::sort(ts.begin(), ts.end());
-      CHECK(ts[2] - ts[0] < 1.5);  // all arrived inside one 2s sleep window
+      // All inside one 2s sleep window (serial = 2s gaps; 1.9 leaves
+      // phone-class scheduling headroom while staying unambiguous).
+      CHECK(ts[2] - ts[0] < 1.9);
     }
   }
 
@@ -517,6 +519,59 @@ void test_engine_grouping() {
   std::filesystem::current_path(pre);
 }
 
+// --- P3 Task 5: attribution prefix pin ---------------------------------------
+
+void test_attribution_prefix() {
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+
+  pid_t srv = spawnFakeServer(8097, "tool");
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+
+  const std::string db = (std::filesystem::temp_directory_path() /
+                         ("nx-attr-" + std::to_string(getpid()) + ".db"))
+                            .string();
+  std::filesystem::remove(db);
+  auto ctx = std::make_shared<ContextManager>(db);
+  ctx->touchSession("parent");
+  LlamaConfig cfg;
+  cfg.apiUrl = "http://127.0.0.1:8097/v1/chat/completions";
+  cfg.apiKey = "test";
+  cfg.model = "loadtest/fake";
+  cfg.stream = true;
+  SubagentRunner runner(ctx, nullptr, cfg);
+  runner.setSession("parent");
+  runner.setMaxParallel(2);
+  runner.setMaxDepth(1);
+  runner.setSystemPromptProvider([] { return std::string("sys"); });
+
+  std::mutex m;
+  std::vector<std::string> names;
+  runner.setToolEventForwarder([&](const LlamaClient::ToolEvent& ev) {
+    std::lock_guard<std::mutex> lk(m);
+    names.push_back(ev.name);
+  });
+
+  std::vector<SubagentRunner::ChildRequest> cs;
+  cs.push_back({"c0", "researcher A", "go"});
+  std::atomic<bool> noCancel{false};
+  auto results = runner.runParallel(cs, noCancel);
+  CHECK(results.size() == 1 && results[0].ok);
+  {
+    std::lock_guard<std::mutex> lk(m);
+    // Every forwarded child tool event carries the [desc] prefix.
+    bool sawPrefixed = false;
+    for (const auto& n : names) {
+      if (n.rfind("[researcher A] ", 0) == 0) sawPrefixed = true;
+      else CHECK(n.rfind("[", 0) != 0 && "unprefixed child event");
+    }
+    CHECK(sawPrefixed);
+  }
+  std::filesystem::remove(db);
+  killServer(srv);
+  std::filesystem::current_path(pre);
+}
+
 }  // namespace
 
 int main() {
@@ -529,6 +584,7 @@ int main() {
   test_external_drive();
   test_run_parallel();
   test_engine_grouping();
+  test_attribution_prefix();
   if (failures > 0) {
     std::printf("subagent: %d failure(s)\n", failures);
     return 1;

@@ -196,7 +196,17 @@ std::unique_ptr<LlamaClient> beginChild(
   client->setToolManager(childTools);
   client->setSessionId(childSession);
   if (systemPromptProvider) client->setSystemPrompt(systemPromptProvider());
-  if (forwarder) client->setToolEventSink(forwarder);
+  if (forwarder) {
+    // Attribution prefix (spec: "[<desc ~24>]" on the existing gutter row
+    // shape — no new widget): interleaved parallel children stay readable.
+    std::string tag = req.description;
+    if (tag.size() > 24) tag = tag.substr(0, 24);
+    client->setToolEventSink([forwarder, tag](const LlamaClient::ToolEvent& ev) {
+      LlamaClient::ToolEvent e2 = ev;
+      e2.name = "[" + tag + "] " + ev.name;
+      forwarder(e2);
+    });
+  }
   if (!client->beginTurn(req.prompt)) {
     if (error) *error = "child turn could not begin";
     return nullptr;
@@ -360,10 +370,13 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
               msg.rfind("CURL error", 0) == 0 ||
               msg.rfind("HTTP error", 0) == 0;
           r.ok = !failed;
-          r.body = r.ok ? "Subagent '" + lc.req.description +
-                                 "' completed." + std::string("\n\n") + body
-                       : (msg.empty() ? "Error: child produced no output"
-                                      : msg);
+          r.body = r.ok
+              ? "Subagent '" + lc.req.description + "' completed. " +
+                    lc.req.description + " · " +
+                    std::to_string(usage.inputTokens) + " tok in / " +
+                    std::to_string(usage.outputTokens) + " tok out" +
+                    std::string("\n\n") + body
+              : (msg.empty() ? "Error: child produced no output" : msg);
           r.tokensIn = usage.inputTokens;
           r.tokensOut = usage.outputTokens;
           out.push_back(std::move(r));

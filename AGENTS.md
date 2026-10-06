@@ -141,11 +141,18 @@ src/
                               system prompt gets the name/description catalog
                               only, bodies load on demand via the `skill` tool
                               (deepseek two-phase; never bulk-inject bodies).
-    subagent.{h,cpp}          One-shot subagent (child agent) port of
-                              deepseek-harness packages/subagent: inherits
-                              history to the last complete turn, depth-gated
-                              (KV subagent.depth, maxDepth 1 default), child
+    subagent.{h,cpp}          Subagent (child agent) port of deepseek-harness
+                              packages/subagent: inherits history to the last
+                              complete turn, depth-gated (KV subagent.depth;
+                              config subagent.max_depth, default 1), child
                               lacks the subagent/remember/ask_user tools.
+                              P3 PARALLEL: same-round subagent calls group
+                              into ONE SubagentRunner::runParallel (engine
+                              hook setSubagentRunner; union pump over the
+                              external-drive API — no threads, no mailbox
+                              admission; waves of subagent.max_parallel,
+                              default 3; per-child token budgets in the
+                              result; [desc]-prefixed child tool events).
   tui/
     file_tree_sidebar.*       File-tree sidebar (DISABLED in main.cpp
                               2026-09-22 — 28 columns reclaimed; kept for
