@@ -150,7 +150,6 @@ public:
   // the cancel flag; the in-flight curl progress callback sees it on its next
   // dispatcher tick and aborts the transfer cleanly).
   std::atomic<bool> cancelRequested_{false};
-  SubagentRunner* subagentRunner_ = nullptr;  // P3 grouping (non-owning)
   void cancelCurrent() { cancelRequested_.store(true); }
   void resetCancel() { cancelRequested_.store(false); }
   bool isCancelRequested() const { return cancelRequested_.load(); }
@@ -385,8 +384,9 @@ public:
   // visible-delta watchdog, 429/5xx retry rotation, length-continue)
   // apply natively — this is the same machinery as the parent's turns.
   // Lifetime: one active turn per instance (beginTurn returns false if
-  // turnActive()); the multi handle is owned by the instance, freed when
-  // it is destroyed or a new beginTurn starts after the last turn ended.
+  // turnActive()). The multi handle is owned by the instance and freed
+  // ONLY at destruction (M8: a beginTurn after a finished turn REUSES
+  // the existing handle).
   bool beginTurn(const std::string& prompt);
   /// Active curl sockets for the external turn (poll(2) ready); 0 when
   /// nothing is in flight. NEVER includes a mailbox fd.
@@ -433,6 +433,11 @@ private:
   // === External-drive state (P3) ==========================================
   CURLM* externalMulti_ = nullptr;  // owned; freed on destruction
   std::string externalResult_;      // captured at the external Done sites
+  /// P3 grouping hook (M8: private, non-owning). Lifetime: the Agent
+  /// owns the runner and declares `llama_` BEFORE `subagents_`, so the
+  /// runner dies FIRST; ~LlamaClient never dereferences it. The worker
+  /// only reads it inside tool rounds, which cannot outlive Agent::stop.
+  SubagentRunner* subagentRunner_ = nullptr;
 
   /// Blocks 3..5.5 of the dispatch loop (kick, perform, completions,
   /// retry re-arm, pre-wait drain) — everything except admission and the

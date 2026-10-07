@@ -4393,6 +4393,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       const std::string callErr = e.ok ? std::string() : e.err;
       std::string label, tool_result;
       if (!e.ok) {
+        // M4: malformed entries emit "(unparsed)" start/end gutter rows
+        // (the old loop emitted none) — an intentional, flagged UI parity
+        // change: a rejected call deserves a visible tombstone, not a
+        // silent drop.
         // Preserve the malformed-entry diagnostics of the old loop.
         label = "(unparsed)";
         tool_result = "Error: malformed tool call rejected: " + e.err +

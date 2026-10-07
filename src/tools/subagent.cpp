@@ -84,6 +84,25 @@ std::string SubagentRunner::prepChildSession(int childDepth,
 
 namespace {
 
+/// Truncate to at most `maxChars` UTF-8 CODEPOINTS (M5: byte truncation
+/// splits multibyte glyphs; the vendored TUI counts chars for exactly
+/// this reason). Walks sequence lead bytes; stops before splitting one.
+std::string truncateUtf8(const std::string& in, std::size_t maxChars) {
+  std::size_t chars = 0;
+  std::size_t cut = 0;
+  while (cut < in.size() && chars < maxChars) {
+    const unsigned char c = (unsigned char)in[cut];
+    std::size_t len = 1;
+    if ((c & 0xF8) == 0xF0) len = 4;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xE0) == 0xC0) len = 2;
+    if (cut + len > in.size()) break;  // truncated tail: stop clean
+    cut += len;
+    ++chars;
+  }
+  return in.substr(0, cut);
+}
+
 /// Child outcome classification shared by run() (sync) and runParallel()
 /// (P3): the sync path returns RAW "Error: ..." strings for some
 /// failures and WRAPPED strict envelopes for others (HTTP/JSON/cap);
@@ -223,7 +242,7 @@ std::unique_ptr<LlamaClient> beginChild(
     SubagentRunner::ChildRequest req, const LlamaConfig& parentConfig,
     const std::shared_ptr<ContextManager>& ctx,
     const std::shared_ptr<SkillManager>& skills,
-    const std::string& pluginLibDir, const std::string& session,
+    const std::string& pluginLibDir,
     const std::function<std::string()>& systemPromptProvider,
     const std::function<void(const LlamaClient::ToolEvent&)>& forwarder,
     const std::string& childSession, std::string* error) {
@@ -251,8 +270,7 @@ std::unique_ptr<LlamaClient> beginChild(
   if (forwarder) {
     // Attribution prefix (spec: "[<desc ~24>]" on the existing gutter row
     // shape — no new widget): interleaved parallel children stay readable.
-    std::string tag = req.description;
-    if (tag.size() > 24) tag = tag.substr(0, 24);
+    std::string tag = truncateUtf8(req.description, 24);
     client->setToolEventSink([forwarder, tag](const LlamaClient::ToolEvent& ev) {
       LlamaClient::ToolEvent e2 = ev;
       e2.name = "[" + tag + "] " + ev.name;
@@ -308,7 +326,12 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
   }
 
   // Wave loop: ceil(N / maxParallel_) waves of bounded concurrency.
+  // Results carry their request index (M2) so the final sort is TRUE
+  // request order, not callId lexicographic.
   std::size_t next = 0;
+  std::map<std::string, std::size_t> requestOrder;
+  for (std::size_t i = 0; i < children.size(); ++i)
+    requestOrder[children[i].callId] = i;
   while (next < children.size()) {
     const std::size_t waveEnd =
         std::min(children.size(), next + (std::size_t)maxParallel_);
@@ -336,7 +359,7 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
         continue;
       }
       auto client = beginChild(children[i], parentConfig_, ctx_, skills_,
-                               pluginLibDir_, session_, systemPromptProvider_,
+                               pluginLibDir_, systemPromptProvider_,
                                toolEventForwarder_, childSession, &err);
       LiveChild lc;
       lc.req = children[i];
@@ -351,6 +374,13 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
       wave.push_back(std::move(lc));
     }
     next = waveEnd;
+
+    // M6: kick the wave immediately — before the first wait, the
+    // BuildingBody requests are un-kicked (collectWaitFds returns 0,
+    // nextDeadlineMs -1) and the pump would sleep the full 250ms
+    // cadence before any request fires.
+    for (auto& lc : wave)
+      if (lc.client && !lc.done) lc.client->pumpActiveTurn();
 
     // Union pump until every live child finishes (or cancel fires).
     for (;;) {
@@ -375,9 +405,7 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
       int timeout = 250;  // safety cadence; real wakes are fd/deadline
       for (auto& lc : wave) {
         if (!lc.client || lc.done) continue;
-        const int got = lc.client->collectWaitFds(fds + n, 64 - n);
-        if (got < 0) break;
-        n += got;
+        n += lc.client->collectWaitFds(fds + n, 64 - n);
       }
       long long minDl = -1;
       for (auto& lc : wave) {
@@ -426,10 +454,13 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
       }
     }
   }
-  // Order results by the request order (waves complete out of order).
+  for (auto& r : out) {
+    auto it = requestOrder.find(r.callId);
+    r.order = it != requestOrder.end() ? it->second : out.size();
+  }
   std::sort(out.begin(), out.end(),
             [](const ChildResult& a, const ChildResult& b) {
-              return a.callId < b.callId;
+              return a.order < b.order;
             });
   return out;
 }

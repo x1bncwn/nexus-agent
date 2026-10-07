@@ -25,6 +25,9 @@ _selfcall_pass = 0
 _dupe_pass = 0
 _mixed_pass = 0
 _toolslow_pass = 0
+_jobsnotice_pass = 0
+_pass_lock = threading.Lock()  # M10: counters race under
+                               # ThreadingHTTPServer otherwise
 _length_pass = 0
 _tool_pass = 0
 _skillcall_pass = 0
@@ -208,8 +211,9 @@ class Handler(BaseHTTPRequestHandler):
             # emits tool events), then a 2s-held final reply — the flip
             # fires mid-tool, the child stays live long enough to abort.
             global _toolslow_pass
-            which = _toolslow_pass
-            _toolslow_pass += 1
+            with _pass_lock:
+                which = _toolslow_pass
+                _toolslow_pass += 1
             if which == 0:
                 call = json.dumps({
                     'messages': [],
@@ -242,8 +246,9 @@ class Handler(BaseHTTPRequestHandler):
             # subagent B]; pass 1 -> final. Child subagent requests land
             # as later passes and get plain final envelopes.
             global _mixed_pass
-            which = _mixed_pass
-            _mixed_pass += 1
+            with _pass_lock:
+                which = _mixed_pass
+                _mixed_pass += 1
             if which >= 1:  # child subagent requests (pass 0 is the parent)
                 stampf = os.environ.get('SUBLIME_STAMPS', '/tmp/opencode/mixed.stamps')
                 with open(stampf, 'a') as f:
@@ -344,8 +349,9 @@ class Handler(BaseHTTPRequestHandler):
             # Expected UI: the text renders ONCE + a dim "duplicate
             # re-emission suppressed" info row — never twice.
             global _dupe_pass
-            which = _dupe_pass
-            _dupe_pass += 1
+            with _pass_lock:
+                which = _dupe_pass
+                _dupe_pass += 1
             text = ('The pre-tool commentary paragraph. It announces '
                     'the call and must appear exactly once.')
             if which == 0:
@@ -381,8 +387,9 @@ class Handler(BaseHTTPRequestHandler):
             # the next user turn (reply plainly). If the channel is unwired,
             # pass 1's request carries the tool Error instead.
             global _selfcall_pass
-            which = _selfcall_pass
-            _selfcall_pass += 1
+            with _pass_lock:
+                which = _selfcall_pass
+                _selfcall_pass += 1
             print('[selfcall] pass %d request at %.3f' % (which, time.time()),
                   flush=True)
             if which == 0:
@@ -419,8 +426,9 @@ class Handler(BaseHTTPRequestHandler):
             # repo's own Stage-1 serve binary); pass 1 -> final reply.
             # DUMP_REQ shows the fixture's file body in the tool result.
             global _mcpcall_pass
-            which = _mcpcall_pass
-            _mcpcall_pass += 1
+            with _pass_lock:
+                which = _mcpcall_pass
+                _mcpcall_pass += 1
             if which == 0:
                 call = json.dumps({
                     'messages': [{'message': 'Calling the MCP tool now.'}],
@@ -471,6 +479,50 @@ class Handler(BaseHTTPRequestHandler):
                 })
             else:
                 call = envelope('Done after the failures.')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'jobsnotice':
+            # P3 follow-up (2026-10-06): the SETTLE-NOTICE-as-next-turn
+            # path. pass 0 -> shell background:true (2s job); pass 1 ->
+            # final reply CLOSING the turn; pass 2+ = the settle notice
+            # arriving as a NEW user turn (assert: its request carries
+            # 'background job shell-1 finished' via DUMP_REQ; the fake
+            # reply closes it). If pass 2 never arrives, the settle
+            # sink -> mailbox -> new-turn chain is broken.
+            global _jobsnotice_pass
+            with _pass_lock:
+                which = _jobsnotice_pass
+                _jobsnotice_pass += 1
+            if which == 0:
+                call = json.dumps({
+                    'messages': [{'message': 'Launching the bg job now.'}],
+                    'tool_calls': [
+                        {'id': 'call_bg', 'name': 'shell',
+                         'arguments': json.dumps({'bin': 'sh',
+                                                  'args': ['-c', 'sleep 2; echo job-done'],
+                                                  'background': True})}
+                    ]})
+            elif which == 1:
+                call = envelope('Turn closed; the job settles next turn.')
+            else:
+                raw = self._raw_req or b''
+                call = envelope('SETTLE-TURN-ARRIVED (notice-in-req: %s)' %
+                                (b'background job' in raw))
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')

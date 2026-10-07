@@ -101,12 +101,15 @@ class SubagentRunner {
   /// Per-child outcome. `body` is the child's final envelope text (the
   /// takeTurnResult contract) or the refusal/error text when !ok.
   /// tokensIn/Out come from the child instance's usage counters.
+  /// `order` = the child's request index: runParallel returns results in
+  /// REQUEST order (M2), not callId lexicographic order.
   struct ChildResult {
     std::string callId;
     std::string body;
     bool ok = false;
     long long tokensIn = 0;
     long long tokensOut = 0;
+    std::size_t order = 0;
   };
 
   /// Bounds (config subagent.max_parallel / max_depth via Agent).

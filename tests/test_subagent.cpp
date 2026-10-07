@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <netinet/in.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/wait.h>
@@ -145,6 +147,26 @@ void test_child_registry_composition() {
 // --- P3 Task 2: engine external-drive API (live, fake-server) --------------
 // (lives in the same anonymous namespace as the tests above)
 
+/// M10: readiness probe — connect-retry until the server accepts (max
+/// ~3s). Replaces fixed 700ms sleeps that flake on slow days.
+void waitServerReady(int port) {
+  for (int i = 0; i < 60; ++i) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(port);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      if (connect(fd, (sockaddr*)&addr, sizeof(addr)) == 0) {
+        close(fd);
+        return;
+      }
+      close(fd);
+    }
+    usleep(50 * 1000);
+  }
+}
+
 /// Fork+exec a fake SSE server on `port`; returns the pid (0 = failed).
 pid_t spawnFakeServer(int port, const char* mode) {
   const pid_t pid = fork();
@@ -220,7 +242,7 @@ void test_external_drive() {
   // 1/2. parity + multi-iteration vs the sync path, one server each.
   pid_t srvA = spawnFakeServer(8091, "tool");
   pid_t srvB = spawnFakeServer(8092, "tool");
-  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  waitServerReady(8092);
   {
     const std::string db = (std::filesystem::temp_directory_path() /
                             ("nx-ext-a-" + std::to_string(getpid()) + ".db"))
@@ -243,7 +265,7 @@ void test_external_drive() {
 
   // 3. iteration cap: never-final envelopes surface the bound error.
   pid_t srvC = spawnFakeServer(8093, "toolloop");
-  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  waitServerReady(8093);
   {
     const std::string db = (std::filesystem::temp_directory_path() /
                             ("nx-ext-c-" + std::to_string(getpid()) + ".db"))
@@ -315,7 +337,7 @@ void test_run_parallel() {
   };
 
   pid_t srv = spawnFakeServer(8094, "subparallel");
-  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  waitServerReady(8094);
   std::atomic<bool> noCancel{false};
 
   // 1. overlap: 3 children arrive within ~1s of each other (serial >= 6s)
@@ -455,7 +477,7 @@ void test_run_parallel() {
     // The forwarder fires only when a child RUNS A TOOL — use a MODE=tool
     // server (child turn = shell+glob calls) so the flip lands mid-pump.
     pid_t srvT = spawnFakeServer(8098, "toolslow");
-    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    waitServerReady(8098);
     const std::string db = (std::filesystem::temp_directory_path() /
                             ("nx-cancel-" + std::to_string(getpid()) + ".db"))
                                .string();
@@ -505,6 +527,72 @@ void test_run_parallel() {
     CHECK(!results[0].ok && !results[1].ok);
   }
 
+  // 7. (review M2) results in REQUEST order even when callIds sort
+  // lexicographically differently ("c10" < "c2").
+  {
+    std::filesystem::remove(stamps);
+    auto runner = makeRunner(12, 1);
+    std::vector<SubagentRunner::ChildRequest> cs;
+    for (int i = 0; i < 12; ++i)
+      cs.push_back({"c" + std::to_string(i), "d" + std::to_string(i), "go"});
+    auto results = runner.runParallel(cs, noCancel);
+    CHECK(results.size() == 12);
+    for (int i = 0; i < 12; ++i)
+      CHECK(results[i].callId == "c" + std::to_string(i));
+  }
+
+  // 7b. (review M5) multibyte descriptions truncate at a CODEPOINT.
+  // Children must emit TOOL EVENTS for the tag to render — use a
+  // toolslow server (its child turns make a think call first).
+  pid_t srvU = spawnFakeServer(8099, "toolslow");
+  waitServerReady(8099);
+  {
+    std::filesystem::remove(stamps);
+    const std::string dbU = (std::filesystem::temp_directory_path() /
+                            ("nx-utf8-" + std::to_string(getpid()) + ".db"))
+                               .string();
+    std::filesystem::remove(dbU);
+    auto ctxU = std::make_shared<ContextManager>(dbU);
+    ctxU->touchSession("parent");
+    LlamaConfig cfgU;
+    cfgU.apiUrl = "http://127.0.0.1:8099/v1/chat/completions";
+    cfgU.apiKey = "test"; cfgU.model = "loadtest/fake"; cfgU.stream = true;
+    SubagentRunner runner(ctxU, nullptr, cfgU);
+    runner.setSession("parent");
+    runner.setMaxParallel(2);
+    runner.setMaxDepth(1);
+    runner.setSystemPromptProvider([] { return std::string("sys"); });
+    std::mutex m;
+    std::vector<std::string> evNames;
+    runner.setToolEventForwarder([&](const LlamaClient::ToolEvent& ev) {
+      std::lock_guard<std::mutex> lk(m);
+      evNames.push_back(ev.name);
+    });
+    std::vector<SubagentRunner::ChildRequest> cs;
+    // U+1F600 emoji = 4 bytes each: a 25-glyph description truncates to
+    // 24 GLYPHS (96 bytes) — byte truncation would split the last glyph.
+    std::string bigDesc;
+    for (int i = 0; i < 25; ++i) bigDesc += "\xF0\x9F\x98\x80";
+    cs.push_back({"c0", bigDesc, "go"});
+    auto results = runner.runParallel(cs, noCancel);
+    CHECK(results.size() == 1 && results[0].ok);
+    killServer(srvU);
+    std::filesystem::remove(dbU);
+    std::lock_guard<std::mutex> lk(m);
+    bool sawUtf8Tag = false;
+    for (const auto& n : evNames) {
+      if (n.rfind("[", 0) != 0) continue;
+      sawUtf8Tag = true;
+      // The tag body must contain only COMPLETE 4-byte emoji sequences.
+      const std::size_t open = n.find('[');
+      const std::size_t close = n.find(']', open);
+      CHECK(close != std::string::npos);
+      const std::size_t bodyLen = close - open - 1;
+      CHECK(bodyLen % 4 == 0);  // whole glyphs only
+    }
+    CHECK(sawUtf8Tag);
+  }
+
   // 7. depth refusal: maxDepth 0 -> per-child refusal, no requests
   {
     std::filesystem::remove(stamps);
@@ -534,7 +622,7 @@ void test_engine_grouping() {
   std::filesystem::remove(stamps);
 
   pid_t srv = spawnFakeServer(8095, "mixedcall");
-  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  waitServerReady(8095);
 
   // The PARENT engine (external drive) with a wired runner + the parent's
   // tool manifest (subagent plugin present). Its turn processes the
@@ -611,7 +699,7 @@ void test_attribution_prefix() {
   std::filesystem::current_path(NEXUS_SOURCE_DIR);
 
   pid_t srv = spawnFakeServer(8097, "tool");
-  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  waitServerReady(8097);
 
   const std::string db = (std::filesystem::temp_directory_path() /
                          ("nx-attr-" + std::to_string(getpid()) + ".db"))
