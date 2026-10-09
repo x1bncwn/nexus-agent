@@ -751,6 +751,82 @@ void test_attribution_prefix() {
   std::filesystem::current_path(pre);
 }
 
+// --- Output-surfacing: bound + spill + empty guard (2026-10-08) ------------
+
+void runOneChildMode(int port, const char* mode,
+                     std::function<void(SubagentRunner::ChildResult&)> check) {
+  pid_t srv = spawnFakeServer(port, mode);
+  waitServerReady(port);
+  const std::string db = (std::filesystem::temp_directory_path() /
+                         ("nx-os-" + std::to_string(port) + "-" +
+                          std::to_string(getpid()) + ".db"))
+                            .string();
+  std::filesystem::remove(db);
+  auto ctx = std::make_shared<ContextManager>(db);
+  ctx->touchSession("parent");
+  LlamaConfig cfg;
+  cfg.apiUrl = "http://127.0.0.1:" + std::to_string(port) +
+               "/v1/chat/completions";
+  cfg.apiKey = "test"; cfg.model = "loadtest/fake"; cfg.stream = true;
+  SubagentRunner runner(ctx, nullptr, cfg);
+  runner.setSession("parent");
+  runner.setMaxParallel(1);
+  runner.setMaxDepth(1);
+  runner.setSystemPromptProvider([] { return std::string("sys"); });
+  std::vector<SubagentRunner::ChildRequest> cs;
+  cs.push_back({"c0", "probe", "go"});
+  std::atomic<bool> noCancel{false};
+  auto results = runner.runParallel(cs, noCancel);
+  CHECK(results.size() == 1);
+  check(results[0]);
+  std::filesystem::remove(db);
+  killServer(srv);
+}
+
+void test_output_surfacing_bounds() {
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+
+  // 1. bigreply: 32KiB head + 32KiB tail + marker + spill file with the
+  //    full reply.
+  runOneChildMode(8096, "bigreply", [](SubagentRunner::ChildResult& r) {
+    CHECK(r.ok);
+    CHECK(r.body.find("HEAD-") != std::string::npos);   // 32KiB head kept
+    CHECK(r.body.find("-TAIL") != std::string::npos);   // 32KiB tail kept
+    CHECK(r.body.find("subagent reply truncated; full reply:") !=
+          std::string::npos);
+    std::size_t p = r.body.find("full reply: ") +
+                    std::string("full reply: ").size();
+    std::size_t e = r.body.find(']', p);
+    if (e == std::string::npos) e = r.body.find('\n', p);
+    if (e == std::string::npos) e = r.body.size();
+    std::string spill = r.body.substr(p, e - p);
+    std::ifstream f(spill, std::ios::binary);
+    CHECK(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    CHECK(ss.str().find("HEAD-") != std::string::npos &&
+          ss.str().find("-TAIL") != std::string::npos &&
+          ss.str().size() > 100000);
+    std::remove(spill.c_str());
+  });
+
+  // 2. emptyreply: the explicit empty-output guard line.
+  runOneChildMode(8100, "emptyreply", [](SubagentRunner::ChildResult& r) {
+    CHECK(r.body.find("(subagent returned no output)") != std::string::npos);
+  });
+
+  // 3. exact64k: AT the bound — not truncated, no marker.
+  runOneChildMode(8101, "exact64k", [](SubagentRunner::ChildResult& r) {
+    CHECK(r.ok);
+    CHECK(r.body.find("EXACT-H-") != std::string::npos);
+    CHECK(r.body.find("-EXACT-T") != std::string::npos);
+    CHECK(r.body.find("subagent reply truncated") == std::string::npos);
+  });
+
+  std::filesystem::current_path(pre);
+}
+
 }  // namespace
 
 int main() {
@@ -764,6 +840,7 @@ int main() {
   test_run_parallel();
   test_engine_grouping();
   test_attribution_prefix();
+  test_output_surfacing_bounds();
   if (failures > 0) {
     std::printf("subagent: %d failure(s)\n", failures);
     return 1;

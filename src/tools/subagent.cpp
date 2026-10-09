@@ -131,7 +131,51 @@ std::string decodeChildResult(const std::string& body) {
     if (!joined.empty()) joined += "\n\n";
     joined += text;
   }
-  return joined.empty() ? body : joined;
+  // Parsed as an envelope but no message text: return EMPTY (the
+  // empty-output guard at the call sites renders the marker line).
+  // Falling back to the raw JSON here would leak the envelope back into
+  // the model (the exact bug the decode exists to prevent).
+  return joined;
+}
+
+/// The engine backfills empty finals with "(no response)" (llama_client
+/// empty-reply fallback) — the subagent layer treats that as the empty
+/// case and renders the spec's explicit guard instead.
+bool decodedReplyIsEmpty(const std::string& decoded) {
+  return decoded.empty() || decoded == "(no response)";
+}
+
+/// Bound the child's decoded reply to 64KiB (32KiB head + 32KiB tail —
+/// opencode's head+tail shape: single caps lose the tail, and the tail is
+/// where conclusions live). On truncation, spill the FULL reply to a
+/// process-temp file and insert the marker line in-band; `spillPathOut`
+/// is empty on the no-truncation path. Spill files live in the process
+/// temp regime (caller never unlinks — tmp sweep owns them).
+std::string boundedReplyWithSpill(const std::string& full,
+                                  std::string* spillPathOut) {
+  constexpr std::size_t kReplyBound = 64 * 1024;
+  if (full.size() <= kReplyBound) return full;
+  const std::size_t half = kReplyBound / 2;
+  static std::atomic<int> seq{0};
+  const std::string path =
+      (std::filesystem::temp_directory_path() /
+       ("nexus-subagent-reply-" + std::to_string(::getpid()) + "-" +
+        std::to_string(seq.fetch_add(1)) + ".txt"))
+          .string();
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.good()) {
+      // Spill failure degrades to the bounded text without a path.
+      if (spillPathOut) spillPathOut->clear();
+      return full.substr(0, half) +
+             "\n[subagent reply truncated; spill write failed]\n" +
+             full.substr(full.size() - half);
+    }
+    f << full;
+  }
+  if (spillPathOut) *spillPathOut = path;
+  return full.substr(0, half) + "\n[subagent reply truncated; full reply: " +
+         path + "]\n" + full.substr(full.size() - half);
 }
 
 bool childOutcomeOk(const std::string& body, std::string* msgOut) {
@@ -247,9 +291,15 @@ std::string SubagentRunner::run(const std::string& description,
               Logger::INFO, "subagent");
 
   // Tool result: the DECODED message text (raw envelope JSON never
-  // reaches the model — it echoes it and the operator can't read it).
-  return "Subagent '" + description + "' completed.\n\n" +
-         decodeChildResult(result);
+  // reaches the model — it echoes it and the operator can't read it),
+  // bounded 64KiB head+tail with an in-band spill path on truncation,
+  // and the explicit empty-output guard when the child said nothing.
+  const std::string decoded = decodeChildResult(result);
+  std::string spill;
+  std::string body = boundedReplyWithSpill(decoded, &spill);
+  if (decodedReplyIsEmpty(decoded))
+    body = "(subagent returned no output)";
+  return "Subagent '" + description + "' completed.\n\n" + body;
 }
 
 
@@ -465,12 +515,20 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
           // messages[0].message and check its prefix either way.
           std::string msg;
           r.ok = childOutcomeOk(body, &msg);
+          std::string decoded = r.ok ? decodeChildResult(body)
+                                     : std::string();
+          std::string spill;
+          std::string payload = r.ok
+                                    ? boundedReplyWithSpill(decoded, &spill)
+                                    : std::string();
+          if (r.ok && decodedReplyIsEmpty(decoded))
+            payload = "(subagent returned no output)";
           r.body = r.ok
               ? "Subagent '" + lc.req.description + "' completed. " +
                     lc.req.description + " · " +
                     std::to_string(usage.inputTokens) + " tok in / " +
                     std::to_string(usage.outputTokens) + " tok out" +
-                    std::string("\n\n") + decodeChildResult(body)
+                    std::string("\n\n") + payload
               : (msg.empty() ? "Error: child produced no output" : msg);
           r.tokensIn = usage.inputTokens;
           r.tokensOut = usage.outputTokens;
