@@ -37,6 +37,10 @@ target_include_directories(test_tools PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_tools PRIVATE
   NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(test_tools PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl)
+# The shell plugin resolves JobRegistry host symbols at call time under
+# RTLD_LAZY — test_tools must export them (the bg-launch contract pin).
+set_target_properties(test_tools PROPERTIES ENABLE_EXPORTS ON)
+target_link_options(test_tools PRIVATE "-rdynamic")
 if(HAVE_VALIJSON)
   target_compile_definitions(test_tools PRIVATE HAVE_VALIJSON)
 endif()

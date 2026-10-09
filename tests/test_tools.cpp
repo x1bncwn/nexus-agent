@@ -7,6 +7,7 @@
 
 #include <json/json.h>
 
+#include "tools/job_registry.h"
 #include "tools/tool_manager.h"
 #include "core/context_manager.h"
 
@@ -241,6 +242,36 @@ int main(int argc, char** argv) {
     std::string errs;
     return Json::parseFromStream(rb, iss, &out, &errs);
   };
+
+  {
+    // Output-surfacing launch contract (2026-10-08 spec): the bg-launch
+    // result scripts the notification promise — "you will be notified
+    // automatically", "Do NOT poll", "end your turn", plus the job id.
+    // (Background job needs the JobRegistry seeded — the suite's tm has
+    // one; the job is killed immediately after the launch string check.)
+    auto reg = std::make_shared<nexus::JobRegistry>();
+    tm.setJobRegistry(reg);
+    tm.setSession("test");  // owner fence for job ops
+    tm.pushStateToPlugins();  // seed the plugin's g_jobs global
+    Json::Value bg;
+    bg["bin"] = "sleep";
+    bg["args"].append("30");
+    bg["background"] = true;
+    const std::string r = tm.executeTool("shell", bg);
+    CHECK(r.rfind("Error:", 0) != 0);
+    CHECK(r.find("you will be notified automatically") != std::string::npos);
+    CHECK(r.find("Do NOT poll") != std::string::npos);
+    CHECK(r.find("end your turn") != std::string::npos);
+    CHECK(r.find("Background job shell-") != std::string::npos);
+    // Cleanup: extract the id and kill via the registry directly.
+    std::size_t p1 = r.find("shell-");
+    std::size_t p2 = r.find_first_not_of("0123456789", p1 + 6);
+    if (p1 != std::string::npos && p2 != std::string::npos) {
+      std::string kerr;
+      reg->killJob("", r.substr(p1, p2 - p1), "test cleanup", kerr);
+    }
+    reg->killAll();
+  }
 
   {
     // Small output: no truncation, no spill, no markers, exit 0 clean.

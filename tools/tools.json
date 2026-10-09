@@ -180,7 +180,7 @@
           },
           "background": {
             "type": "boolean",
-            "description": "true: register a background job instead of running synchronously; returns the job id (output via job_output)"
+            "description": "true: run detached; the completion notice carries the output tail \u2014 do not poll; end your turn."
           },
           "bin": {
             "description": "binary to exec (resolved via $PATH)",

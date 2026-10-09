@@ -406,10 +406,15 @@ public:
       std::string id = g_jobs->startShellJob(stageArgv, std::string(), jerr);
       if (id.empty()) return "Error: " + jerr;
       std::ostringstream guid;
-      guid << "Background job " << id << " started.\n"
-              "The command keeps running in the background. You will be "
-              "notified when it finishes; read newer output with "
-              "job_output, stop it with job_kill.";
+      // Output-surfacing contract (2026-10-08 spec): the launch result
+      // scripts the notification promise — the model ends its turn and
+      // WAITS for the notice (which carries the output tail inline).
+      guid << "Background job " << id
+           << " started — you will be notified automatically\n"
+              "when it completes; the notice will carry the output tail. "
+              "Do NOT poll\njob_output while waiting. Briefly tell the "
+              "operator what you launched\nand end your turn. "
+              "(job_output for full logs mid-run; job_kill to stop.)";
       return guid.str();
     }
 
