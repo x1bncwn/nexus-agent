@@ -92,13 +92,17 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   // to the model. Mailbox send is thread-safe; the sink fires on the
   // worker thread.
   jobs_->setSettleSink([this](const std::string& id,
-                              const std::string& line) {
+                              const std::string& noticeBody) {
+    // Output-surfacing contract (2026-10-08): the registry-formatted
+    // body (status + inline tail + spill path) rides whole — the model
+    // needs no second read unless it wants full logs.
     concurrency::send(
         inferenceTid_,
         nexus::PromptRequest{
             nexus::PromptRequest::Kind::Prompt,
-            "[background job " + id + " finished] " + line +
-                "\nRead any remaining output with job_output."});
+            "[background job " + id + " finished]\n" + noticeBody +
+                "\nFull output (if truncated): the spill path above; "
+                "use job_output to stream more."});
   });
 
   // One-shot subagent fork runtime (dsh packages/subagent port): the child

@@ -368,9 +368,25 @@ void JobRegistry::settle(ShellJob& j, JobStatus status, std::string detail) {
   if (settleSink_ && j.waiters == 0) {
     // dsh `awaited` parity: a settle that a live model wait observed is
     // delivered by that wait's own read — the notice would only repeat it.
-    std::string line = "[status: " + jobStatusName(status) +
-                       (j.detail.empty() ? "" : ", " + j.detail) + "]";
-    settleSink_(j.id, line);
+    // Output-surfacing contract (2026-10-08): the notice CARRIES the
+    // result inline — status + the last 2048 bytes of the retained ring
+    // tail, with the spill path in-band when the stream overflowed the
+    // live-retain cap (the shell tool's exact marker shape). The model
+    // rarely needs job_output after this.
+    std::string body = "status: " + jobStatusName(status);
+    if (!j.detail.empty()) body += ", " + j.detail;
+    body += "\n";
+    if (!j.outSpillPath.empty()) {
+      body += "[output truncated; full output: " + j.outSpillPath + "]\n";
+    }
+    // The tail is reconstructed from the ring's STDOUT chunks (the
+    // settled ring retains <=16KiB; take the last 2048 bytes of it).
+    std::string tail;
+    for (const auto& c : j.ring)
+      if (c.channel == JobChannel::Stdout) tail += c.text;
+    if (tail.size() > 2048) tail = tail.substr(tail.size() - 2048);
+    body += tail;
+    settleSink_(j.id, body);
   }
 }
 

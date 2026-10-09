@@ -5,10 +5,13 @@
 
 #include "tools/job_registry.h"
 
+#include <unistd.h>
+
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -192,6 +195,78 @@ void test_settle_notice_and_wait_suppression() {
   assert(rd.job.status == JobStatus::Completed);
   pumpUntilIdle(reg);
   assert(notices.size() == 1 && "awaited settle must not double-notify");
+
+  // --- Output-surfacing contracts (2026-10-08 spec) ------------------------
+  // 3. A ~4KB-output job settles with the LAST 2048 bytes inline and no
+  //    truncation marker (under the live-retain cap: no spill).
+  {
+    JobRegistry reg2;
+    reg2.setOwnerSession("s");
+    std::vector<std::string> bodies;
+    reg2.setSettleSink([&](const JobId&, const std::string& body) {
+      bodies.push_back(body);
+    });
+    JobId c = reg2.startShellJob(
+        argv1("sh", "-c", "seq 1 600 | tr '\n' 'x'"), "", err);
+    (void)c;
+    pumpUntilIdle(reg2);
+    assert(bodies.size() == 1);
+    // seq 1 600 joined with 'x' > 2048 bytes; the tail must be the last
+    // 2048, and the marker must NOT appear (no spill under the cap).
+    assert(bodies[0].find("status: completed") != std::string::npos);
+    assert(bodies[0].find("output truncated") == std::string::npos);
+    assert(bodies[0].size() > 2048);  // status line + 2048-byte tail
+    // The tail ends with the stream's true end (the last output bytes).
+    std::string all;
+    for (int i = 1; i <= 600; ++i) all += std::to_string(i) + "x";
+    assert(all.size() > 2048);
+    const std::string expectedTail = all.substr(all.size() - 2048);
+    assert(bodies[0].find(expectedTail) != std::string::npos &&
+            "notice carries the LAST 2048 bytes verbatim");
+  }
+
+  // 4. A >256KiB-output job settles with the truncation marker + a real
+  //    spill path in-band (the file exists).
+  {
+    JobRegistry reg3;
+    reg3.setOwnerSession("s");
+    std::vector<std::string> bodies;
+    reg3.setSettleSink([&](const JobId&, const std::string& body) {
+      bodies.push_back(body);
+    });
+    JobId d = reg3.startShellJob(
+        argv1("sh", "-c", "seq 1 60000 | tr '\n' 'x'"), "", err);
+    (void)d;
+    pumpUntilIdle(reg3);
+    assert(bodies.size() == 1);
+    assert(bodies[0].find("output truncated; full output: ") !=
+            std::string::npos);
+    // Extract the spill path and verify the file exists.
+    std::size_t p = bodies[0].find("full output: ") +
+                    std::string("full output: ").size();
+    std::size_t e = bodies[0].find(']', p);
+    if (e == std::string::npos) e = bodies[0].find('\n', p);
+    if (e == std::string::npos) e = bodies[0].size();
+    std::string spill = bodies[0].substr(p, e - p);
+    std::ifstream sf(spill, std::ios::binary);
+    assert(sf.good() && "spill file exists");
+  }
+
+  // 5. A killed job settles with status + detail + the same tail shape.
+  {
+    JobRegistry reg4;
+    reg4.setOwnerSession("s");
+    std::vector<std::string> bodies;
+    reg4.setSettleSink([&](const JobId&, const std::string& body) {
+      bodies.push_back(body);
+    });
+    JobId f = reg4.startShellJob(argv1("sleep", "30"), "", err);
+    reg4.killJob("s", f, "test", err);
+    pumpUntilIdle(reg4);
+    assert(bodies.size() == 1);
+    assert(bodies[0].find("status: killed") != std::string::npos);
+    assert(bodies[0].find("test") != std::string::npos);
+  }
 }
 
 void test_wait_timeout_keeps_running() {
