@@ -109,6 +109,31 @@ std::string truncateUtf8(const std::string& in, std::size_t maxChars) {
 /// the async path wraps infra errors. Decode messages[0].message when
 /// the body parses as an envelope, then check the terminal-failure
 /// prefixes the engine emits (Error:/CURL error:/HTTP error:).
+/// Decode the child's result for the PARENT-VISIBLE text: when the body
+/// is a strict envelope, join ALL messages[].message entries (the
+/// operator-readable content). Non-envelope bodies (raw errors, refusal
+/// text) pass through unchanged. This is what rides into the tool
+/// result — the raw envelope JSON never reaches the model or the UI.
+std::string decodeChildResult(const std::string& body) {
+  Json::CharReaderBuilder rb;
+  std::unique_ptr<Json::CharReader> rd(rb.newCharReader());
+  Json::Value env;
+  if (!rd->parse(body.data(), body.data() + body.size(), &env, nullptr) ||
+      !env.isObject() || !env["messages"].isArray())
+    return body;  // not an envelope: raw text
+  std::string joined;
+  for (const auto& m : env["messages"]) {
+    if (!m.isObject() || !m.isMember("message")) continue;
+    const std::string text = m["message"].isString()
+                                 ? m["message"].asString()
+                                 : std::string();
+    if (text.empty()) continue;
+    if (!joined.empty()) joined += "\n\n";
+    joined += text;
+  }
+  return joined.empty() ? body : joined;
+}
+
 bool childOutcomeOk(const std::string& body, std::string* msgOut) {
   std::string msg = body;
   Json::CharReaderBuilder rb;
@@ -221,9 +246,10 @@ std::string SubagentRunner::run(const std::string& description,
               std::to_string(result.size()) + " chars)",
               Logger::INFO, "subagent");
 
-  // Tool result (dsh tool-subagent render parity, compacted): label the
-  // output with the delegation's description so the parent can attribute it.
-  return "Subagent '" + description + "' completed.\n\n" + result;
+  // Tool result: the DECODED message text (raw envelope JSON never
+  // reaches the model — it echoes it and the operator can't read it).
+  return "Subagent '" + description + "' completed.\n\n" +
+         decodeChildResult(result);
 }
 
 
@@ -444,7 +470,7 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
                     lc.req.description + " · " +
                     std::to_string(usage.inputTokens) + " tok in / " +
                     std::to_string(usage.outputTokens) + " tok out" +
-                    std::string("\n\n") + body
+                    std::string("\n\n") + decodeChildResult(body)
               : (msg.empty() ? "Error: child produced no output" : msg);
           r.tokensIn = usage.inputTokens;
           r.tokensOut = usage.outputTokens;

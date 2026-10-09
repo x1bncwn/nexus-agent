@@ -351,7 +351,13 @@ void test_run_parallel() {
                           .count();
     CHECK(results.size() == 3);
     CHECK(wall < 5000);  // 3x2s serial = 6000; overlapped <= ~2s + eps
-    for (const auto& r : results) CHECK(r.ok);
+    for (const auto& r : results) {
+      CHECK(r.ok);
+      // DECODED message text only — never the raw envelope JSON (the
+      // operator can't read it and the model echoes it).
+      CHECK(r.body.find("{\"messages\"") == std::string::npos);
+      CHECK(r.body.find("subchild reply") != std::string::npos);
+    }
     // stamp spread proves concurrency
     std::ifstream f(stamps);
     std::vector<double> ts;
