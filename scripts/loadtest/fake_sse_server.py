@@ -582,7 +582,10 @@ class Handler(BaseHTTPRequestHandler):
                     'tool_calls': [
                         {'id': 'call_bg', 'name': 'shell',
                          'arguments': json.dumps({'bin': 'sh',
-                                                  'args': ['-c', 'sleep 2; echo job-done'],
+                                                  'args': ['-c',
+                                                           'sleep 2; '
+                                                           'seq 1 500 | tr \\n . ; '
+                                                           'echo job-done'],
                                                   'background': True})}
                     ]})
             elif which == 1:
