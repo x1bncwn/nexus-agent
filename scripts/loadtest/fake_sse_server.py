@@ -25,6 +25,7 @@ _selfcall_pass = 0
 _dupe_pass = 0
 _mixed_pass = 0
 _toolslow_pass = 0
+_thinklong_sent = False
 _jobsnotice_pass = 0
 _pass_lock = threading.Lock()  # M10: counters race under
                                # ThreadingHTTPServer otherwise
@@ -791,6 +792,38 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(sse_chunk(reasoning='...').encode())
                 self._send(sse_chunk(content='partial...').encode())
                 time.sleep(600)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'thinklong':
+            # CPU-window harness: ~15s of reasoning_content streaming
+            # (500 chunks x 30ms), blank-line-separated paragraphs so the
+            # MessageBuffer block-close path exercises. Then a final.
+            global _thinklong_sent
+            para = ('Paragraph %d of the long reasoning stream. '
+                    'It has enough words to wrap a couple of lines at '
+                    'column 80 in the terminal, which exercises both the '
+                    'wrap cache and the block-close amortization path.\n\n')
+            if not _thinklong_sent:
+                _thinklong_sent = True
+                for i in range(500):
+                    self._send(sse_chunk(reasoning=para % i).encode())
+                    time.sleep(0.03)
+            call = envelope('long think done')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return

@@ -1193,6 +1193,17 @@ int main(int argc, char** argv) {
   // boundaries (collapseThinking).
   StyledText reasonSpansCache;
   std::string reasonRenderedUpTo;   // the exact body prefix already cached
+  bool reasonClosedDirty = false;  // cache grew since last body set_styled
+  // Live reasoning renders across THREE paragraphs (2026-10-10 CPU fix):
+  // header (1 line, re-rendered per tick for the spinner — O(1)), closed
+  // blocks (set_styled ONLY when a block closes — amortized, the wrap
+  // cache survives between closes), active tail (per delta — O(block)).
+  // The previous single-paragraph layout did set_styled(header+cache+
+  // tail) per paint: the content-version bump re-wrapped the WHOLE
+  // body every 250ms tick + every delta — O(n²) across the stream, the
+  // operator's climbing-CPU report.
+  std::shared_ptr<Paragraph> thinkHeaderPara;
+  std::shared_ptr<Paragraph> thinkTailPara;
   auto collapseThinking = [&]() {
     if (!thinkingPara) return;
     std::string rt;
@@ -1225,8 +1236,12 @@ int main(int argc, char** argv) {
       nexus::appendSpans(st, nexus::renderMarkdown(body, miniTheme(),
                                       theme.input_placeholder,
                                       &theme.background, 0.6));
+    // The live trio merges into the settled single para; the aux paras
+    // (header + active tail) hide — layout skips invisible children.
     thinkingPara->set_styled(st);
     fitPara(thinkingPara);
+    if (thinkHeaderPara) { thinkHeaderPara->visible = false; thinkHeaderPara.reset(); }
+    if (thinkTailPara) { thinkTailPara->visible = false; thinkTailPara.reset(); }
     collapsedThink.push_back({thinkingPara, rt, summary});
     thinkingPara.reset();
     // Segment closed: the live-render cache is for the LIVE block only.
@@ -1462,7 +1477,12 @@ int main(int argc, char** argv) {
     if (haveReasoning) {
       if (!thinkingPara) {
         gapBeforeBlockRow();
+        // The live trio: header (spinner line), closed blocks (amortized),
+        // active tail (per delta). Contiguous paragraphs read as ONE
+        // block visually.
+        thinkHeaderPara = appendPara(StyledText());
         thinkingPara = appendPara(StyledText());
+        thinkTailPara = appendPara(StyledText());
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the
         // vendored char-count span fix. Indentation: the HEADER stays
@@ -1471,9 +1491,12 @@ int main(int argc, char** argv) {
         // with a word (the span-core tokenizer never puts whitespace at
         // a line start), so the body reads as one uniformly-indented
         // block under the flush header.
-        thinkingPara->preserve_whitespace = true;
-        thinkingPara->first_line_indent = 0;
-        thinkingPara->hanging_indent = 2;
+        for (auto* p : {thinkingPara.get(), thinkTailPara.get()}) {
+          p->preserve_whitespace = true;
+          p->first_line_indent = 0;
+          p->hanging_indent = 2;
+        }
+        reasonClosedDirty = false;
         fitPara(thinkingPara);
       }
       const Color dimColor = theme.input_placeholder;
@@ -1498,19 +1521,19 @@ int main(int argc, char** argv) {
             0, std::min<size_t>(feed.reasoning.size(), 256));
       }
       const auto [liveTitle, liveBody] = reasoningSummary(rt);
-      StyledText st;
-      // opencode parity: the live header IS a tinted spinner — icon in the
-      // primary accent (matches the busy status spinner), label dim. Token
-      // gauge = bytes/4 estimate until usage lands at turn end.
+      // --- The live trio paint (2026-10-10 CPU fix) ----------------------
+      // header: O(1) per paint (spinner/tokens/seconds)
+      // closed: set_styled ONLY when a block closed (wrap cache survives)
+      // tail:   O(active block) per paint
+      StyledText hdr;
       const auto [hdrIcon, hdrLabel] =
           buildThinkHeaderLive(liveTitle, (long long)rlen / 4, spinPos);
-      st.colored_bold(hdrIcon, theme.primary);
-      st.colored(hdrLabel + "\n", dimColor);
-      // MessageBuffer incremental render: markdown blocks are
-      // blank-line separated; a closed block's rendered spans NEVER
-      // change, so cache them once and re-render only the ACTIVE tail.
-      // Per-delta cost = O(active block), amortized O(body) per turn —
-      // not O(body) PER DELTA (the 27%-CPU shape).
+      hdr.colored_bold(hdrIcon, theme.primary);
+      hdr.colored(hdrLabel, dimColor);
+      if (thinkHeaderPara) {
+        thinkHeaderPara->set_styled(hdr);
+        fitPara(thinkHeaderPara);
+      }
       if (showThinking && !liveBody.empty()) {
         if (liveBody.compare(0, reasonRenderedUpTo.size(),
                              reasonRenderedUpTo) != 0) {
@@ -1518,6 +1541,7 @@ int main(int argc, char** argv) {
           // rebuild the cache from scratch.
           reasonSpansCache = StyledText();
           reasonRenderedUpTo.clear();
+          reasonClosedDirty = true;
         }
         if ((std::size_t)liveBody.size() > reasonRenderedUpTo.size()) {
           const std::string tail =
@@ -1531,18 +1555,30 @@ int main(int argc, char** argv) {
                                       theme.input_placeholder,
                                       &theme.background, 0.6));
             reasonRenderedUpTo += closed;
+            reasonClosedDirty = true;  // body para must re-set_styled
           }
         }
-        nexus::appendSpans(st, reasonSpansCache);
-        // The active tail (open block) renders fresh each paint — small.
-        if (liveBody.size() > reasonRenderedUpTo.size())
-          nexus::appendSpans(st,
-              nexus::renderMarkdown(liveBody.substr(reasonRenderedUpTo.size()),
-                                    miniTheme(), theme.input_placeholder,
-                                    &theme.background, 0.6));
+        // Closed blocks para: ONLY on cache growth (amortized) — this is
+        // the whole point; per-paint set_styled re-wrapped the full body.
+        if (thinkingPara && reasonClosedDirty) {
+          StyledText closedSt;
+          nexus::appendSpans(closedSt, reasonSpansCache);
+          thinkingPara->set_styled(closedSt);
+          fitPara(thinkingPara);
+          reasonClosedDirty = false;
+        }
+        // Active tail (open block) renders fresh each paint — small.
+        if (thinkTailPara) {
+          StyledText tailSt;
+          if (liveBody.size() > reasonRenderedUpTo.size())
+            nexus::appendSpans(tailSt,
+                nexus::renderMarkdown(liveBody.substr(reasonRenderedUpTo.size()),
+                                      miniTheme(), theme.input_placeholder,
+                                      &theme.background, 0.6));
+          thinkTailPara->set_styled(tailSt);
+          fitPara(thinkTailPara);
+        }
       }
-      thinkingPara->set_styled(st);
-      fitPara(thinkingPara);
     }
     if (!liveReply.empty() && !dupHold) {
       if (!liveReplyPara) {
@@ -1576,8 +1612,10 @@ int main(int argc, char** argv) {
       setStatus(true, /*tickSpinner=*/true);
       // The live header icon shares the spinner's frames — advance it on the
       // same tick (feed.dirty funnels into the gated paint). No deltas means
-      // the header advances ONLY on this tick.
-      if (thinkingPara) {
+      // the header advances ONLY on this tick. The tick-driven paint is
+      // now CHEAP by construction (2026-10-10): header O(1), tail
+      // O(active block), closed blocks untouched between block closes.
+      if (thinkHeaderPara) {
         {
           std::lock_guard<std::mutex> lk(feed.m);
           feed.dirty = true;
@@ -1625,8 +1663,9 @@ int main(int argc, char** argv) {
         break;
     }
     app.post([&app, &appendLine, &setStatus, &feed, &thinkingPara,
+              &thinkHeaderPara, &thinkTailPara,
               &liveReplyPara, &liveReplyRow, &liveConsumed, &turnStart, &segmentStart,
-              &reasonSpansCache, &reasonRenderedUpTo,
+              &reasonSpansCache, &reasonRenderedUpTo, &reasonClosedDirty,
               &fitPara, &theme, &transcript,
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
               &collapsedThink, &showThinking, &startTick, &stopTick,
@@ -1768,6 +1807,8 @@ int main(int argc, char** argv) {
             feed.content.clear();
             feed.dirty = false;
             thinkingPara.reset();
+            if (thinkHeaderPara) { thinkHeaderPara->visible = false; thinkHeaderPara.reset(); }
+            if (thinkTailPara) { thinkTailPara->visible = false; thinkTailPara.reset(); }
             liveReplyPara.reset();
             liveReplyRow.reset();
             liveToolRows.clear();
@@ -1857,7 +1898,7 @@ int main(int argc, char** argv) {
     // (dirty check + buffer read), so holding it across the call is a
     // self-deadlock on the UI thread that also wedges the worker's next
     // ReasonChunk in the event sink (both threads queue on feed.m forever).
-    if (thinkingPara) {
+    if (thinkHeaderPara) {
       {
         std::lock_guard<std::mutex> lk(feed.m);
         feed.dirty = true;

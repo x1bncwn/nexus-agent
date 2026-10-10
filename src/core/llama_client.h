@@ -225,9 +225,11 @@ public:
   // Background-job pump hook (jobs runtime, plans/2026-09-22 #5): called at
   // the TOP of every processAsyncBatch iteration on the worker thread; the
   // callback drains live job pipes/rings and returns the still-running
-  // count. While >0 the loop's IDLE wait parks on a 150ms mailbox timeout
-  // (JobRegistry::kPumpIdleWakeMs) instead of blocking indefinitely. Zero
-  // CPU while idle is preserved: no jobs -> blocking receive.
+  // count. NO wake cadence: job pipes are multiplexed into the single
+  // curl_multi_wait (JobFdsHook below) — output/EOF wakes the loop the
+  // instant bytes land; the staged-kill grace rides JobDeadlineHook.
+  // The 150ms park (kPumpIdleWakeMs) was REMOVED 2026-09-24 — it was the
+  // idle-CPU spin; the constant survives only as a tombstone.
   using JobPumpHook = std::function<int()>;
   // Live job read-fds for the single blocking wait (CURL_WAIT_POLLIN set).
   using JobFdsHook = std::function<void(std::vector<int>&)>;
