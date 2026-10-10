@@ -804,18 +804,18 @@ class Handler(BaseHTTPRequestHandler):
                     'It has enough words to wrap a couple of lines at '
                     'column 80 in the terminal, which exercises both the '
                     'wrap cache and the block-close amortization path.\n\n')
-            if not _thinklong_sent:
-                _thinklong_sent = True
-                for i in range(500):
-                    self._send(sse_chunk(reasoning=para % i).encode())
-                    time.sleep(0.03)
-            call = envelope('long think done')
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')
             self.send_header('Transfer-Encoding', 'chunked')
             self.end_headers()
             try:
+                if not _thinklong_sent:
+                    _thinklong_sent = True
+                    for i in range(500):
+                        self._send(sse_chunk(reasoning=para % i).encode())
+                        time.sleep(0.03)
+                call = envelope('long think done')
                 self._send(sse_chunk(content='').encode())
                 frag = 64
                 body, tailfrag = call[:-frag], call[-frag:]
