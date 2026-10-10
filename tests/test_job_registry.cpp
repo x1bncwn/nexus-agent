@@ -252,6 +252,29 @@ void test_settle_notice_and_wait_suppression() {
     assert(sf.good() && "spill file exists");
   }
 
+  // 4b. (review) A stderr-only failure surfaces the stderr tail in the
+  // notice — the reason a job failed must ride inline (gates error on
+  // stderr; a stdout-only tail would hide it).
+  {
+    JobRegistry reg5;
+    reg5.setOwnerSession("s");
+    std::vector<std::string> bodies;
+    reg5.setSettleSink([&](const JobId&, const std::string& body) {
+      bodies.push_back(body);
+    });
+    JobId g = reg5.startShellJob(
+        argv1("sh", "-c", "echo boom-stderr >&2; exit 3"), "", err);
+    (void)g;
+    pumpUntilIdle(reg5);
+    assert(bodies.size() == 1);
+    // Registry semantics: nonzero exit = Completed with the code in the
+    // detail (Failed = killed-by-signal) — the probe is the STDERR text.
+    assert(bodies[0].find("status: completed") != std::string::npos);
+    assert(bodies[0].find("exit code: 3") != std::string::npos);
+    assert(bodies[0].find("boom-stderr") != std::string::npos &&
+            "stderr tail rides the notice");
+  }
+
   // 5. A killed job settles with status + detail + the same tail shape.
   {
     JobRegistry reg4;

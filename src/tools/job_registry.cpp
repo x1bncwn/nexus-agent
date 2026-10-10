@@ -386,6 +386,17 @@ void JobRegistry::settle(ShellJob& j, JobStatus status, std::string detail) {
       if (c.channel == JobChannel::Stdout) tail += c.text;
     if (tail.size() > 2048) tail = tail.substr(tail.size() - 2048);
     body += tail;
+    // Review finding (2026-10-08): a stderr-only failure must surface its
+    // REASON inline — gates and builds error on stderr; a stdout-only
+    // tail would hide it. Last 1024 bytes of the retained stderr.
+    std::string errTail;
+    for (const auto& c : j.ring)
+      if (c.channel == JobChannel::Stderr) errTail += c.text;
+    if (!errTail.empty()) {
+      if (errTail.size() > 1024)
+        errTail = errTail.substr(errTail.size() - 1024);
+      body += "\nstderr:\n" + errTail;
+    }
     settleSink_(j.id, body);
   }
 }
