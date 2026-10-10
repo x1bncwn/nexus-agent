@@ -16,6 +16,25 @@
 
 namespace nexus {
 
+namespace {
+/// Sweep old reply spills at runner construction (process-temp regime;
+/// crashes can strand them). Files older than 24h go; fresh ones (a
+/// live process's) stay.
+void sweepStaleReplySpills() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto dir = fs::temp_directory_path();
+  const auto now = fs::file_time_type::clock::now();
+  const auto cutoff = now - std::chrono::hours(24);
+  for (const auto& e : fs::directory_iterator(dir, ec)) {
+    const std::string name = e.path().filename().string();
+    if (name.rfind("nexus-subagent-reply-", 0) != 0) continue;
+    std::error_code tec;
+    if (e.last_write_time(tec) < cutoff && !tec) fs::remove(e.path(), tec);
+  }
+}
+}  // namespace
+
 SubagentRunner::SubagentRunner(std::shared_ptr<ContextManager> ctx,
                                std::shared_ptr<SkillManager> skills,
                                LlamaConfig parentConfig,
@@ -23,7 +42,9 @@ SubagentRunner::SubagentRunner(std::shared_ptr<ContextManager> ctx,
     : ctx_(std::move(ctx)),
       skills_(std::move(skills)),
       parentConfig_(std::move(parentConfig)),
-      pluginLibDir_(std::move(pluginLibDir)) {}
+      pluginLibDir_(std::move(pluginLibDir)) {
+  sweepStaleReplySpills();  // leak hygiene (crashed runs can strand spills)
+}
 
 int SubagentRunner::parentDepth() const {
   ContextManager::MemoryEntry e;

@@ -384,7 +384,19 @@ void JobRegistry::settle(ShellJob& j, JobStatus status, std::string detail) {
     std::string tail;
     for (const auto& c : j.ring)
       if (c.channel == JobChannel::Stdout) tail += c.text;
-    if (tail.size() > 2048) tail = tail.substr(tail.size() - 2048);
+    if (tail.size() > 2048) {
+      tail = tail.substr(tail.size() - 2048);
+      // UTF-8 boundary: a byte-slice can split a multibyte glyph — the
+      // head of the tail then renders as garbage (the vendored TUI counts
+      // CHARS for exactly this reason). Back up ≤3 bytes to a lead byte.
+      std::size_t trim = 0;
+      while (trim < 3 && tail.size() > trim + 1) {
+        const unsigned char b = (unsigned char)tail[trim];
+        if ((b & 0xC0) != 0x80) break;  // lead or ASCII
+        ++trim;
+      }
+      if (trim) tail.erase(0, trim);
+    }
     body += tail;
     // Review finding (2026-10-08): a stderr-only failure must surface its
     // REASON inline — gates and builds error on stderr; a stdout-only
