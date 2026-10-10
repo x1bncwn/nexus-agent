@@ -471,18 +471,13 @@ int main(int argc, char** argv) {
   auto& theme = Theme::current();
 
   auto fitPara = [&transcript](std::shared_ptr<Paragraph> p, int w = -1) {
-    // Reserve the scrollbar column: ScrollableVertical::layout() gives
-    // children effective_width = width - 1 whenever content overflows
-    // (nexus_tui.hpp ScrollableVertical::layout). Measuring at the full
-    // width wraps text one cell wider than it paints — the last column
-    // lands under the scrollbar and clips (reasoning right-edge
-    // truncation). content_height is only known AFTER layout, so reserve
-    // unconditionally: one cell narrower wrap, zero visual cost, kills
-    // the whole measure/paint width-desync class.
-    const int sb = 1;
-    fitParagraph(p, w > 0 ? w - sb : (transcript->width > sb
-                                       ? transcript->width - sb
-                                       : transcript->width));
+    // 2026-10-10: NO scrollbar reserve — the vendored ScrollableVertical
+    // now reserves the column ONLY when the scrollbar is painted (it is
+    // invisible in this app), so measure width == paint width exactly.
+    // The old unconditional sb=1 double-reserved: lines wrapped one cell
+    // narrower than they painted = the asymmetric left-more/right-more
+    // margins the operator reported.
+    fitParagraph(p, w > 0 ? w : transcript->width);
   };
   // Horizontal gutter row (claudex Box pattern): [gutter Label][body
   // Paragraph]. Multibyte glyphs (●, ∴, ↳) live in the gutter widget, ISOLATED
@@ -799,11 +794,11 @@ int main(int argc, char** argv) {
                             : "●";  // filled circle when idle
     // Busy spinner is the one place motion + the signature violet accent
     // meet; idle settles to a calm green dot.
-    // One leading space: with the thinking-header spinner directly above
-    // (∴ frames at column 0), the status-bar glyph sits one cell in — a
-    // deliberate offset so the two motions don't collide visually.
+    // Spinner at ONE space total (2026-10-10 operator directive): the
+    // status_rail cell IS the single leading space — no second in-section
+    // pad. Matches the thinking header's ∴ alignment.
     status->sections[0].styled_content =
-        StyledText().colored_bold(" " + icon, busy ? th.primary : th.success);
+        StyledText().colored_bold(icon, busy ? th.primary : th.success);
     if (busy && tickSpinner) spinPos++;
 
     // Provider/vendor + model, humanized ("deepseek-ai/deepseek-v4-pro-0813"
@@ -1483,6 +1478,13 @@ int main(int argc, char** argv) {
         thinkHeaderPara = appendPara(StyledText());
         thinkingPara = appendPara(StyledText());
         thinkTailPara = appendPara(StyledText());
+        // Empty body/tail paras are INVISIBLE until they hold content —
+        // an eagerly-created empty paragraph paints a BLANK ROW inside
+        // the reasoning block (start of stream, /thinking hide mode,
+        // between block closes): the operator's visual-artifact report
+        // on soft-kb resize repaints. Visible flips on at first content.
+        thinkingPara->visible = false;
+        thinkTailPara->visible = false;
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the
         // vendored char-count span fix. Indentation: the HEADER stays
@@ -1598,7 +1600,11 @@ int main(int argc, char** argv) {
       nexus::appendSpans(liveBody, nexus::renderMarkdown(liveReply, miniTheme(),
                                               theme.foreground, nullptr, 1.0));
       liveReplyPara->set_styled(liveBody);
-      fitPara(liveReplyPara, transcript->width - 2);
+      // Even margins (2026-10-10): the convo frame is [pad 1][transcript]
+      // [pad 1] — filling the FULL transcript width gives symmetric 1/1
+      // margins. The old -2 double-reserved the (invisible) scrollbar
+      // column twice: right margin 3 vs left 1.
+      fitPara(liveReplyPara, transcript->width);
       if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
     }
   };
@@ -1698,7 +1704,7 @@ int main(int argc, char** argv) {
                         nexus::renderMarkdown(ev.text, miniTheme(),
                                     theme.foreground, nullptr, 1.0));
             liveReplyPara->set_styled(finalBody);
-            fitPara(liveReplyPara, transcript->width - 2);
+            fitPara(liveReplyPara, transcript->width);  // even margins
             if (liveReplyRow)
               liveReplyRow->fixed_height = liveReplyPara->fixed_height;
             liveConsumed = true;

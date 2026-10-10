@@ -1,46 +1,24 @@
-Vendored copy of cpp-tui (single-header TUI) from
-https://github.com/jonoton/cpp-tui at pinned commit
-9543ee3c056583eea1fc44491c6c240f0df0b570
-(fetched 2026-08; vendored 2026-09-14).
+cpp-tui fork patches (nexus-tui) — every patch with its reason:
 
-Local patches (deltas over upstream):
-1. Paragraph::render + TextList span-map: accumulate CHAR counts
-   (TextHelper::prepare_text_for_render(span.text).size()) instead of byte
-   lengths, so styled-span boundaries stay correct when text contains
-   multibyte UTF-8 glyphs (was: byte counts vs char-indexed paint loop →
-   color attributes bled across span boundaries).
-2. StyledText::colored_italic(text, color) added — combined color+style
-   setter upstream lacks (reasoning blocks are dim+italic in one span).
-3. char_display_width: Misc Symbols (2600-26FF) + Dingbats (2700-27BF)
-   measure 1 cell, not 2 (East-Asian-AMBIGUOUS; Western terminals render
-   them narrow — the 2-cell measurement desynced the cell grid from the
-   physical screen, corrupting diff-updates after ✻/❯-class glyphs).
-4. prepare_text_for_render expands TABs to 4 spaces — raw control chars
-   must never reach the cell grid (terminal tab stops shifted lines).
-5. Mouse enable: the full opentui family — pre-clear ?1003, then
-   ?1000h + ?1002h + ?1003h + ?1006h (+ bracketed paste). The old
-   ?1003h+?1006h-only enable never turned mouse on for terminals that
-   require the ?1000 master (Android/Termux-class: zero mouse events
-   reached the app; taps were only the terminal's own IME gesture).
-6. App::focus_on_click knob (default true = upstream behavior). Chat
-   apps set it false so the global click-to-focus walk is skipped and
-   taps on inert content can never steal keyboard focus from the prompt
-   Input (upstream's walk would null focused_widget_ on a tap over a
-   non-focusable region). Landed with the transcript tap-focus fix;
-   companion app-side settings: transcript container focusable=false,
-   transcript paragraphs selectable=false (three steal paths closed:
-   App walk, container, widget).
-7. Focus-in (?1004 ESC[I, key 1090) is forwarded to registered keys
-   (consume=false) in addition to re-arming the mouse DECSET family.
-   Chat apps bind it to re-focus the prompt Input on soft-keyboard wake
-   (the IME unfocuses the terminal on every tap; without the re-focus,
-   typed text lands nowhere). Upstream had no focus tracking at all.
-6. App::focus_on_click (default true) — opentui's `autoFocus:false` knob.
-   When false, the Global Click-to-Focus walk (including the empty-space
-   focus CLEAR) is skipped entirely: chat-style apps with a single
-   keyboard consumer keep the input focused through arbitrary taps.
-7. ScrollableVertical::on_event self-focus gated on `focusable` — the
-   empty-space click and scrollbar-drag paths called set_focus(true)
-   unconditionally; a non-focusable container must never self-focus
-   (the static focused_widget_ swap silently stole keyboard focus from
-   the app-level focus holder on every transcript tap).
+1. Paragraph/TextList span boundaries count CHARS not bytes (multibyte
+   glyphs shifted colors otherwise).
+2. StyledText::colored_italic.
+3. Span-native wrap/paint core: wrap_text_static consumes the styled
+   stream; wrap and paint see identical cells; preserve_ws accepted but
+   ignored (whitespace always preserved).
+4. content_version_-keyed wrap cache in Paragraph (carry the full
+   reasoning body per delta without O(n^2) re-wrap).
+5. App::focus_on_click (default true; chat apps set false).
+6. ClickableParagraph (widget-local tap anchor; drags bubble for touch
+   scroll).
+7. Mouse DECSET 1000/1002/1003/1006 enable.
+8. (2026-10-10) char_display_width: ambiguous-width glyphs (em-dash,
+   arrows, math, shapes, circled digits, Greek, Cyrillic, letterlike,
+   box-drawing) count 2 cells — phone fonts render the EAW "A" class
+   2-cell; the old 1-cell count clipped lines at the right edge
+   (operator-visible, every GLM prose line contains one). Braille
+   (spinners) stays 1. Desktop over-reserves a column per ambiguous
+   glyph — slack, never a clip.
+9. (2026-10-10) ScrollableVertical: the scrollbar column is reserved
+   ONLY when scrollbar_visible_ (invisible scrollbar == no reservation;
+   measure width == paint width for all callers).
