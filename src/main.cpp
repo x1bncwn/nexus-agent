@@ -20,6 +20,7 @@
 #include "tui/theme.h"
 #include "tui/mini_highlight.h"
 #include "tui/clickable_paragraph.h"
+#include "tui/reply_dupe_tracker.h"
 
 using namespace nexustui;
 
@@ -918,8 +919,9 @@ int main(int argc, char** argv) {
   // the same paragraph twice. While the live stream stays a byte-prefix of
   // the previous round's SETTLED reply, painting is held; an exact match at
   // settle suppresses the block entirely. Divergence paints everything held.
-  std::string lastSettledReply;
-  bool dupHold = false;
+  std::string lastSettledReply;   // settle-time comparison
+  nexus::ReplyDupeTracker dupeTracker;
+  bool dupHold = false;           // mirrors tracker state
 
   // Collapsible thinking blocks (claudex pattern): while the model thinks the
   // block is a live header only; on turn end it collapses to a one-line
@@ -1610,13 +1612,10 @@ int main(int argc, char** argv) {
           feed.reasoning += ev.text;
         } else {
           feed.content += ev.text;
-          // dupHold while the extracted stream is a prefix of the previous
-          // settled reply (compare on the extracted message text — the raw
-          // buffer carries envelope framing).
-          const std::string cand = liveReplyText(feed.content);
-          dupHold = !lastSettledReply.empty() &&
-                    cand.size() <= lastSettledReply.size() &&
-                    lastSettledReply.compare(0, cand.size(), cand) == 0;
+          // Incremental: O(new bytes) per delta (2026-10-10 CPU fix — the
+          // old form re-extracted the WHOLE accumulated stream per delta:
+          // quadratic, ~25% CPU on long streamed turns).
+          dupHold = dupeTracker.hold(ev.text);
         }
         feed.dirty = true;
         app.post([&paintLiveBlocks]() { paintLiveBlocks(); });
@@ -1633,7 +1632,8 @@ int main(int argc, char** argv) {
               &collapsedThink, &showThinking, &startTick, &stopTick,
               &queuedPrompts, &renderToolEvent, &addAgentRow, &liveToolRows,
               &collapseThinking, &miniTheme,
-              &reflectFocus, &lastFocused, &lastSettledReply, &dupHold,
+              &reflectFocus, &lastFocused, &lastSettledReply,
+              &dupeTracker, &dupHold,
               ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
@@ -1644,10 +1644,12 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(feed.m);
             feed.content.clear();
             dupHold = false;
+            dupeTracker.roundReset();
             appendLine("·info", "duplicate re-emission suppressed");
             break;
           }
           lastSettledReply = ev.text;
+          dupeTracker.onSettled(ev.text);  // arm the next round's check
           if (!liveConsumed && liveReplyPara) {
             // The live-streamed row already painted; the first final chunk
             // overwrites its body (accurate final text), the rest append as
@@ -1771,6 +1773,7 @@ int main(int argc, char** argv) {
             liveToolRows.clear();
             liveConsumed = false;
             lastSettledReply.clear();
+            dupeTracker.onSettled("");  // disarmed for the new turn
             dupHold = false;
             reasonSpansCache = StyledText();
             reasonRenderedUpTo.clear();
