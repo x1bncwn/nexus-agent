@@ -1,3 +1,9 @@
+// nexus-tui — vendored fork of jonoton/cpp-tui.
+// Upstream base: d7a4d0b4856a642fa8d2f738a9404cf613da3d1f
+// ("macOS clipboard, base64 padding, and UTF-8 selection fixes", 2026-10)
+// Local patches are listed in the README beside this file — NOTHING else
+// lives in this header. Upstream semantics are the contract; local
+// patches exist only with a measured reason (see AUDIT.md).
 #pragma once
 
 #ifdef _WIN32
@@ -12,7 +18,6 @@
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -35,7 +40,7 @@
 namespace nexustui {
 
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 12;
+constexpr int VERSION_MINOR = 14;
 constexpr int VERSION_PATCH = 0;
 
 inline std::string version() {
@@ -166,18 +171,6 @@ struct TextHelper {
     if (codepoint == 0x2713 || codepoint == 0x2717 || codepoint == 0x26A0)
       return 1;
 
-    // NOTE (2026-10-10 revert): an earlier patch counted the whole East
-    // Asian Width "A" (ambiguous) class as 2 cells, theorizing phone
-    // fonts render them wide. It was WRONG and is reverted: the diff
-    // renderer advances its cursor belief by THIS table (cur_x = x +
-    // utf8_display_width(content)), so any table-vs-terminal
-    // disagreement desyncs every later cell on the line and leaves the
-    // row tail unwritten — measured: a 66-col status row believed 66
-    // painted, wrote 60 (4 "│" + "●" counted 2, rendered 1) = the
-    // operator's 6-cell black bar. The stock narrow table is upstream's
-    // contract, proven by its own graphical examples; do not re-add
-    // width classes without a physical-terminal measurement.
-
     // Zero-width
     if ((codepoint >= 0x200B && codepoint <= 0x200F) ||
         (codepoint >= 0x2028 && codepoint <= 0x202F) ||
@@ -214,16 +207,11 @@ struct TextHelper {
         (codepoint >= 0x3300 && codepoint <= 0x33FF) ||
         (codepoint >= 0xFE30 && codepoint <= 0xFE4F) ||
         (codepoint >= 0x1F300 && codepoint <= 0x1F9FF) ||
-        (codepoint >= 0x1FA00 && codepoint <= 0x1FAFF)) {
+        (codepoint >= 0x1FA00 && codepoint <= 0x1FAFF) ||
+        (codepoint >= 0x2600 && codepoint <= 0x26FF) ||
+        (codepoint >= 0x2700 && codepoint <= 0x27BF)) {
       return 2;
     }
-    // nexus-agent patch: Misc Symbols (2600-26FF) and Dingbats (2700-27BF)
-    // are East-Asian-AMBIGUOUS, not wide — Western terminals and fonts
-    // render them 1 cell (✻ ✂ ❯ ✿ …). Treating them as 2 made the cell
-    // grid disagree with the physical screen by one column per glyph,
-    // which corrupted every diff-update after such a glyph (interleaved
-    // fragments like "❯w", "Kp4"). Removed from the wide list; genuine
-    // wide emoji (1F300+) stay 2.
     return 1;
   }
 
@@ -244,13 +232,43 @@ struct TextHelper {
     return width;
   }
 
-  /// @brief Check if a codepoint is a word character
+  /// @brief Check if a codepoint is a word character (letters, digits, ideographs)
   static bool is_word_char(uint32_t cp) {
     if (cp == '_') return true;
     if (cp >= 'a' && cp <= 'z') return true;
     if (cp >= 'A' && cp <= 'Z') return true;
     if (cp >= '0' && cp <= '9') return true;
+    // Latin-1 Supplement letters (À..Ö, Ø..ö, ø..ÿ)
+    if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00F6) ||
+        (cp >= 0x00F8 && cp <= 0x00FF))
+      return true;
+    // Latin Extended-A, B, IPA, Modifiers, Combining Marks
+    if (cp >= 0x0100 && cp <= 0x036F) return true;
+    // Greek, Coptic, Cyrillic
+    if (cp >= 0x0370 && cp <= 0x052F) return true;
+    // Armenian, Hebrew, Arabic, Syriac, Thaana, etc.
+    if (cp >= 0x0530 && cp <= 0x08FF) return true;
+    // Devanagari, Bengali, Thai, and other alphabetic/syllabic scripts
+    if (cp >= 0x0900 && cp <= 0x1FFF) return true;
+    // Hiragana, Katakana, Bopomofo, Hangul Jamo, Kanbun
+    if (cp >= 0x3040 && cp <= 0x31FF) return true;
+    // CJK Unified Ideographs Extension A
+    if (cp >= 0x3400 && cp <= 0x4DBF) return true;
+    // CJK Unified Ideographs
     if (cp >= 0x4E00 && cp <= 0x9FFF) return true;
+    // Yi Syllables & Radicals
+    if (cp >= 0xA000 && cp <= 0xA4CF) return true;
+    // Hangul Syllables
+    if (cp >= 0xAC00 && cp <= 0xD7AF) return true;
+    // CJK Compatibility Ideographs
+    if (cp >= 0xF900 && cp <= 0xFAFF) return true;
+    // Fullwidth ASCII (digits, Latin letters, underscore) and Halfwidth Katakana/Hangul
+    if ((cp >= 0xFF10 && cp <= 0xFF19) || (cp >= 0xFF21 && cp <= 0xFF3A) ||
+        (cp >= 0xFF41 && cp <= 0xFF5A) || cp == 0xFF3F ||
+        (cp >= 0xFF66 && cp <= 0xFFDC))
+      return true;
+    // CJK Unified Ideographs Extensions
+    if (cp >= 0x20000 && cp <= 0x2FA1F) return true;
     return false;
   }
 
@@ -260,21 +278,6 @@ struct TextHelper {
     std::vector<CharInfo> chars;
     size_t pos = 0;
     while (pos < text.size()) {
-      // nexus-agent patch: expand TABs to 4 spaces BEFORE decoding — a raw
-      // '\t' CharInfo used to be written into the cell grid with width 0
-      // (the <0x20 guard), and when the diff renderer emitted that byte the
-      // TERMINAL jumped to its own tab stop, shifting every following cell
-      // on the line. Never emit control characters into the grid.
-      if (text[pos] == '\t') {
-        for (int i = 0; i < 4; ++i) {
-          CharInfo sp;
-          sp.content = " ";
-          sp.display_width = 1;
-          chars.push_back(sp);
-        }
-        ++pos;
-        continue;
-      }
       uint32_t codepoint;
       int byte_len;
       if (utf8_decode_codepoint(text, pos, codepoint, byte_len)) {
@@ -323,21 +326,33 @@ struct TextHelper {
   /// @brief Find word boundaries at a given character position
   static void select_word_at(const std::vector<CharInfo> &chars, int pos,
                              int &start, int &end) {
-    if (pos < 0 || pos >= (int)chars.size()) {
-      if (pos < 0) pos = 0;
-      if (pos > (int)chars.size()) pos = (int)chars.size();
-      start = pos;
-      end = pos;
+    if (chars.empty()) {
+      start = 0;
+      end = 0;
       return;
     }
+    if (pos < 0) pos = 0;
+    if (pos >= (int)chars.size()) pos = (int)chars.size() - 1;
 
     std::vector<uint32_t> codepoints;
     codepoints.reserve(chars.size());
     for (const auto &c : chars) {
-      uint32_t cp;
-      int len;
+      uint32_t cp = 0;
+      int len = 0;
       utf8_decode_codepoint(c.content, 0, cp, len);
       codepoints.push_back(cp);
+    }
+
+    if (codepoints[pos] == ' ' || codepoints[pos] == '\t') {
+      start = pos;
+      while (start > 0 &&
+             (codepoints[start - 1] == ' ' || codepoints[start - 1] == '\t'))
+        start--;
+      end = pos;
+      while (end < (int)codepoints.size() &&
+             (codepoints[end] == ' ' || codepoints[end] == '\t'))
+        end++;
+      return;
     }
 
     if (!is_word_char(codepoints[pos])) {
@@ -397,6 +412,8 @@ struct SelectionState {
   int end = -1;
   bool mouse_down = false;
   int drag_start_idx = -1;
+  int word_start_idx = -1;
+  int word_end_idx = -1;
   bool inclusive_drag = true;  // Default to inclusive (Border/Label style)
 
   int click_count = 0;
@@ -410,6 +427,9 @@ struct SelectionState {
     end = -1;
     mouse_down = false;
     drag_start_idx = -1;
+    word_start_idx = -1;
+    word_end_idx = -1;
+    click_count = 0;
   }
 
   /// @brief check if selection is active and valid
@@ -445,7 +465,7 @@ struct SelectionState {
                       now - last_click_time)
                       .count();
 
-      if (diff < 500 && last_click_idx == char_idx) {
+      if (diff < 500 && std::abs(last_click_idx - char_idx) <= 1) {
         click_count++;
       } else {
         click_count = 1;
@@ -460,18 +480,24 @@ struct SelectionState {
       TextHelper::select_word_at(chars, char_idx, s, e);
       start = s;
       end = e;
-      drag_start_idx = end;  // Anchor for drag extension
+      word_start_idx = s;
+      word_end_idx = e;
+      drag_start_idx = char_idx;
       mouse_down = true;
     } else if (click_count == 3) {
       // Triple click - Select All (or paragraph if we had line info)
       start = 0;
       end = (int)chars.size();
+      word_start_idx = 0;
+      word_end_idx = (int)chars.size();
       drag_start_idx = end;
       mouse_down = true;
     } else {
       // Single click
       mouse_down = true;
       drag_start_idx = char_idx;
+      word_start_idx = -1;
+      word_end_idx = -1;
       start = char_idx;
       end = char_idx;
     }
@@ -482,6 +508,23 @@ struct SelectionState {
   /// @brief Handle mouse drag event
   bool handle_mouse_drag(int char_idx) {
     if (mouse_down) {
+      if (click_count == 2 && word_start_idx != -1 && word_end_idx != -1) {
+        if (char_idx >= word_start_idx && char_idx < word_end_idx) {
+          start = word_start_idx;
+          end = word_end_idx;
+        } else if (char_idx < word_start_idx) {
+          start = char_idx;
+          end = word_end_idx;
+        } else {
+          start = word_start_idx;
+          end = inclusive_drag ? char_idx + 1 : char_idx;
+        }
+        return true;
+      }
+      if (click_count == 3) {
+        return true;
+      }
+
       start = std::min(drag_start_idx, char_idx);
       end = std::max(drag_start_idx, char_idx);
 
@@ -547,16 +590,17 @@ inline std::string base64_encode(const std::string &input) {
 
   size_t i = 0;
   while (i < input.size()) {
-    uint32_t octet_a = i < input.size() ? (unsigned char)input[i++] : 0;
+    size_t start = i;
+    uint32_t octet_a = (unsigned char)input[i++];
     uint32_t octet_b = i < input.size() ? (unsigned char)input[i++] : 0;
     uint32_t octet_c = i < input.size() ? (unsigned char)input[i++] : 0;
+    size_t n = i - start;  // bytes read in this group (1, 2, or 3)
     uint32_t triple = (octet_a << 16) + (octet_b << 8) + octet_c;
 
     output.push_back(table[(triple >> 18) & 0x3F]);
     output.push_back(table[(triple >> 12) & 0x3F]);
-    output.push_back((i > input.size() + 1) ? '='
-                                            : table[(triple >> 6) & 0x3F]);
-    output.push_back((i > input.size()) ? '=' : table[triple & 0x3F]);
+    output.push_back(n < 2 ? '=' : table[(triple >> 6) & 0x3F]);
+    output.push_back(n < 3 ? '=' : table[triple & 0x3F]);
   }
   return output;
 }
@@ -580,6 +624,13 @@ inline void copy_to_clipboard(const std::string &text) {
     fwrite(text.c_str(), 1, text.size(), pipe);
     _pclose(pipe);
     success = true;
+  }
+#elif defined(__APPLE__)
+  // macOS: pbcopy
+  FILE *pipe = popen("pbcopy 2>/dev/null", "w");
+  if (pipe) {
+    fwrite(text.c_str(), 1, text.size(), pipe);
+    if (pclose(pipe) == 0) success = true;
   }
 #else
   // Linux: Try common clipboard utilities
@@ -639,6 +690,19 @@ inline std::string paste_from_clipboard() {
     if (!result.empty() && result.back() == '\n') result.pop_back();
     if (!result.empty() && result.back() == '\r') result.pop_back();
     success = true;
+  }
+#elif defined(__APPLE__)
+  // macOS: pbpaste
+  FILE *pipe = popen("pbpaste 2>/dev/null", "r");
+  if (pipe) {
+    while (fgets(buffer, sizeof(buffer), pipe) != NULL) {
+      result += buffer;
+      success = true;
+    }
+    if (pclose(pipe) == 0)
+      success = true;
+    else
+      result.clear();
   }
 #else
   // Linux: Try common clipboard utilities
@@ -1595,22 +1659,6 @@ class VTParser {
       } else {
         // Final byte
         state_ = State::Start;
-        // nexus-tui patch: focus tracking (?1004). ESC[I = focus-in,
-        // ESC[O = focus-out. Focus-in MUST reach App::run so it can
-        // re-arm the mouse DECSET family (emulators strip modes while
-        // unfocused; the IME takes focus on every soft-keyboard tap).
-        if (c == 'I') {
-          Event ev;
-          ev.type = EventType::Key;
-          ev.key = 1090;  // focus-in
-          return ev;
-        }
-        if (c == 'O') {
-          Event ev;
-          ev.type = EventType::Key;
-          ev.key = 1091;  // focus-out
-          return ev;
-        }
         return parseCSI(buffer_);
       }
     } else if (state_ == State::MouseX10) {
@@ -1893,12 +1941,7 @@ class Terminal {
       vt_supported_ = true;
       // Request Mouse Reporting (1003 = Any Event/Motion, 1006 = SGR)
       // Request Bracketed Paste Mode (2004)
-      // nexus-tui patch: full opentui mouse family — pre-clear 1003
-      // (1000/1002/1003 are one family on many terminals; last write
-      // wins), then 1000h (master) + 1002h (drag) + 1003h (all motion)
-      // + 1006h (SGR). The old 1003h+1006h-only enable never turned
-      // mouse on for terminals that require the 1000 master.
-      write("\033[?1003l\033[?1000h\033[?1002h\033[?1006h\033[?2004h");
+      write("\033[?1003h\033[?1006h\033[?2004h");
     }
 
     HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
@@ -1973,32 +2016,12 @@ class Terminal {
         fcntl(g_wakeup_pipe[1], F_SETFL, O_NONBLOCK);
       }
     }
-    // nexus-tui patch: full opentui mouse family (the 2026-09-20 "family"
-    // patch originally hit the WINDOWS site only — the POSIX path kept the
-    // old 1003h+1006h string, so Linux/Android terminals WITHOUT the
-    // ?1000h master never forwarded mouse at all: taps produced zero
-    // events, the trace stayed empty, and only the IME popped).
-    // Pre-clear 1003 (1000/1002/1003 are one family; last write wins),
-    // then 1000h + 1002h + 1003h + 1006h + 1004 (focus tracking:
-    // emulators strip DECSET modes while unfocused — the soft keyboard
-    // takes focus on every tap — and focus-in re-arms, see App::run).
-    write("\033[?1003l\033[?1000h\033[?1002h\033[?1006h"
-          "\033[?1004h\033[?2004h");
+    write("\033[?1003h\033[?1006h\033[?2004h");  // Enable mouse reporting (all
+                                                 // motion) + SGR + Bracketed
+                                                 // Paste
 #endif
     write("\033[?1049h");  // Enable alternate screen buffer
     hideCursor();          // Hide cursor
-  }
-
-  /// nexus-tui patch: re-arm ALL DECSET modes (opentui restoreTerminal-
-  /// Modes). Terminal emulators strip mouse modes while the window is
-  /// unfocused — on soft-keyboard terminals the IME takes focus on every
-  /// tap, so by focus-in the app is mute. Called on every ESC[I.
-  static void rearmModes() {
-#ifndef _WIN32
-    std::cout << "\033[?1003l\033[?1000h\033[?1002h\033[?1006h"
-                 "\033[?1004h\033[?2004h";
-    std::cout.flush();
-#endif
   }
 
   /// @brief Restore the terminal to its original state (canonical mode)
@@ -2007,7 +2030,7 @@ class Terminal {
     write("\033[?1049l");  // Disable alternate screen buffer
 #ifdef _WIN32
     if (vt_supported_) {
-      write("\033[?1003l\033[?1002l\033[?1000l\033[?1006l\033[?2004l");
+      write("\033[?1003l\033[?1006l\033[?2004l");
     }
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     SetConsoleMode(hOut, originalOutMode);
@@ -2038,7 +2061,11 @@ class Terminal {
 
   /// @brief Write raw string data to the terminal output
   /// @param data The string to write
-  void write(const std::string &data) { std::cout << data; }
+  void write(const std::string &data) {
+    if (!data.empty()) {
+      std::cout << data;
+    }
+  }
 
   /// @brief Flush the output stream
   void flush() { std::cout.flush(); }
@@ -2089,30 +2116,16 @@ class Terminal {
 
   /// @brief Get the current terminal size
   /// @return A pair containing {width, height}
-  /// nexus-agent patch (2026-10-10): width_safety — SOME terminals
-  /// (measured on the operator's phone: TIOCGWINSZ reports 67, physical
-  /// grid renders 65) report more columns than they physically draw;
-  /// every app row then clips at the right edge mid-glyph. The app
-  /// sets the measured deficit once at startup (config ui.width_safety);
-  /// getSize() returns the reported width minus it. Default 0 = stock.
-  static inline int width_safety_ = 0;
-  static void set_width_safety(int cols) {
-    width_safety_ = cols > 0 ? cols : 0;
-  }
   static std::pair<int, int> getSize() {
 #ifdef _WIN32
     CONSOLE_SCREEN_BUFFER_INFO csbi;
     GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi);
-    int wc = csbi.srWindow.Right - csbi.srWindow.Left + 1;
-    return {wc > width_safety_ ? wc - width_safety_ : wc,
+    return {csbi.srWindow.Right - csbi.srWindow.Left + 1,
             csbi.srWindow.Bottom - csbi.srWindow.Top + 1};
 #else
     struct winsize w;
     ioctl(STDOUT_FILENO, TIOCGWINSZ, &w);
-    const int wc = w.ws_col > width_safety_ + 20
-                       ? w.ws_col - width_safety_
-                       : w.ws_col;  // floor: keep tiny terminals usable
-    return {wc, w.ws_row};
+    return {w.ws_col, w.ws_row};
 #endif
   }
 
@@ -2727,7 +2740,7 @@ class Terminal {
                            .count();
 
         if (elapsed < 500 && event.button == last_click_button_ &&
-            event.x == last_click_x_ && event.y == last_click_y_) {
+            std::abs(event.x - last_click_x_) <= 1 && event.y == last_click_y_) {
           current_click_count_++;
           if (current_click_count_ > 3)
             current_click_count_ =
@@ -3011,16 +3024,6 @@ class StyledText {
     return *this;
   }
 
-  /// Add colored italic text (nexus-agent patch: upstream has no combined
-  /// color+style setter; reasoning bodies need dim+italic in one span).
-  StyledText &colored_italic(const std::string &text, Color c) {
-    TextSpan span(text, c);
-    span.italic = true;
-    spans_.push_back(span);
-    invalidate_cache();
-    return *this;
-  }
-
   /// Add underlined text
   StyledText &underline(const std::string &text) {
     TextSpan span(text);
@@ -3243,7 +3246,7 @@ class Static : public Widget {
     if (has_focus() && event.is_key_event()) {
       if (event.is_select_all()) {
         selection_state_.start = 0;
-        selection_state_.end = (int)text_.length();
+        selection_state_.end = (int)TextHelper::count_codepoints(text_);
         return true;
       }
       if (event.is_copy()) {
@@ -3260,7 +3263,7 @@ class Static : public Widget {
     if (!has_selection()) return "";
     int s, e;
     selection_state_.get_range(s, e);
-    return text_.substr(s, e - s);
+    return TextHelper::utf8_substr(text_, s, e - s);
   }
 
   bool is_char_selected(int char_idx) const {
@@ -3371,7 +3374,7 @@ class Label : public Widget {
     if (has_focus() && event.is_key_event()) {
       if (event.is_select_all()) {
         selection_state_.start = 0;
-        selection_state_.end = (int)text_.length();
+        selection_state_.end = (int)TextHelper::count_codepoints(text_);
         return true;
       }
       if (event.is_copy()) {
@@ -3485,7 +3488,6 @@ class Paragraph : public Widget {
     text = t;
     styled_content.clear();
     selection_state_.clear();
-    ++content_version_;  // wrap-layout cache: content changed
   }
 
   /// @brief Set styled text content, clearing any plain text
@@ -3493,71 +3495,124 @@ class Paragraph : public Widget {
     styled_content = st;
     text = st.plain_text();
     selection_state_.clear();
-    ++content_version_;  // wrap-layout cache: content changed
   }
 
   /// @brief If true, text can be selected and copied
   bool selectable = true;
 
   void render(Buffer &buffer) override {
-    // nexus-tui: span-native paint. The stream build + wrap ran on every
-    // paint; a 250ms timer repaint re-wrapped large live paragraphs 4x/sec
-    // (idle-CPU burn, 2026-09-25) — now cached in wrapped_lines().
-    // Selection offsets still address the RAW stream (newline chars
-    // included), so the paint accumulates +1 only at hard-line breaks.
-    const auto &lines = wrapped_lines();
-    const auto &hardBreak = cache_hardBreak_;
+    const std::string &plain = text;
 
-    const bool has_styled = !styled_content.empty();
-    int global_char_idx = 0;  // offset into the RAW stream (newlines count)
-    for (size_t h = 0; h < lines.size() && (int)h < height; ++h) {
-      const auto &ln = lines[h];
-      int indent = (h == 0) ? first_line_indent : hanging_indent;
-      for (int dx = 0; dx < width; ++dx) {
-        int sx = x + dx;
-        int sy = y + (int)h;
-        if (sx < 0 || sx >= buffer.width() || sy < 0 || sy >= buffer.height())
-          continue;
-        int cell_x = dx - indent;
-        if (cell_x >= 0 && cell_x < (int)ln.size()) {
-          const auto &sc = ln[cell_x];
+    std::vector<std::string> lines;
+    if (word_wrap)
+      lines = wrap_text_static(plain, width, first_line_indent, hanging_indent,
+                               preserve_whitespace);
+    else {
+      std::istringstream stream(plain);
+      std::string line;
+      while (std::getline(stream, line)) lines.push_back(line);
+    }
+
+    bool has_styled = !styled_content.empty();
+    struct SpanPos {
+      int first;
+      const TextSpan *second;
+    };
+    std::vector<SpanPos> span_map;
+    if (has_styled) {
+      int pos = 0;
+      for (const auto &span : styled_content.spans()) {
+        span_map.push_back({pos, &span});
+        pos += (int)TextHelper::prepare_text_for_render(span.text).size();
+      }
+    }
+
+    auto plain_chars = TextHelper::prepare_text_for_render(plain);
+    int plain_visual_len = (int)plain_chars.size();
+
+    auto get_span_at = [&](int pos) -> const TextSpan * {
+      for (int i = (int)span_map.size() - 1; i >= 0; --i) {
+        if (pos >= span_map[i].first) return span_map[i].second;
+      }
+      return nullptr;
+    };
+
+    int char_in_plain_offset = 0;
+    for (int line_idx = 0; line_idx < (int)lines.size() && line_idx < height;
+         ++line_idx) {
+      const std::string &line = lines[line_idx];
+      int indent = (line_idx == 0) ? first_line_indent : hanging_indent;
+      auto chars = TextHelper::prepare_text_for_render(line);
+
+      // Walk characters and visual columns separately: a character's cell
+      // column is the sum of the display widths of all preceding characters
+      // on the line
+      int char_idx = 0;
+      int col = 0;
+      while (col < width) {
+        int sx = x + col;
+        int sy = y + line_idx;
+        bool in_buffer =
+            sx >= 0 && sx < buffer.width() && sy >= 0 && sy < buffer.height();
+
+        if (char_idx < (int)chars.size() && col >= indent) {
+          const auto &ci = chars[char_idx];
+          int global_char_idx = char_in_plain_offset + char_idx;
+
           Cell cell;
-          cell.content = sc.ci.content;
+          cell.content = ci.content;
           cell.fg_color = fg_color;
+
           if (bg_color.is_default)
             cell.bg_color = buffer.get(sx, sy).bg_color;
           else
             cell.bg_color = bg_color;
-          if (selection_state_.is_selected(global_char_idx + cell_x)) {
+
+          if (selection_state_.is_selected(global_char_idx)) {
             cell.bg_color = Theme::current().selection;
             cell.fg_color = Color::contrast_color(cell.bg_color);
             cell.bold = true;
-          } else if (has_styled && sc.span) {
-            if (!sc.span->color.is_default) cell.fg_color = sc.span->color;
-            cell.bold = sc.span->bold;
-            cell.italic = sc.span->italic;
-            cell.underline = sc.span->underline;
+          } else if (has_styled) {
+            if (const TextSpan *span = get_span_at(global_char_idx)) {
+              if (!span->color.is_default) cell.fg_color = span->color;
+              cell.bold = span->bold;
+              cell.italic = span->italic;
+              cell.underline = span->underline;
+            }
           }
+
           if (underline) cell.underline = true;
-          buffer.set(sx, sy, cell);
-          if (sc.ci.display_width == 2 && dx + 1 < width) {
-            dx++;
+          if (in_buffer) buffer.set(sx, sy, cell);
+
+          int advance = ci.display_width > 0 ? ci.display_width : 1;
+          if (ci.display_width == 2 && col + 1 < width && in_buffer &&
+              sx + 1 < buffer.width()) {
             Cell skip;
             skip.content = "";
             skip.bg_color = cell.bg_color;
-            buffer.set(x + dx, sy, skip);
+            buffer.set(sx + 1, sy, skip);
           }
+          col += advance;
+          char_idx++;
         } else {
-          Cell empty;
-          if (bg_color.is_default)
-            empty.bg_color = buffer.get(sx, sy).bg_color;
-          else
-            empty.bg_color = bg_color;
-          buffer.set(sx, sy, empty);
+          if (in_buffer) {
+            Cell empty;
+            if (bg_color.is_default)
+              empty.bg_color = buffer.get(sx, sy).bg_color;
+            else
+              empty.bg_color = bg_color;
+            buffer.set(sx, sy, empty);
+          }
+          col += 1;
         }
       }
-      global_char_idx += (int)ln.size();
-      if (h < hardBreak.size() && hardBreak[h]) global_char_idx += 1;
+      char_in_plain_offset += (int)chars.size();
+      if (char_in_plain_offset < plain_visual_len) {
+        const auto &c = plain_chars[char_in_plain_offset].content;
+        if (c == "\n" || c == " " || c == "\t" || c == "\r") {
+          char_in_plain_offset += 1;
+        }
+      }
     }
   }
 
@@ -3593,7 +3648,7 @@ class Paragraph : public Widget {
     if (has_focus() && event.is_key_event()) {
       if (event.is_select_all()) {
         selection_state_.start = 0;
-        selection_state_.end = (int)text.length();
+        selection_state_.end = (int)TextHelper::count_codepoints(text);
         return true;
       }
       if (event.is_copy()) {
@@ -3611,7 +3666,7 @@ class Paragraph : public Widget {
     if (!has_selection()) return "";
     int s, e;
     selection_state_.get_range(s, e);
-    return text.substr(s, e - s);
+    return TextHelper::utf8_substr(text, s, e - s);
   }
 
   int visual_to_char_idx(int vx, int vy) const {
@@ -3626,6 +3681,9 @@ class Paragraph : public Widget {
       while (std::getline(stream, line)) lines.push_back(line);
     }
 
+    auto plain_chars = TextHelper::prepare_text_for_render(plain);
+    int plain_visual_len = (int)plain_chars.size();
+
     int char_offset = 0;
     int rel_y = vy - y;
     if (rel_y < 0) return 0;
@@ -3637,15 +3695,21 @@ class Paragraph : public Widget {
         int rel_x = vx - x - indent;
         int cur_vx = 0;
         for (int j = 0; j < (int)chars.size(); ++j) {
-          if (rel_x < cur_vx + chars[j].display_width / 2)
+          if (rel_x < cur_vx + (chars[j].display_width + 1) / 2)
             return char_offset + j;
           cur_vx += chars[j].display_width;
         }
         return char_offset + (int)chars.size();
       }
-      char_offset += (int)lines[i].length() + 1;
+      char_offset += (int)chars.size();
+      if (char_offset < plain_visual_len) {
+        const auto &c = plain_chars[char_offset].content;
+        if (c == "\n" || c == " " || c == "\t" || c == "\r") {
+          char_offset += 1;
+        }
+      }
     }
-    return (int)plain.length();
+    return plain_visual_len;
   }
 
   void select_word_at(int pos) {
@@ -3657,259 +3721,132 @@ class Paragraph : public Widget {
     selection_state_.end = e;
   }
 
-  // ---- nexus-tui: span-native wrapping core (2026-09-18) ------------------
-  // One char of the RENDER STREAM. Carrying the owning span through the
-  // wrap means paint consumes the SAME stream that was wrapped — there is
-  // no separate plain-text wrap + span index map left to drift. This
-  // replaces the upstream design (wrap plain text by BYTES, then map
-  // spans by global char index), which was the root of every rendering
-  // artifact this fork fought: multibyte sequences wrapped mid-glyph,
-  // legacy whitespace rewrites changing char counts, tabs counted as 1
-  // byte but painted 4 cells, and wrapped lines shifting span boundaries.
-  struct StyledChar {
-    CharInfo ci;            // content + display width (TABs pre-expanded)
-    const TextSpan *span;   // owning span (nullptr = plain/default)
-  };
-
-  // Wrap a styled stream. Contract:
-  //   - every input char lands in exactly one output line's cells (except
-  //     newline separators, which split hard lines);
-  //   - a codepoint is never split across lines;
-  //   - widths are DISPLAY cells (wide CJK/emoji = 2, tab = 4 via prepare);
-  //   - word-boundary fill when it fits, hard-split runs by cells when a
-  //     token is wider than the line (nothing overflows, nothing drops).
-  // `hadHardBreak` reports whether the ORIGINAL text ended this hard line
-  // with a newline char (selection offsets over the raw stream count it).
-  static std::vector<std::vector<StyledChar>> wrap_styled_stream_(
-      const std::vector<StyledChar> &stream, int max_width, int first_indent,
-      int hang_indent, std::vector<bool> *hardBreakAfter = nullptr) {
-    std::vector<std::vector<StyledChar>> result;
-    int first_width = max_width - first_indent;
-    int other_width = max_width - hang_indent;
-    if (first_width <= 0) first_width = 1;
-    if (other_width <= 0) other_width = 1;
-
-    auto charW = [](const StyledChar &c) {
-      return c.ci.display_width > 0 ? c.ci.display_width : 0;
-    };
-    auto isWs = [](const StyledChar &c) {
-      return c.ci.content == " " || c.ci.content == "\r";
-    };
-
-    // Split on newline chars (hard lines). The newline itself is consumed
-    // as the separator and NOT emitted as a cell.
-    std::vector<std::vector<StyledChar>> hard;
-    {
-      std::vector<StyledChar> cur;
-      for (const auto &sc : stream) {
-        if (sc.ci.content == "\n") {
-          hard.push_back(cur);
-          if (hardBreakAfter) hardBreakAfter->push_back(true);
-          cur.clear();
-        } else {
-          cur.push_back(sc);
-        }
-      }
-      hard.push_back(cur);
-      if (hardBreakAfter) hardBreakAfter->push_back(false);
-    }
-
-    for (const auto &hl : hard) {
-      if (hl.empty()) { result.push_back({}); continue; }
-      // Tokenize: a token is a word run + the ws run TRAILING it. ws is
-      // NEVER leading on the next token — the first cut attached it to
-      // the FOLLOWING word, so a token that wrapped to a new line began
-      // with whitespace as CONTENT; the painted indent then stacked on
-      // top, and wrapped prose lines appeared "nested" (+1..N columns)
-      // under their first line. Lines must BEGIN with a word (opencode's
-      // uniform reasoning indent depends on exactly that).
-      struct Tok { std::vector<StyledChar> chars; int width = 0; };
-      std::vector<Tok> toks;
-      Tok t;
-      bool wordThenWs = false;
-      for (const auto &sc : hl) {
-        if (!isWs(sc)) {
-          if (wordThenWs) { toks.push_back(t); t = Tok{}; wordThenWs = false; }
-          t.chars.push_back(sc);
-          t.width += charW(sc);
-        } else {
-          if (!t.chars.empty()) {
-            t.chars.push_back(sc);  // trailing ws on the current word
-            wordThenWs = true;       // next word closes this token
-          } else if (toks.empty() && !wordThenWs) {
-            // Line-LEADING ws (the you-row's pad): its own token.
-            t.chars.push_back(sc);
-            t.width += charW(sc);
-          }
-          // Inter-word ws with no current word and prior tokens already
-          // flushed cannot happen (ws always trails a word here).
-        }
-      }
-      if (!t.chars.empty()) toks.push_back(t);
-
-      int limit = first_width;
-      bool firstLine = result.empty();
-      std::vector<StyledChar> curLine;
-      int curW = 0;
-      auto emit = [&]() {
-        result.push_back(curLine);
-        curLine.clear();
-        curW = 0;
-        limit = other_width;
-        firstLine = false;
-      };
-      for (const auto &tok : toks) {
-        int pieceW = 0;
-        for (const auto &sc : tok.chars) pieceW += charW(sc);
-        if (firstLine && limit != first_width) limit = first_width;
-        // Token wider than a whole line: flush what we have, then emit
-        // the token in limit-sized chunks (codepoints stay whole); the
-        // final remainder continues the fill on the next line.
-        if (pieceW > limit) {
-          if (!curLine.empty()) emit();
-          std::vector<StyledChar> chunk;
-          int chunkW = 0;
-          for (const auto &sc : tok.chars) {
-            const int w = charW(sc);
-            if (chunkW + w > limit && !chunk.empty()) {
-              result.push_back(chunk);
-              chunk.clear();
-              chunkW = 0;
-            }
-            chunk.push_back(sc);
-            chunkW += w;
-          }
-          curLine = chunk;
-          curW = chunkW;
-          continue;
-        }
-        // Normal word fill.
-        if (curLine.empty()) {
-          curLine = tok.chars;
-          curW = pieceW;
-        } else if (curW + pieceW <= limit) {
-          curLine.insert(curLine.end(), tok.chars.begin(), tok.chars.end());
-          curW += pieceW;
-        } else {
-          emit();
-          curLine = tok.chars;
-          curW = pieceW;
-        }
-      }
-      result.push_back(curLine);
-      (void)firstLine;
-    }
-    return result;
-  }
-
-  // Build the render stream from styled spans (or plain text when
-  // unstyled), expanding TABs and decoding UTF-8 exactly like the paint.
-  static std::vector<StyledChar> build_stream_(const StyledText &st,
-                                               const std::string &plain) {
-    std::vector<StyledChar> out;
-    if (!st.empty()) {
-      for (const auto &span : st.spans()) {
-        for (const auto &ci : TextHelper::prepare_text_for_render(span.text))
-          out.push_back({ci, &span});
-      }
-      return out;
-    }
-    for (const auto &ci : TextHelper::prepare_text_for_render(plain))
-      out.push_back({ci, nullptr});
-    return out;
-  }
-
-  // Plain-text wrapping (measurement + external callers). Delegates to the
-  // span-native core with a single null span so measurement and paint can
-  // NEVER diverge. NOTE: content is preserved EXACTLY (whitespace runs
-  // included) — the old "legacy normalize" rewrote char counts, which
-  // desynced any styled consumer; `preserve_ws` is accepted for API
-  // compatibility and intentionally ignored.
   static std::vector<std::string> wrap_text_static(const std::string &input,
                                                    int max_width,
                                                    int first_indent,
                                                    int hang_indent,
                                                    bool preserve_ws = false) {
-    (void)preserve_ws;
-    auto lines = wrap_styled_stream_(build_stream_(StyledText(), input),
-                                      max_width, first_indent, hang_indent);
-    std::vector<std::string> out;
-    out.reserve(lines.size());
-    for (const auto &ln : lines) {
-      std::string s;
-      for (const auto &sc : ln) s += sc.ci.content;
-      out.push_back(std::move(s));
+    std::vector<std::string> result;
+    int first_width = max_width - first_indent;
+    int other_width = max_width - hang_indent;
+    if (first_width <= 0) first_width = 1;
+    if (other_width <= 0) other_width = 1;
+
+    std::istringstream stream(input);
+    std::string paragraph_line;
+    while (std::getline(stream, paragraph_line)) {
+      if (paragraph_line.empty()) {
+        result.push_back("");
+        continue;
+      }
+
+      /* Legacy mode: use stream extraction which normalizes whitespace. */
+      if (!preserve_ws) {
+        std::vector<std::string> words;
+        std::istringstream word_stream(paragraph_line);
+        std::string word;
+        while (word_stream >> word) words.push_back(word);
+
+        if (words.empty()) {
+          result.push_back("");
+          continue;
+        }
+
+        std::string current_line;
+        int current_width = result.empty() ? first_width : other_width;
+        for (const auto &w : words) {
+          if (current_line.empty())
+            current_line = w;
+          else if ((int)(current_line.length() + 1 + w.length()) <=
+                   current_width)
+            current_line += " " + w;
+          else {
+            result.push_back(current_line);
+            current_line = w;
+            current_width = other_width;
+          }
+        }
+        if (!current_line.empty()) result.push_back(current_line);
+      }
+      /* Preserve mode: tokenize with exact whitespace tracking. */
+      else {
+        struct WordToken {
+          std::string
+              word;  ///< Non-whitespace content (with leading ws prepended)
+          std::string ws;  ///< Trailing whitespace after the word
+        };
+        std::vector<WordToken> words;
+
+        size_t i = 0;
+        bool first_token = true;
+        while (i < paragraph_line.size()) {
+          /* Capture leading whitespace and prepend to next word */
+          std::string leading_ws;
+          if (first_token) {
+            size_t ws_start = i;
+            while (i < paragraph_line.size() &&
+                   std::isspace(static_cast<unsigned char>(paragraph_line[i])))
+              ++i;
+            leading_ws.assign(paragraph_line, ws_start, i - ws_start);
+            first_token = false;
+          }
+
+          if (i >= paragraph_line.size()) {
+            /* Line is only whitespace */
+            words.push_back({"", leading_ws});
+            break;
+          }
+
+          /* Collect word characters */
+          size_t start = i;
+          while (i < paragraph_line.size() &&
+                 !std::isspace(static_cast<unsigned char>(paragraph_line[i])))
+            ++i;
+          std::string w(paragraph_line, start, i - start);
+
+          /* Capture trailing whitespace after this word */
+          size_t ws_start2 = i;
+          while (i < paragraph_line.size() &&
+                 std::isspace(static_cast<unsigned char>(paragraph_line[i])))
+            ++i;
+          std::string trailing_ws(paragraph_line, ws_start2, i - ws_start2);
+
+          words.push_back({leading_ws + w, trailing_ws});
+        }
+
+        if (words.empty()) {
+          result.push_back("");
+          continue;
+        }
+
+        /* Rebuild lines preserving original whitespace between words */
+        std::string current_line;
+        int current_width = result.empty() ? first_width : other_width;
+        for (int wi = 0; wi < static_cast<int>(words.size()); ++wi) {
+          const auto &w = words[wi].word;
+          const auto &ws = words[wi].ws;
+          int unit_len = static_cast<int>(w.length() + ws.length());
+
+          if (current_line.empty()) {
+            current_line = w + ws;
+          } else if ((int)(current_line.length() + unit_len) <= current_width) {
+            current_line += w + ws;
+          } else {
+            result.push_back(current_line);
+            /* Strip trailing whitespace when wrapping to avoid lines ending
+             * with spaces */
+            current_line = w + ws;
+            current_width = other_width;
+          }
+        }
+        if (!current_line.empty()) result.push_back(current_line);
+      }
     }
-    return out;
+    return result;
   }
 
  private:
   SelectionState selection_state_;
-
-  // ---- nexus-tui: render wrap-layout cache (2026-09-25) ---------------------
-  // wrapped_lines(): the cached stream-build + wrap. Rebuilds only when
-  // content_version_ (set_text/set_styled) or any layout input changes;
-  // a pure repaint costs ZERO wrap work. cache_stream_ is rebuilt with the
-  // lines so span pointers into styled_content stay version-consistent.
-  const std::vector<std::vector<StyledChar>> &wrapped_lines() {
-    if (!cache_valid_ || cache_version_ != content_version_ ||
-        cache_width_ != width || cache_first_indent_ != first_line_indent ||
-        cache_hang_indent_ != hanging_indent ||
-        cache_word_wrap_ != word_wrap) {
-      cache_stream_ = build_stream_(styled_content, text);
-      cache_hardBreak_.clear();
-      if (word_wrap) {
-        cache_lines_ = wrap_styled_stream_(
-            cache_stream_, width, first_line_indent, hanging_indent,
-            &cache_hardBreak_);
-      } else {
-        // word_wrap=false: split on newlines only.
-        std::vector<std::vector<StyledChar>> out;
-        std::vector<StyledChar> cur;
-        std::vector<bool> hb;
-        for (const auto &sc : cache_stream_) {
-          if (sc.ci.content == "\n") {
-            out.push_back(cur);
-            hb.push_back(true);
-            cur.clear();
-          } else {
-            cur.push_back(sc);
-          }
-        }
-        out.push_back(cur);
-        hb.push_back(false);
-        cache_hardBreak_ = hb;
-        cache_lines_ = std::move(out);
-      }
-      cache_valid_ = true;
-      cache_version_ = content_version_;
-      cache_width_ = width;
-      cache_first_indent_ = first_line_indent;
-      cache_hang_indent_ = hanging_indent;
-      cache_word_wrap_ = word_wrap;
-    }
-    return cache_lines_;
-  }
-  std::vector<StyledChar> cache_stream_;
-
-  // Keyed on content_version_ (bumped by set_text/set_styled) + layout
-  // Keyed on content_version_ (bumped by set_text/set_styled) + layout
-  // inputs compared by value in wrapped_lines(). cache_stream_'s StyledChar
-  // entries hold pointers INTO styled_content's span vector — rebuilt on
-  // every version bump, so stale pointers are impossible. CONTRACT:
-  // content is mutated ONLY via set_text/set_styled; direct writes to the
-  // public `text`/`styled_content` fields bypass the bump and would paint
-  // a stale layout (grep-verified: nothing in this codebase does it; the
-  // fork README patch entry documents the rule).
-  size_t content_version_ = 1;
-  size_t cache_version_ = 0;
-  bool cache_valid_ = false;
-  int cache_width_ = -1;
-  int cache_first_indent_ = -1;
-  int cache_hang_indent_ = -1;
-  bool cache_word_wrap_ = false;
-  std::vector<std::vector<StyledChar>> cache_lines_;
-  std::vector<bool> cache_hardBreak_;
 };
 
 /// @brief List style for TextList widget
@@ -4033,11 +3970,12 @@ class TextList : public Widget {
         int pos = 0;
         for (const auto &span : item.styled_text.spans()) {
           span_map.push_back({pos, &span});
-          // nexus-agent patch: CHAR count, not bytes (see Paragraph::render
-          // patch note above) — same multibyte boundary shift applied here.
           pos += (int)TextHelper::prepare_text_for_render(span.text).size();
         }
       }
+      auto item_chars = TextHelper::prepare_text_for_render(item.text);
+      int item_visual_len = (int)item_chars.size();
+
       auto get_span_at = [&](int pos) -> const TextSpan * {
         for (int j = (int)span_map.size() - 1; j >= 0; --j) {
           if (pos >= span_map[j].first) return span_map[j].second;
@@ -4126,9 +4064,15 @@ class TextList : public Widget {
           t_vx += chars[ci].display_width;
         }
         line_offset++;
-        item_char_offset += (int)lines[li].length() + 1;
+        item_char_offset += (int)chars.size();
+        if (item_char_offset < item_visual_len) {
+          const auto &c = item_chars[item_char_offset].content;
+          if (c == "\n" || c == " " || c == "\t" || c == "\r") {
+            item_char_offset += 1;
+          }
+        }
       }
-      char_in_full_text_offset += (int)item.text.length() + 1;
+      char_in_full_text_offset += item_visual_len + 1;
     }
 
     // Fill remaining lines
@@ -4182,7 +4126,8 @@ class TextList : public Widget {
     if (has_focus() && event.is_key_event()) {
       if (event.is_select_all()) {
         selection_state_.start = 0;
-        selection_state_.end = (int)get_full_text().length();
+        selection_state_.end =
+            (int)TextHelper::count_codepoints(get_full_text());
         return true;
       }
       if (event.is_copy()) {
@@ -4206,7 +4151,7 @@ class TextList : public Widget {
     int s, e;
     selection_state_.get_range(s, e);
     std::string plain = get_full_text();
-    return plain.substr(s, e - s);
+    return TextHelper::utf8_substr(plain, s, e - s);
   }
 
  private:
@@ -4243,19 +4188,22 @@ class TextList : public Widget {
       else
         lines = {item.text};
 
+      auto item_chars = TextHelper::prepare_text_for_render(item.text);
+      int item_visual_len = (int)item_chars.size();
+
       int item_char_offset = 0;
       for (int li = 0; li < (int)lines.size(); ++li) {
         int cur_y = y + line_offset;
+        auto chars = TextHelper::prepare_text_for_render(lines[li]);
         if (vy == cur_y) {
           int cur_indent =
               base_indent + marker_width + (li == 0 ? 0 : wrap_indent);
           int rel_x = vx - x - cur_indent;
           if (rel_x < 0) return char_in_full_text_offset + item_char_offset;
 
-          auto chars = TextHelper::prepare_text_for_render(lines[li]);
           int t_vx = 0;
           for (int ci = 0; ci < (int)chars.size(); ++ci) {
-            if (rel_x < t_vx + chars[ci].display_width / 2)
+            if (rel_x < t_vx + (chars[ci].display_width + 1) / 2)
               return char_in_full_text_offset + item_char_offset + ci;
             t_vx += chars[ci].display_width;
           }
@@ -4263,11 +4211,17 @@ class TextList : public Widget {
                  (int)chars.size();
         }
         line_offset++;
-        item_char_offset += (int)lines[li].length() + 1;
+        item_char_offset += (int)chars.size();
+        if (item_char_offset < item_visual_len) {
+          const auto &c = item_chars[item_char_offset].content;
+          if (c == "\n" || c == " " || c == "\t" || c == "\r") {
+            item_char_offset += 1;
+          }
+        }
       }
-      char_in_full_text_offset += (int)item.text.length() + 1;
+      char_in_full_text_offset += item_visual_len + 1;
     }
-    return (int)get_full_text().length();
+    return char_in_full_text_offset > 0 ? char_in_full_text_offset - 1 : 0;
   }
 
   void select_word_at(int pos) {
@@ -4284,7 +4238,8 @@ class TextList : public Widget {
     // Simple: select the whole item that contains 'pos'
     int char_offset = 0;
     for (const auto &item : items) {
-      int next_offset = char_offset + (int)item.text.length();
+      int next_offset =
+          char_offset + (int)TextHelper::count_codepoints(item.text);
       if (pos >= char_offset && pos <= next_offset) {
         selection_state_.start = char_offset;
         selection_state_.end = next_offset;
@@ -4611,21 +4566,6 @@ class Input : public Widget
   std::string password_char =
       "*";  ///< Character used to obscure input text when is_password is true
 
-  // nexus-tui patch (2026-09-29): multiline word-flow wrap. When true the
-  // value wraps GREEDILY at display-width boundaries instead of scrolling
-  // horizontally — a phone soft keyboard types past the visible edge
-  // otherwise. wrapped_line_count() feeds the app's prompt-box growth;
-  // cursor/selection math is per-CHAR (unchanged); only the VISUAL layout
-  // wraps. Cursor row/col recorded per char during wrap.
-  bool multiline = false;
-
-  // Visual rows the value wraps into at the last render width (1 when
-  // empty/single-line). Callers size their container from this.
-  int wrapped_line_count() const { return multiline_lines_; }
-  // Cursor position in wrapped coordinates (for tests).
-  int cursor_wrap_row() const { return cursor_wrap_row_; }
-  int cursor_wrap_col() const { return cursor_wrap_col_; }
-
   // Colors
   Color fg_color = Color();
   Color bg_color = Color();
@@ -4697,92 +4637,6 @@ class Input : public Widget
     // Pre-compute placeholder chars
     std::vector<CharInfo> placeholder_chars =
         TextHelper::prepare_text_for_render(placeholder);
-
-    // nexus-tui patch (2026-09-29): multiline wrap render. Wraps the
-    // value into visual rows at display-width boundaries; paints each row
-    // at y+line; records cursor (row, col); the solid cursor block lands
-    // on the right row. No horizontal scroll in multiline mode.
-    if (multiline) {
-      multiline_lines_ = 1;
-      cursor_wrap_row_ = 0;
-      cursor_wrap_col_ = 0;
-      // Background fill for the full box (grows with fixed_height set
-      // by the app from wrapped_line_count()).
-      for (int dy = 0; dy < height; ++dy)
-        for (int dx = 0; dx < width; ++dx) {
-          Cell cell;
-          cell.content = " ";
-          cell.fg_color = base_fg;
-          cell.bg_color = base_bg;
-          buffer.set(x + dx, y + dy, cell);
-        }
-      if (value_.empty()) {
-        // Placeholder on row 0, left-aligned.
-        int ph = 0;
-        for (size_t i = 0; i < placeholder_chars.size() && ph < width; ++i) {
-          const auto &ci = placeholder_chars[i];
-          Cell cell;
-          cell.bg_color = base_bg;
-          cell.content = ci.content;
-          cell.fg_color =
-              placeholder_color.resolve(Theme::current().input_placeholder);
-          buffer.set(x + ph, y, cell);
-          if (ci.display_width == 2 && ph + 1 < width) {
-            Cell skip;
-            skip.content = "";
-            skip.bg_color = base_bg;
-            buffer.set(x + ph + 1, y, skip);
-            ph++;
-          }
-          ph++;
-        }
-      } else {
-        // Greedy display-width wrap. Per-char (line, col) recorded.
-        int line = 0, col = 0;
-        size_t cursor_char = cursor_char_pos_;
-        for (size_t v_idx = 0; v_idx < value_chars.size(); ++v_idx) {
-          const auto &ci = value_chars[v_idx];
-          if (col + ci.display_width > width) { line++; col = 0; }
-          bool in_selection = selection_state_.is_selected((int)v_idx);
-          Cell cell;
-          cell.content = ci.content;
-          cell.bg_color = in_selection ? Theme::current().selection : text_bg;
-          cell.fg_color = in_selection
-                              ? Color::contrast_color(Theme::current().selection)
-                              : text_fg;
-          buffer.set(x + col, y + line, cell);
-          if (ci.display_width == 2 && col + 1 < width) {
-            Cell skip;
-            skip.content = "";
-            skip.bg_color = cell.bg_color;
-            buffer.set(x + col + 1, y + line, skip);
-          }
-          if (v_idx == cursor_char) { cursor_wrap_row_ = line; cursor_wrap_col_ = col; }
-          col += ci.display_width;
-        }
-        if (cursor_char >= value_chars.size()) {
-          cursor_wrap_row_ = line;
-          cursor_wrap_col_ = col;
-        }
-        multiline_lines_ = line + 1;
-        // Self-size: the widget's fixed_height tracks its wrapped rows so
-        // the parent container auto-grows without a pre-render callback
-        // (on_change fired BEFORE render always read the stale count —
-        // the box never grew; 2026-09-29 live incident).
-        fixed_height = std::max(1, multiline_lines_);
-        height = fixed_height;
-        // Cursor block on the wrapped row.
-        if (focused) {
-          Color cc = cursor_color.resolve(Theme::current().primary);
-          Cell c_cursor;
-          c_cursor.bg_color = cc;
-          c_cursor.fg_color = Theme::current().background;
-          c_cursor.content = " ";
-          buffer.set(x + cursor_wrap_col_, y + cursor_wrap_row_, c_cursor);
-        }
-      }
-      return;  // multiline path complete — skip the single-line renderer
-    }
 
     int text_y = height / 2;  // Vertical Center as requested for flexed inputs
 
@@ -5221,9 +5075,6 @@ class Input : public Widget
 
  private:
   std::string value_;
-  int multiline_lines_ = 1;
-  int cursor_wrap_row_ = 0;
-  int cursor_wrap_col_ = 0;
   size_t cursor_char_pos_ = 0;  // Cursor position in characters (not bytes)
   int view_offset_ = 0;         // Horizontal scroll offset (in visual cells)
 
@@ -5252,7 +5103,7 @@ class Input : public Widget
   void save_undo_state() { undo_history_.push(get_current_state()); }
 
   void update_view_offset() {
-    if (multiline || width <= 0) {
+    if (width <= 0) {
       view_offset_ = 0;
       return;
     }
@@ -7129,8 +6980,6 @@ class ScrollableVertical : public Container {
 
   int scroll_offset = 0;     ///< Current vertical scroll position
   int content_height = 0;    ///< Total height of content
-  bool scrollbar_visible_ = true;  ///< paint the thumb glyphs? (layout
-                                    ///< always reserves the column)
   bool is_dragging = false;  ///< Internal state for scrollbar dragging
 
   void render(Buffer &buffer) override {
@@ -7139,15 +6988,10 @@ class ScrollableVertical : public Container {
 
     Container::render(buffer);
 
-    // Draw Scrollbar if needed. scrollbar_visible=false hides the GLYPHS
-    // (2026-09-29 operator request) while the layout still reserves the
-    // column — fitPara's unconditional sb=1 reserve keeps measure/paint
-    // widths matched, the freed column is just slack.
+    // Draw Scrollbar if needed
     if (content_height > height && height > 0) {
-      if (scrollbar_visible_) {
-        render_scrollbar(buffer, x + width - 1, y, height, scroll_offset,
-                         content_height, true);
-      }
+      render_scrollbar(buffer, x + width - 1, y, height, scroll_offset,
+                       content_height, true);
     }
 
     buffer.pop_clip();
@@ -7178,13 +7022,7 @@ class ScrollableVertical : public Container {
     }
 
     int effective_width = width;
-    if (show_scrollbar && scrollbar_visible_) {
-      // 2026-10-10: reserve the scrollbar column ONLY when the scrollbar
-      // is actually painted. The unconditional reserve made the PAINT
-      // width (width-1) disagree with callers that measured at the full
-      // width — and callers that pre-subtracted disagreed the other way.
-      // One rule now: invisible scrollbar == no reservation, measure
-      // width == paint width everywhere.
+    if (show_scrollbar) {
       effective_width = width - 1;
       if (effective_width < 0) effective_width = 0;
     }
@@ -7254,18 +7092,12 @@ class ScrollableVertical : public Container {
       // Handle scrollbar only for events within our bounds
       if (handle_scrollbar_event(event, x, y, width, height, content_height,
                                  scroll_offset, is_dragging, false,
-                                 [this]() {
-                                   if (focusable) set_focus(true);
-                                 })) {
+                                 [this]() { set_focus(true); })) {
         return true;
       }
 
-      // Focus on Click only when clicking empty space within this container
-      // (nexus-tui patch: gated on focusable — an unconditional
-      // set_focus(true) here stole the STATIC focused_widget_ from the
-      // App-level focus holder on every transcript tap; a non-focusable
-      // container must never self-focus).
-      if (focusable && event.mouse_left()) {
+      // Focus on Click only when clicking empty space within this container.
+      if (event.mouse_left()) {
         if (event.x >= x && event.x < x + width && event.y >= y &&
             event.y < y + height) {
           set_focus(true);
@@ -16572,13 +16404,6 @@ class App {
   /// @param interval_ms Interval in milliseconds
   /// @param callback Function to call
   /// @return Token identifier for the timer
-  // Timer callbacks: call this when the tick changed nothing visible and
-  // the forced repaint should be skipped (Paragraph re-wrap cost scales
-  // with transcript size; an idle tick must cost ZERO). Member (not a
-  // run()-local) so the public API can reach it; run() owns the reset.
-  std::atomic<bool> timer_render_suppressed_{false};
-  void mark_timer_no_render() { timer_render_suppressed_.store(true); }
-
   TimerId add_timer(int interval_ms, std::function<void()> callback) {
     Timer t;
     t.id = next_timer_id_++;
@@ -16647,25 +16472,12 @@ class App {
     if (quit_app) quit_app();
   }
 
-  // nexus-tui patch: focus-on-click opt-out (opentui `autoFocus: false`).
-  // Default true keeps upstream behavior (tap = focus nearest focusable).
-  // Chat-style apps with a SINGLE keyboard consumer (the prompt Input)
-  // set false: taps never move/clear focus, the Input keeps it always —
-  // without this, a tap on inert transcript content cleared focus and
-  // typed text vanished (upstream treats non-focusable hits as "empty
-  // space" and nulls focused_widget_).
-  bool focus_on_click = true;
-
   void run(std::shared_ptr<Widget> root) {
     Terminal term;
     term.drainInputBuffer();  // Clear stale events from initialization
     bool running = true;
     quit_app = [&]() { running = false; };
     bool needs_render = true;
-    // Timer-callback render opt-out: run() RESETS the member each tick; a
-    // callback that changed nothing leaves it set and the loop skips the
-    // repaint it would otherwise force.
-    bool suppress_render = timer_render_suppressed_.exchange(false);
 
     auto size = term.getSize();
     update_screen_size(size.first, size.second);
@@ -16760,9 +16572,8 @@ class App {
             now - t.last_fire);
         if (elapsed >= t.interval) {
           if (t.callback) {
-            suppress_render = false;  // callback may opt out via App::method
             t.callback();
-            if (!suppress_render) needs_render = true;
+            needs_render = true;
           }
           t.last_fire = now;
           elapsed = std::chrono::milliseconds(0);
@@ -16833,27 +16644,6 @@ class App {
 
       while (max_batch-- > 0) {
         Event event = term.readEvent(time_left);
-
-        // nexus-tui patch: focus-in re-arms the mouse DECSET family.
-        // Emulators strip DECSET modes while unfocused (soft-keyboard
-        // terminals unfocus on EVERY tap via the IME); without the
-        // re-arm, taps after the first IME pop are terminal-local and
-        // never reach the app (opentui restoreTerminalModes).
-        if (event.is_key_event() && event.key == 1090) {
-          Terminal::rearmModes();
-          // nexus-tui patch: ALSO dispatch focus-in through registered keys
-          // (consume=false) so chat apps can re-focus their prompt Input on
-          // soft-keyboard wake — the terminal refocuses the app after the
-          // IME closes, and the input must regain keyboard focus or typed
-          // text goes nowhere. The event still falls through to normal
-          // dispatch (no `continue`) so nothing else changes.
-          KeyBinding kv = {event.key, event.ctrl, event.alt, event.shift};
-          auto it = key_events_.find(kv);
-          if (it != key_events_.end()) {
-            it->second.callback();
-            needs_render = true;
-          }
-        }
 
         if (event.type == EventType::None) {
           break;  // No more events (or timeout)
@@ -16931,6 +16721,11 @@ class App {
             } else if (auto para = std::dynamic_pointer_cast<Paragraph>(
                            focused_widget_)) {
               if (para->selectable && para->has_selection())
+                handled_as_copy = true;
+            } else if (auto tlist =
+                           std::dynamic_pointer_cast<TextList>(
+                               focused_widget_)) {
+              if (tlist->selectable && tlist->has_selection())
                 handled_as_copy = true;
             } else if (auto border =
                            std::dynamic_pointer_cast<Border>(focused_widget_)) {
@@ -17087,9 +16882,8 @@ class App {
               }
             }
 
-            // Global Click-to-Focus (gated: chat apps with a single
-            // keyboard consumer set App::focus_on_click = false).
-            if (focus_on_click && event.mouse_left()) {
+            // Global Click-to-Focus
+            if (event.mouse_left()) {
               std::shared_ptr<Widget> clicked_widget = nullptr;
               bool modal_blocking = false;
 

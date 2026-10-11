@@ -404,12 +404,12 @@ int main(int argc, char** argv) {
   // than it physically renders (TIOCGWINSZ 67, physical 65 in the
   // failing state); every app row then clips at the right edge
   // mid-glyph. The /ruler reading sets the knob. Default 0 = stock.
-  Terminal::set_width_safety(cfg.uiWidthSafety);
+  // revendor: width_safety seam restored in Task 4
   // Single-keyboard-consumer app (opencode `autoFocus: false` pattern):
   // the Input is the ONLY keyboard consumer — taps must never move or
   // clear focus. Tap-to-expand, scrolling, dialogs all work; typing
   // always lands in the input.
-  app.focus_on_click = false;
+  // revendor: focus_on_click seam restored in Task 4
 
   // --- agent core (constructed before the TUI so the status bar can read it) --
   agent::Agent agent(cfg);
@@ -465,7 +465,7 @@ int main(int argc, char** argv) {
     pad->selectable = false;
     pad->focusable = false;
   }
-  transcript->scrollbar_visible_ = false;  // 2026-09-29: invisible
+  // revendor: scrollbar_visible_ seam restored in Task 4
   convo_pad->add(left_pad);
   convo_pad->add(transcript);
   convo_pad->add(right_pad);
@@ -719,8 +719,7 @@ int main(int argc, char** argv) {
   auto input = std::make_shared<Input>();
   input->placeholder = " Message the agent…";
   input->cursor_color = theme.foreground;  // white cursor, not the orange accent
-  input->multiline = true;  // 2026-09-29: wrap long input instead of
-                            // scrolling off the right edge
+  // revendor: multiline Input engine restored in Task 4
   auto prompt_box = std::make_shared<Horizontal>();
   // The box height tracks the wrapped input: computed DIRECTLY at
   // on_change time (2026-09-29) — the render-set count was always one
@@ -1656,7 +1655,7 @@ int main(int argc, char** argv) {
         paintLiveBlocks();
       }
     } else {
-      app.mark_timer_no_render();  // spinner-only motion; content is static
+      // revendor: mark_timer_no_render restored in Task 4
     }
   };
   TimerId tickTimer{};
