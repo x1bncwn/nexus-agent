@@ -166,43 +166,17 @@ struct TextHelper {
     if (codepoint == 0x2713 || codepoint == 0x2717 || codepoint == 0x26A0)
       return 1;
 
-    // Ambiguous-width glyphs count WIDE (2026-10-10 phone-clipping fix).
-    // The old policy counted them 1 cell; phone fonts (the primary
-    // deployment target) render the East Asian Width "A" class as 2
-    // cells — every em-dash/arrow/shape in GLM's prose pushed lines past
-    // the wrap width and the last glyph clipped invisibly at the right
-    // edge. Desktop terminals render these 1-cell: the over-reserve
-    // costs a few columns of slack on lines containing them — never a
-    // clip (the safe error direction). Braille (the spinners) stays 1:
-    // it is NOT in the ambiguous class.
-    if ((codepoint >= 0x00A1 && codepoint <= 0x00A1) ||
-        codepoint == 0x00A4 || codepoint == 0x00A7 || codepoint == 0x00A8 ||
-        codepoint == 0x00AA ||
-        (codepoint >= 0x00B0 && codepoint <= 0x00BF) ||
-        codepoint == 0x00C6 || codepoint == 0x00D0 || codepoint == 0x00D7 ||
-        codepoint == 0x00DE ||
-        (codepoint >= 0x02C4 && codepoint <= 0x02DF) ||
-        (codepoint >= 0x0391 && codepoint <= 0x03A1) ||
-        (codepoint >= 0x03A3 && codepoint <= 0x03AB) ||
-        (codepoint >= 0x03B1 && codepoint <= 0x03C9) ||
-        (codepoint >= 0x03D1 && codepoint <= 0x03F6) ||
-        (codepoint >= 0x0401 && codepoint <= 0x045F) ||
-        (codepoint >= 0x0462 && codepoint <= 0x0481) ||
-        (codepoint >= 0x048A && codepoint <= 0x04FF) ||
-        (codepoint >= 0x2010 && codepoint <= 0x2027) ||  // hyphens, dashes, quotes, †…
-        (codepoint >= 0x2030 && codepoint <= 0x205E) ||  // ‰ ′ ″ ‹ › ※ …
-        codepoint == 0x20AC ||                             // euro
-        (codepoint >= 0x2100 && codepoint <= 0x214F) ||  // letterlike ℓ № ™
-        (codepoint >= 0x2190 && codepoint <= 0x21BB) ||  // arrows → ↳
-        (codepoint >= 0x2200 && codepoint <= 0x22FF) ||  // math ∴ ≠ ≤ ∞
-        (codepoint >= 0x2460 && codepoint <= 0x24FF) ||  // circled digits
-        (codepoint >= 0x2500 && codepoint <= 0x25FF) ||  // box + shapes ● ○
-        (codepoint >= 0x2600 && codepoint <= 0x2604) ||  // weather glyphs
-        codepoint == 0x260E ||                            // ☎
-        (codepoint >= 0x261C && codepoint <= 0x261F) ||
-        (codepoint >= 0x2660 && codepoint <= 0x266F) ||  // card suits
-        (codepoint >= 0x2731 && codepoint <= 0x2749))   // heavy asterisks ✻
-      return 2;
+    // NOTE (2026-10-10 revert): an earlier patch counted the whole East
+    // Asian Width "A" (ambiguous) class as 2 cells, theorizing phone
+    // fonts render them wide. It was WRONG and is reverted: the diff
+    // renderer advances its cursor belief by THIS table (cur_x = x +
+    // utf8_display_width(content)), so any table-vs-terminal
+    // disagreement desyncs every later cell on the line and leaves the
+    // row tail unwritten — measured: a 66-col status row believed 66
+    // painted, wrote 60 (4 "│" + "●" counted 2, rendered 1) = the
+    // operator's 6-cell black bar. The stock narrow table is upstream's
+    // contract, proven by its own graphical examples; do not re-add
+    // width classes without a physical-terminal measurement.
 
     // Zero-width
     if ((codepoint >= 0x200B && codepoint <= 0x200F) ||
@@ -2115,16 +2089,30 @@ class Terminal {
 
   /// @brief Get the current terminal size
   /// @return A pair containing {width, height}
+  /// nexus-agent patch (2026-10-10): width_safety — SOME terminals
+  /// (measured on the operator's phone: TIOCGWINSZ reports 67, physical
+  /// grid renders 65) report more columns than they physically draw;
+  /// every app row then clips at the right edge mid-glyph. The app
+  /// sets the measured deficit once at startup (config ui.width_safety);
+  /// getSize() returns the reported width minus it. Default 0 = stock.
+  static inline int width_safety_ = 0;
+  static void set_width_safety(int cols) {
+    width_safety_ = cols > 0 ? cols : 0;
+  }
   static std::pair<int, int> getSize() {
 #ifdef _WIN32
     CONSOLE_SCREEN_BUFFER_INFO csbi;
     GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi);
-    return {csbi.srWindow.Right - csbi.srWindow.Left + 1,
+    int wc = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+    return {wc > width_safety_ ? wc - width_safety_ : wc,
             csbi.srWindow.Bottom - csbi.srWindow.Top + 1};
 #else
     struct winsize w;
     ioctl(STDOUT_FILENO, TIOCGWINSZ, &w);
-    return {w.ws_col, w.ws_row};
+    const int wc = w.ws_col > width_safety_ + 20
+                       ? w.ws_col - width_safety_
+                       : w.ws_col;  // floor: keep tiny terminals usable
+    return {wc, w.ws_row};
 #endif
   }
 

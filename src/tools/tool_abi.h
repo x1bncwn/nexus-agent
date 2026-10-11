@@ -61,6 +61,17 @@ namespace nexus {
 class SubagentRunner;
 }  // namespace nexus
 
+// The extern "C" linkage below is a SYMBOL-BOUNDARY contract only: the
+// plugin and the host both link the SAME system libstdc++/libjsoncpp, so
+// passing C++ types across is deliberate (see the file banner). Clang's
+// -Wreturn-type-c-linkage flags the shape; it is silenced HERE so every
+// consumer (plugins, host tool_manager, tests) compiles warning-free —
+// the CMake side carries the same flag scoped to the plugin targets.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
+#endif
+
 extern "C" {
 std::string tool_execute(const Json::Value& args);
 void tool_set_context_manager(std::shared_ptr<nexus::ContextManager> ctx);
@@ -71,5 +82,9 @@ void tool_set_self_prompt_handler(NexusToolSelfPromptFn fn, void* userData);
 void tool_set_subagent_runner(std::shared_ptr<nexus::SubagentRunner> runner);
 void tool_set_session(const char* session);
 }
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 #endif  // NEXUS_TOOL_ABI_H

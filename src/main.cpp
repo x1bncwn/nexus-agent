@@ -400,6 +400,11 @@ int main(int argc, char** argv) {
 
   Theme::set_theme(nexus::themeFromName(cfg.theme));
   App app;
+  // ui.width_safety (config): the phone terminal reports more columns
+  // than it physically renders (TIOCGWINSZ 67, physical 65 in the
+  // failing state); every app row then clips at the right edge
+  // mid-glyph. The /ruler reading sets the knob. Default 0 = stock.
+  Terminal::set_width_safety(cfg.uiWidthSafety);
   // Single-keyboard-consumer app (opencode `autoFocus: false` pattern):
   // the Input is the ONLY keyboard consumer — taps must never move or
   // clear focus. Tap-to-expand, scrolling, dialogs all work; typing
@@ -442,19 +447,19 @@ int main(int argc, char** argv) {
   // only focusable consumer) keeps focus. Matches the original library
   // behavior for every region outside the prompt.
   transcript->focusable = false;
-  // Borderless transcript: no frame/title; the panel_bg tint separates it from
-  // the sidebar and prompt (claude-code's flat surface look).
-  // UNIFORM PADDING: every transcript row sits 1 cell off the LEFT and 2
-  // off the RIGHT screen edge (80-col target: text needs a visible margin,
-  // and the scrollbar column sits between content and the pad) — one
-  // structural inset here instead of per-row hacks, so all row types
-  // (you-band, ●, ↳, ✻, ∴) share one alignment.
+  // Borderless transcript: no frame/title; the panel_bg tint separates it
+  // from the sidebar and prompt (claude-code's flat surface look).
+  // UNIFORM PADDING: one structural inset instead of per-row hacks, so
+  // every row type (you-band, ●, ↳, ✻, ∴) shares one alignment.
   auto convo_pad = std::make_shared<Horizontal>();
   auto left_pad = std::make_shared<Label>(StyledText(" "));
   auto right_pad = std::make_shared<Label>(StyledText(" "));
-  left_pad->fixed_width = 1;
-  right_pad->fixed_width = 1;  // 2026-09-29: 2->1 — reasoning clipped at
-                               // the right edge on narrow phones
+  // 2-column padding each side (operator spec 2026-10-11: 67-col screen
+  // → 63-col transcript). Nothing paints within 2 cells of either edge,
+  // so no glyph drift, terminal clip zone, or transient mid-word
+  // streaming delta can ever READ as edge truncation.
+  left_pad->fixed_width = 2;
+  right_pad->fixed_width = 2;
   for (auto* pad : {left_pad.get()}) {
     pad->fixed_height = 0;  // stretches with the row; it's chrome
     pad->selectable = false;
@@ -478,6 +483,11 @@ int main(int argc, char** argv) {
     // narrower than they painted = the asymmetric left-more/right-more
     // margins the operator reported.
     fitParagraph(p, w > 0 ? w : transcript->width);
+    // Pin the LAYOUT width to the measure width: the paint re-wraps at
+    // the para's realized width, so any drift re-wraps mid-stream and
+    // the measured height lies. max_width caps the layout clamp —
+    // measure width == paint width for every caller.
+    p->max_width = w > 0 ? w : transcript->width;
   };
   // Horizontal gutter row (claudex Box pattern): [gutter Label][body
   // Paragraph]. Multibyte glyphs (●, ∴, ↳) live in the gutter widget, ISOLATED
@@ -1234,6 +1244,16 @@ int main(int argc, char** argv) {
     // The live trio merges into the settled single para; the aux paras
     // (header + active tail) hide — layout skips invisible children.
     thinkingPara->set_styled(st);
+    // The parked block is NEVER empty (summary always carries the
+    // "∴ ± Thought" line) — force visible. The creation-time
+    // visible=false would otherwise swallow the parked header AND body
+    // at settle: the whole block vanished from the transcript.
+    thinkingPara->visible = true;
+    // Parked para line 0 = the "∴ ± Thought" HEADER: indent resets to
+    // flush (the live header's position) while the body's hard lines
+    // keep the uniform 2-cell indent. The wrap cache keys on the
+    // indent, so this re-wraps rather than shifting paint.
+    thinkingPara->first_line_indent = 0;
     fitPara(thinkingPara);
     if (thinkHeaderPara) { thinkHeaderPara->visible = false; thinkHeaderPara.reset(); }
     if (thinkTailPara) { thinkTailPara->visible = false; thinkTailPara.reset(); }
@@ -1487,18 +1507,18 @@ int main(int argc, char** argv) {
         thinkTailPara->visible = false;
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the
-        // vendored char-count span fix. Indentation: the HEADER stays
-        // flush (first_line_indent=0); every BODY line — wrapped or hard
-        // — indents 2 (hanging_indent), and wrapped lines always BEGIN
-        // with a word (the span-core tokenizer never puts whitespace at
-        // a line start), so the body reads as one uniformly-indented
-        // block under the flush header.
+        // vendored char-count span fix. UNIFORM BODY INDENT: the first
+        // visual line indents 2 exactly like every continuation — a
+        // flush first line read as a stray indent level (operator
+        // report). The HEADER is its own para and stays flush.
         for (auto* p : {thinkingPara.get(), thinkTailPara.get()}) {
           p->preserve_whitespace = true;
-          p->first_line_indent = 0;
+          p->first_line_indent = 2;
           p->hanging_indent = 2;
         }
         reasonClosedDirty = false;
+        // Body geometry from birth; the frame's 2-col pads carry the
+        // edge margin structurally — no per-row subtractions.
         fitPara(thinkingPara);
       }
       const Color dimColor = theme.input_placeholder;
@@ -1566,6 +1586,9 @@ int main(int argc, char** argv) {
           StyledText closedSt;
           nexus::appendSpans(closedSt, reasonSpansCache);
           thinkingPara->set_styled(closedSt);
+          // Visible iff it holds content: the paras are created hidden
+          // (no blank rows at stream start); a closed block just landed.
+          thinkingPara->visible = !closedSt.empty();
           fitPara(thinkingPara);
           reasonClosedDirty = false;
         }
@@ -1578,6 +1601,10 @@ int main(int argc, char** argv) {
                                       miniTheme(), theme.input_placeholder,
                                       &theme.background, 0.6));
           thinkTailPara->set_styled(tailSt);
+          // Same rule: empty tail == hidden (the blank-row artifact the
+          // creation-time visible=false guards against), content shows.
+          thinkTailPara->visible = !tailSt.empty();
+          // Tail IS active body: identical geometry to the closed blocks.
           fitPara(thinkTailPara);
         }
       }
@@ -1897,6 +1924,23 @@ int main(int argc, char** argv) {
       blk.para->set_styled(st);
       fitPara(blk.para);
     }
+    // Scroll discipline (mirror of the tool-row toggle, ~L1320):
+    // content_height is stale until the next layout, and pinTail()
+    // reads it — a COLLAPSE shrinks the content while scroll_offset
+    // still points into the pre-shrink tail, so the viewport strands
+    // in the blank region past the new content end ("scrolled to
+    // empty bottom": everything vanishes, resize can't save it while
+    // the stale pin keeps re-arming). Clamp against the fresh child
+    // sum; the layout-time pin then lands inside real content.
+    {
+      const auto& kids = transcript->get_children();
+      int content = 0;
+      for (const auto& ch : kids)
+        content += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
+      const int maxScroll = std::max(0, content - transcript->height);
+      if (transcript->scroll_offset > maxScroll)
+        transcript->scroll_offset = maxScroll;
+    }
     // The LIVE segment follows the new mode immediately (header-only vs
     // header+tail) instead of waiting for the next reasoning delta. Mark
     // dirty: the paint gate bails on a clean feed (no queued delta).
@@ -1913,6 +1957,33 @@ int main(int argc, char** argv) {
     }
   };
 
+  // Physical-width probe (2026-10-10 right-edge forensics): paints a
+  // full-transcript-width ruler — '|' every 10 columns, unit digits
+  // between. Read the LAST VISIBLE marker off the PHYSICAL screen (soft
+  // kb both states): it names the truly-rendered column count. App
+  // belief == what the ruler BELIEVES it painted; any shortfall is
+  // reported-vs-physical terminal desync, which sets the right margin.
+  // Pure ASCII — no glyph-width ambiguity can pollute the reading.
+  // Bound to Ctrl+R as well as /ruler: the soft-keyboard-CLOSED state
+  // has no way to type a slash command.
+  auto runRuler = [&]() {
+    // Ruler at FULL transcript width, ']' as its LAST character: the
+    // terminator makes completeness self-evident — ']' visible == the
+    // content zone's right edge physically renders (safety sufficient);
+    // cut before it == still clipping (bump ui.width_safety by the
+    // shortfall). Pure ASCII — no glyph-width ambiguity.
+    const int w = transcript->width;
+    std::string r;
+    for (int i = 0; i < w; ++i)
+      r += (i % 10 == 0) ? '|' : (char)('0' + (i % 10));
+    if (!r.empty()) r.back() = ']';
+    appendPara(StyledText().colored(r, theme.secondary));
+    const auto [cols, rows] = Terminal::getSize();
+    appendLine("·cmd", "app " + std::to_string(cols) + "x" +
+                           std::to_string(rows) + " · transcript " +
+                           std::to_string(w) + " · safety " +
+                           std::to_string(cfg.uiWidthSafety));
+  };
   const std::vector<SlashCommand> kSlashCommands = {
       {"/init", "", "/init",
        [&](const std::string&) {
@@ -1921,9 +1992,11 @@ int main(int argc, char** argv) {
        }},
       {"/compact", "", "/compact",
        [&](const std::string&) {
-         agent.compactNow();
-         appendLine("·cmd", "compacting conversation context…");
-       }},
+          agent.compactNow();
+          appendLine("·cmd", "compacting conversation context…");
+        }},
+      {"/ruler", "", "/ruler",
+       [&](const std::string&) { runRuler(); }},
       {"/thinking", "", "/thinking",
        [&](const std::string&) {
          // opencode's thinking mode cycle: show -> hide -> show. The
@@ -2273,6 +2346,8 @@ int main(int argc, char** argv) {
   // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
   // 20, which never matches).
   app.register_key('t', toggleThinking, /*ctrl=*/true);
+  // Ruler on Ctrl+R: the soft-kb-CLOSED state cannot type /ruler.
+  app.register_key('r', runRuler, /*ctrl=*/true);
   // Ctrl+P opens the command palette (/help) — the "ctrl+p commands" hint.
   auto openCommands = [&]() {
     appendLine("·help",

@@ -40,6 +40,12 @@ struct Config {
   std::string toolsConfigPath = "tools/tools.json";
   std::string toolsLibDir = "tools/lib";
   std::string theme = "claude";  // friendly name → nexus::themeFromName
+  /// Right-edge safety margin in columns (ui.width_safety): some
+  /// terminals report more columns via TIOCGWINSZ than they
+  /// physically render (measured on the phone: reports 67, renders
+  /// 65 in the failing state). The app lays out at reported minus
+  /// this. 0 = stock behavior. Set from the /ruler reading.
+  int uiWidthSafety = 0;
   // MCP serve-mode surface (Stage 1 outbound): when non-empty, REPLACES
   // the curated default tool list exposed over --mcp-serve (see
   // plans/2026-09-30-mcp-bridge-stage1-design.md). Empty = defaults.

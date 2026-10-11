@@ -799,11 +799,15 @@ class Handler(BaseHTTPRequestHandler):
             # CPU-window harness: ~15s of reasoning_content streaming
             # (500 chunks x 30ms), blank-line-separated paragraphs so the
             # MessageBuffer block-close path exercises. Then a final.
+            # REASON_TEXT env replaces the canned payload (edge-case
+            # forensics: stream the operator's exact truncated text).
             global _thinklong_sent
-            para = ('Paragraph %d of the long reasoning stream. '
-                    'It has enough words to wrap a couple of lines at '
-                    'column 80 in the terminal, which exercises both the '
-                    'wrap cache and the block-close amortization path.\n\n')
+            custom = os.environ.get('REASON_TEXT')
+            para = custom + '\n\n' if custom else (
+                'Paragraph %d of the long reasoning stream. '
+                'It has enough words to wrap a couple of lines at '
+                'column 80 in the terminal, which exercises both the '
+                'wrap cache and the block-close amortization path.\n\n')
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')
@@ -813,7 +817,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not _thinklong_sent:
                     _thinklong_sent = True
                     for i in range(500):
-                        self._send(sse_chunk(reasoning=para % i).encode())
+                        self._send(sse_chunk(
+                            reasoning=(para if custom else para % i)).encode())
                         time.sleep(0.03)
                 call = envelope('long think done')
                 self._send(sse_chunk(content='').encode())

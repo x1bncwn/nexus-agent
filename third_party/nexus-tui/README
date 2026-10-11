@@ -12,13 +12,24 @@ cpp-tui fork patches (nexus-tui) — every patch with its reason:
 6. ClickableParagraph (widget-local tap anchor; drags bubble for touch
    scroll).
 7. Mouse DECSET 1000/1002/1003/1006 enable.
-8. (2026-10-10) char_display_width: ambiguous-width glyphs (em-dash,
-   arrows, math, shapes, circled digits, Greek, Cyrillic, letterlike,
-   box-drawing) count 2 cells — phone fonts render the EAW "A" class
-   2-cell; the old 1-cell count clipped lines at the right edge
-   (operator-visible, every GLM prose line contains one). Braille
-   (spinners) stays 1. Desktop over-reserves a column per ambiguous
-   glyph — slack, never a clip.
+8. (2026-10-10, REVERTED same day) char_display_width: ambiguous-width
+   glyphs counted 2 cells — theorized from a phone right-edge clip.
+   WRONG, reverted: the diff renderer advances its cursor belief by the
+   app's width table (cur_x = x + utf8_display_width(content)), so a
+   table/terminal disagreement desyncs every later cell and leaves the
+   row tail unwritten (66-col status row: believed 66 painted, wrote
+   60 — 4 "│" + "●" counted 2, rendered 1). The original clip evidence
+   was ASCII lines, which a glyph theory cannot explain. Stock narrow
+   table is upstream's contract (proven by its own examples); no width
+   classes without a physical-terminal measurement first.
 9. (2026-10-10) ScrollableVertical: the scrollbar column is reserved
    ONLY when scrollbar_visible_ (invisible scrollbar == no reservation;
-   measure width == paint width for all callers).
+   measure width == paint width for all callers). Layout-only; the diff
+   renderer is not involved. Verified live in tmux at 60/80/100 cols.
+10. (2026-10-11) Terminal::width_safety_ + set_width_safety(): getSize()
+   returns the reported width minus a runtime-settable column deficit
+   (default 0 = stock). Some terminals report more columns via
+   TIOCGWINSZ than they physically render (measured on the phone:
+   reports 67; two truncations each lost exactly the last-column
+   glyph). The app sets it from config ui.width_safety, sized by the
+   /ruler reading. Policy lives in the app, not the library.

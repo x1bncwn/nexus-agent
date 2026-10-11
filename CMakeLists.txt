@@ -38,6 +38,13 @@ file(MAKE_DIRECTORY ${TOOLS_LIB_DIR})
 set(PLUGIN_LIBS "")
 function(nexus_tool_plugin name)
   add_library(tool_${name} MODULE ${ARGN})
+  # tool_abi.h exports extern "C" tool_execute returning std::string —
+  # deliberate (plugins and host link the same system libstdc++); the
+  # clang return-type-c-linkage warning is noise across the 18 plugin
+  # TUs, not an ABI defect. clang-only flag.
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(tool_${name} PRIVATE -Wno-return-type-c-linkage)
+  endif()
   set_target_properties(tool_${name} PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${TOOLS_LIB_DIR}
     PREFIX "lib" OUTPUT_NAME "tool_${name}")
