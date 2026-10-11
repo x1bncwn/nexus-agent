@@ -155,6 +155,9 @@ add_test(NAME sse_adapter COMMAND test_sse_adapter)
 # nexus-tui span-native wrapping core: the contract every transcript
 # paragraph depends on (colors follow their chars across wraps,
 # codepoints never split, tabs/CJK widths, content-exactness).
+add_executable(test_input_multiline EXCLUDE_FROM_ALL test_input_multiline.cpp)
+target_link_libraries(test_input_multiline PRIVATE nexustui::nexustui)
+add_test(NAME input_multiline COMMAND test_input_multiline)
 add_executable(test_wrap_spans EXCLUDE_FROM_ALL test_wrap_spans.cpp)
 target_include_directories(test_wrap_spans PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_wrap_spans PRIVATE nexustui::nexustui)
@@ -227,5 +230,5 @@ add_test(NAME subagent COMMAND test_subagent)
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_reply_dupe_tracker test_mini_highlight
   test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
-  test_wrap_spans test_clickable_paragraph test_skill_manager test_web_policy
+  test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_job_registry test_subagent)

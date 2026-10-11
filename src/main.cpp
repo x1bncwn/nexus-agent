@@ -719,32 +719,25 @@ int main(int argc, char** argv) {
   auto input = std::make_shared<Input>();
   input->placeholder = " Message the agent…";
   input->cursor_color = theme.foreground;  // white cursor, not the orange accent
-  // revendor: multiline Input engine restored in Task 4
+  // Word-wrap the input (2026-10-11 engine re-implementation): wraps at
+  // word boundaries at the input's realized width; the model is cached
+  // and is the SINGLE source for the row count the render paints.
+  input->multiline = true;
   auto prompt_box = std::make_shared<Horizontal>();
-  // The box height tracks the wrapped input: computed DIRECTLY at
-  // on_change time (2026-09-29) — the render-set count was always one
-  // keystroke stale because on_change fires before render. The direct
-  // computation wraps the CURRENT value at the input's realized width.
+  auto prompt_right_pad = std::make_shared<Label>(StyledText(" "));
+  prompt_right_pad->fixed_width = 1;  // symmetric padding: rail 1 / pad 1
+  prompt_right_pad->selectable = false;
+  prompt_right_pad->focusable = false;
   prompt_box->fixed_height = 1;
   prompt_box->add(prompt_rail);
   prompt_box->add(input);
+  prompt_box->add(prompt_right_pad);
 
   input->on_change = [&, input, prompt_box](const std::string& v) {
-    // Direct wrap: greedy display-width fill at the input's realized
-    // width — same math as the render path, no stale state.
-    if (v.empty() || input->width <= 0) {
-      prompt_box->fixed_height = 1;
-      return;
-    }
-    const std::vector<nexustui::CharInfo> chars =
-        nexustui::TextHelper::prepare_text_for_render(v);
-    int col = 0, rows = 1;
-    for (const auto& ci : chars) {
-      if (col + ci.display_width > input->width) { rows++; col = 0; }
-      col += ci.display_width;
-    }
-    prompt_box->fixed_height = std::max(1, rows);
-    input->fixed_height = std::max(1, rows);  // the layout reads THIS
+    // Row count from the ENGINE (word-wrap, cached model) — the same
+    // number the render paints, never a second opinion.
+    input->fixed_height = std::max(1, input->wrapped_line_count());
+    prompt_box->fixed_height = input->fixed_height;
   };
 
   // Focus affordance: BOTH rails (input + status) follow input focus — the

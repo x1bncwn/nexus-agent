@@ -4662,6 +4662,12 @@ class Input : public Widget
       if (!error_bg_color.is_default) text_bg = error_bg_color;
     }
 
+    // Multiline engine: word-wrapped rows, no horizontal scroll.
+    if (multiline && width > 0) {
+      render_multiline(buffer, base_fg, base_bg, text_fg, text_bg, focused);
+      return;
+    }
+
     // Pre-compute UTF-8 characters for value
     std::vector<CharInfo> value_chars =
         TextHelper::prepare_text_for_render(value_);
@@ -5092,6 +5098,56 @@ class Input : public Widget
   /// @brief Get current input value
   std::string get_value() const { return value_; }
 
+  // ---- nexus-tui patch: multiline word-wrap engine (2026-10-11
+  // re-implementation). The 2026-09 fork engine char-wrapped at the
+  // screen edge with no padding while the app counted rows with its own
+  // greedy wrap — two sources of truth, both wrong. This engine:
+  //   (1) wraps at WORD boundaries at the input's realized width
+  //       (over-width tokens hard-split by cells; spaces trail their
+  //       word — a row never begins with a word's tail);
+  //   (2) rows are an EXACT visual projection: contiguous, exhaustive
+  //       char ranges [start,end) — cursor/selection math stays
+  //       per-CHAR on the value, never on the projection;
+  //   (3) the model is CACHED (MessageBuffer rule: format once) — it
+  //       rebuilds only when the value or the width changed;
+  //       wrap_computations() is test-visible for the zero-rebuild pin.
+  // The app sizes its prompt box from wrapped_line_count() — the same
+  // number the render paints, never a second opinion.
+  bool multiline = false;
+
+  int wrapped_line_count() const {
+    if (!multiline) return 1;
+    return (int)wrap_model().rows.size();
+  }
+  /// Cursor position in wrapped coordinates (row, then col in cells).
+  int cursor_wrap_row() const {
+    if (!multiline) return 0;
+    const auto& m = wrap_model();
+    for (size_t i = 0; i < m.rows.size(); ++i) {
+      if ((int)cursor_char_pos_ <= m.rows[i].second) return (int)i;
+    }
+    return (int)m.rows.size() - 1;
+  }
+  int cursor_wrap_col() const {
+    if (!multiline) return (int)cursor_char_pos_;
+    const auto& m = wrap_model();
+    for (const auto& r : m.rows) {
+      if ((int)cursor_char_pos_ <= r.second) {
+        int col = 0;
+        for (int i = r.first; i < (int)cursor_char_pos_; ++i)
+          col += m.chars[i].display_width > 0 ? m.chars[i].display_width : 0;
+        return col;
+      }
+    }
+    return 0;
+  }
+  /// Row projection accessor (test-visible): char ranges [start, end).
+  const std::vector<std::pair<int, int>>& wrapped_rows() const {
+    return wrap_model().rows;
+  }
+  /// Wrap-model rebuild counter (test pin: unchanged inputs = zero work).
+  long long wrap_computations() const { return wrap_computations_; }
+
   /// @brief Set input value logic, resetting cursor
   void set_value(const std::string &v) {
     if (value_ != v) {
@@ -5124,6 +5180,153 @@ class Input : public Widget
   size_t cursor_char_pos_ = 0;  // Cursor position in characters (not bytes)
   int view_offset_ = 0;         // Horizontal scroll offset (in visual cells)
 
+  // ---- multiline wrap model (see the public engine comment above) ----
+  struct WrapModel {
+    std::vector<std::pair<int, int>> rows;  // contiguous char ranges
+    std::vector<CharInfo> chars;            // decoded value chars
+    std::string value;
+    int width = -1;
+  };
+  mutable WrapModel wrap_model_;
+  mutable long long wrap_computations_ = 0;
+
+  static bool wrap_is_ws(const CharInfo& ci) {
+    return ci.content == " " || ci.content == "\t";
+  }
+
+  const WrapModel& wrap_model() const {
+    if (wrap_model_.value != value_ || wrap_model_.width != width ||
+        wrap_model_.rows.empty()) {
+      ++wrap_computations_;
+      wrap_model_.value = value_;
+      wrap_model_.width = width;
+      wrap_model_.chars = TextHelper::prepare_text_for_render(value_);
+      wrap_model_.rows.clear();
+      const int W = width > 0 ? width : 1;
+      const int N = (int)wrap_model_.chars.size();
+      auto dw = [](const CharInfo& c) {
+        return c.display_width > 0 ? c.display_width : 0;
+      };
+      int row_start = 0, row_w = 0;
+      size_t i = 0;
+      while (i < (size_t)N) {
+        // Pair-token (the Paragraph wrap core's rule): a word run plus
+        // its TRAILING whitespace wraps as one unit — the space rides
+        // the previous row's tail and a wrapped row always BEGINS with
+        // a word. Leading ws (value starts with spaces) is its own
+        // token; a ws run wider than a whole row hard-splits.
+        const bool ws0 = wrap_is_ws(wrap_model_.chars[i]);
+        size_t j = i;
+        int tw = 0;
+        while (j < (size_t)N && wrap_is_ws(wrap_model_.chars[j]) == ws0) {
+          tw += dw(wrap_model_.chars[j]);
+          ++j;
+        }
+        if (!ws0) {
+          // absorb the word's trailing ws into the token
+          while (j < (size_t)N && wrap_is_ws(wrap_model_.chars[j])) {
+            tw += dw(wrap_model_.chars[j]);
+            ++j;
+          }
+        }
+        if (row_w == 0) {
+          if (tw > W) {
+            // Over-wide token: hard-split by cells; the remainder
+            // continues the row and later tokens may still join it.
+            int cells = 0;
+            while (i < j) {
+              const int w = dw(wrap_model_.chars[i]);
+              if (cells + w > W) {
+                wrap_model_.rows.push_back({row_start, (int)i});
+                row_start = (int)i;
+                cells = 0;
+              }
+              cells += w;
+              ++i;
+            }
+            row_w = cells;
+          } else {
+            row_start = (int)i;
+            row_w = tw;
+            i = j;
+          }
+        } else if (row_w + tw <= W) {
+          row_w += tw;
+          i = j;
+        } else {
+          // Word boundary: close the row BEFORE this token.
+          wrap_model_.rows.push_back({row_start, (int)i});
+          row_start = (int)i;
+          row_w = 0;  // reprocess the token as the next row's head
+        }
+      }
+      wrap_model_.rows.push_back({row_start, (int)N});
+    }
+    return wrap_model_;
+  }
+
+  /// @brief Multiline paint: rows top-down, no horizontal scroll; the
+  /// box height equals wrapped_line_count() so every row is visible.
+  void render_multiline(Buffer& buffer, const Color& base_fg,
+                        const Color& base_bg, const Color& text_fg,
+                        const Color& text_bg, bool focused) {
+    const auto& m = wrap_model();
+    const int rows_to_paint =
+        std::min((int)m.rows.size(), std::max(1, height));
+    for (int r = 0; r < rows_to_paint; ++r) {
+      const auto& range = m.rows[r];
+      int col = 0;
+      for (int ci = range.first; ci < range.second && col < width; ++ci) {
+        const auto& c = m.chars[ci];
+        Cell cell;
+        cell.content = c.content;
+        const bool sel = selection_state_.is_selected(ci);
+        if (sel) {
+          cell.bg_color = Theme::current().selection;
+          cell.fg_color = Color::contrast_color(cell.bg_color);
+        } else {
+          cell.bg_color = text_bg;
+          cell.fg_color = text_fg;
+        }
+        buffer.set(x + col, y + r, cell);
+        if (c.display_width == 2 && col + 1 < width) {
+          Cell skip;
+          skip.content = "";
+          skip.bg_color = cell.bg_color;
+          buffer.set(x + col + 1, y + r, skip);
+          col++;
+        }
+        col += std::max(1, c.display_width);
+      }
+      for (int d = col; d < width; ++d) {
+        Cell cell;
+        cell.content = empty_char;
+        cell.fg_color = base_fg;
+        cell.bg_color = base_bg;
+        buffer.set(x + d, y + r, cell);
+      }
+      // Cursor overlay on this row (cursor positions are char indices;
+      // a cursor AT a row end paints at the row's trailing edge).
+      if (focused &&
+          (int)cursor_char_pos_ >= range.first &&
+          (int)cursor_char_pos_ <= range.second) {
+        int ccol = 0;
+        for (int ci = range.first; ci < (int)cursor_char_pos_; ++ci)
+          ccol += std::max(1, m.chars[ci].display_width);
+        if (ccol < width) {
+          Color cc = cursor_color.resolve(Theme::current().primary);
+          Cell cur;
+          cur.bg_color = cc;
+          cur.fg_color = Theme::current().background;
+          cur.content = " ";
+          if ((int)cursor_char_pos_ < range.second)
+            cur.content = m.chars[cursor_char_pos_].content;
+          buffer.set(x + ccol, y + r, cur);
+        }
+      }
+    }
+  }
+
   // Undo/Redo state
   struct InputState {
     std::string value;
@@ -5149,8 +5352,8 @@ class Input : public Widget
   void save_undo_state() { undo_history_.push(get_current_state()); }
 
   void update_view_offset() {
-    if (width <= 0) {
-      view_offset_ = 0;
+    if (multiline || width <= 0) {
+      view_offset_ = 0;  // multiline wraps instead of scrolling
       return;
     }
     // Calculate cursor visual position
