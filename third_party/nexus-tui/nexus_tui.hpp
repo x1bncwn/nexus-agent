@@ -3488,6 +3488,7 @@ class Paragraph : public Widget {
     text = t;
     styled_content.clear();
     selection_state_.clear();
+    ++content_version_;  // wrap-layout cache: content changed
   }
 
   /// @brief Set styled text content, clearing any plain text
@@ -3495,39 +3496,85 @@ class Paragraph : public Widget {
     styled_content = st;
     text = st.plain_text();
     selection_state_.clear();
+    ++content_version_;  // wrap-layout cache: content changed
   }
 
   /// @brief If true, text can be selected and copied
   bool selectable = true;
 
+  // ---- nexus-tui patch: wrap-layout cache (2026-09-25; re-applied over
+  // upstream 2026-10-11). Upstream re-wraps, re-decodes every line, and
+  // rebuilds the span map on EVERY render — a 250ms timer repaint of a
+  // large live paragraph re-wrapped the full body 4x/sec (the 25%-CPU
+  // burn, operator-verified). Key: content_version_ (bumped by
+  // set_text/set_styled ONLY — direct writes to the public text /
+  // styled_content fields bypass the bump and would paint a stale
+  // layout) plus every layout input. wrap_computations_ is test-visible;
+  // the regression suite (tests/test_wrap_spans.cpp) pins the
+  // unchanged-repaint == zero-work contract.
+  struct SpanPos {
+    int first;
+    const TextSpan *second;  // points into styled_content.spans(); stable
+                             // while content_version_ is unchanged
+  };
+  size_t content_version_ = 1;
+  size_t cache_version_ = 0;
+  int cache_width_ = -1;
+  int cache_first_indent_ = -1;
+  int cache_hang_indent_ = -1;
+  bool cache_word_wrap_ = false;
+  bool cache_preserve_ws_ = false;
+  long long wrap_computations_ = 0;
+  std::vector<std::vector<CharInfo>> cache_line_chars_;
+  std::vector<SpanPos> cache_span_map_;
+  std::vector<CharInfo> cache_plain_chars_;
+
   void render(Buffer &buffer) override {
     const std::string &plain = text;
 
-    std::vector<std::string> lines;
-    if (word_wrap)
-      lines = wrap_text_static(plain, width, first_line_indent, hanging_indent,
-                               preserve_whitespace);
-    else {
-      std::istringstream stream(plain);
-      std::string line;
-      while (std::getline(stream, line)) lines.push_back(line);
+    if (cache_version_ != content_version_ || cache_width_ != width ||
+        cache_first_indent_ != first_line_indent ||
+        cache_hang_indent_ != hanging_indent ||
+        cache_word_wrap_ != word_wrap ||
+        cache_preserve_ws_ != preserve_whitespace) {
+      ++wrap_computations_;
+      cache_version_ = content_version_;
+      cache_width_ = width;
+      cache_first_indent_ = first_line_indent;
+      cache_hang_indent_ = hanging_indent;
+      cache_word_wrap_ = word_wrap;
+      cache_preserve_ws_ = preserve_whitespace;
+
+      std::vector<std::string> lines;
+      if (word_wrap)
+        lines = wrap_text_static(plain, width, first_line_indent,
+                                 hanging_indent, preserve_whitespace);
+      else {
+        std::istringstream stream(plain);
+        std::string line;
+        while (std::getline(stream, line)) lines.push_back(line);
+      }
+      cache_line_chars_.clear();
+      cache_line_chars_.reserve(lines.size());
+      for (const auto &l : lines)
+        cache_line_chars_.push_back(TextHelper::prepare_text_for_render(l));
+      cache_span_map_.clear();
+      if (!styled_content.empty()) {
+        int pos = 0;
+        for (const auto &span : styled_content.spans()) {
+          cache_span_map_.push_back({pos, &span});
+          pos += (int)TextHelper::prepare_text_for_render(span.text).size();
+        }
+      }
+      cache_plain_chars_ = TextHelper::prepare_text_for_render(plain);
     }
+
+    const auto &lines = cache_line_chars_;
+    const auto &plain_chars = cache_plain_chars_;
 
     bool has_styled = !styled_content.empty();
-    struct SpanPos {
-      int first;
-      const TextSpan *second;
-    };
-    std::vector<SpanPos> span_map;
-    if (has_styled) {
-      int pos = 0;
-      for (const auto &span : styled_content.spans()) {
-        span_map.push_back({pos, &span});
-        pos += (int)TextHelper::prepare_text_for_render(span.text).size();
-      }
-    }
+    std::vector<SpanPos> &span_map = cache_span_map_;
 
-    auto plain_chars = TextHelper::prepare_text_for_render(plain);
     int plain_visual_len = (int)plain_chars.size();
 
     auto get_span_at = [&](int pos) -> const TextSpan * {
@@ -3540,9 +3587,8 @@ class Paragraph : public Widget {
     int char_in_plain_offset = 0;
     for (int line_idx = 0; line_idx < (int)lines.size() && line_idx < height;
          ++line_idx) {
-      const std::string &line = lines[line_idx];
+      const auto &chars = lines[line_idx];
       int indent = (line_idx == 0) ? first_line_indent : hanging_indent;
-      auto chars = TextHelper::prepare_text_for_render(line);
 
       // Walk characters and visual columns separately: a character's cell
       // column is the sum of the display widths of all preceding characters
