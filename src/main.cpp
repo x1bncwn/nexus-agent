@@ -1658,7 +1658,8 @@ int main(int argc, char** argv) {
         paintLiveBlocks();
       }
     } else {
-      // (timer opt-out was inert in the fork — not re-applied; see AUDIT)
+      // (timer opt-out was inert in the fork — not re-applied; see the
+      // vendored README's dropped-set)
     }
   };
   TimerId tickTimer{};

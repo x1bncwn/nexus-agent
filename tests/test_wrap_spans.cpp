@@ -68,8 +68,7 @@ int main() {
         const std::string& c = b.get(x, y).content;
         if (!c.empty() && c != " ") painted += c;
       }
-    CHECK(painted == "alphabeta" || painted == "alphabetagamma" ||
-          painted.rfind("alphabeta", 0) == 0);
+    CHECK(painted == "alphabetagamma");  // exact: every wrapped line painted
   }
 
   // 3. Over-width tokens do NOT hard-split upstream — one long line;
@@ -82,27 +81,30 @@ int main() {
     if (!lines.empty()) CHECK(lines[0].size() == 70);
   }
 
-  // 4. Span colors land on their chars across a multibyte boundary:
-  //    "keep " red, "— real" blue — the em-dash cell and its successor
-  //    must be blue; the 'k' must be red. (The old bytes-vs-chars class.)
+  // 4. Span colors land on their chars across a MULTIBYTE boundary:
+  //    span 0 carries multibyte content ("αβγ— "), span 1 "real" — the
+  //    em-dash + Greek are in span 0, so a BYTE-counted span map would
+  //    start span 1 6 cells late (3 Greek chars = 6 UTF-8 bytes) and
+  //    paint span 1's color onto trailing/neighbor cells. Every span-0
+  //    char must be red, every span-1 char blue.
   {
     const Color red(255, 0, 0), blue(0, 0, 255);
     StyledText st;
-    st.colored("keep ", red);
-    st.colored("— real", blue);
+    st.colored("αβγ— ", red);
+    st.colored("real", blue);
     Paragraph p;
     p.set_styled(st);
     p.x = 0; p.y = 0; p.width = 20; p.height = 3;
     Buffer b(40, 5);
     p.render(b);
-    CHECK(b.get(0, 0).content == "k");
+    CHECK(b.get(0, 0).content == "α");
     CHECK(b.get(0, 0).fg_color == red);
-    CHECK(b.get(5, 0).content == "—");  // em-dash: its own cell
+    CHECK(b.get(3, 0).content == "—");   // 3 Greek chars, then the em-dash
+    CHECK(b.get(3, 0).fg_color == red);
+    CHECK(b.get(5, 0).content == "r");   // span 1 begins right after
     CHECK(b.get(5, 0).fg_color == blue);
-    CHECK(b.get(6, 0).content == " ");
-    CHECK(b.get(6, 0).fg_color == blue);
-    CHECK(b.get(7, 0).content == "r");
-    CHECK(b.get(7, 0).fg_color == blue);
+    CHECK(b.get(8, 0).content == "l");
+    CHECK(b.get(8, 0).fg_color == blue);
   }
 
   // 5. The cell after a width-2 glyph renders (upstream's adjacency fix).

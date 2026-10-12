@@ -3,7 +3,7 @@
 // ("macOS clipboard, base64 padding, and UTF-8 selection fixes", 2026-10)
 // Local patches are listed in the README beside this file — NOTHING else
 // lives in this header. Upstream semantics are the contract; local
-// patches exist only with a measured reason (see AUDIT.md).
+// patches exist only with a measured reason (see the README).
 #pragma once
 
 #ifdef _WIN32
@@ -2047,11 +2047,17 @@ class Terminal {
         fcntl(g_wakeup_pipe[1], F_SETFL, O_NONBLOCK);
       }
     }
-    // Enable mouse reporting (all motion) + SGR + Bracketed Paste +
-    // focus tracking (nexus-tui patch: ?1004 — emulators strip DECSET
-    // modes while unfocused; the soft keyboard's IME takes focus on
-    // every tap, and ESC[I focus-in re-arms the family in App::run).
-    write("\033[?1003h\033[?1006h\033[?1004h\033[?2004h");
+    // Enable mouse reporting + focus tracking (nexus-tui patch form).
+    // MEASURED on the primary deployment terminal: without the ?1000h
+    // master some Linux/Android terminals never forwarded mouse at all
+    // (taps produced zero events) — so the full family goes on:
+    // pre-clear 1003 (1000/1002/1003 are one family; last write wins),
+    // then 1000h + 1002h + 1003h (all-motion) + 1006h (SGR) + 1004h
+    // (focus tracking: emulators strip DECSET modes while unfocused —
+    // the soft keyboard's IME takes focus on every tap — and ESC[I
+    // focus-in re-arms, see App::run) + 2004h (bracketed paste).
+    write("\033[?1003l\033[?1000h\033[?1002h\033[?1003h\033[?1006h"
+          "\033[?1004h\033[?2004h");
 #endif
     write("\033[?1049h");  // Enable alternate screen buffer
     hideCursor();          // Hide cursor
@@ -2065,7 +2071,8 @@ class Terminal {
   static void rearmModes() {
 #ifndef _WIN32
     // write() is a member; rearm is static — emit directly (fork form).
-    std::cout << "\033[?1003h\033[?1006h\033[?1004h\033[?2004h";
+    std::cout << "\033[?1003l\033[?1000h\033[?1002h\033[?1003h\033[?1006h"
+                 "\033[?1004h\033[?2004h";
     std::cout.flush();
 #endif
   }
@@ -2091,9 +2098,8 @@ class Terminal {
       g_wakeup_event = NULL;
     }
 #else
-    write("\033[?1003l\033[?1006l\033[?1004l\033[?2004l");  // Disable mouse,
-                                                           // focus tracking,
-                                                           // bracketed paste
+    write("\033[?1003l\033[?1000l\033[?1002l\033[?1006l\033[?1004l"
+          "\033[?2004l");  // Disable mouse, focus tracking, bracketed paste
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &originalTermios);
 
     // Close wakeup pipe
@@ -5352,11 +5358,15 @@ class Input : public Widget
         cell.bg_color = base_bg;
         buffer.set(x + d, y + r, cell);
       }
-      // Cursor overlay on this row (cursor positions are char indices;
-      // a cursor AT a row end paints at the row's trailing edge).
-      if (focused &&
-          (int)cursor_char_pos_ >= range.first &&
-          (int)cursor_char_pos_ <= range.second) {
+      // Cursor overlay on this row. Cursor positions are char indices;
+      // a cursor AT a row end belongs to THIS row only when this is the
+      // final row — on interior rows the next row's `>= range.first`
+      // paints it (an unconditional `<= second` painted the cursor
+      // block on BOTH sides of a row boundary).
+      const bool at_row_end = (int)cursor_char_pos_ == range.second;
+      if (focused && (int)cursor_char_pos_ >= range.first &&
+          ((int)cursor_char_pos_ < range.second ||
+           (at_row_end && r == rows_to_paint - 1))) {
         int ccol = 0;
         for (int ci = range.first; ci < (int)cursor_char_pos_; ++ci)
           ccol += std::max(1, m.chars[ci].display_width);
@@ -7396,14 +7406,23 @@ class ScrollableVertical : public Container {
       if (handled) return true;
 
       // Handle scrollbar only for events within our bounds
+      // (nexus-tui patch: gated on focusable — set_focus() takes the
+      // STATIC focused_widget_ unconditionally; a non-focusable
+      // container (the app's transcript) must never self-focus or a
+      // tap steals the keyboard focus from the Input).
       if (handle_scrollbar_event(event, x, y, width, height, content_height,
                                  scroll_offset, is_dragging, false,
-                                 [this]() { set_focus(true); })) {
+                                 [this]() {
+                                   if (focusable) set_focus(true);
+                                 })) {
         return true;
       }
 
-      // Focus on Click only when clicking empty space within this container.
-      if (event.mouse_left()) {
+      // Focus on Click only when clicking empty space within this
+      // container (nexus-tui patch: same focusable gate — an
+      // unconditional set_focus(true) here stole the static focus
+      // holder on EVERY transcript tap; measured: typed text vanished).
+      if (focusable && event.mouse_left()) {
         if (event.x >= x && event.x < x + width && event.y >= y &&
             event.y < y + height) {
           set_focus(true);

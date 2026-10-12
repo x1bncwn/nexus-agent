@@ -52,14 +52,26 @@ Mechanics: upstream's `namespace cpptui` renamed to `namespace nexustui`
    App::run calls Terminal::rearmModes() on 1090 and dispatches through
    registered keys. Emulators strip DECSET modes while unfocused and the
    soft keyboard's IME takes focus on every tap — without the re-arm,
-   taps after the first IME pop never reach the app. Upstream's mouse
-   family (1003 all-motion + 1006 SGR) kept as-is.
+   taps after the first IME pop never reach the app. The mouse family
+   is the fork's measured full set (1000h + 1002h + 1003h + 1006h — the
+   ?1000h master was REQUIRED on the primary deployment terminal;
+   without it some Android terminals forwarded no mouse at all) and
+   ScrollableVertical's self-focus is `focusable`-gated (an ungated
+   set_focus stole the static keyboard focus holder on every transcript
+   tap).
 
 Dropped at re-vendor (upstream-superseded or dead): span-boundary char
 counting (upstream fixed natively), StyledText::colored_italic (unused),
 the span-native wrap/paint core (upstream render carries the wide-char
 adjacency fix; the cache in (1) covers the CPU), the fork's mouse DECSET
-enable (upstream's family is a superset), the ambiguous-width=2 table
-(reverted 2026-10-10: it broke the diff renderer's cursor-belief
+enable (replaced by the measured full family in (7)), the ambiguous-width=2
+table (reverted 2026-10-10: it broke the diff renderer's cursor-belief
 contract), width_safety//ruler (operator: hackism), mark_timer_no_render
 (structurally inert in the fork: run()'s local never re-read the member).
+
+ACCEPTED user-visible delta (upstream semantics): over-width tokens (an
+unbroken 70-char run at width 63) do NOT hard-split — upstream wraps them
+as one long line and the paint clips it at the width; the fork's dropped
+core used to hard-split by cells. Long URLs/paths/base64 in the transcript
+render clipped instead of flowing across rows. Re-add hard-split ONLY with
+an operator ruling (it would be a new patch (8), not a restoration).

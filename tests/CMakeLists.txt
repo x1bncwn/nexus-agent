@@ -152,9 +152,9 @@ target_include_directories(test_sse_adapter PRIVATE ${CMAKE_SOURCE_DIR}/src/core
 target_link_libraries(test_sse_adapter PRIVATE jsoncpp_lib)
 add_test(NAME sse_adapter COMMAND test_sse_adapter)
 
-# nexus-tui span-native wrapping core: the contract every transcript
-# paragraph depends on (colors follow their chars across wraps,
-# codepoints never split, tabs/CJK widths, content-exactness).
+# Upstream Paragraph contract pins (post-revendor): word-boundary wraps,
+# span colors across multibyte boundaries, wide-char adjacency, the
+# wrap-cache zero-work repaint, and content-exactness across wraps.
 add_executable(test_input_multiline EXCLUDE_FROM_ALL test_input_multiline.cpp)
 target_link_libraries(test_input_multiline PRIVATE nexustui::nexustui)
 add_test(NAME input_multiline COMMAND test_input_multiline)

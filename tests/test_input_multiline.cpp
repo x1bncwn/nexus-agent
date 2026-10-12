@@ -145,12 +145,9 @@ int main() {
     in.set_value("aa bb cc dd ee");
     auto rows = rowsOf(in);
     for (size_t r = 1; r < rows.size(); ++r) {
-      const std::string v = "aa bb cc dd ee";
-      (void)v;
+      // Contiguous non-empty ranges (leading-space rows are pinned by
+      // the explicit range assertions below).
       CHECK(rows[r].second > rows[r].first);
-      // The row's first char must be a word char — a leading space
-      // means the pair-token rule broke.
-      CHECK(rows[r].second - rows[r].first > 0);
       CHECK(rows[r].first < 15);
     }
     // 6-cell rows: "aa bb " (6) / "cc dd " (6) / "ee" — words lead rows.
