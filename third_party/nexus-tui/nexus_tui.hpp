@@ -1679,6 +1679,17 @@ class VTParser {
       } else {
         // Final byte
         state_ = State::Start;
+        // nexus-tui patch: focus tracking (?1004). ESC[I = focus-in,
+        // ESC[O = focus-out — synthesized as keys 1090/1091 so App::run
+        // can re-arm the mouse DECSET family (emulators strip modes
+        // while unfocused; the soft keyboard's IME takes focus on every
+        // tap). No other standard CSI sequence ends in a bare I/O.
+        if (c == 'I' || c == 'O') {
+          Event ev;
+          ev.type = EventType::Key;
+          ev.key = (c == 'I') ? 1090 : 1091;
+          return ev;
+        }
         return parseCSI(buffer_);
       }
     } else if (state_ == State::MouseX10) {
@@ -2036,12 +2047,27 @@ class Terminal {
         fcntl(g_wakeup_pipe[1], F_SETFL, O_NONBLOCK);
       }
     }
-    write("\033[?1003h\033[?1006h\033[?2004h");  // Enable mouse reporting (all
-                                                 // motion) + SGR + Bracketed
-                                                 // Paste
+    // Enable mouse reporting (all motion) + SGR + Bracketed Paste +
+    // focus tracking (nexus-tui patch: ?1004 — emulators strip DECSET
+    // modes while unfocused; the soft keyboard's IME takes focus on
+    // every tap, and ESC[I focus-in re-arms the family in App::run).
+    write("\033[?1003h\033[?1006h\033[?1004h\033[?2004h");
 #endif
     write("\033[?1049h");  // Enable alternate screen buffer
     hideCursor();          // Hide cursor
+  }
+
+  /// nexus-tui patch: re-arm ALL DECSET modes (opentui
+  /// restoreTerminalModes). Terminal emulators strip mouse modes while
+  /// the window is unfocused — on soft-keyboard terminals the IME
+  /// takes focus on every tap, so by focus-in the app is mute. Called
+  /// on every ESC[I (key 1090) from App::run.
+  static void rearmModes() {
+#ifndef _WIN32
+    // write() is a member; rearm is static — emit directly (fork form).
+    std::cout << "\033[?1003h\033[?1006h\033[?1004h\033[?2004h";
+    std::cout.flush();
+#endif
   }
 
   /// @brief Restore the terminal to its original state (canonical mode)
@@ -2065,8 +2091,9 @@ class Terminal {
       g_wakeup_event = NULL;
     }
 #else
-    write("\033[?1003l\033[?1006l\033[?2004l");  // Disable mouse and bracketed
-                                                 // paste
+    write("\033[?1003l\033[?1006l\033[?1004l\033[?2004l");  // Disable mouse,
+                                                           // focus tracking,
+                                                           // bracketed paste
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &originalTermios);
 
     // Close wakeup pipe
@@ -16930,6 +16957,24 @@ class App {
 
       while (max_batch-- > 0) {
         Event event = term.readEvent(time_left);
+
+        // nexus-tui patch: focus-in re-arms the mouse DECSET family.
+        // Emulators strip DECSET modes while unfocused (soft-keyboard
+        // terminals unfocus on EVERY tap via the IME); without the
+        // re-arm, taps after the first IME pop are terminal-local and
+        // never reach the app. ALSO dispatch through registered keys
+        // (consume=false semantics) so chat apps re-focus their prompt
+        // Input on soft-keyboard wake — the event still falls through
+        // to normal dispatch (no `continue`).
+        if (event.is_key_event() && event.key == 1090) {
+          Terminal::rearmModes();
+          KeyBinding kv = {event.key, event.ctrl, event.alt, event.shift};
+          auto it = key_events_.find(kv);
+          if (it != key_events_.end()) {
+            it->second.callback();
+            needs_render = true;
+          }
+        }
 
         if (event.type == EventType::None) {
           break;  // No more events (or timeout)
