@@ -720,7 +720,11 @@ int main(int argc, char** argv) {
   input->multiline = true;
   auto prompt_box = std::make_shared<Horizontal>();
   auto prompt_right_pad = std::make_shared<Label>(StyledText(" "));
-  prompt_right_pad->fixed_width = 1;  // symmetric padding: rail 1 / pad 1
+  // Operator spec (2026-10-11): the input wraps at 64 columns on a
+  // 67-col screen — text spans cols 1..64, the rail owns col 0, and
+  // TWO columns stay clear at the right edge (padding you can see,
+  // and nothing can read as touching the edge).
+  prompt_right_pad->fixed_width = 2;
   prompt_right_pad->selectable = false;
   prompt_right_pad->focusable = false;
   prompt_box->fixed_height = 1;
