@@ -1612,6 +1612,15 @@ int main(int argc, char** argv) {
       }
     }
     if (!liveReply.empty() && !dupHold) {
+      // Operator rule (2026-10-12): NOTHING renders beneath an ACTIVE
+      // thinking block. The reasoning→content transition inside one
+      // stream is a segment boundary — park the live segment BEFORE
+      // painting reply content, so the block above the reply is
+      // fixed-height (its growth was shoving the reply down the screen
+      // mid-read). Reasoning that arrives AFTER the reply re-opens a
+      // fresh segment at the tail (below the reply) — chronological
+      // order holds. Repro: scripts/loadtest MODE=ordermix.
+      if (thinkHeaderPara) collapseThinking();
       if (!liveReplyPara) {
         // Live reply stream paints inside a "● " gutter row; only the body
         // paragraph updates per delta. Markdown roles render live too —

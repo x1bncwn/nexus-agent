@@ -26,6 +26,7 @@ _dupe_pass = 0
 _mixed_pass = 0
 _toolslow_pass = 0
 _thinklong_sent = False
+_ordermix_pass = 0  # ordermix: 0 = message+tools round, 1 = reasoning round
 _jobsnotice_pass = 0
 _pass_lock = threading.Lock()  # M10: counters race under
                                # ThreadingHTTPServer otherwise
@@ -201,6 +202,76 @@ class Handler(BaseHTTPRequestHandler):
                 body, tailfrag = call[:-frag], call[-frag:]
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'ordermix':
+            # Live-order regression pin (2026-10-12): replicates the
+            # operator's turn — pass 0 streams a MESSAGE + two fast tool
+            # calls; pass 1 streams LONG reasoning (~8s drip) then a
+            # final message. The live UI must paint the reasoning block
+            # BELOW the pass-0 rows (tool rows + reply row) the whole
+            # time; the settled order equals the live order.
+            global _ordermix_pass
+            with _pass_lock:
+                which = _ordermix_pass
+                _ordermix_pass += 1
+            if which == 0:
+                call = json.dumps({
+                    'messages': [{'message':
+                                  'Round one message: the reply row that '
+                                  'must stay ABOVE the reasoning block.'}],
+                    'tool_calls': [
+                        {'id': 'c1', 'name': 'think',
+                         'arguments': json.dumps({'thought': 'one'})},
+                        {'id': 'c2', 'name': 'think',
+                         'arguments': json.dumps({'thought': 'two'})}]})
+            else:
+                paras = []
+                for i in range(30):
+                    paras.append('Order-block %d of the long second-round '
+                                 'reasoning stream, enough words to wrap a '
+                                 'few rows at the pane width so the block '
+                                 'is tall and its position is obvious '
+                                 'against the rows above it.' % i)
+                call = envelope('\n\n'.join(paras) +
+                                '\n\nRound two final message.')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                if which == 1:
+                    # OVERLAP is the bug condition (operator's live GLM
+                    # turns interleave reasoning AND content deltas in one
+                    # stream): reasoning keeps dripping WHILE the content
+                    # envelope streams beneath/around it.
+                    body, tailfrag = call[:-frag], call[-frag:]
+                    for i in range(0, len(body), frag):
+                        self._send(sse_chunk(content=body[i:i + frag]).encode())
+                        if i % (frag * 4) == 0:
+                            self._send(sse_chunk(
+                                reasoning='Overlap reasoning %d keeps '
+                                          'dripping while the reply '
+                                          'content streams, growing the '
+                                          'active thinking block under '
+                                          'live-turn conditions.\n\n' % i
+                            ).encode())
+                        time.sleep(0.03)
+                    self._send(sse_chunk(content=tailfrag, finish='stop',
+                                         usage=usage_payload()).encode())
+                    self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+                    return
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                    time.sleep(0.01)
                 self._send(sse_chunk(content=tailfrag, finish='stop',
                                      usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
