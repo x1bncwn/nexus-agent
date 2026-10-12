@@ -734,8 +734,14 @@ int main(int argc, char** argv) {
 
   input->on_change = [&, input, prompt_box](const std::string& v) {
     // Row count from the ENGINE (word-wrap, cached model) — the same
-    // number the render paints, never a second opinion.
+    // number the render paints, never a second opinion. Rail AND pad
+    // track it too: their flex share is ZERO once the input's
+    // fixed_height consumes the box (distribute_flex), which left the
+    // wrapped rows' pad columns unpainted — the "black bar at the
+    // right edge of the wrapped line" (operator report).
     input->fixed_height = std::max(1, input->wrapped_line_count());
+    prompt_rail->fixed_height = input->fixed_height;
+    prompt_right_pad->fixed_height = input->fixed_height;
     prompt_box->fixed_height = input->fixed_height;
   };
 
@@ -750,6 +756,11 @@ int main(int argc, char** argv) {
         input->has_focus() ? Theme::current().border_focus : Theme::current().border;
     prompt_rail->bg_color = rail;
     status_rail->bg_color = rail;
+    // Operator ruling: the input ROW renders edge-to-edge in the input
+    // panel background; only the TEXT is inset (wraps at 64). The pad
+    // columns carry input_bg — NOT the terminal black (black bar) and
+    // NOT the rail tint (the row must read as one grey panel).
+    prompt_right_pad->bg_color = Theme::current().input_bg;
   };
   bool lastFocused = true;  // cache so we only repaint on a real transition
 
