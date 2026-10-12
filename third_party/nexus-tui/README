@@ -60,6 +60,16 @@ Mechanics: upstream's `namespace cpptui` renamed to `namespace nexustui`
    set_focus stole the static keyboard focus holder on every transcript
    tap).
 
+8. (2026-10-12) readRawEvent: stdin CO-PRIORITY with the wake pipe.
+   The stock code returns Wakeup the moment the pipe has data and never
+   reads stdin — during a streaming post flood (a delta per ~30ms) the
+   pipe is always full and every read returns Wakeup: keystrokes starve
+   for the whole flood (measured: two Ctrl+T processed 8s late in one
+   burst, after the stream ended; also broke mid-stream /thinking and
+   steering under load). Drain the pipe, but when stdin is ALSO ready,
+   deliver the real input first — its own dispatch sets needs_render,
+   which is all the Wakeup carried.
+
 Dropped at re-vendor (upstream-superseded or dead): span-boundary char
 counting (upstream fixed natively), StyledText::colored_italic (unused),
 the span-native wrap/paint core (upstream render carries the wide-char

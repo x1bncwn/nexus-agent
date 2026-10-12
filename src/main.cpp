@@ -1963,6 +1963,30 @@ int main(int argc, char** argv) {
         std::lock_guard<std::mutex> lk(feed.m);
         feed.dirty = true;
       }
+      if (!showThinking) {
+        // HIDE mid-stream: clear the live body paras NOW. Without this
+        // the last show-mode paint lingers as a frozen block (hide mode
+        // paints no body, so nothing ever replaces it). Hidden paras
+        // are skipped by the layout — no blank rows; the show-mode paint
+        // re-arms visible on the next delta. (The first attempt at this
+        // fix "failed" only because the keystroke starved behind the
+        // wake-pipe flood — fixed in the vendored readRawEvent.)
+        if (thinkTailPara) {
+          thinkTailPara->set_styled(StyledText());
+          thinkTailPara->visible = false;
+        }
+        if (thinkingPara) {
+          thinkingPara->set_styled(StyledText());
+          thinkingPara->visible = false;
+        }
+        // Reset the render cache: re-expanding mid-stream rebuilds the
+        // closed blocks from the full liveBody (one-time O(body) pass
+        // on a user-triggered event — the per-delta contract resumes
+        // immediately after).
+        reasonSpansCache = StyledText();
+        reasonRenderedUpTo.clear();
+        reasonClosedDirty = false;
+      }
       paintLiveBlocks();
     }
   };

@@ -2731,15 +2731,24 @@ class Terminal {
         return event;
       }
 
-      // Check if wakeup pipe is readable
+      // nexus-tui patch (2026-10-12): stdin co-priority with the wake
+      // pipe. The stock code returns Wakeup the moment the pipe has
+      // data and never reads stdin — during a streaming post flood (a
+      // delta per ~30ms) the pipe is always full and keystrokes STARVE
+      // for the whole flood (measured: two Ctrl+T processed 8s late in
+      // one burst, after the stream ended). Drain the pipe, but when
+      // stdin is ALSO ready fall through and deliver the real input —
+      // its own dispatch sets needs_render, which is all the Wakeup
+      // carried anyway.
       if (g_wakeup_pipe[0] != -1 && FD_ISSET(g_wakeup_pipe[0], &fds)) {
-        // Drain the pipe
         char buf[64];
         while (read(g_wakeup_pipe[0], buf, sizeof(buf)) > 0) {
         }
-
-        event.type = EventType::Wakeup;
-        return event;
+        if (!FD_ISSET(STDIN_FILENO, &fds)) {
+          event.type = EventType::Wakeup;
+          return event;
+        }
+        // stdin ready too: fall through to its read loop below.
       }
     }
 
