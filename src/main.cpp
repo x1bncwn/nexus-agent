@@ -400,16 +400,11 @@ int main(int argc, char** argv) {
 
   Theme::set_theme(nexus::themeFromName(cfg.theme));
   App app;
-  // ui.width_safety (config): the phone terminal reports more columns
-  // than it physically renders (TIOCGWINSZ 67, physical 65 in the
-  // failing state); every app row then clips at the right edge
-  // mid-glyph. The /ruler reading sets the knob. Default 0 = stock.
-  // revendor: width_safety seam restored in Task 4
   // Single-keyboard-consumer app (opencode `autoFocus: false` pattern):
   // the Input is the ONLY keyboard consumer — taps must never move or
   // clear focus. Tap-to-expand, scrolling, dialogs all work; typing
   // always lands in the input.
-  // revendor: focus_on_click seam restored in Task 4
+  app.focus_on_click = false;  // taps never steal Input focus
 
   // --- agent core (constructed before the TUI so the status bar can read it) --
   agent::Agent agent(cfg);
@@ -465,7 +460,7 @@ int main(int argc, char** argv) {
     pad->selectable = false;
     pad->focusable = false;
   }
-  // revendor: scrollbar_visible_ seam restored in Task 4
+  transcript->scrollbar_visible_ = false;  // no glyphs, no reserve
   convo_pad->add(left_pad);
   convo_pad->add(transcript);
   convo_pad->add(right_pad);
@@ -1648,7 +1643,7 @@ int main(int argc, char** argv) {
         paintLiveBlocks();
       }
     } else {
-      // revendor: mark_timer_no_render restored in Task 4
+      // (timer opt-out was inert in the fork — not re-applied; see AUDIT)
     }
   };
   TimerId tickTimer{};
@@ -1949,33 +1944,7 @@ int main(int argc, char** argv) {
     }
   };
 
-  // Physical-width probe (2026-10-10 right-edge forensics): paints a
-  // full-transcript-width ruler — '|' every 10 columns, unit digits
-  // between. Read the LAST VISIBLE marker off the PHYSICAL screen (soft
-  // kb both states): it names the truly-rendered column count. App
-  // belief == what the ruler BELIEVES it painted; any shortfall is
-  // reported-vs-physical terminal desync, which sets the right margin.
-  // Pure ASCII — no glyph-width ambiguity can pollute the reading.
-  // Bound to Ctrl+R as well as /ruler: the soft-keyboard-CLOSED state
-  // has no way to type a slash command.
-  auto runRuler = [&]() {
-    // Ruler at FULL transcript width, ']' as its LAST character: the
-    // terminator makes completeness self-evident — ']' visible == the
-    // content zone's right edge physically renders (safety sufficient);
-    // cut before it == still clipping (bump ui.width_safety by the
-    // shortfall). Pure ASCII — no glyph-width ambiguity.
-    const int w = transcript->width;
-    std::string r;
-    for (int i = 0; i < w; ++i)
-      r += (i % 10 == 0) ? '|' : (char)('0' + (i % 10));
-    if (!r.empty()) r.back() = ']';
-    appendPara(StyledText().colored(r, theme.secondary));
-    const auto [cols, rows] = Terminal::getSize();
-    appendLine("·cmd", "app " + std::to_string(cols) + "x" +
-                           std::to_string(rows) + " · transcript " +
-                           std::to_string(w) + " · safety " +
-                           std::to_string(cfg.uiWidthSafety));
-  };
+
   const std::vector<SlashCommand> kSlashCommands = {
       {"/init", "", "/init",
        [&](const std::string&) {
@@ -1987,8 +1956,7 @@ int main(int argc, char** argv) {
           agent.compactNow();
           appendLine("·cmd", "compacting conversation context…");
         }},
-      {"/ruler", "", "/ruler",
-       [&](const std::string&) { runRuler(); }},
+
       {"/thinking", "", "/thinking",
        [&](const std::string&) {
          // opencode's thinking mode cycle: show -> hide -> show. The
@@ -2338,8 +2306,6 @@ int main(int argc, char** argv) {
   // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
   // 20, which never matches).
   app.register_key('t', toggleThinking, /*ctrl=*/true);
-  // Ruler on Ctrl+R: the soft-kb-CLOSED state cannot type /ruler.
-  app.register_key('r', runRuler, /*ctrl=*/true);
   // Ctrl+P opens the command palette (/help) — the "ctrl+p commands" hint.
   auto openCommands = [&]() {
     appendLine("·help",

@@ -207,9 +207,14 @@ struct TextHelper {
         (codepoint >= 0x3300 && codepoint <= 0x33FF) ||
         (codepoint >= 0xFE30 && codepoint <= 0xFE4F) ||
         (codepoint >= 0x1F300 && codepoint <= 0x1F9FF) ||
-        (codepoint >= 0x1FA00 && codepoint <= 0x1FAFF) ||
-        (codepoint >= 0x2600 && codepoint <= 0x26FF) ||
-        (codepoint >= 0x2700 && codepoint <= 0x27BF)) {
+        (codepoint >= 0x1FA00 && codepoint <= 0x1FAFF)) {
+      // nexus-tui patch: Misc Symbols (2600-26FF) and Dingbats
+      // (2700-27BF) REMOVED from the wide list — they are East-Asian
+      // AMBIGUOUS and the primary deployment terminal renders them
+      // 1-cell (measured); counting them 2 desynced the diff renderer
+      // per glyph (interleaved "❯w", "Kp4" fragments on repaint).
+      // Genuine wide emoji (1F300+) stay 2. The stock 3-glyph narrow
+      // override (✓ ✗ ⚠) above stays.
       return 2;
     }
     return 1;
@@ -278,6 +283,21 @@ struct TextHelper {
     std::vector<CharInfo> chars;
     size_t pos = 0;
     while (pos < text.size()) {
+      // nexus-tui patch: expand TABs to 4 spaces BEFORE decoding — a raw
+      // '\t' CharInfo lands in the cell grid with width 0, and when the
+      // diff renderer emits that byte the TERMINAL jumps to its own tab
+      // stop, shifting every following cell on the line. Never emit
+      // control characters into the grid.
+      if (text[pos] == '\t') {
+        for (int i = 0; i < 4; ++i) {
+          CharInfo sp;
+          sp.content = " ";
+          sp.display_width = 1;
+          chars.push_back(sp);
+        }
+        ++pos;
+        continue;
+      }
       uint32_t codepoint;
       int byte_len;
       if (utf8_decode_codepoint(text, pos, codepoint, byte_len)) {
@@ -7229,6 +7249,12 @@ class ScrollableVertical : public Container {
 
   int scroll_offset = 0;     ///< Current vertical scroll position
   int content_height = 0;    ///< Total height of content
+  /// nexus-tui patch: paint the thumb glyphs? When false the scrollbar
+  /// is invisible AND the layout column is NOT reserved — measure
+  /// width == paint width for every child (the app hides its scrollbar;
+  /// an invisible-but-reserved column cost a column of content for no
+  /// reason). Default true = upstream stock behavior.
+  bool scrollbar_visible_ = true;
   bool is_dragging = false;  ///< Internal state for scrollbar dragging
 
   void render(Buffer &buffer) override {
@@ -7239,8 +7265,10 @@ class ScrollableVertical : public Container {
 
     // Draw Scrollbar if needed
     if (content_height > height && height > 0) {
-      render_scrollbar(buffer, x + width - 1, y, height, scroll_offset,
-                       content_height, true);
+      if (scrollbar_visible_) {
+        render_scrollbar(buffer, x + width - 1, y, height, scroll_offset,
+                         content_height, true);
+      }
     }
 
     buffer.pop_clip();
@@ -7271,7 +7299,9 @@ class ScrollableVertical : public Container {
     }
 
     int effective_width = width;
-    if (show_scrollbar) {
+    // scrollbar_visible_ == no reservation: the column is reserved only
+    // when the thumb actually paints (nexus-tui patch — see the member).
+    if (show_scrollbar && scrollbar_visible_) {
       effective_width = width - 1;
       if (effective_width < 0) effective_width = 0;
     }
@@ -16721,6 +16751,13 @@ class App {
     if (quit_app) quit_app();
   }
 
+  // nexus-tui patch: global click-to-focus gate (default true = stock
+  // behavior). Chat apps with a single keyboard consumer set false —
+  // taps then never move/clear focus (upstream treats non-focusable
+  // hits as "empty space" and nulls focused_widget_, vanishing typed
+  // text on the phone's touch keyboard).
+  bool focus_on_click = true;
+
   void run(std::shared_ptr<Widget> root) {
     Terminal term;
     term.drainInputBuffer();  // Clear stale events from initialization
@@ -17131,8 +17168,11 @@ class App {
               }
             }
 
-            // Global Click-to-Focus
-            if (event.mouse_left()) {
+            // Global Click-to-Focus (nexus-tui patch: gated by
+            // focus_on_click — chat apps with a single keyboard consumer
+            // set it false; without the gate, a tap on inert transcript
+            // content cleared focus and typed text vanished).
+            if (focus_on_click && event.mouse_left()) {
               std::shared_ptr<Widget> clicked_widget = nullptr;
               bool modal_blocking = false;
 
