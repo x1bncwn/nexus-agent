@@ -1629,11 +1629,12 @@ int main(int argc, char** argv) {
       nexus::appendSpans(liveBody, nexus::renderMarkdown(liveReply, miniTheme(),
                                               theme.foreground, nullptr, 1.0));
       liveReplyPara->set_styled(liveBody);
-      // Even margins (2026-10-10): the convo frame is [pad 1][transcript]
-      // [pad 1] — filling the FULL transcript width gives symmetric 1/1
-      // margins. The old -2 double-reserved the (invisible) scrollbar
-      // column twice: right margin 3 vs left 1.
-      fitPara(liveReplyPara, transcript->width);
+      // Measure at the PAINT width: the body lives in a "● " gutter row
+      // (layout gives it width-2). The old full-width measure undercounted
+      // wrapped lines and the render's `line_idx < height` clipped the
+      // reply tail — the "-2" removed by the 2026-10-10 even-margins
+      // change was (unknowingly) compensating for exactly this gutter.
+      fitPara(liveReplyPara, transcript->width - 2);
       if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
     }
   };
@@ -1734,7 +1735,13 @@ int main(int argc, char** argv) {
                         nexus::renderMarkdown(ev.text, miniTheme(),
                                     theme.foreground, nullptr, 1.0));
             liveReplyPara->set_styled(finalBody);
-            fitPara(liveReplyPara, transcript->width);  // even margins
+            // Measure at the row the PAINT uses: the reply body lives in
+            // a "● " gutter row — the layout gives it width-2 while the
+            // old full-width measure UNDERCOUNTED wrapped lines and the
+            // render's `line_idx < height` clipped the reply tail
+            // (operator: "we only saw to '+ NAVIGATOR'" — log had the
+            // full envelope).
+            fitPara(liveReplyPara, transcript->width - 2);
             if (liveReplyRow)
               liveReplyRow->fixed_height = liveReplyPara->fixed_height;
             liveConsumed = true;

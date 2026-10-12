@@ -207,6 +207,45 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        if mode == 'longreply':
+            # Reply-tail rendering pin (2026-10-12): a long PROSE reply
+            # (word-wrappable lines, not an unbroken token) with marked
+            # head/tail. The measure/paint width class the reply-row
+            # height depends on: a gutter-hosted body measured one width
+            # but painted narrower accumulates extra wrapped lines the
+            # height never counted — the tail clipped invisibly (the
+            # operator's "+ NAVIGATOR" report; log had the full envelope).
+            import textwrap as _tw
+            paras = []
+            for i in range(24):
+                body = (
+                    'Section %d of the long-reply regression body. It is '
+                    'ordinary prose with words that wrap at word '
+                    'boundaries, long enough to cover several viewport '
+                    'heights when rendered, so any mismatch between the '
+                    'measured row height and the painted wrap shows up '
+                    'as missing tail rows rather than a subtle shift.' % i)
+                paras.append('\n\n'.join(_tw.wrap(body, 72)))
+            call = envelope('HEAD-LONGREPLY\n\n' + '\n\n'.join(paras) +
+                            '\n\nTAIL-LONGREPLY-END')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                    time.sleep(0.01)
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if mode == 'bigreply':
             # Output-surfacing bound pin: a single ~100KB envelope reply.
             big = 'B' * 100000
