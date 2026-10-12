@@ -1,35 +1,65 @@
-cpp-tui fork patches (nexus-tui) — every patch with its reason:
+nexus-tui — vendored fork of jonoton/cpp-tui.
+Upstream base: d7a4d0b4856a642fa8d2f738a9404cf613da3d1f ("macOS clipboard,
+base64 padding, and UTF-8 selection fixes", 2026-10). Upstream semantics are
+the contract: every deviation below exists ONLY with a measured reason.
+The 2026-10-11 re-vendor replaced a drifted 10-patch fork with this minimal
+set (audit: git history; the classification table lived in AUDIT.md pre-fold).
 
-1. Paragraph/TextList span boundaries count CHARS not bytes (multibyte
-   glyphs shifted colors otherwise).
-2. StyledText::colored_italic.
-3. Span-native wrap/paint core: wrap_text_static consumes the styled
-   stream; wrap and paint see identical cells; preserve_ws accepted but
-   ignored (whitespace always preserved).
-4. content_version_-keyed wrap cache in Paragraph (carry the full
-   reasoning body per delta without O(n^2) re-wrap).
-5. App::focus_on_click (default true; chat apps set false).
-6. ClickableParagraph (widget-local tap anchor; drags bubble for touch
-   scroll).
-7. Mouse DECSET 1000/1002/1003/1006 enable.
-8. (2026-10-10, REVERTED same day) char_display_width: ambiguous-width
-   glyphs counted 2 cells — theorized from a phone right-edge clip.
-   WRONG, reverted: the diff renderer advances its cursor belief by the
-   app's width table (cur_x = x + utf8_display_width(content)), so a
-   table/terminal disagreement desyncs every later cell and leaves the
-   row tail unwritten (66-col status row: believed 66 painted, wrote
-   60 — 4 "│" + "●" counted 2, rendered 1). The original clip evidence
-   was ASCII lines, which a glyph theory cannot explain. Stock narrow
-   table is upstream's contract (proven by its own examples); no width
-   classes without a physical-terminal measurement first.
-9. (2026-10-10) ScrollableVertical: the scrollbar column is reserved
-   ONLY when scrollbar_visible_ (invisible scrollbar == no reservation;
-   measure width == paint width for all callers). Layout-only; the diff
-   renderer is not involved. Verified live in tmux at 60/80/100 cols.
-10. (2026-10-11) Terminal::width_safety_ + set_width_safety(): getSize()
-   returns the reported width minus a runtime-settable column deficit
-   (default 0 = stock). Some terminals report more columns via
-   TIOCGWINSZ than they physically render (measured on the phone:
-   reports 67; two truncations each lost exactly the last-column
-   glyph). The app sets it from config ui.width_safety, sized by the
-   /ruler reading. Policy lives in the app, not the library.
+Mechanics: upstream's `namespace cpptui` renamed to `namespace nexustui`
+(including its internal self-references) so app code compiles unchanged.
+
+1. (2026-09-25, re-applied 2026-10-11 over upstream) Paragraph wrap-layout
+   cache: key = content_version_ (set_text/set_styled ONLY — direct writes
+   to the public text/styled_content bypass the bump) + width + indents +
+   word_wrap + preserve_ws; cached = wrapped lines (per-line CharInfo),
+   span map, plain chars. Upstream re-wraps + re-decodes + rebuilds the
+   span map on EVERY render — a 250ms tick repaint of a large live
+   paragraph burned 25% CPU (operator-verified). wrap_computations_ is
+   test-visible; tests/test_wrap_spans.cpp pins the zero-work repaint.
+
+2. (2026-10-11 re-implementation) Input multiline word-wrap engine: pair-
+   token wrap (a word + its trailing whitespace wrap as one unit — wrapped
+   rows begin with words), exact char-range row projection (cursor/
+   selection math stays per-CHAR on the value), cached model (rebuilds
+   only on value/width change), cursor (row,col) mapping, no horizontal
+   scroll when multiline. The 2026-09 fork engine char-wrapped at the
+   screen edge with no padding and a separate app-side row counter that
+   disagreed with the paint. tests/test_input_multiline.cpp pins it.
+
+3. (2026-09 fork, re-applied) App::focus_on_click (default true = stock).
+   Chat apps with a single keyboard consumer set false — upstream treats
+   non-focusable hits as "empty space" and nulls focused_widget_, so a
+   tap on inert transcript content vanished typed text.
+
+4. (2026-10-10, re-applied) ScrollableVertical::scrollbar_visible_ — the
+   scrollbar column is reserved ONLY when the thumb actually paints.
+   Invisible-scrollbar apps keep measure width == paint width.
+
+5. (fork-era, re-applied) TAB expansion to 4 spaces in prepare_text_for_
+   render — a raw '\t' CharInfo lands in the grid at width 0 and the diff
+   renderer then emits the control byte; the TERMINAL jumps to its own
+   tab stop, shifting every following cell on the line. Never emit
+   control characters into the grid.
+
+6. (fork-era, re-applied) Misc Symbols (2600-26FF) + Dingbats (2700-27BF)
+   REMOVED from the wide list — EAW-AMBIGUOUS, rendered 1-cell on the
+   primary deployment terminal (measured); counted-2 desynced the diff
+   renderer per glyph ("❯w", "Kp4" fragments). Genuine emoji (1F300+)
+   stay wide; upstream's ✓✗⚠ narrow override stays.
+
+7. (2026-09 fork, re-applied) Focus-in DECSET re-arm: ?1004 focus tracking
+   joins the enable/disable family; ESC[I/O synthesize keys 1090/1091;
+   App::run calls Terminal::rearmModes() on 1090 and dispatches through
+   registered keys. Emulators strip DECSET modes while unfocused and the
+   soft keyboard's IME takes focus on every tap — without the re-arm,
+   taps after the first IME pop never reach the app. Upstream's mouse
+   family (1003 all-motion + 1006 SGR) kept as-is.
+
+Dropped at re-vendor (upstream-superseded or dead): span-boundary char
+counting (upstream fixed natively), StyledText::colored_italic (unused),
+the span-native wrap/paint core (upstream render carries the wide-char
+adjacency fix; the cache in (1) covers the CPU), the fork's mouse DECSET
+enable (upstream's family is a superset), the ambiguous-width=2 table
+(reverted 2026-10-10: it broke the diff renderer's cursor-belief
+contract), width_safety//ruler (operator: hackism), mark_timer_no_render
+(structurally inert in the fork: run()'s local never re-read the member).
