@@ -20,7 +20,6 @@
 #include "tui/theme.h"
 #include "tui/mini_highlight.h"
 #include "tui/clickable_paragraph.h"
-#include "tui/reply_dupe_tracker.h"
 
 using namespace nexustui;
 
@@ -929,14 +928,6 @@ int main(int argc, char** argv) {
   /// content-arrival park. Later reasoning bursts merge into ONE live
   /// segment below the reply and park at the next round boundary.
   bool replyParkArmed = true;
-  // Verbatim re-emit suppression (2026-10-02): GLM sometimes restates its
-  // own pre-tool commentary as the turn's final message — the operator sees
-  // the same paragraph twice. While the live stream stays a byte-prefix of
-  // the previous round's SETTLED reply, painting is held; an exact match at
-  // settle suppresses the block entirely. Divergence paints everything held.
-  std::string lastSettledReply;   // settle-time comparison
-  nexus::ReplyDupeTracker dupeTracker;
-  bool dupHold = false;           // mirrors tracker state
 
   // Collapsible thinking blocks (claudex pattern): while the model thinks the
   // block is a live header only; on turn end it collapses to a one-line
@@ -1386,6 +1377,17 @@ int main(int argc, char** argv) {
       // FRESH block below those (think → act → think → act). No-op when
       // no thinking block is live (collapseThinking early-returns).
       collapseThinking();
+      // ROUND BOUNDARY: clear the streamed-envelope buffer. THE
+      // duplicate-reply root cause (live-proven 2026-10-12): feed.content
+      // accumulated across rounds, liveReplyText() anchors the FIRST
+      // message in the buffer, so every later round's fresh live row
+      // re-extracted and repainted round-1's message verbatim (the log
+      // showed the text in ONE envelope only — our accumulation, not a
+      // model re-emit). Each round's stream must anchor its OWN envelope.
+      {
+        std::lock_guard<std::mutex> lk(feed.m);
+        feed.content.clear();
+      }
       // SETTLE the live reply row: its streamed content is final for
       // this envelope (already processed by the operator). Consumed +
       // handle-dropped so the turn's FINAL ReplyChunk never overwrites
@@ -1620,7 +1622,7 @@ int main(int argc, char** argv) {
         }
       }
     }
-    if (!liveReply.empty() && !dupHold) {
+    if (!liveReply.empty()) {
       // Operator rule (2026-10-12): NOTHING renders beneath an ACTIVE
       // thinking block — but the park fires ONCE PER REPLY ROW, not per
       // content delta: GLM interleaves reasoning/content at the delta
@@ -1707,10 +1709,9 @@ int main(int argc, char** argv) {
           feed.reasoning += ev.text;
         } else {
           feed.content += ev.text;
-          // Incremental: O(new bytes) per delta (2026-10-10 CPU fix — the
-          // old form re-extracted the WHOLE accumulated stream per delta:
-          // quadratic, ~25% CPU on long streamed turns).
-          dupHold = dupeTracker.hold(ev.text);
+          // O(new bytes) per delta — the accumulation is per-ROUND now
+          // (the ToolCallStart boundary clears it), so no re-extraction
+          // of earlier rounds' envelopes is possible.
         }
         feed.dirty = true;
         app.post([&paintLiveBlocks]() { paintLiveBlocks(); });
@@ -1728,24 +1729,10 @@ int main(int argc, char** argv) {
               &collapsedThink, &showThinking, &startTick, &stopTick,
               &queuedPrompts, &renderToolEvent, &addAgentRow, &liveToolRows,
               &collapseThinking, &miniTheme,
-              &reflectFocus, &lastFocused, &lastSettledReply,
-              &dupeTracker, &dupHold,
+              &reflectFocus, &lastFocused,
               ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
-          if (!lastSettledReply.empty() && ev.text == lastSettledReply) {
-            // Verbatim re-emit of an already-rendered message (this turn):
-            // suppressed. Consume the held stream so the next round starts
-            // clean; nothing was painted for this round.
-            std::lock_guard<std::mutex> lk(feed.m);
-            feed.content.clear();
-            dupHold = false;
-            dupeTracker.roundReset();
-            appendLine("·info", "duplicate re-emission suppressed");
-            break;
-          }
-          lastSettledReply = ev.text;
-          dupeTracker.onSettled(ev.text);  // arm the next round's check
           if (!liveConsumed && liveReplyPara) {
             // The live-streamed row already painted; the first final chunk
             // overwrites its body (accurate final text), the rest append as
@@ -1877,9 +1864,6 @@ int main(int argc, char** argv) {
             liveToolRows.clear();
             liveConsumed = false;
             replyParkArmed = true;  // new turn: re-arm the once-per-reply park
-            lastSettledReply.clear();
-            dupeTracker.onSettled("");  // disarmed for the new turn
-            dupHold = false;
             reasonSpansCache = StyledText();
             reasonRenderedUpTo.clear();
             turnStart = std::chrono::steady_clock::now();

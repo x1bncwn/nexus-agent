@@ -101,11 +101,6 @@ add_executable(test_context_compaction EXCLUDE_FROM_ALL test_context_compaction.
 target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME context_compaction COMMAND test_context_compaction)
 
-# ReplyDupeTracker: incremental verbatim re-emit suppression (header-only).
-add_executable(test_reply_dupe_tracker EXCLUDE_FROM_ALL
-  test_reply_dupe_tracker.cpp)
-target_include_directories(test_reply_dupe_tracker PRIVATE ${CMAKE_SOURCE_DIR}/src)
-add_test(NAME reply_dupe_tracker COMMAND test_reply_dupe_tracker)
 
 # MiniHighlight: pure-logic markdown/syntax/diff span renderer.
 add_executable(test_mini_highlight EXCLUDE_FROM_ALL test_mini_highlight.cpp)
@@ -227,7 +222,7 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME subagent COMMAND test_subagent)
 
-add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_reply_dupe_tracker test_mini_highlight
+add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
   test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
