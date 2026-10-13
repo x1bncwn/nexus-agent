@@ -921,6 +921,14 @@ int main(int argc, char** argv) {
   // per-part durations too).
   std::chrono::steady_clock::time_point segmentStart;
   bool liveConsumed = false;  // final ReplyChunk overwrote the live block
+  /// Once-per-reply park arm (2026-10-12): the content-arrival park fires
+  /// ONCE per reply row, not per content delta — GLM interleaves reasoning
+  /// and content at the delta level (~2 alternations/sec), and a per-delta
+  /// park fragmented one logical round into a ∴ header per word. Armed at
+  /// turn start and at every reply-row reset; disarmed by the first
+  /// content-arrival park. Later reasoning bursts merge into ONE live
+  /// segment below the reply and park at the next round boundary.
+  bool replyParkArmed = true;
   // Verbatim re-emit suppression (2026-10-02): GLM sometimes restates its
   // own pre-tool commentary as the turn's final message — the operator sees
   // the same paragraph twice. While the live stream stays a byte-prefix of
@@ -1383,11 +1391,12 @@ int main(int argc, char** argv) {
       // handle-dropped so the turn's FINAL ReplyChunk never overwrites
       // it and the NEXT envelope's stream opens a FRESH row — the settled
       // row stays painted where it streamed (above the tool rows).
-      if (liveReplyPara) {
-        liveConsumed = true;
-        liveReplyPara.reset();
-        liveReplyRow.reset();
-      }
+       if (liveReplyPara) {
+         liveConsumed = true;
+         replyParkArmed = true;  // fresh round: re-arm the once-per-reply park
+         liveReplyPara.reset();
+         liveReplyRow.reset();
+       }
       StyledText st;
       st.bold(ev.toolName);
       const std::string marquee = toolArgMarquee(ev.toolName, ev.toolArg);
@@ -1613,14 +1622,16 @@ int main(int argc, char** argv) {
     }
     if (!liveReply.empty() && !dupHold) {
       // Operator rule (2026-10-12): NOTHING renders beneath an ACTIVE
-      // thinking block. The reasoning→content transition inside one
-      // stream is a segment boundary — park the live segment BEFORE
-      // painting reply content, so the block above the reply is
-      // fixed-height (its growth was shoving the reply down the screen
-      // mid-read). Reasoning that arrives AFTER the reply re-opens a
-      // fresh segment at the tail (below the reply) — chronological
-      // order holds. Repro: scripts/loadtest MODE=ordermix.
-      if (thinkHeaderPara) collapseThinking();
+      // thinking block — but the park fires ONCE PER REPLY ROW, not per
+      // content delta: GLM interleaves reasoning/content at the delta
+      // level and a per-delta park fragmented rounds into one ∴ header
+      // per word (the 16-micro-block session). After the first park,
+      // later reasoning bursts merge into ONE live segment below the
+      // reply; the next round boundary (tool/turn settle) parks it.
+      if (thinkHeaderPara && replyParkArmed) {
+        collapseThinking();
+        replyParkArmed = false;
+      }
       if (!liveReplyPara) {
         // Live reply stream paints inside a "● " gutter row; only the body
         // paragraph updates per delta. Markdown roles render live too —
@@ -1710,7 +1721,7 @@ int main(int argc, char** argv) {
     }
     app.post([&app, &appendLine, &setStatus, &feed, &thinkingPara,
               &thinkHeaderPara, &thinkTailPara,
-              &liveReplyPara, &liveReplyRow, &liveConsumed, &turnStart, &segmentStart,
+              &liveReplyPara, &liveReplyRow, &liveConsumed, &replyParkArmed, &turnStart, &segmentStart,
               &reasonSpansCache, &reasonRenderedUpTo, &reasonClosedDirty,
               &fitPara, &theme, &transcript,
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
@@ -1865,6 +1876,7 @@ int main(int argc, char** argv) {
             liveReplyRow.reset();
             liveToolRows.clear();
             liveConsumed = false;
+            replyParkArmed = true;  // new turn: re-arm the once-per-reply park
             lastSettledReply.clear();
             dupeTracker.onSettled("");  // disarmed for the new turn
             dupHold = false;
