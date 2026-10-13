@@ -153,7 +153,6 @@ int main(int argc, char** argv) {
   w["path"] = dirStr + "sub/dir/file.txt";
   w["content"] = "alpha\nbeta\ngamma\ndelta\n";
   CHECK(tm.executeTool("write_file", w).find("Wrote") == 0);
-
   Json::Value r;
   r["path"] = dirStr + "sub/dir/file.txt";
   r["offset_line"] = 2;
@@ -190,6 +189,40 @@ int main(int argc, char** argv) {
   eMiss["old_string"] = "NOT PRESENT ANYWHERE";
   eMiss["new_string"] = "x";
   CHECK(tm.executeTool("edit_file", eMiss).find("Error: old_string not found") == 0);
+
+  // --- permission gate: gated tools require the handler's approval --------
+  // (2026-10-13, the unauthorized-edit incident: write-class tools must be
+  // operator-approved. Deny: the call returns the refusal envelope and
+  // the file is untouched. Allow: the call executes. Ungated tools never
+  // consult the handler.)
+  int permissionAsks = 0;
+  tm.setGatedTools({"edit_file", "write_file"});
+  tm.setPermissionHandler(
+      [&](const std::string& name, const Json::Value& a) -> bool {
+        ++permissionAsks;
+        (void)a;
+        return name == "write_file";  // allow writes, deny edits
+      });
+  Json::Value ePerm;
+  ePerm["path"] = dirStr + "sub/dir/file.txt";
+  ePerm["old_string"] = "_";
+  ePerm["new_string"] = "x";
+  CHECK(tm.executeTool("edit_file", ePerm).find("permission denied") !=
+        std::string::npos);
+  std::string afterDeny = tm.executeTool("read_file", r);
+  CHECK(afterDeny.find("_") != std::string::npos);  // file untouched
+  Json::Value wPerm;
+  wPerm["path"] = dirStr + "sub/dir/perm.txt";
+  wPerm["content"] = "ok";
+  CHECK(tm.executeTool("write_file", wPerm).find("Wrote") == 0);
+  CHECK(permissionAsks == 2);  // gated tools each asked exactly once
+  permissionAsks = 0;
+  Json::Value ungated;
+  ungated["pattern"] = "**/*.txt";
+  ungated["root"] = dirStr;
+  tm.executeTool("glob", ungated);  // ungated: no ask
+  CHECK(permissionAsks == 0);
+  tm.setPermissionHandler(nullptr);  // restore: later tests ungated
 
   // --- glob / grep ---------------------------------------------------------
   Json::Value g;

@@ -35,6 +35,12 @@ struct Config {
   nexus::LlamaConfig llama;
   std::string systemPrompt;
   std::string dbPath = "nexus-agent.db";
+
+  /// Permission gate (2026-10-13, the unauthorized-edit incident): tools
+  /// named here require explicit operator approval BEFORE executing — the
+  /// host wires the gate to the ask channel (y/n). Default: the write-class
+  /// file tools. Empty list = ungated (not recommended).
+  std::vector<std::string> permissionGatedTools = {"edit_file", "write_file"};
   // Tool-plugin manifest + library dir (the ONLY tool path — qt-irc
   // tool_manager port). Defaults resolve from the working directory.
   std::string toolsConfigPath = "tools/tools.json";

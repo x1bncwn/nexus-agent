@@ -37,6 +37,7 @@
 
 #include "tools/tool_manager.h"
 
+#include <algorithm>
 #include <dlfcn.h>
 #include <sys/stat.h>
 
@@ -261,6 +262,38 @@ bool ToolManager::reload() { return reload(false).ok; }
 
 std::string ToolManager::executeTool(const std::string& toolName,
                                      const Json::Value& args) {
+  // Permission gate (2026-10-13): consults BEFORE mutex_ — the handler
+  // may block for minutes (the operator's y/n ask parks the worker), and
+  // no lock may be held across that. Denial: the call never runs, the
+  // model sees the refusal envelope with the operator's instruction to
+  // ask or reconfigure — never a silent drop.
+  if (permissionFn_ &&
+      std::find(gatedTools_.begin(), gatedTools_.end(), toolName) !=
+          gatedTools_.end()) {
+    bool allow = false;
+    try {
+      allow = permissionFn_(toolName, args);
+    } catch (const std::exception& e) {
+      Logger::log("Permission handler threw for " + toolName + ": " +
+                      e.what(),
+                  Logger::ERROR, "toolmanager");
+      allow = false;
+    } catch (...) {
+      Logger::log("Permission handler threw (unknown) for " + toolName,
+                  Logger::ERROR, "toolmanager");
+      allow = false;
+    }
+    if (!allow) {
+      Logger::log("Permission DENIED for " + toolName,
+                  Logger::WARN, "toolmanager");
+      return "Error: permission denied by the operator — the tool call "
+             "was not executed. Ask the operator to make this change, or "
+             "have them adjust permissions.gated_tools if the gate is "
+             "wrong.";
+    }
+    Logger::log("Permission granted for " + toolName, Logger::INFO,
+                "toolmanager");
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = loaded_.find(toolName);
   auto vit = virtuals_.find(toolName);

@@ -105,6 +105,12 @@ class Agent {
   // it parked, and the answer becomes the tool's result.
   void answerAsk(const std::string& answer);
 
+  /// Permission gate body (2026-10-13): parks the worker on the ask
+  /// promise — same channel as ask_user — and returns true only on an
+  /// explicit y/yes. Wired into ToolManager::setPermissionHandler.
+  bool requestToolPermission(const std::string& toolName,
+                             const Json::Value& args);
+
   // Session management: switch the active session (all turns/history are
   // keyed by this). Immediate; takes effect at the next turn.
   void setSession(const std::string& name);

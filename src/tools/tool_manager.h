@@ -69,6 +69,21 @@ class ToolManager {
   void setSession(const std::string& s);
   void setPluginLibDir(const std::string& dir);
 
+  /// Permission gate (2026-10-13, the unauthorized-edit incident):
+  /// tools named in gatedTools_ consult permissionFn_ BEFORE dispatch —
+  /// false denies and executeTool returns the refusal envelope (the
+  /// call never runs; the file/disk is untouched). nullptr = ungated
+  /// (stock behavior). The handler may BLOCK (the host wires it to the
+  /// operator's y/n ask channel, which parks the worker on a promise)
+  /// — executeTool consults it BEFORE taking mutex_ so no lock is held
+  /// during the ask.
+  using PermissionFn =
+      std::function<bool(const std::string& toolName, const Json::Value& args)>;
+  void setPermissionHandler(PermissionFn fn) { permissionFn_ = std::move(fn); }
+  void setGatedTools(std::vector<std::string> names) {
+    gatedTools_ = std::move(names);
+  }
+
   // Load the tool manifest. force=true re-resolves every symbol (the
   // reload-tools verb); force=false short-circuits on unchanged mtime.
   ReloadReport loadFromFile(const std::string& path, bool force = false);
@@ -141,6 +156,8 @@ class ToolManager {
   void* askUserData_ = nullptr;
   NexusToolSelfPromptFn selfPromptFn_ = nullptr;
   void* selfPromptUserData_ = nullptr;
+  PermissionFn permissionFn_;          ///< null = ungated
+  std::vector<std::string> gatedTools_;
   time_t lastModified_ = 0;
   mutable std::mutex mutex_;
   std::unique_ptr<ToolValidator> validator_;

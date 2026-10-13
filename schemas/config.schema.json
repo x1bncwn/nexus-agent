@@ -286,6 +286,17 @@
           "minimum": 0
         }
       }
+    },
+    "permissions": {
+      "type": "object",
+      "properties": {
+        "gated_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     }
   },
   "additionalProperties": false

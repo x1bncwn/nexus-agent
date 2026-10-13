@@ -8,6 +8,7 @@
 #include "tools/skill_manager.h"
 #include "tools/job_registry.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -172,6 +173,15 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   // ask_user channel: the plugin calls back through the C ABI; the
   // trampoline parks the worker on the same promise as before.
   tools_->setAskHandler(&Agent::askTrampoline, this);
+  // Permission gate (2026-10-13, the unauthorized-edit incident): the
+  // configured write-class tools require explicit operator approval —
+  // the gate rides the SAME ask channel ask_user uses (park the worker
+  // on the promise, the operator's keystroke resolves it).
+  tools_->setGatedTools(cfg_.permissionGatedTools);
+  tools_->setPermissionHandler(
+      [this](const std::string& name, const Json::Value& args) -> bool {
+        return requestToolPermission(name, args);
+      });
   // self_prompt channel: the plugin enqueues a follow-up turn onto this
   // agent's own mailbox (FIFO — it runs as the NEXT turn after the
   // current one drains). Mailbox send from the worker is thread-safe
@@ -257,6 +267,58 @@ void Agent::answerAsk(const std::string& answer) {
     askPending_ = false;
   }
   p->set_value(answer);
+}
+
+// Permission gate body (2026-10-13): parks the worker on the ask promise
+// (identical flow to askTrampoline — the operator's UI paints the
+// AskQuestion event, their next keystroke resolves it). Allow = y/yes
+// (case-insensitive); anything else denies — the DENY direction is the
+// safe default for an unattended/ambiguous answer.
+bool Agent::requestToolPermission(const std::string& toolName,
+                                  const Json::Value& args) {
+  // Key argument for the prompt: path first, then the command-ish fields,
+  // else the first string value — the operator needs WHAT, not the schema.
+  std::string what;
+  if (args.isObject()) {
+    for (const char* k : {"path", "file", "command", "sequence",
+                          "pipeline", "pattern"}) {
+      if (args.isMember(k) && args[k].isString()) {
+        what = args[k].asString();
+        break;
+      }
+    }
+    if (what.empty()) {
+      for (const auto& key : args.getMemberNames()) {
+        if (args[key].isString()) {
+          what = args[key].asString();
+          break;
+        }
+      }
+    }
+  }
+  if (what.size() > 80) what = what.substr(0, 77) + "...";
+  std::string question = "Allow " + toolName;
+  if (!what.empty()) question += " (" + what + ")";
+  question += "? [y/n]";
+
+  std::promise<std::string> p;
+  std::future<std::string> fut = p.get_future();
+  {
+    std::lock_guard<std::mutex> lk(askMutex_);
+    if (pendingAsk_) pendingAsk_->set_value("");  // supersede
+    pendingAsk_ = &p;
+    askPending_ = true;
+  }
+  if (sink_) sink_({AgentEvent::AskQuestion, question});
+  std::string ans = fut.get();
+  {
+    std::lock_guard<std::mutex> lk(askMutex_);
+    pendingAsk_ = nullptr;
+    askPending_ = false;
+  }
+  for (auto& c : ans)
+    c = (char)std::tolower((unsigned char)c);
+  return ans == "y" || ans == "yes";
 }
 
 // self_prompt plugin trampoline (tool_abi.h): queue a follow-up turn for
