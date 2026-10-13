@@ -3689,6 +3689,22 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       userMsg["role"] = "user";
       userMsg["content"] = req.fullPrompt;
       req.messages.append(userMsg);
+      // REAL-TIME history (2026-10-13, the interrupt memory hole): the
+      // prompt persists at TURN START — this first-entry block runs once
+      // per request. Combined with the per-round writes in
+      // ToolCallPending, an operator cancel (Esc) can drop nothing:
+      // every executed call/result is already durable before the turn
+      // ends, and the next turn sees its own actions.
+      if (ctxManager_ && !req.sessionIdSnap.empty()) {
+        Message pm;
+        pm.role = "user";
+        pm.content = req.fullPrompt;
+        pm.timestamp =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        ctxManager_->addMessage(req.sessionIdSnap, pm);
+      }
 
       // Reset per-request tool-call + nudge state (on a fresh request these
       // are already zero, but reset is idempotent and self-documents).
@@ -4534,6 +4550,29 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         "\nPlease use these results to answer the user.";
     req.messages.append(resultsMsg);
 
+    // REAL-TIME history (2026-10-13, the interrupt memory hole): persist
+    // the completed tool round the moment it lands — the rows mirror the
+    // in-turn appends above (the steer path's addMessage is the
+    // precedent), so getHistory replays coherently on the next request.
+    // An operator cancel mid-later-round loses nothing: every executed
+    // call/result is already durable.
+    if (ctxManager_ && !req.sessionIdSnap.empty()) {
+      long long roundNow =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count();
+      Message roundAssistant;
+      roundAssistant.role = "assistant";
+      roundAssistant.content = extractReadableAssistantText(req.content);
+      roundAssistant.timestamp = roundNow;
+      ctxManager_->addMessage(req.sessionIdSnap, roundAssistant);
+      Message roundResults;
+      roundResults.role = "user";
+      roundResults.content = resultsMsg["content"].asString();
+      roundResults.timestamp = roundNow;
+      ctxManager_->addMessage(req.sessionIdSnap, roundResults);
+    }
+
     // Steer step-boundary: Ctrl+S that arrived during tool execution lands
     // HERE — after the tool-batch results are in `messages`, before the next
     // HTTP attempt is built. (kimi-code's drain-at-step boundary.)
@@ -4808,26 +4847,17 @@ void LlamaClient::emitReplyAndLog(
     }
   }
 
-  // Persist user + assistant rows to ctxManager — mirrors generate()'s
-  // logging block at llama_client.cpp:1609-1648. Under Step 5 stepInflight
-  // produces finalContent directly (generate() is bypassed), so this is
-  // the ONLY ctxManager write site for the libcurl-multi path. The
-  // `skipLLMInternalLog` flag is a Step 4 back-compat carry: it stays false
-  // here (Step 5 default), so the write always fires. If any future path
-  // routes finalContent through synchronous generate() it MUST set the
-  // flag true before transition to Done, or the user row will be written
-  // twice (generate() already wrote it).
+  // Persist the FINAL assistant row (REAL-TIME history, 2026-10-13): the
+  // user prompt + every completed tool round now write when they happen
+  // (turn start + the ToolCallPending fold), so this block writes ONLY
+  // the final assistant message — and an operator cancel leaves history
+  // complete: the rounds are durable, finalContent carries the
+  // "(turn interrupted)" marker as the closing note.
   if (!req.skipLLMInternalLog && ctxManager_ && !req.sessionIdSnap.empty()) {
     long long now =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count();
-    // User row: store the prompt under the session key.
-    Message userMessage;
-    userMessage.role = "user";
-    userMessage.content = req.prompt;
-    userMessage.timestamp = now;
-    ctxManager_->addMessage(req.sessionIdSnap, userMessage);
     // Assistant row. Use extractReadableAssistantText so the db stores what
     // the agent actually said (joined message[] strings), not the raw envelope
     // JSON `{"messages":[...],"tool_calls":[]}` that getHistory would replay
