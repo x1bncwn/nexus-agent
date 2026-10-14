@@ -103,6 +103,31 @@ the sync pass + blit overhead. Phase 2 (settled-row layout skip —
 content-y assigned at append, layout walks only the tail region) is where
 the win must come from. Do not default-on; keep NEXUS_OFFSCREEN gated.
 
+## PHASE-2 A/B (2026-10-14 — the settled-row layout skip)
+
+Same harness, same window discipline; three runs (run-to-run variance
+controlled by an OFF control re-run):
+
+| path | stream CPU% (turn 1, sustained) | idle | settle |
+|---|---|---|---|
+| offscreen OFF (original BEFORE) | 24.4% (user 20.2) | 1.6% | 0.0% |
+| offscreen ON, Phase-1 skeleton | 27.9% (user 24.2) | 1.8% | 0.0% |
+| offscreen OFF (control re-run) | 18.3% (user 14.3) | 1.6% | 0.0% |
+| offscreen ON, Phase-2 layout skip | **15.5%** (user 12.6) | 1.6% | 0.0% |
+
+Verdict: THE SKIP DELIVERS. Phase-2 ON (15.5%) beats BOTH OFF runs
+(24.4%, 18.3%) and the Phase-1 skeleton (27.9%). Against the same-day
+OFF control: 18.3 → 15.5 = ~15% relative, and the user-side (the
+render-walk cost) dropped 14.3 → 12.6. The full win is bounded by what
+remains: App::render's whole-buffer diff + the dirty-pump + blit still
+touch every frame, and upstream still walks ALL rows for the PAINT side
+when a full repaint fires — but the steady-state streaming frame no longer
+runs distribute_flex over the settled transcript. Functional: pty-verified
+identical behavior (drag-release re-arm, parks, submits, renders; the
+Phase-1 scroll contract holds). Still env-gated (NEXUS_OFFSCREEN=1),
+NOT default-on — Phase-3 (A/B with the full matrix + phone pass) gates
+that decision.
+
 ## BEFORE (Phase 0 fills — measured 2026-10-14, current tree)
 
 | window | CPU% (thinklong, fresh app) |

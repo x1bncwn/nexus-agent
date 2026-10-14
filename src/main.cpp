@@ -467,15 +467,51 @@ class TailScroll : public ScrollableVertical {
     }
   }
   void layout() override {
+    if (offscreen_on_ && !offDirtyAll_ && offWidth_ == width &&
+        width > 0 && !offRows_.empty()) {
+      // CPU PASS PHASE 2: SETTLED-ROW LAYOUT SKIP. With the offscreen
+      // model in sync (same width, no pending full repaint), settled rows
+      // NEVER move (append-only, content-y fixed at append) — upstream's
+      // distribute_flex over ALL rows is pure waste. Walk ONLY the tail
+      // region: assign the last k rows' screen geometry directly from the
+      // offscreen model (y translated by scroll), refresh content_height,
+      // and skip the upstream layout entirely. The k-window covers every
+      // row that can legally change in place (the live trio, the live
+      // reply row, click-to-expand toggles); a full repaint resets the
+      // window first.
+      const size_t kWindow = 8;
+      const size_t n = offRows_.size();
+      const size_t start = n > kWindow ? n - kWindow : 0;
+      // Assign the LAST kWindow rows the same geometry upstream would:
+      // x/width from the container, height from the offscreen model.
+      int effWidth = width;
+      for (size_t i = start; i < n; ++i) {
+        auto& ch = children_[i];
+        auto& r = offRows_[i];
+        if (!ch || !r.w) continue;
+        ch->update_responsive();
+        ch->x = x;
+        ch->y = y - scroll_offset + r.y;
+        ch->width = r.w->fixed_width > 0
+                        ? r.w->fixed_width
+                        : effWidth;
+        ch->height = r.h;
+      }
+      // content_height stays authoritative: the offscreen model's sum.
+      content_height = offContentH_;
+      pinTail();
+      return;
+    }
     ScrollableVertical::layout();
     pinTail();
     if (offscreen_on_) {
-      // Keep the offscreen model in sync after every layout: upstream just
-      // assigned each child's y (translated by scroll). Re-derive each row's
-      // content-y + height from the upstream geometry so the two models can
-      // never disagree; rows whose y/h CHANGED get their offscreen region
-      // marked dirty. (Phase 1 keeps upstream layout running — the layout
-      // skip comes later, per the plan.)
+      // Keep the offscreen model in sync after every FULL layout: upstream
+      // just assigned each child's y (translated by scroll). Re-derive each
+      // row's content-y + height from the upstream geometry so the two
+      // models can never disagree; rows whose y/h CHANGED get their
+      // offscreen region marked dirty. (Full layouts still happen at
+      // resize/first paint/append bursts; the skip path above handles the
+      // steady-state streaming frame.)
       int cy = 0;
       for (size_t i = 0; i < children_.size() && i < offRows_.size(); ++i) {
         auto& ch = children_[i];
