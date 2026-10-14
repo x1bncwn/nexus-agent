@@ -241,12 +241,114 @@ class TailScroll : public ScrollableVertical {
   std::function<bool()> follow = [] { return true; };
   // Called by the drag handler when the user touch-scrolls (breaks follow).
   std::function<void()> on_manual_scroll = [] {};
+  /// PHASE 1: explicit-gesture re-arm (bottom-release). TailScroll calls
+  /// this on a drag that ends at the bottom — the only drag-side path
+  /// allowed to re-arm follow. Default no-op so the widget stays standalone.
+  std::function<void()> on_rearm = [] {};
   // TOUCH DRAG-TO-SCROLL (2026-09-22): with the soft keyboard hidden the
   // terminal forwards finger-drags as mouse drag events — nothing else in
   // the app scrolls on drag (wheel keys only). A press anchors y; each
   // drag scrolls by the vertical delta (natural touch direction: finger
   // up = content up). Drag = manual scroll: breaks follow while active.
   int drag_anchor_y_ = -1;
+
+  // ---- CPU PASS, PHASE 1: content-space offscreen (NEXUS_OFFSCREEN=1) ---
+  // Design: plans/2026-10-13-cpu-offscreen-design.md. Each row paints ONCE
+  // at a fixed content-y into `off_`; render() becomes a viewport blit of
+  // [scroll_offset, scroll_offset+height). The per-frame O(N_rows) paint
+  // walk (Container::render painting EVERY child) is replaced by memcpy-
+  // class copies; only rows whose content or geometry changed repaint their
+  // bounded offscreen region. App::render's current-vs-previous diff is
+  // untouched: the blit must produce a live Buffer identical to the
+  // upstream path at every offset. Env-gated OFF by default; zero cost
+  // (beyond the one cached getenv) when disabled. UI-thread only.
+  bool offscreen_on_ = false;
+  std::unique_ptr<Buffer> off_;       // content-space canvas (grows by doubling)
+  int off_alloc_ = 0;                 // allocated rows in off_
+  struct OffRow {
+    std::shared_ptr<Widget> w;         // the child (weak by shared_ptr; rows live for the session)
+    int y = 0;                         // fixed content-y (assigned at append)
+    int h = 0;                         // painted height (fixed_height post-fit)
+    int dirty_y0 = -1, dirty_y1 = -1;  // pending repaint range within the row
+  };
+  std::vector<OffRow> offRows_;
+  int offContentH_ = 0;               // sum of row heights (= content_height when in sync)
+  int offWidth_ = -1;                 // width the offscreen was last painted at
+  bool offDirtyAll_ = true;           // full repaint needed (resize/theme/first paint)
+  /// Full offscreen repaint: clears and repaints every visible row at its
+  /// content-y. Used at first paint, width change, and (Phase 2) theme/
+  /// resize events. O(N_rows) but RARE — not per frame.
+  void offscreenFullRepaint() {
+    if (!off_ || !offscreen_on_) return;
+    off_->resize(width, off_alloc_);
+    offWidth_ = width;
+    offContentH_ = 0;
+    for (auto& r : offRows_) {
+      if (!r.w || !r.w->visible) continue;
+      // Paint the row into the offscreen at content coordinates.
+      // The child paints with ITS current styled content; we translate by
+      // assigning x/y directly (offscreen rows sit at x=0, y=content-y).
+      r.y = offContentH_;
+      r.w->x = 0;
+      r.w->y = r.y;
+      r.w->width = width;
+      r.w->height = r.h;
+      paintChildOffscreen(r);
+      offContentH_ += r.h;
+    }
+    offDirtyAll_ = false;
+  }
+  /// Paint one row into the offscreen canvas. The Buffer clip gates writes;
+  /// we push a clip the size of the row region so a row can never bleed
+  /// into its neighbor's region.
+  void paintChildOffscreen(OffRow& r) {
+    if (!off_ || !r.w) return;
+    off_->push_clip({0, r.y, width, r.h});
+    r.w->render(*off_);
+    off_->pop_clip();
+  }
+  /// Grow the offscreen canvas (doubling) to hold at least `rows` rows.
+  void offscreenEnsure(int rows) {
+    if (!offscreen_on_) return;
+    if (off_ && rows <= off_alloc_) return;
+    int alloc = off_alloc_ > 0 ? off_alloc_ : 64;
+    while (alloc < rows) alloc *= 2;
+    if (!off_) off_ = std::make_unique<Buffer>(width > 0 ? width : 1, alloc);
+    else off_->resize(width > 0 ? width : 1, alloc);
+    off_alloc_ = alloc;
+    offDirtyAll_ = true;  // resize clears — repaint everything
+  }
+  /// Render override: OFF path = blit; ON-by-default path = upstream walk.
+  void render(Buffer& buffer) override {
+    if (!offscreen_on_) {
+      ScrollableVertical::render(buffer);
+      return;
+    }
+    // --- OFFSCREEN PATH ---
+    if (!off_ || offDirtyAll_ || offWidth_ != width) offscreenFullRepaint();
+    // Phase-1 dirty pump: repaint ONLY the rows whose region changed since
+    // the last render (append-hook + layout-sync + in-place mutations).
+    for (auto& r : offRows_) {
+      if (r.dirty_y0 < 0 || !r.w) continue;
+      paintChildOffscreen(r);
+      r.dirty_y0 = -1; r.dirty_y1 = -1;
+    }
+    // Blit the [scroll_offset, scroll_offset+height) window into the live
+    // buffer. Buffer::set is clip-gated; push the widget's viewport rect so
+    // the blit respects the same clip discipline as upstream render.
+    buffer.push_clip({x, y, width, height});
+    const int h = height;
+    const int maxOff = std::max(0, offContentH_ - h);
+    const int soff = std::min(scroll_offset, maxOff);
+    for (int row = 0; row < h; ++row) {
+      const int cy = soff + row;
+      const int ly = y + row;
+      for (int col = 0; col < width; ++col) {
+        buffer.set(x + col, ly, off_->get(col, cy));
+      }
+    }
+    buffer.pop_clip();
+  }
 
   bool on_event(const Event& e) override {
     if (e.is_mouse_event()) {
@@ -256,7 +358,14 @@ class TailScroll : public ScrollableVertical {
         int dy = e.y - drag_anchor_y_;
         drag_anchor_y_ = e.y;
         if (dy != 0) {
-          int maxScroll = std::max(0, content_height - height);
+          // PHASE 1 CLAMP UNIFICATION: the drag clamp uses the SAME tail
+          // formula as the pin (tailOffset), so a following user's pinned
+          // position is always INSIDE the drag's legal range — the pty
+          // evidence measured drag clamp maxScroll=6 vs pin target=8 (the
+          // +2 blank-row window), meaning a one-row drag SNAPPED 2 rows.
+          // Unifying keeps the +2 window (the deliberate blank-under-content
+          // design) while killing the disagreement.
+          int maxScroll = tailOffset();
           int next = scroll_offset - dy;
           if (next < 0) next = 0;
           if (next > maxScroll) next = maxScroll;
@@ -279,6 +388,13 @@ class TailScroll : public ScrollableVertical {
         return true;
       } else if (e.mouse_release()) {
         drag_anchor_y_ = -1;
+        // PHASE 1 BOTTOM-RELEASE RE-ARM: dragging TO the bottom and
+        // releasing is an explicit "take me to the tail" gesture — the one
+        // drag-side path allowed to re-arm follow (clears the sticky hold).
+        if (scroll_offset >= tailOffset() - 1) {
+          traceScroll("drag-release at bottom: explicit re-arm");
+          on_rearm();
+        }
       }
     }
     return ScrollableVertical::on_event(e);
@@ -322,9 +438,59 @@ class TailScroll : public ScrollableVertical {
   }
   /// Phase 0 trace dedup for the manual-hold SKIP branch (not behavior).
   int last_pin_trace_target_ = -1000000000;
+
+  /// CPU PASS Phase 1: append hook — a child added while the offscreen path
+  /// is on gets an OffRow entry (content-y assigned from the CURRENT tail).
+  /// Called by the app's append paths (they all funnel through transcript->add).
+  void offscreenAppend(const std::shared_ptr<Widget>& w) {
+    if (!offscreen_on_) return;
+    OffRow r;
+    r.w = w;
+    r.y = offContentH_;
+    r.h = w->fixed_height > 0 ? w->fixed_height : 1;
+    r.dirty_y0 = 0;
+    r.dirty_y1 = r.h;
+    offRows_.push_back(r);
+    offscreenEnsure(offContentH_ + r.h);
+    offContentH_ += r.h;
+  }
+  /// CPU PASS Phase 1: mark a row's offscreen region dirty (the live trio,
+  /// click-to-expand, parked-block merges — the enumerated in-place set).
+  void offscreenMarkDirty(const std::shared_ptr<Widget>& w) {
+    if (!offscreen_on_) return;
+    for (auto& r : offRows_) {
+      if (r.w == w) {
+        r.dirty_y0 = 0;
+        r.dirty_y1 = r.h;
+        return;
+      }
+    }
+  }
   void layout() override {
     ScrollableVertical::layout();
     pinTail();
+    if (offscreen_on_) {
+      // Keep the offscreen model in sync after every layout: upstream just
+      // assigned each child's y (translated by scroll). Re-derive each row's
+      // content-y + height from the upstream geometry so the two models can
+      // never disagree; rows whose y/h CHANGED get their offscreen region
+      // marked dirty. (Phase 1 keeps upstream layout running — the layout
+      // skip comes later, per the plan.)
+      int cy = 0;
+      for (size_t i = 0; i < children_.size() && i < offRows_.size(); ++i) {
+        auto& ch = children_[i];
+        if (!ch || !ch->visible) continue;
+        OffRow& r = offRows_[i];
+        r.w = ch;
+        if (r.y != cy || r.h != ch->height) {
+          r.y = cy; r.h = ch->height;
+          r.dirty_y0 = 0; r.dirty_y1 = ch->height;
+        }
+        cy += ch->height;
+      }
+      offscreenEnsure(cy);
+      offContentH_ = cy;
+    }
   }
 };
 
@@ -474,12 +640,40 @@ int main(int argc, char** argv) {
   // Tail-follow policy: shared by TailScroll's layout-time pin and the
   // immediate scrollTail() below. Declared here so the transcript's follow
   // hook can capture it.
+  /// PHASE-1 STICKY HOLD (plans/2026-10-13-scroll-stability-design.md): a
+  /// drag sets a sticky manual hold — the position-based re-derivation
+  /// can NEVER re-arm follow while held (phone trace 20:39:39: content
+  /// collapsed to target<=0, stale offset 193 re-armed follow and the pin
+  /// annihilated the user's position; plus two more re-arms at 20:40:36
+  /// and 20:40:47). Only EXPLICIT gestures clear the hold: End key,
+  /// submit, drag-release at the bottom, turn start. UI-thread only.
   bool followTail = true;
+  bool manualHold = false;
 
+  /// Explicit-gesture re-arm (End/submit/bottom-release/turn start):
+  /// clears the sticky hold AND re-arms follow — the ONLY paths allowed
+  /// to re-arm.
+  auto rearmFollow = [&]() {
+    manualHold = false;
+    followTail = true;
+    traceScroll("rearm: explicit gesture (hold cleared, follow re-armed)");
+  };
   // Transcript: scrolling list of fitted, styled message paragraphs, framed.
   auto transcript = std::make_shared<TailScroll>();
+  transcript->offscreen_on_ = std::getenv("NEXUS_OFFSCREEN") != nullptr;
+  if (transcript->offscreen_on_)
+    Logger::log("NEXUS_OFFSCREEN=1 — content-space offscreen path ACTIVE",
+                Logger::INFO, "main");
   transcript->follow = [&followTail]() { return followTail; };
-  transcript->on_manual_scroll = [&followTail]() { followTail = false; };
+  /// Drag sets the sticky hold (Phase 1): breaks follow AND parks it —
+  /// the position-based re-derivation checks manualHold and must not
+  /// flip follow back on while the user is scrolled away.
+  transcript->on_manual_scroll = [&followTail, &manualHold]() {
+    followTail = false;
+    manualHold = true;
+  };
+  /// PHASE 1: bottom-release is the drag's only explicit re-arm path.
+  transcript->on_rearm = [&rearmFollow]() { rearmFollow(); };
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
   // THE transcript container must NOT be focusable: ScrollableVertical's
   // constructor opts IN (focusable = true), so with every row widget
@@ -626,6 +820,7 @@ int main(int argc, char** argv) {
                             // focused_widget_ swap that killed typing
     fitPara(p);
     transcript->add(p);
+    transcript->offscreenAppend(p);  // CPU PASS Phase 1: fixed content-y at append
     scrollTail();
     return p;
   };
@@ -648,6 +843,7 @@ int main(int argc, char** argv) {
     blank->selectable = false;
     blank->fixed_height = 1;
     transcript->add(blank);
+    transcript->offscreenAppend(blank);  // CPU PASS Phase 1
   };
 
   auto addGutterRow = [&](const std::string& glyph, Color glyphColor,
@@ -666,6 +862,7 @@ int main(int argc, char** argv) {
     fitPara(gr.body, rowW);
     gr.row->fixed_height = gr.body->fixed_height;
     transcript->add(gr.row);
+    transcript->offscreenAppend(gr.row);  // CPU PASS Phase 1: gutter rows get content-y too
     scrollTail();
     return gr;
   };
@@ -1544,21 +1741,25 @@ int main(int argc, char** argv) {
                   std::to_string(transcript->height) + " follow kept=" +
                   (followTail ? std::string("true") : std::string("false")));
     } else {
-      // Phase 0: the position-based re-derivation is on trial — log every
-      // FOLLOW FLIP with the geometry that produced it (Issue 1 evidence).
-      const bool derived =
-          transcript->scroll_offset >= transcript->tailOffset() - 1;
-      if (derived != followTail) {
-        traceScroll("derive: follow " +
-                    (followTail ? std::string("true") : std::string("false")) +
-                    " -> " +
-                    (derived ? std::string("true") : std::string("false")) +
-                    " offset=" + std::to_string(transcript->scroll_offset) +
-                    " target-1=" +
-                    std::to_string(transcript->tailOffset() - 1) +
-                    " (stale-offset re-arm shows here)");
+      // Phase 1: position-based re-derivation is DEAD while the sticky hold
+      // is set (phone trace 20:39:39: stale offset re-armed follow at
+      // target<=0 and the pin annihilated the user's position 193->0).
+      // No hold: legacy tolerance behavior stands (bottom-adjacent = follow).
+      if (!manualHold) {
+        const bool derived =
+            transcript->scroll_offset >= transcript->tailOffset() - 1;
+        if (derived != followTail) {
+          traceScroll("derive: follow " +
+                      (followTail ? std::string("true") : std::string("false")) +
+                      " -> " +
+                      (derived ? std::string("true") : std::string("false")) +
+                      " offset=" + std::to_string(transcript->scroll_offset) +
+                      " target-1=" +
+                      std::to_string(transcript->tailOffset() - 1) +
+                      " (stale-offset re-arm shows here)");
+        }
+        followTail = derived;
       }
-      followTail = derived;
     }
     scrollTail();
 
@@ -1806,7 +2007,7 @@ int main(int argc, char** argv) {
     app.post([&app, &appendLine, &setStatus, &feed, &thinkingPara,
               &thinkHeaderPara, &thinkTailPara,
               &liveReplyPara, &liveReplyRow, &liveConsumed, &replyParkArmed, &turnStart, &segmentStart,
-              &reasonSpansCache, &reasonRenderedUpTo, &reasonClosedDirty,
+              &reasonSpansCache, &reasonRenderedUpTo, &reasonClosedDirty, &rearmFollow,
               &fitPara, &theme, &transcript,
               &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
               &collapsedThink, &showThinking, &startTick, &stopTick,
@@ -1932,6 +2133,9 @@ int main(int argc, char** argv) {
           busyNow.store(nowBusy);
           setStatus(nowBusy, /*tickSpinner=*/false);
           if (nowBusy) {
+            // TURN START is an explicit re-arm (Phase 1): the operator
+            // submitted something — "take me to the new turn".
+            rearmFollow();
             // Arm the busy-tick (spinner + thinking-header seconds).
             startTick();
             // New turn: reset live state.
@@ -2343,7 +2547,7 @@ int main(int argc, char** argv) {
     }
 
     appendLine("you", text);
-    followTail = true;  // a submitted prompt = "take me to the new turn"
+    rearmFollow();  // a submitted prompt = "take me to the new turn"
     traceScroll("submit: follow re-armed (explicit gesture)");
     const bool busy = busyNow.load();
     if (steer) {
@@ -2436,7 +2640,7 @@ int main(int argc, char** argv) {
   }, /*ctrl=*/false);
   app.register_key(1004, [&] {
     traceScroll("end-key: follow re-armed (explicit gesture)");
-    followTail = true;
+    rearmFollow();
     scrollTail();
   }, /*ctrl=*/false);
 

@@ -81,12 +81,53 @@ exist. Same evidence-first discipline as the scroll plan.
 - The Phase-1 scroll fix (sticky hold, unified clamp, explicit re-arms)
   must hold unchanged under the offscreen path.
 
-## BEFORE (Phase 0 fills)
+## PHASE-1 INTERIM A/B (2026-10-14, skeleton only — honest result)
+
+Same harness, same window discipline (thinklong 15s window, fresh app,
+/proc-pinned):
+
+| path | stream CPU% | idle | settle |
+|---|---|---|---|
+| offscreen OFF (BEFORE) | 24.4% (user 20.2) | 1.6% | 0.0% |
+| offscreen ON (Phase-1 skeleton) | 27.9% (user 24.2) | 1.8% | 0.0% |
+
+Verdict: NO WIN YET — slightly worse, within run-to-run variance. The
+skeleton is functionally correct (pty-verified: scroll, drag-release
+re-arm, parks, renders all intact; the terminal write surface DID shrink —
+RAW_BYTES 20K to 7K on the same driver script, so the diff emission
+improved), but the CPU win requires killing the LAYOUT WALK, exactly as
+the review edit predicted: upstream layout() still runs distribute_flex
+over ALL rows every frame, AND the Phase-1 layout-sync loop adds its own
+O(N_rows) pass per layout. The paint-walk saving is currently offset by
+the sync pass + blit overhead. Phase 2 (settled-row layout skip —
+content-y assigned at append, layout walks only the tail region) is where
+the win must come from. Do not default-on; keep NEXUS_OFFSCREEN gated.
+
+## BEFORE (Phase 0 fills — measured 2026-10-14, current tree)
 
 | window | CPU% (thinklong, fresh app) |
 |---|---|
-| idle, pre-submit | |
-| stream 0-30s | |
-| stream 30-60s | |
-| stream 60-120s | |
-| settle (post-turn idle) | |
+| idle, pre-submit | 1.6% (user 0.6 sys 1.0) |
+| stream 0-30s | 24.4% sustained (user 20.2 sys 4.2; 15s thinklong window) |
+| stream 30-60s | not measured — see notes |
+| stream 60-120s | not measured — see notes |
+| settle (post-turn idle) | 0.0% |
+
+Phase-0 measurement notes (scripts/loadtest/cpu_baseline.py, /proc-pinned
+utime+stime, pty-spawned app, thinklong server on 8077):
+
+- The 24.4% IS the sustained-stream number on the CURRENT tree — which
+  already carries the 2026-10-10 live-trio amortization (closed-block cache
+  + dirty gate). The 65-76% in the problem statement predates the trio
+  fix; the offscreen pass now targets the REMAINING per-frame walk cost
+  (buffer-clear + layout-all + paint-all + diff).
+- thinklong is once-per-server-process (`_thinklong_sent`): turns 2-3 of
+  the run hit the gate (1.9% / 0.2% — those windows measured post-stream
+  short-reply + idle, NOT sustained streaming). Contiguous 30/60/120s
+  windows need a fresh server per window; deferred to the Phase-3 A/B
+  where BOTH sides share the same window discipline, keeping the
+  before/after comparison honest.
+- User-dominated (20.2 of the 24.4) — consistent with the render-walk
+  cost model, not syscall/IO overhead.
+- Post-stream idle 0-2% and settle 0.0%: the idle-loop fixes hold; the
+  offscreen pass does NOT need to address idle.
