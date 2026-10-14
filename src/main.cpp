@@ -1931,6 +1931,9 @@ int main(int argc, char** argv) {
       if (thinkHeaderPara) {
         thinkHeaderPara->set_styled(hdr);
         fitPara(thinkHeaderPara);
+        // Offscreen: the header mutates per paint (spinner/tokens) —
+        // mark dirty or the offscreen shows it frozen.
+        transcript->offscreenMarkDirty(thinkHeaderPara);
       }
       if (showThinking && !liveBody.empty()) {
         // MessageBuffer model (qt-irc-test): invalidation is EVENT-DRIVEN
@@ -1981,6 +1984,8 @@ int main(int argc, char** argv) {
           }
           thinkingPara->visible = closedVis;
           fitPara(thinkingPara);
+          // Offscreen: closed blocks mutate in place — mark dirty.
+          transcript->offscreenMarkDirty(thinkingPara);
           reasonClosedDirty = false;
         }
         // Active tail (open block) renders fresh each paint — small.
@@ -2004,6 +2009,7 @@ int main(int argc, char** argv) {
           thinkTailPara->visible = tailVis;
           // Tail IS active body: identical geometry to the closed blocks.
           fitPara(thinkTailPara);
+          transcript->offscreenMarkDirty(thinkTailPara);
         }
       }
     }
@@ -2044,6 +2050,9 @@ int main(int argc, char** argv) {
       // change was (unknowingly) compensating for exactly this gutter.
       fitPara(liveReplyPara, transcript->width - 2);
       if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
+      // Offscreen: the live reply body mutates per delta — mark the ROW
+      // (the gutter Horizontal is the offscreen-tracked widget).
+      transcript->offscreenMarkDirty(liveReplyRow);
     }
   };
 
@@ -2084,6 +2093,7 @@ int main(int argc, char** argv) {
         hdr.colored(hdrLabel, dimColor);
         thinkHeaderPara->set_styled(hdr);
         fitPara(thinkHeaderPara);
+        transcript->offscreenMarkDirty(thinkHeaderPara);
         // No feed.dirty = true. No paintLiveBlocks(). Body/tail repaint
         // stays delta-driven (once per CHANGE, the model's contract).
       }
@@ -2158,6 +2168,7 @@ int main(int argc, char** argv) {
             fitPara(liveReplyPara, transcript->width - 2);
             if (liveReplyRow)
               liveReplyRow->fixed_height = liveReplyPara->fixed_height;
+            transcript->offscreenMarkDirty(liveReplyRow);
             liveConsumed = true;
           } else {
             addAgentRow(ev.text);
@@ -2348,6 +2359,7 @@ int main(int argc, char** argv) {
       }
       blk.para->set_styled(st);
       fitPara(blk.para);
+      transcript->offscreenMarkDirty(blk.para);
     }
     // Scroll discipline (mirror of the tool-row toggle, ~L1320):
     // content_height is stale until the next layout, and pinTail()
@@ -2389,10 +2401,12 @@ int main(int argc, char** argv) {
         if (thinkTailPara) {
           thinkTailPara->set_styled(StyledText());
           thinkTailPara->visible = false;
+          transcript->offscreenMarkDirty(thinkTailPara);
         }
         if (thinkingPara) {
           thinkingPara->set_styled(StyledText());
           thinkingPara->visible = false;
+          transcript->offscreenMarkDirty(thinkingPara);
         }
         // Reset the render cache: re-expanding mid-stream rebuilds the
         // closed blocks from the full liveBody (one-time O(body) pass
