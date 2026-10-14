@@ -154,6 +154,12 @@ add_executable(test_input_multiline EXCLUDE_FROM_ALL test_input_multiline.cpp)
 target_link_libraries(test_input_multiline PRIVATE nexustui::nexustui)
 add_test(NAME input_multiline COMMAND test_input_multiline)
 # MessageBuffer redesign Task 1: the spans-as-source part model.
+# MessageBuffer redesign Task 2: the part registry.
+add_executable(test_transcript_buffer EXCLUDE_FROM_ALL test_transcript_buffer.cpp)
+target_include_directories(test_transcript_buffer PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_transcript_buffer PRIVATE nexustui::nexustui)
+add_test(NAME transcript_buffer COMMAND test_transcript_buffer)
+
 add_executable(test_mb_part EXCLUDE_FROM_ALL test_mb_part.cpp)
 target_include_directories(test_mb_part PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_mb_part PRIVATE nexustui::nexustui)
