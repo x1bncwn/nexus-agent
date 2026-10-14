@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <csignal>
+#include <cstdlib>  // getenv — NEXUS_TRACE_SCROLL (Phase 0 scroll trace)
 
 #include "agent.h"
 #include "config.h"
@@ -221,6 +222,18 @@ class PinnedStatusBar : public StatusBar {
 // tui/clickable_paragraph.h — extracted so the press/release state machine
 // is unit-pinned (tests/test_clickable_paragraph.cpp).
 
+/// Phase 0 scroll diagnostics (plans/2026-10-13-scroll-stability-design.md):
+/// env-gated (NEXUS_TRACE_SCROLL) DEBUG trace at every viewport-affecting
+/// site — pin moves/skips, drag clamps, follow re-derivation, tail
+/// visible-flips, segment parks, steer appends, follow re-arms. Hot sites
+/// (pin/drag) are CHANGE-GATED so a live stream doesn't flood the log;
+/// steady-state silence is itself evidence. Zero cost when the env var is
+/// unset (one cached getenv). All callers are UI-thread.
+void traceScroll(const std::string& msg) {
+  static const bool on = std::getenv("NEXUS_TRACE_SCROLL") != nullptr;
+  if (on) Logger::log(msg, Logger::DEBUG, "scroll");
+}
+
 class TailScroll : public ScrollableVertical {
  public:
   // Follow-tail policy (the UI's followTail flag); false = user scrolled
@@ -248,6 +261,15 @@ class TailScroll : public ScrollableVertical {
           if (next < 0) next = 0;
           if (next > maxScroll) next = maxScroll;
           if (next != scroll_offset) {
+            // Phase 0: the clamp disagreement is on trial — log BOTH the
+            // drag clamp AND the pin target so any +2 window gap shows.
+            traceScroll("drag: dy=" + std::to_string(dy) +
+                        " offset " + std::to_string(scroll_offset) +
+                        " -> " + std::to_string(next) +
+                        " (drag clamp maxScroll=" +
+                        std::to_string(maxScroll) +
+                        ", pin target=" + std::to_string(tailOffset()) +
+                        ")");
             scroll_offset = next;
             on_manual_scroll();  // user drag = manual: break tail-follow
             return true;
@@ -272,8 +294,34 @@ class TailScroll : public ScrollableVertical {
     return content_height - height + 2;  // +2 blank rows under the content
   }
   void pinTail() {
-    if (follow() && height > 0) scroll_offset = tailOffset();
+    if (follow() && height > 0) {
+      const int target = tailOffset();
+      if (scroll_offset != target) {
+        // CHANGE-GATED: a pin that MOVES the viewport is the bounce signal;
+        // identical re-pins (every layout frame while streaming) stay silent.
+        traceScroll("pin: MOVE offset " + std::to_string(scroll_offset) +
+                    " -> " + std::to_string(target) +
+                    " (content_height=" +
+                    std::to_string(content_height) + ", height=" +
+                    std::to_string(height) + ")");
+        scroll_offset = target;
+      }
+    } else if (!follow()) {
+      // Manual-scroll hold: trace TARGET DRIFT under the user, not the
+      // per-frame skip (a resize/stream growth moving the target while
+      // held is the snap-back precondition — Issue 1 evidence).
+      const int target = tailOffset();
+      if (target != last_pin_trace_target_) {
+        traceScroll("pin: SKIP (manual) offset=" +
+                    std::to_string(scroll_offset) + ", target=" +
+                    std::to_string(target) +
+                    " (drifted under manual hold)");
+        last_pin_trace_target_ = target;
+      }
+    }
   }
+  /// Phase 0 trace dedup for the manual-hold SKIP branch (not behavior).
+  int last_pin_trace_target_ = -1000000000;
   void layout() override {
     ScrollableVertical::layout();
     pinTail();
@@ -1212,6 +1260,9 @@ int main(int argc, char** argv) {
   std::shared_ptr<Paragraph> thinkTailPara;
   auto collapseThinking = [&]() {
     if (!thinkingPara) return;
+    // Phase 0: parks are the LEGAL shrink events (plan carve-out) — mark
+    // them so height deltas at parks read as by-design in the trace.
+    traceScroll("park: segment parks (legal shrink; body merges)");
     std::string rt;
     {
       std::lock_guard<std::mutex> lk(feed.m);
@@ -1396,6 +1447,7 @@ int main(int argc, char** argv) {
        if (liveReplyPara) {
          liveConsumed = true;
          replyParkArmed = true;  // fresh round: re-arm the once-per-reply park
+         traceScroll("park: armed (round boundary)");
          liveReplyPara.reset();
          liveReplyRow.reset();
        }
@@ -1488,9 +1540,25 @@ int main(int argc, char** argv) {
     if (transcript->height > 0 && transcript->height != seenHeight) {
       seenHeight = transcript->height;
       // Keep whatever follow state the user had; re-pin below.
+      traceScroll("derive: HEIGHT CHANGE height=" +
+                  std::to_string(transcript->height) + " follow kept=" +
+                  (followTail ? std::string("true") : std::string("false")));
     } else {
-      followTail =
+      // Phase 0: the position-based re-derivation is on trial — log every
+      // FOLLOW FLIP with the geometry that produced it (Issue 1 evidence).
+      const bool derived =
           transcript->scroll_offset >= transcript->tailOffset() - 1;
+      if (derived != followTail) {
+        traceScroll("derive: follow " +
+                    (followTail ? std::string("true") : std::string("false")) +
+                    " -> " +
+                    (derived ? std::string("true") : std::string("false")) +
+                    " offset=" + std::to_string(transcript->scroll_offset) +
+                    " target-1=" +
+                    std::to_string(transcript->tailOffset() - 1) +
+                    " (stale-offset re-arm shows here)");
+      }
+      followTail = derived;
     }
     scrollTail();
 
@@ -1601,7 +1669,14 @@ int main(int argc, char** argv) {
           thinkingPara->set_styled(closedSt);
           // Visible iff it holds content: the paras are created hidden
           // (no blank rows at stream start); a closed block just landed.
-          thinkingPara->visible = !closedSt.empty();
+          const bool closedVis = !closedSt.empty();
+          if (closedVis != thinkingPara->visible) {
+            traceScroll("tail-para: closed-body visible " +
+                        (closedVis ? std::string("true")
+                                   : std::string("false")) +
+                        " (content_height oscillation suspect)");
+          }
+          thinkingPara->visible = closedVis;
           fitPara(thinkingPara);
           reasonClosedDirty = false;
         }
@@ -1616,7 +1691,14 @@ int main(int argc, char** argv) {
           thinkTailPara->set_styled(tailSt);
           // Same rule: empty tail == hidden (the blank-row artifact the
           // creation-time visible=false guards against), content shows.
-          thinkTailPara->visible = !tailSt.empty();
+          const bool tailVis = !tailSt.empty();
+          if (tailVis != thinkTailPara->visible) {
+            traceScroll("tail-para: active-tail visible " +
+                        (tailVis ? std::string("true")
+                                 : std::string("false")) +
+                        " (Issue 2: hide-on-block-close oscillation)");
+          }
+          thinkTailPara->visible = tailVis;
           // Tail IS active body: identical geometry to the closed blocks.
           fitPara(thinkTailPara);
         }
@@ -1631,6 +1713,7 @@ int main(int argc, char** argv) {
       // later reasoning bursts merge into ONE live segment below the
       // reply; the next round boundary (tool/turn settle) parks it.
       if (thinkHeaderPara && replyParkArmed) {
+        traceScroll("park: content-arrival park fires (reply row below)");
         collapseThinking();
         replyParkArmed = false;
       }
@@ -2261,6 +2344,7 @@ int main(int argc, char** argv) {
 
     appendLine("you", text);
     followTail = true;  // a submitted prompt = "take me to the new turn"
+    traceScroll("submit: follow re-armed (explicit gesture)");
     const bool busy = busyNow.load();
     if (steer) {
       // Ctrl+S — kimi-code steer: while a turn runs, MOVE the queued
@@ -2276,6 +2360,7 @@ int main(int argc, char** argv) {
         if (!merged.empty()) merged += "\n";
         merged += text;
         agent.steer(merged);
+        traceScroll("steer: appended below live segment (Issue 2 site)");
         appendLine("·info", "steering the current turn…");
       } else if (!agent.submit(text)) {
         appendLine("!error", "agent is shutting down");
@@ -2350,6 +2435,7 @@ int main(int argc, char** argv) {
     transcript->scroll_offset = 0;
   }, /*ctrl=*/false);
   app.register_key(1004, [&] {
+    traceScroll("end-key: follow re-armed (explicit gesture)");
     followTail = true;
     scrollTail();
   }, /*ctrl=*/false);
