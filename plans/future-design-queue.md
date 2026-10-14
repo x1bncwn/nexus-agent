@@ -60,3 +60,14 @@ detach + synthetic injection, opencode task.ts:227-265).
 ## 8. P1/P2 close-out verifications (pre-revendor leftovers)
 Live NIM smoke of the three transport guards (zombie-SSE, appdata watchdog,
 transient rotate); reasoning-title SSE check.
+
+## 9. Inter-agent switchboard (operator, 2026-10-14 PM)
+A shared buffer agents can communicate back and forth through — a durable
+message channel readable on command. Context: the operator runs multiple
+agents in this repo (their live GLM agent + opencode sessions); handoffs
+currently ride the handoff file + this queue. A switchboard would be a
+structured buffer (possibly a file or SQLite table keyed by agent/session)
+where an agent can post findings/plans/verdicts and another can read them on
+command (e.g., a `switchboard` tool: read/post/mark-read). Natural fit: ride
+the MbPart/TranscriptBuffer model (parts keyed by agent; formatted-once
+reads). NOT designed yet — an idea preserved per the standing rule.
