@@ -181,7 +181,7 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   tools_->setGatedTools(cfg_.permissionGatedTools);
   tools_->setPermissionHandler(
       [this](const std::string& name,
-             const Json::Value& args) -> ToolManager::Permission {
+             const Json::Value& args) -> nexus::ToolManager::Permission {
         return requestToolPermission(name, args);
       });
   // self_prompt channel: the plugin enqueues a follow-up turn onto this
@@ -276,14 +276,14 @@ void Agent::answerAsk(const std::string& answer) {
 // AskQuestion event, their next keystroke resolves it). Allow = y/yes
 // (case-insensitive); anything else denies — the DENY direction is the
 // safe default for an unattended/ambiguous answer.
-ToolManager::Permission Agent::requestToolPermission(
+nexus::ToolManager::Permission Agent::requestToolPermission(
     const std::string& toolName, const Json::Value& args) {
   // Mode gates (config permissions.mode): yolo never consults; session
   // honors prior grants (the operator approved once; edits flow until
   // restart). "ask" (default) prompts every gated call.
-  if (permissionMode_ == "yolo") return ToolManager::Permission::Allowed;
+  if (permissionMode_ == "yolo") return nexus::ToolManager::Permission::Allowed;
   if (permissionMode_ == "session" && permissionGranted_.count(toolName))
-    return ToolManager::Permission::Allowed;
+    return nexus::ToolManager::Permission::Allowed;
   // Key argument for the prompt: path first, then the command-ish fields,
   // else the first string value — the operator needs WHAT, not the schema.
   std::string what;
@@ -332,7 +332,7 @@ ToolManager::Permission Agent::requestToolPermission(
   // verdict, NOT a refusal, the model may re-request next turn.
   // Everything else denies.
   if (ans == "(cancelled)" || ans.empty())
-    return ToolManager::Permission::Cancelled;
+    return nexus::ToolManager::Permission::Cancelled;
   const bool allow = ans == "y" || ans == "yes" || ans == "always" ||
                      ans == "a";
   // Session mode: ANY approval (y/yes/always/a) grants the tool for the
@@ -340,8 +340,8 @@ ToolManager::Permission Agent::requestToolPermission(
   // single edit (2026-10-13). Denials re-ask next call.
   if (allow && permissionMode_ == "session")
     permissionGranted_.insert(toolName);
-  return allow ? ToolManager::Permission::Allowed
-                : ToolManager::Permission::Denied;
+  return allow ? nexus::ToolManager::Permission::Allowed
+                : nexus::ToolManager::Permission::Denied;
 }
 
 // self_prompt plugin trampoline (tool_abi.h): queue a follow-up turn for

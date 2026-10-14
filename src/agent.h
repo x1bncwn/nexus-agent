@@ -114,7 +114,7 @@ class Agent {
   /// Modes (config permissions.mode): "ask" = every call prompts;
   /// "session" = the first approval per tool grants the session;
   /// "yolo" = never consults.
-  ToolManager::Permission requestToolPermission(const std::string& toolName,
+  nexus::ToolManager::Permission requestToolPermission(const std::string& toolName,
                                                const Json::Value& args);
   std::string permissionMode_ = "ask";
   std::set<std::string> permissionGranted_;  ///< session grants (mode=session)
