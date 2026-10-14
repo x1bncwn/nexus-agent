@@ -29,7 +29,11 @@
 
 ---
 
-### Task 0: Read the reference + map the seams
+### Task 0: Read the reference + map the seams — DONE (read 2026-10-14; sites inventoried for Task 3): appendLine (info/error/cmd rows), appendPara, addGutterRow (●/↳/you rows), addAgentRow, gapBeforeBlockRow (blank separators), the live trio (header/closed/tail), the live reply row, collapseThinking's parked merge, toggleResult's in-place repaint, BusyChanged's per-turn reset.
+
+### Task 1: The part model (TDD) — DONE (57b6fce): src/tui/mb_part.h + tests/test_mb_part.cpp, 5 pins ALL PASS (clean-zero-work, bounded append, width re-wrap, visibility gating, empty part). Aggregate wiring fixed in 3990072.
+
+### Task 2: The TranscriptBuffer (TDD) — DONE (366219a): src/tui/transcript_buffer.h + tests/test_transcript_buffer.cpp, ALL PASS (chronological order, hide/show, THE DEGENERATE PIN: 100-batch 10k append linear <100k vs quadratic 10M+, windowRows viewport-walk). Aggregate wiring fixed in 3990072.
 
 - [ ] Read ~/claude/qt-irc-test/src/ui/messagebuffer.h IN FULL. List its structures (per-line raw + formatted + dirty flags; the append path; the render path; the selection offsets) into the plan's workspace notes.
 - [ ] Inventory the current transcript's part-creation sites in src/main.cpp: appendLine/appendPara/addGutterRow/addAgentRow — every site becomes a TranscriptBuffer part append. Inventory the in-place mutation set (live reply body, thinking header/closed/tail, parked toggles).
