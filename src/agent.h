@@ -171,6 +171,12 @@ class Agent {
   // which fires from curl_multi_perform inside the dispatch loop; a silent
   // provider stall would otherwise leave it unchecked (2026-09-25).
   void interrupt() {
+    // A pending ask (ask_user / the permission gate) parks the WORKER on
+    // its promise — cancel must resolve it with a DENY answer or the ask
+    // swallows all input and Ctrl+G goes dead while it waits (operator
+    // report 2026-10-14). The deny refuses the permission; the tool-loop
+    // then sees the cancel below and aborts the turn.
+    answerAsk("(cancelled)");
     llama_->cancelCurrent();
     if (running_.load())
       concurrency::send(
