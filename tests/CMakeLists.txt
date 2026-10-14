@@ -153,6 +153,12 @@ add_test(NAME sse_adapter COMMAND test_sse_adapter)
 add_executable(test_input_multiline EXCLUDE_FROM_ALL test_input_multiline.cpp)
 target_link_libraries(test_input_multiline PRIVATE nexustui::nexustui)
 add_test(NAME input_multiline COMMAND test_input_multiline)
+# MessageBuffer redesign Task 1: the spans-as-source part model.
+add_executable(test_mb_part EXCLUDE_FROM_ALL test_mb_part.cpp)
+target_include_directories(test_mb_part PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_mb_part PRIVATE nexustui::nexustui)
+add_test(NAME mb_part COMMAND test_mb_part)
+
 add_executable(test_wrap_spans EXCLUDE_FROM_ALL test_wrap_spans.cpp)
 target_include_directories(test_wrap_spans PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_wrap_spans PRIVATE nexustui::nexustui)
