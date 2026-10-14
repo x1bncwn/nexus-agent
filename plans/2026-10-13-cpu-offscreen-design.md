@@ -128,6 +128,18 @@ Phase-1 scroll contract holds). Still env-gated (NEXUS_OFFSCREEN=1),
 NOT default-on — Phase-3 (A/B with the full matrix + phone pass) gates
 that decision.
 
+### LIVE datapoint (operator, 2026-10-14)
+
+The operator's live NIM session on the current binary never exceeded 5.7%
+across the whole run — the authoritative live number (standing rule: live
+beats synthetic). Consistent with the known harness gap: thinklong is a
+30ms/chunk firehose while NIM's real delta pace is far gentler, so the
+synthetic 24.4/18.3/15.5% figures measure per-frame cost UNDER STRESS,
+not live typical. What live short bursts do NOT expose is the O(N_rows)
+growth question — whether per-frame cost climbs with session length. That
+is exactly what Phase 3's contiguous windows answer (one app, growing
+transcript, fresh server per turn).
+
 ## BEFORE (Phase 0 fills — measured 2026-10-14, current tree)
 
 | window | CPU% (thinklong, fresh app) |

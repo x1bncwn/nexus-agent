@@ -276,18 +276,29 @@ class TailScroll : public ScrollableVertical {
   int offWidth_ = -1;                 // width the offscreen was last painted at
   bool offDirtyAll_ = true;           // full repaint needed (resize/theme/first paint)
   /// Full offscreen repaint: clears and repaints every visible row at its
-  /// content-y. Used at first paint, width change, and (Phase 2) theme/
-  /// resize events. O(N_rows) but RARE — not per frame.
+  /// content-y. Used at first paint, width change, and structural events
+  /// (parks, toggles, visibility flips). O(N_rows) but RARE — not per frame.
+  /// 2026-10-14 display-fix pass: (a) re-read each row's height from the
+  /// widget's CURRENT fixed_height (fitPara mutates it in place; the cached
+  /// r.h was stale — rows painted at their append-time height), (b) skip
+  /// invisible rows (upstream layout excludes them from content_height;
+  /// including them misaligned the pin target), (c) ensure canvas capacity
+  /// for the recomputed total, (d) LAY OUT compound rows before painting —
+  /// a Horizontal's children need x/y/width assigned or they paint stale.
   void offscreenFullRepaint() {
     if (!off_ || !offscreen_on_) return;
-    off_->resize(width, off_alloc_);
+    int needed = 0;
+    for (auto& r : offRows_) {
+      if (r.w && r.w->visible)
+        needed += r.w->fixed_height > 0 ? r.w->fixed_height : 1;
+    }
+    offscreenEnsure(needed);
+    off_->resize(width > 0 ? width : 1, off_alloc_);
     offWidth_ = width;
     offContentH_ = 0;
     for (auto& r : offRows_) {
       if (!r.w || !r.w->visible) continue;
-      // Paint the row into the offscreen at content coordinates.
-      // The child paints with ITS current styled content; we translate by
-      // assigning x/y directly (offscreen rows sit at x=0, y=content-y).
+      r.h = r.w->fixed_height > 0 ? r.w->fixed_height : 1;
       r.y = offContentH_;
       r.w->x = 0;
       r.w->y = r.y;
@@ -300,10 +311,14 @@ class TailScroll : public ScrollableVertical {
   }
   /// Paint one row into the offscreen canvas. The Buffer clip gates writes;
   /// we push a clip the size of the row region so a row can never bleed
-  /// into its neighbor's region.
+  /// into its neighbor's region. Compound rows ([gutter][body] Horizontals)
+  /// get layout() first — Container::render paints children at their
+  /// ASSIGNED geometry, which only layout() assigns.
   void paintChildOffscreen(OffRow& r) {
     if (!off_ || !r.w) return;
-    off_->push_clip({0, r.y, width, r.h});
+    if (auto cont = std::dynamic_pointer_cast<Container>(r.w))
+      cont->layout();
+    off_->push_clip({0, r.y, width > 0 ? width : 1, r.h});
     r.w->render(*off_);
     off_->pop_clip();
   }
@@ -326,13 +341,25 @@ class TailScroll : public ScrollableVertical {
     }
     // --- OFFSCREEN PATH ---
     if (!off_ || offDirtyAll_ || offWidth_ != width) offscreenFullRepaint();
-    // Phase-1 dirty pump: repaint ONLY the rows whose region changed since
-    // the last render (append-hook + layout-sync + in-place mutations).
+    // Dirty pump: repaint ONLY the rows whose region changed since the
+    // last render (append-hook + layout-sync + in-place mutations).
     for (auto& r : offRows_) {
       if (r.dirty_y0 < 0 || !r.w) continue;
+      // 2026-10-14 display-fix: re-read the row's height from the widget
+      // (fitPara mutates fixed_height in place — the live reply and trio
+      // rows GROW mid-stream; the cached r.h painted them clipped).
+      const int newH = r.w->fixed_height > 0 ? r.w->fixed_height : 1;
+      if (newH != r.h) {
+        // Height changed: the rows below shift content-y. Full repaint is
+        // the correct simple form (rare: in-place height changes only).
+        r.h = newH;
+        offDirtyAll_ = true;
+        break;
+      }
       paintChildOffscreen(r);
       r.dirty_y0 = -1; r.dirty_y1 = -1;
     }
+    if (offDirtyAll_) offscreenFullRepaint();
     // Blit the [scroll_offset, scroll_offset+height) window into the live
     // buffer. Buffer::set is clip-gated; push the widget's viewport rect so
     // the blit respects the same clip discipline as upstream render.
@@ -1853,14 +1880,36 @@ int main(int argc, char** argv) {
       }
       // opencode live header: "Thinking" / "Thinking: <title>" — the title
       // is the leading bold block of the FULL reasoning; probe just the
-      // head (constant work), never the whole buffer.
+      // head (constant work), never the whole buffer. The HEAD PROBE feeds
+      // the title; the BODY is split from the head probe too (the title
+      // can only live in the head — everything past 256 bytes is body by
+      // construction, O(1) per paint instead of reasoningSummary's O(n)
+      // full-buffer trim + compare).
       std::string headProbe;
       {
         std::lock_guard<std::mutex> lk(feed.m);
         headProbe = feed.reasoning.substr(
             0, std::min<size_t>(feed.reasoning.size(), 256));
       }
-      const auto [liveTitle, liveBody] = reasoningSummary(rt);
+      std::string liveTitle, liveBody;
+      {
+        // Constant-work title probe: reasoningSummary over the head only.
+        // If a title exists it starts at byte 0 and closes within the head;
+        // bodyStart is found in the head and the body = remainder of rt
+        // past that offset (O(head) + one substr).
+        const auto [t, b] = reasoningSummary(headProbe);
+        liveTitle = t;
+        if (!t.empty()) {
+          // The title consumed head bytes; recompute bodyStart on rt.
+          const size_t titleLen = 2 + t.size() + 2;  // ** + title + **
+          const size_t bodyStart = rt.find("\n\n", titleLen);
+          liveBody = bodyStart == std::string::npos
+                         ? std::string()
+                         : rt.substr(bodyStart + 2);
+        } else {
+          liveBody = rt;
+        }
+      }
       // --- The live trio paint (2026-10-10 CPU fix) ----------------------
       // header: O(1) per paint (spinner/tokens/seconds)
       // closed: set_styled ONLY when a block closed (wrap cache survives)
@@ -1875,10 +1924,13 @@ int main(int argc, char** argv) {
         fitPara(thinkHeaderPara);
       }
       if (showThinking && !liveBody.empty()) {
-        if (liveBody.compare(0, reasonRenderedUpTo.size(),
-                             reasonRenderedUpTo) != 0) {
-          // Non-append (steer rewrite / title re-split / collapse reset):
-          // rebuild the cache from scratch.
+        // MessageBuffer model (qt-irc-test): invalidation is EVENT-DRIVEN
+        // (collapseThinking / turn reset / toggleThinking clear the cache at
+        // the event site) — never verified by re-comparing content per read.
+        // The ONLY per-paint invariant: append-only streaming GROWS the
+        // cached prefix; a SHRINK is the non-append signature (steer rewrite)
+        // and rebuilds the cache from scratch.
+        if (liveBody.size() < reasonRenderedUpTo.size()) {
           reasonSpansCache = StyledText();
           reasonRenderedUpTo.clear();
           reasonClosedDirty = true;
@@ -1886,6 +1938,11 @@ int main(int argc, char** argv) {
         if ((std::size_t)liveBody.size() > reasonRenderedUpTo.size()) {
           const std::string tail =
               liveBody.substr(reasonRenderedUpTo.size());
+          // Blocks close at the stream's NATURAL boundaries only (blank
+          // lines) — the MessageBuffer's item boundaries. No synthetic
+          // size-threshold cuts: a cut is not an item boundary and can split
+          // a code fence/list mid-construct, breaking markdown state in both
+          // halves (operator ruling: no cut-offs).
           const std::size_t cut = tail.rfind("\n\n");
           if (cut != std::string::npos && cut > 0) {
             // Close the finished block: render once, extend the cache.
@@ -1984,21 +2041,42 @@ int main(int argc, char** argv) {
   // Busy-tick: the only timer. Animates the spinner + refreshes the thinking
   // header's elapsed seconds between deltas. App::run marks needs_render
   // after every timer callback — no explicit app.update() needed here.
+  //
+  // MessageBuffer once-per-change contract (qt-irc-test): the tick is a
+  // HEADER-ONLY event — it must NOT set feed.dirty (that forces the FULL
+  // paint pass: closed-block rebuild + O(open-block) tail renderMarkdown,
+  // 4x/sec with ZERO new bytes — the live expanded-reasoning CPU climb,
+  // 7%->10%). Instead the tick repaints ONLY the header paragraph (spinner
+  // frame, token gauge, elapsed seconds — all O(1)); body/tail paragraphs
+  // render only when a delta actually arrived (the ReasonChunk path sets
+  // feed.dirty, the delta-triggered paint consumes it).
   auto uiTick = [&]() {
     refitOnResize();
     if (busyNow.load()) {
       setStatus(true, /*tickSpinner=*/true);
-      // The live header icon shares the spinner's frames — advance it on the
-      // same tick (feed.dirty funnels into the gated paint). No deltas means
-      // the header advances ONLY on this tick. The tick-driven paint is
-      // now CHEAP by construction (2026-10-10): header O(1), tail
-      // O(active block), closed blocks untouched between block closes.
       if (thinkHeaderPara) {
+        // O(1) header repaint ONLY: spin frame + token gauge + seconds.
+        // The header reads the CURRENT token count under the feed lock but
+        // never marks the feed dirty — no body work, no tail re-render.
+        size_t rlen = 0;
+        std::string headProbe;
         {
           std::lock_guard<std::mutex> lk(feed.m);
-          feed.dirty = true;
+          rlen = feed.reasoning.size();
+          headProbe = feed.reasoning.substr(
+              0, std::min<size_t>(feed.reasoning.size(), 256));
         }
-        paintLiveBlocks();
+        const Color dimColor = theme.input_placeholder;
+        StyledText hdr;
+        const auto [liveTitle, discardBody] = reasoningSummary(headProbe);
+        const auto [hdrIcon, hdrLabel] =
+            buildThinkHeaderLive(liveTitle, (long long)rlen / 4, spinPos);
+        hdr.colored_bold(hdrIcon, theme.primary);
+        hdr.colored(hdrLabel, dimColor);
+        thinkHeaderPara->set_styled(hdr);
+        fitPara(thinkHeaderPara);
+        // No feed.dirty = true. No paintLiveBlocks(). Body/tail repaint
+        // stays delta-driven (once per CHANGE, the model's contract).
       }
     } else {
       // (timer opt-out was inert in the fork — not re-applied; see the
