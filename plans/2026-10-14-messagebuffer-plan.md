@@ -4,7 +4,7 @@
 
 **Goal:** Replace the transcript's widget-tree walk + compensating patches with the qt-irc-test MessageBuffer model: format once into immutable per-part buffers; per delta only the active tail renders; collapse/expand/scroll become trivial properties of the design.
 
-**Architecture:** A new app-side `TranscriptBuffer` (src/tui/) owns parts: each part = raw text + a formatted buffer (rendered spans, pre-wrapped rows at fixed content-y) + a dirty flag. Appends format only the new bytes. `render()` walks visible parts' formatted rows and blits. The live trio/park/sticky-hold/offscreen machinery is DELETED — the symptoms die with the design. Flag-gated (`NEXUS_MBUF=1`) until Phase-3 A/B, then default-on.
+**Architecture:** A new app-side `TranscriptBuffer` (src/tui/) owns parts: each part = its rendered SPANS (StyledText — the immutable source of truth) + a pre-wrapped rows cache + a dirty flag. Appends format only the new bytes into new spans. `render()` walks visible parts' formatted rows and blits. DESIGN DIVERGENCE from qt-irc's MessageBuffer (operator ruling 2026-10-14): NO raw-buffer retention for settled parts — qt-irc needed raw for multi-server/channel re-formatting (HTML/IRC/markdown renderers); here the model's output NEVER changes, so the spans ARE the source. Width change (resize) = re-wrap the SPANS, never re-parse markdown from raw. The live tail: appends extend the open part's spans. The live trio/park/sticky-hold/offscreen machinery is DELETED — the symptoms die with the design. Flag-gated (`NEXUS_MBUF=1`) until Phase-3 A/B, then default-on.
 
 **Tech Stack:** C++17, the vendored nexustui (Buffer/Cell only — no upstream edits), jsoncpp. Reference implementation: `~/claude/qt-irc-test/src/ui/messagebuffer.h` — READ IT FIRST, in full.
 
@@ -39,7 +39,7 @@
 
 **Files:** Create `src/tui/mb_part.h` (header-only), `tests/test_mb_part.cpp`, wire into tests/CMakeLists.txt.
 
-**Interfaces:** Produces `nexus::MbPart` — `struct MbPart { std::string raw; std::vector<std::string> wrapped; std::vector<nexustui::CharInfo> chars; bool dirty; int contentHeight(); void formatAt(int width); }` (exact shape per the qt-irc reference; adapt names to its semantics).
+**Interfaces:** Produces `nexus::MbPart` — `struct MbPart { nexustui::StyledText spans; std::vector<std::string> wrapped; int width = -1; bool dirty; int contentHeight(); void wrapAt(int width); }` — the SPANS are the immutable source (no raw retention; the model's output never changes); wrapAt re-wraps spans on width change (never re-parses markdown); appends extend the open part's spans; theme switches re-tint via a global full-reformat event (rare, explicit dirty). Exact shape adapted from the qt-irc reference's per-line model, generalized to parts.
 
 - [ ] Failing test: format a part at width 63 → wrapped rows; append raw → only the appended region re-wraps (a wrap-counter proves it); dirty semantics (format clears, append sets); full reformat from raw on width change.
 - [ ] Implement MbPart (pair-token wrap reuse: call the same word-wrap the Input engine uses — do not duplicate).
