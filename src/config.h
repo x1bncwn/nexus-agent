@@ -36,10 +36,14 @@ struct Config {
   std::string systemPrompt;
   std::string dbPath = "nexus-agent.db";
 
-  /// Permission gate (2026-10-13, the unauthorized-edit incident): tools
-  /// named here require explicit operator approval BEFORE executing — the
-  /// host wires the gate to the ask channel (y/n). Default: the write-class
-  /// file tools. Empty list = ungated (not recommended).
+  /// Permission gate (2026-10-13, the unauthorized-edit incident). Modes:
+  ///   "ask"    — every gated call prompts (default)
+  ///   "session" — the FIRST approval per tool name grants the rest of the
+  ///              session; denials re-ask next call
+  ///   "yolo"   — no gating at all
+  /// gatedTools names the tools the mode applies to (write-class by
+  /// default). Empty list = ungated regardless of mode.
+  std::string permissionMode = "ask";
   std::vector<std::string> permissionGatedTools = {"edit_file", "write_file"};
   // Tool-plugin manifest + library dir (the ONLY tool path — qt-irc
   // tool_manager port). Defaults resolve from the working directory.

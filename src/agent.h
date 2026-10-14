@@ -20,6 +20,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -108,8 +109,13 @@ class Agent {
   /// Permission gate body (2026-10-13): parks the worker on the ask
   /// promise — same channel as ask_user — and returns true only on an
   /// explicit y/yes. Wired into ToolManager::setPermissionHandler.
+  /// Modes (config permissions.mode): "ask" = every call prompts;
+  /// "session" = the first approval per tool grants the session (the
+  /// grant set lives here); "yolo" = never consults.
   bool requestToolPermission(const std::string& toolName,
                              const Json::Value& args);
+  std::string permissionMode_ = "ask";
+  std::set<std::string> permissionGranted_;  ///< session grants (mode=session)
 
   // Session management: switch the active session (all turns/history are
   // keyed by this). Immediate; takes effect at the next turn.

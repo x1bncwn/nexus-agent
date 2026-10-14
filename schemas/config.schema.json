@@ -290,6 +290,10 @@
     "permissions": {
       "type": "object",
       "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["ask", "session", "yolo"]
+        },
         "gated_tools": {
           "type": "array",
           "items": {

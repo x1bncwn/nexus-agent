@@ -386,6 +386,8 @@ bool loadConfig(const std::string& path, const std::string& overlayPath, Config&
   }
   if (merged.isMember("permissions") && merged["permissions"].isObject()) {
     const Json::Value& perm = merged["permissions"];
+    if (perm.isMember("mode") && perm["mode"].isString())
+      out.permissionMode = perm["mode"].asString();
     if (perm.isMember("gated_tools") && perm["gated_tools"].isArray()) {
       out.permissionGatedTools.clear();
       for (const auto& t : perm["gated_tools"])

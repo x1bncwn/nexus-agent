@@ -177,6 +177,7 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   // configured write-class tools require explicit operator approval —
   // the gate rides the SAME ask channel ask_user uses (park the worker
   // on the promise, the operator's keystroke resolves it).
+  permissionMode_ = cfg_.permissionMode;
   tools_->setGatedTools(cfg_.permissionGatedTools);
   tools_->setPermissionHandler(
       [this](const std::string& name, const Json::Value& args) -> bool {
@@ -276,6 +277,12 @@ void Agent::answerAsk(const std::string& answer) {
 // safe default for an unattended/ambiguous answer.
 bool Agent::requestToolPermission(const std::string& toolName,
                                   const Json::Value& args) {
+  // Mode gates (config permissions.mode): yolo never consults; session
+  // honors prior grants (the operator approved once; edits flow until
+  // restart). "ask" (default) prompts every gated call.
+  if (permissionMode_ == "yolo") return true;
+  if (permissionMode_ == "session" && permissionGranted_.count(toolName))
+    return true;
   // Key argument for the prompt: path first, then the command-ish fields,
   // else the first string value — the operator needs WHAT, not the schema.
   std::string what;
@@ -318,7 +325,14 @@ bool Agent::requestToolPermission(const std::string& toolName,
   }
   for (auto& c : ans)
     c = (char)std::tolower((unsigned char)c);
-  return ans == "y" || ans == "yes";
+  const bool allow = ans == "y" || ans == "yes" || ans == "always" ||
+                     ans == "a";
+  // Session mode: ANY approval (y/yes/always/a) grants the tool for the
+  // rest of the session — the operator asked not to approve every
+  // single edit (2026-10-13). Denials re-ask next call.
+  if (allow && permissionMode_ == "session")
+    permissionGranted_.insert(toolName);
+  return allow;
 }
 
 // self_prompt plugin trampoline (tool_abi.h): queue a follow-up turn for

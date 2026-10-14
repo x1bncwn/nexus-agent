@@ -67,6 +67,7 @@
     "max_depth": 1
   },
   "permissions": {
+    "mode": "ask",
     "gated_tools": ["edit_file", "write_file"]
   }
 }
