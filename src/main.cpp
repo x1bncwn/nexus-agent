@@ -316,6 +316,15 @@ class TailScroll : public ScrollableVertical {
   /// ASSIGNED geometry, which only layout() assigns.
   void paintChildOffscreen(OffRow& r) {
     if (!off_ || !r.w) return;
+    // The offscreen is TRANSCRIPT-RELATIVE: every paint — full repaint
+    // AND the dirty pump — must zero the row's widget geometry first.
+    // The stock layout() assigns child->x = the transcript's x (2, the
+    // convo frame); a row painted after a layout pass carried that x
+    // into the offscreen and the blit added the transcript x AGAIN = a
+    // uniform +N left shift on every dirty-painted row (the operator's
+    // offscreen=1 indent report; repro'd at exactly +1 col).
+    r.w->x = 0;
+    r.w->y = r.y;
     if (auto cont = std::dynamic_pointer_cast<Container>(r.w))
       cont->layout();
     off_->push_clip({0, r.y, width > 0 ? width : 1, r.h});
