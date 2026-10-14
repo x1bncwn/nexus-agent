@@ -180,7 +180,8 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   permissionMode_ = cfg_.permissionMode;
   tools_->setGatedTools(cfg_.permissionGatedTools);
   tools_->setPermissionHandler(
-      [this](const std::string& name, const Json::Value& args) -> bool {
+      [this](const std::string& name,
+             const Json::Value& args) -> ToolManager::Permission {
         return requestToolPermission(name, args);
       });
   // self_prompt channel: the plugin enqueues a follow-up turn onto this
@@ -275,14 +276,14 @@ void Agent::answerAsk(const std::string& answer) {
 // AskQuestion event, their next keystroke resolves it). Allow = y/yes
 // (case-insensitive); anything else denies — the DENY direction is the
 // safe default for an unattended/ambiguous answer.
-bool Agent::requestToolPermission(const std::string& toolName,
-                                  const Json::Value& args) {
+ToolManager::Permission Agent::requestToolPermission(
+    const std::string& toolName, const Json::Value& args) {
   // Mode gates (config permissions.mode): yolo never consults; session
   // honors prior grants (the operator approved once; edits flow until
   // restart). "ask" (default) prompts every gated call.
-  if (permissionMode_ == "yolo") return true;
+  if (permissionMode_ == "yolo") return ToolManager::Permission::Allowed;
   if (permissionMode_ == "session" && permissionGranted_.count(toolName))
-    return true;
+    return ToolManager::Permission::Allowed;
   // Key argument for the prompt: path first, then the command-ish fields,
   // else the first string value — the operator needs WHAT, not the schema.
   std::string what;
@@ -325,6 +326,13 @@ bool Agent::requestToolPermission(const std::string& toolName,
   }
   for (auto& c : ans)
     c = (char)std::tolower((unsigned char)c);
+  // Verdict parsing (operator rulings 2026-10-14): approval words allow
+  // (session mode records the grant); the CANCEL marker (interrupt()) or
+  // an EMPTY answer — the UI's "empty line passes" — is CANCELLED: no
+  // verdict, NOT a refusal, the model may re-request next turn.
+  // Everything else denies.
+  if (ans == "(cancelled)" || ans.empty())
+    return ToolManager::Permission::Cancelled;
   const bool allow = ans == "y" || ans == "yes" || ans == "always" ||
                      ans == "a";
   // Session mode: ANY approval (y/yes/always/a) grants the tool for the
@@ -332,7 +340,8 @@ bool Agent::requestToolPermission(const std::string& toolName,
   // single edit (2026-10-13). Denials re-ask next call.
   if (allow && permissionMode_ == "session")
     permissionGranted_.insert(toolName);
-  return allow;
+  return allow ? ToolManager::Permission::Allowed
+                : ToolManager::Permission::Denied;
 }
 
 // self_prompt plugin trampoline (tool_abi.h): queue a follow-up turn for

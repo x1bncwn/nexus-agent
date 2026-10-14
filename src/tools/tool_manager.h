@@ -70,15 +70,19 @@ class ToolManager {
   void setPluginLibDir(const std::string& dir);
 
   /// Permission gate (2026-10-13, the unauthorized-edit incident):
-  /// tools named in gatedTools_ consult permissionFn_ BEFORE dispatch —
-  /// false denies and executeTool returns the refusal envelope (the
-  /// call never runs; the file/disk is untouched). nullptr = ungated
-  /// (stock behavior). The handler may BLOCK (the host wires it to the
-  /// operator's y/n ask channel, which parks the worker on a promise)
-  /// — executeTool consults it BEFORE taking mutex_ so no lock is held
-  /// during the ask.
-  using PermissionFn =
-      std::function<bool(const std::string& toolName, const Json::Value& args)>;
+  /// tools named in gatedTools_ consult permissionFn_ BEFORE dispatch.
+  /// Allowed = execute. Denied = the refusal envelope (the operator
+  /// refused — the call never runs; the file/disk is untouched).
+  /// Cancelled = the operator cancelled the TURN while the call awaited
+  /// approval — NOT a refusal: the model may request the same call
+  /// again next turn (operator ruling 2026-10-14: "we aren't necessarily
+  /// denying"). nullptr = ungated (stock behavior). The handler may
+  /// BLOCK (the host wires it to the operator's y/n ask channel, which
+  /// parks the worker on a promise) — executeTool consults it BEFORE
+  /// taking mutex_ so no lock is held during the ask.
+  enum class Permission { Denied, Allowed, Cancelled };
+  using PermissionFn = std::function<Permission(
+      const std::string& toolName, const Json::Value& args)>;
   void setPermissionHandler(PermissionFn fn) { permissionFn_ = std::move(fn); }
   void setGatedTools(std::vector<std::string> names) {
     gatedTools_ = std::move(names);

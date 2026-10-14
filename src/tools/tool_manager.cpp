@@ -270,26 +270,39 @@ std::string ToolManager::executeTool(const std::string& toolName,
   if (permissionFn_ &&
       std::find(gatedTools_.begin(), gatedTools_.end(), toolName) !=
           gatedTools_.end()) {
-    bool allow = false;
+    Permission verdict = Permission::Denied;
     try {
-      allow = permissionFn_(toolName, args);
+      verdict = permissionFn_(toolName, args);
     } catch (const std::exception& e) {
       Logger::log("Permission handler threw for " + toolName + ": " +
                       e.what(),
                   Logger::ERROR, "toolmanager");
-      allow = false;
+      verdict = Permission::Denied;
     } catch (...) {
       Logger::log("Permission handler threw (unknown) for " + toolName,
                   Logger::ERROR, "toolmanager");
-      allow = false;
+      verdict = Permission::Denied;
     }
-    if (!allow) {
+    if (verdict == Permission::Denied) {
       Logger::log("Permission DENIED for " + toolName,
                   Logger::WARN, "toolmanager");
       return "Error: permission denied by the operator — the tool call "
              "was not executed. Ask the operator to make this change, or "
              "have them adjust permissions.gated_tools if the gate is "
              "wrong.";
+    }
+    if (verdict == Permission::Cancelled) {
+      // NOT a refusal (operator ruling 2026-10-14): the turn was
+      // cancelled or the operator passed (empty answer — the UI's
+      // "empty line passes"). The model may request the same call
+      // again next turn.
+      Logger::log("Permission unresolved (cancelled/passed) for " +
+                      toolName,
+                  Logger::INFO, "toolmanager");
+      return "Error: the operator did not give a verdict on this call "
+             "(the turn was cancelled, or the answer was a pass) — this "
+             "is NOT a refusal; the call did not run; you may request "
+             "it again.";
     }
     Logger::log("Permission granted for " + toolName, Logger::INFO,
                 "toolmanager");

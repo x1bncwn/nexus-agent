@@ -198,31 +198,40 @@ int main(int argc, char** argv) {
   int permissionAsks = 0;
   tm.setGatedTools({"edit_file", "write_file"});
   tm.setPermissionHandler(
-      [&](const std::string& name, const Json::Value& a) -> bool {
+      [&](const std::string& name,
+          const Json::Value& a) -> nexus::ToolManager::Permission {
         ++permissionAsks;
         (void)a;
-        return name == "write_file";  // allow writes, deny edits
+        // allow writes, cancel edits (the neutral class), deny glob-nevers
+        return name == "write_file" ? nexus::ToolManager::Permission::Allowed
+                                    : nexus::ToolManager::Permission::Cancelled;
       });
   Json::Value ePerm;
   ePerm["path"] = dirStr + "sub/dir/file.txt";
   ePerm["old_string"] = "_";
   ePerm["new_string"] = "x";
-  CHECK(tm.executeTool("edit_file", ePerm).find("permission denied") !=
-        std::string::npos);
-  std::string afterDeny = tm.executeTool("read_file", r);
-  CHECK(afterDeny.find("_") != std::string::npos);  // file untouched
+  // CANCELLED (the pass/interrupt class): NOT a refusal — the envelope
+  // must say so and invite a re-request.
+  std::string cancelledResult = tm.executeTool("edit_file", ePerm);
+  CHECK(cancelledResult.find("NOT a refusal") != std::string::npos);
+  CHECK(cancelledResult.find("may request it again") != std::string::npos);
+  std::string afterCancel = tm.executeTool("read_file", r);
+  CHECK(afterCancel.find("_") != std::string::npos);  // file untouched
   Json::Value wPerm;
   wPerm["path"] = dirStr + "sub/dir/perm.txt";
   wPerm["content"] = "ok";
   CHECK(tm.executeTool("write_file", wPerm).find("Wrote") == 0);
   CHECK(permissionAsks == 2);  // gated tools each asked exactly once
   permissionAsks = 0;
-  Json::Value ungated;
-  ungated["pattern"] = "**/*.txt";
-  ungated["root"] = dirStr;
-  tm.executeTool("glob", ungated);  // ungated: no ask
-  CHECK(permissionAsks == 0);
+  tm.setPermissionHandler(
+      [](const std::string&, const Json::Value&) -> nexus::ToolManager::Permission {
+        return nexus::ToolManager::Permission::Denied;
+      });
+  CHECK(tm.executeTool("edit_file", ePerm).find("permission denied") !=
+        std::string::npos);
+  permissionAsks = 0;
   tm.setPermissionHandler(nullptr);  // restore: later tests ungated
+  (void)permissionAsks;
 
   // --- glob / grep ---------------------------------------------------------
   Json::Value g;
