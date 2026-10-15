@@ -43,6 +43,11 @@ class MbPart {
   nexustui::StyledText spans;
   /// Show/hide (collapse/expand): hidden parts contribute 0 height.
   bool visible = true;
+  /// Hanging indent (cells): continuation lines start at this column;
+  /// the first line starts at 0 (the gutter glyph IS the first-line
+  /// content — the widget path's [gutter Label][body Paragraph] in one
+  /// part). Set by the gutter-row creator = the glyph's cell width.
+  int hangIndent = 0;
 
   /// Append rendered spans to the open part (the live tail path). Marks
   /// the tail region for the bounded re-wrap.
@@ -61,9 +66,12 @@ class MbPart {
 
   /// Format-if-dirty: wrap the SPAN STREAM into styled rows at `width`.
   /// THE BOUNDED TAIL RE-WRAP: on append, all rows before the append's
-  /// reach are kept verbatim (they cannot change — the content before
-  /// the append is immutable); only the last pre-append row (mid-word)
-  /// + the appended cells re-wrap. A width change = full re-wrap.
+  /// reach are kept verbatim; only the last pre-append row + the
+  /// appended cells re-wrap. A width change = full re-wrap.
+  /// THE GUTTER INDENT: when hangIndent > 0, the first hangIndent cells
+  /// are the gutter prefix (row 0); the body wraps at (width - hangIndent)
+  /// and continuation rows get hangIndent blank cells prepended — the
+  /// exact layout of the widget path's [gutter Label][body Paragraph].
   void wrapAt(int width) {
     if (width <= 0) return;
     if (!dirty_ && width_ == width) return;  // clean: zero work
@@ -71,10 +79,16 @@ class MbPart {
     // Flatten the spans into a styled cell stream (the flat pool).
     buildFlat();
 
-    if (width_ == width && tailFrom_ > 0 && tailFrom_ < (int)flat_.size()) {
+    // The gutter prefix: the first hangIndent cells stay on row 0.
+    // The body (flat[hangIndent..]) wraps at (width - hangIndent).
+    // Continuation rows get hangIndent blank cells prepended.
+    const int bodyFrom = hangIndent > 0 && hangIndent < (int)flat_.size()
+                             ? hangIndent : 0;
+    const int bodyWidth = hangIndent > 0 ? width - hangIndent : width;
+
+    if (width_ == width && tailFrom_ > bodyFrom &&
+        tailFrom_ < (int)flat_.size()) {
       // ---- BOUNDED TAIL RE-WRAP ----
-      // Keep all rows that end before tailFrom_ (they're immutable).
-      // The last pre-append row started at tailFrom_ — re-wrap from there.
       std::vector<std::vector<Cell>> kept;
       size_t keptCells = 0;
       for (size_t r = 0; r < wrapped_.size(); ++r) {
@@ -83,8 +97,26 @@ class MbPart {
         kept.push_back(std::move(wrapped_[r]));
       }
       wrapWork_ += (long long)(flat_.size() - tailFrom_);
-      // Re-wrap flat[tailFrom_..] into rows at `width`.
-      auto newRows = wrapCells(flat_, tailFrom_, width);
+      auto newRows = wrapCells(flat_, tailFrom_, bodyWidth);
+      // Prepend the gutter blanks to continuation rows (row 0 of the
+      // new rows is the continuation of the LAST kept row — it may or
+      // may not need the indent depending on position; all new rows
+      // after the first get the indent).
+      for (size_t r = 0; r < newRows.size(); ++r) {
+        if (kept.size() > 0 || r > 0) {
+          std::vector<Cell> indented;
+          for (int g = 0; g < hangIndent; ++g) {
+            Cell blank;
+            blank.content = " ";
+            blank.width = 1;
+            indented.push_back(std::move(blank));
+          }
+          indented.insert(indented.end(),
+                          std::make_move_iterator(newRows[r].begin()),
+                          std::make_move_iterator(newRows[r].end()));
+          newRows[r] = std::move(indented);
+        }
+      }
       kept.insert(kept.end(),
                   std::make_move_iterator(newRows.begin()),
                   std::make_move_iterator(newRows.end()));
@@ -92,7 +124,33 @@ class MbPart {
     } else {
       // ---- FULL WRAP (first paint, width change, or non-append dirty) ----
       wrapWork_ += (long long)flat_.size();
-      wrapped_ = wrapCells(flat_, 0, width);
+      auto bodyRows = wrapCells(flat_, bodyFrom, bodyWidth);
+      // Build row 0: the gutter prefix cells + the first body row.
+      std::vector<Cell> row0;
+      for (int g = 0; g < bodyFrom; ++g) row0.push_back(flat_[(size_t)g]);
+      if (!bodyRows.empty()) {
+        row0.insert(row0.end(),
+                    std::make_move_iterator(bodyRows[0].begin()),
+                    std::make_move_iterator(bodyRows[0].end()));
+        bodyRows[0] = std::move(row0);
+      } else if (!row0.empty()) {
+        bodyRows.push_back(std::move(row0));
+      }
+      // Prepend the gutter blanks to continuation rows.
+      for (size_t r = 1; r < bodyRows.size(); ++r) {
+        std::vector<Cell> indented;
+        for (int g = 0; g < hangIndent; ++g) {
+          Cell blank;
+          blank.content = " ";
+          blank.width = 1;
+          indented.push_back(std::move(blank));
+        }
+        indented.insert(indented.end(),
+                        std::make_move_iterator(bodyRows[r].begin()),
+                        std::make_move_iterator(bodyRows[r].end()));
+        bodyRows[r] = std::move(indented);
+      }
+      wrapped_ = std::move(bodyRows);
     }
 
     // Record the flat-start of the last row (the bounded re-wrap anchor).

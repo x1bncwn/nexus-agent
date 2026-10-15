@@ -1027,11 +1027,15 @@ int main(int argc, char** argv) {
     gr.row->fixed_height = gr.body->fixed_height;
     transcript->add(gr.row);
     transcript->offscreenAppend(gr.row);  // CPU PASS Phase 1: gutter rows get content-y too
-    // MBUF: the gutter row = one part (glyph prefix + body spans).
+    // MBUF: the gutter row = one part. The hangIndent = the glyph's cell
+    // width (the widget path's [gutter Label][body Paragraph] layout:
+    // glyph on row 0, body wraps at width-gutter, continuation rows
+    // indent by the gutter — IDENTICAL visual to the upstream path).
     {
       auto& part = transcript->mbuf_.part(transcript->mbufAppendPart(gr.row));
       part.spans.colored(glyph, glyphColor);
       part.appendSpans(bodyText);
+      part.hangIndent = gw > 0 ? gw : 2;
     }
     scrollTail();
     return gr;
