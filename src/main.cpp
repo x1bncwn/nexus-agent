@@ -397,8 +397,18 @@ class TailScroll : public ScrollableVertical {
             if (col >= width) break;
             Cell c;
             c.content = cell.content;
-            c.fg_color = cell.fg;
-            c.bg_color = cell.bg;
+            // Span colors carry through; when the span's color is
+            // DEFAULT (the theme-level fallbacks like foreground),
+            // resolve against the widget's base — the same contract
+            // Paragraph::render honors (the operator's color report:
+            // theme.secondary IS a real Color and showed; foreground
+            // is is_default and vanished without this fallback).
+            c.fg_color = cell.fg.is_default
+                             ? fg_color.resolve(Theme::current().foreground)
+                             : cell.fg;
+            c.bg_color = cell.bg.is_default
+                             ? bg_color.resolve(Theme::current().panel_bg)
+                             : cell.bg;
             c.bold = cell.bold;
             buffer.set(x + col, ly, c);
             if (cell.width == 2 && col + 1 < width) {
