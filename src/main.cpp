@@ -13,6 +13,7 @@
 
 #include <csignal>
 #include <cstdlib>  // getenv — NEXUS_TRACE_SCROLL (Phase 0 scroll trace)
+#include <map>      // mbufWidgetToPart_ (Task 3)
 
 #include "agent.h"
 #include "config.h"
@@ -21,6 +22,8 @@
 #include "tui/theme.h"
 #include "tui/mini_highlight.h"
 #include "tui/clickable_paragraph.h"
+#include "tui/mb_part.h"
+#include "tui/transcript_buffer.h"
 
 using namespace nexustui;
 
@@ -252,6 +255,37 @@ class TailScroll : public ScrollableVertical {
   // up = content up). Drag = manual scroll: breaks follow while active.
   int drag_anchor_y_ = -1;
 
+  // ---- MESSAGEBUFFER REDESIGN (NEXUS_MBUF=1, Task 3, 2026-10-14) --------
+  // The TranscriptBuffer IS the data model: parts hold spans (the
+  // immutable source) + wrapped-row caches (format-once). render() is a
+  // window read + blit — NO widget-tree walk, NO per-delta re-wrap of
+  // live paragraphs (appends are O(new bytes) via MbPart's bounded tail).
+  // The offscreen Buffer/blit is REUSED as the paint surface. Env-gated
+  // OFF by default; zero cost when disabled (one cached getenv).
+  bool mbuf_on_ = false;
+  nexus::TranscriptBuffer mbuf_;
+  /// Map: app-level widget → mbuf part id (the creators register their
+  /// parts here; in-place mutations (the live tail) update the PART, not
+  /// the widget — the widget under mbuf is a placeholder that never
+  /// paints).
+  std::map<std::shared_ptr<Widget>, int> mbufWidgetToPart_;
+  /// Enable the mbuf path (main() calls once after parsing the env).
+  void mbufEnable() {
+    mbuf_on_ = std::getenv("NEXUS_MBUF") != nullptr;
+  }
+  /// Create a part for an appended row (the creator hook). Returns the
+  /// part id. The caller owns filling the part's spans.
+  int mbufAppendPart(const std::shared_ptr<Widget>& w) {
+    const int id = mbuf_.appendPart();
+    mbufWidgetToPart_[w] = id;
+    return id;
+  }
+  /// The part for a widget (or -1 when untracked).
+  int mbufPartOf(const std::shared_ptr<Widget>& w) const {
+    auto it = mbufWidgetToPart_.find(w);
+    return it == mbufWidgetToPart_.end() ? -1 : it->second;
+  }
+
   // ---- CPU PASS, PHASE 1: content-space offscreen (NEXUS_OFFSCREEN=1) ---
   // Design: plans/2026-10-13-cpu-offscreen-design.md. Each row paints ONCE
   // at a fixed content-y into `off_`; render() becomes a viewport blit of
@@ -344,6 +378,45 @@ class TailScroll : public ScrollableVertical {
   }
   /// Render override: OFF path = blit; ON-by-default path = upstream walk.
   void render(Buffer& buffer) override {
+    // ---- MBUF PATH (Task 3): window read + blit. The parts are the data
+    // model; the wrapped caches are format-once; the window read costs
+    // O(viewport); nothing re-wraps. ----
+    if (mbuf_on_ && width > 0) {
+      mbuf_.formatAll(width);
+      content_height = mbuf_.contentHeight() + 2;  // +2 blank under content
+      buffer.push_clip({x, y, width, height});
+      const int maxOff = std::max(0, content_height - height);
+      const int soff = std::min(scroll_offset, maxOff);
+      auto rows = mbuf_.windowRows(soff, height, width);
+      for (int row = 0; row < height; ++row) {
+        const int ly = y + row;
+        for (int col = 0; col < width; ++col) {
+          // rows in-window paint; past-the-end paints blank
+          if (row < (int)rows.size()) {
+            const std::string& r = rows[(size_t)row];
+            // Render the row string (plain text — the spans carry the
+            // colors; the simple paint writes text cells at col positions)
+            if (col < (int)r.size()) {
+              // Write the char at this position (simple form: the whole
+              // row is one styled band; the offscreen path paints rich
+              // colors when needed — this is the mbuf skeleton)
+              Cell c;
+              c.content = std::string(1, r[(size_t)col]);
+              c.fg_color = fg_color.resolve(Theme::current().foreground);
+              buffer.set(x + col, ly, c);
+            } else {
+              Cell blank;
+              buffer.set(x + col, ly, blank);
+            }
+          } else {
+            Cell blank;
+            buffer.set(x + col, ly, blank);
+          }
+        }
+      }
+      buffer.pop_clip();
+      return;
+    }
     if (!offscreen_on_) {
       ScrollableVertical::render(buffer);
       return;
@@ -736,6 +809,10 @@ int main(int argc, char** argv) {
   if (transcript->offscreen_on_)
     Logger::log("NEXUS_OFFSCREEN=1 — content-space offscreen path ACTIVE",
                 Logger::INFO, "main");
+  transcript->mbufEnable();
+  if (transcript->mbuf_on_)
+    Logger::log("NEXUS_MBUF=1 — MessageBuffer transcript path ACTIVE",
+                Logger::INFO, "main");
   transcript->follow = [&followTail]() { return followTail; };
   /// Drag sets the sticky hold (Phase 1): breaks follow AND parks it —
   /// the position-based re-derivation checks manualHold and must not
@@ -893,6 +970,9 @@ int main(int argc, char** argv) {
     fitPara(p);
     transcript->add(p);
     transcript->offscreenAppend(p);  // CPU PASS Phase 1: fixed content-y at append
+    // MBUF Task 3: the part alongside the widget (the widget is the
+    // flag-off path; the part is the data model the mbuf renderer walks).
+    transcript->mbuf_.part(transcript->mbufAppendPart(p)).spans = st;
     scrollTail();
     return p;
   };
@@ -916,6 +996,7 @@ int main(int argc, char** argv) {
     blank->fixed_height = 1;
     transcript->add(blank);
     transcript->offscreenAppend(blank);  // CPU PASS Phase 1
+    transcript->mbufAppendPart(blank);   // empty part = the gap row
   };
 
   auto addGutterRow = [&](const std::string& glyph, Color glyphColor,
@@ -935,6 +1016,12 @@ int main(int argc, char** argv) {
     gr.row->fixed_height = gr.body->fixed_height;
     transcript->add(gr.row);
     transcript->offscreenAppend(gr.row);  // CPU PASS Phase 1: gutter rows get content-y too
+    // MBUF: the gutter row = one part (glyph prefix + body spans).
+    {
+      auto& part = transcript->mbuf_.part(transcript->mbufAppendPart(gr.row));
+      part.spans.colored(glyph, glyphColor);
+      part.appendSpans(bodyText);
+    }
     scrollTail();
     return gr;
   };
