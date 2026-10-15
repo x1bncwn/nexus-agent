@@ -2054,11 +2054,21 @@ int main(int argc, char** argv) {
             reasonClosedDirty = true;  // body para must re-set_styled
           }
         }
-        // Closed blocks para: ONLY on cache growth (amortized) — this is
+        // Closed blocks: ONLY on cache growth (amortized) — this is
         // the whole point; per-paint set_styled re-wrapped the full body.
         if (thinkingPara && reasonClosedDirty) {
           StyledText closedSt;
           nexus::appendSpans(closedSt, reasonSpansCache);
+          // MBUF: append the closed spans to the part — the bounded tail
+          // re-wrap (O(new block), not O(full body)). The widget path
+          // (set_styled + fitPara + dirty) is the flag-off legacy.
+          if (transcript->mbuf_on_) {
+            auto& part =
+                transcript->mbuf_.part(transcript->mbufPartOf(thinkingPara));
+            part.spans = StyledText();  // rebuild from the cache
+            part.appendSpans(closedSt);
+            part.wrapAt(transcript->width > 0 ? transcript->width : 80);
+          } else {
           thinkingPara->set_styled(closedSt);
           // Visible iff it holds content: the paras are created hidden
           // (no blank rows at stream start); a closed block just landed.
@@ -2074,6 +2084,7 @@ int main(int argc, char** argv) {
           // Offscreen: closed blocks mutate in place — mark dirty.
           transcript->offscreenMarkDirty(thinkingPara);
           reasonClosedDirty = false;
+          }  // !mbuf_on_ legacy close brace
         }
         // Active tail (open block) renders fresh each paint — small.
         if (thinkTailPara) {
@@ -2083,6 +2094,15 @@ int main(int argc, char** argv) {
                 nexus::renderMarkdown(liveBody.substr(reasonRenderedUpTo.size()),
                                       miniTheme(), theme.input_placeholder,
                                       &theme.background, 0.6));
+          // MBUF: append the tail spans — the bounded re-wrap kills the
+          // degenerate single-block O(n²) (the 100%-CPU class).
+          if (transcript->mbuf_on_) {
+            auto& part =
+                transcript->mbuf_.part(transcript->mbufPartOf(thinkTailPara));
+            part.spans = StyledText();
+            part.appendSpans(tailSt);
+            part.wrapAt(transcript->width > 0 ? transcript->width : 80);
+          } else {
           thinkTailPara->set_styled(tailSt);
           // Same rule: empty tail == hidden (the blank-row artifact the
           // creation-time visible=false guards against), content shows.
@@ -2097,6 +2117,7 @@ int main(int argc, char** argv) {
           // Tail IS active body: identical geometry to the closed blocks.
           fitPara(thinkTailPara);
           transcript->offscreenMarkDirty(thinkTailPara);
+          }  // !mbuf_on_ legacy close brace
         }
       }
     }
@@ -2129,6 +2150,15 @@ int main(int argc, char** argv) {
       StyledText liveBody;
       nexus::appendSpans(liveBody, nexus::renderMarkdown(liveReply, miniTheme(),
                                               theme.foreground, nullptr, 1.0));
+      // MBUF: append the reply spans to the row's part — O(new bytes).
+      if (transcript->mbuf_on_ && liveReplyRow) {
+        auto& part =
+            transcript->mbuf_.part(transcript->mbufPartOf(liveReplyRow));
+        part.spans = StyledText();
+        part.spans.colored("● ", theme.foreground);
+        part.appendSpans(liveBody);
+        part.wrapAt(transcript->width > 0 ? transcript->width : 80);
+      } else {
       liveReplyPara->set_styled(liveBody);
       // Measure at the PAINT width: the body lives in a "● " gutter row
       // (layout gives it width-2). The old full-width measure undercounted
@@ -2140,6 +2170,7 @@ int main(int argc, char** argv) {
       // Offscreen: the live reply body mutates per delta — mark the ROW
       // (the gutter Horizontal is the offscreen-tracked widget).
       transcript->offscreenMarkDirty(liveReplyRow);
+      }  // !mbuf_on_ legacy close brace
     }
   };
 
