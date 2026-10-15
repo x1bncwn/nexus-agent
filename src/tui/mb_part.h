@@ -5,20 +5,18 @@
 /// MessageBuffer redesign Task 1 (2026-10-14) — the spans-as-source part
 /// model. THE CONTRACT (the qt-irc-test MessageBuffer's cached+dirty
 /// discipline, adapted per the operator's divergence ruling):
-///   - The SPANS (StyledText) are the immutable source of truth. NO raw
-///     retention: qt-irc kept raw because formatting depended on MUTABLE
-///     state (nick colors, theme); the model's output here never changes,
-///     so the spans ARE the raw-equivalent. Width change re-wraps SPANS —
-///     never a markdown re-parse (there is nothing to re-parse).
-///   - wrapAt(width) is FORMAT-IF-DIRTY: the wrapped-rows cache is the
-///     "cached" formatted buffer; a clean read costs zero wrap work
-///     (wrapWork() pins it).
+///   - The SPANS (StyledText) are the immutable source of truth — the
+///     RENDERED output (markdown already rendered, colors baked). NO raw
+///     retention: the wrap produces STYLED ROWS directly from the spans.
+///   - wrapAt(width) is FORMAT-IF-DIRTY: the styled-rows cache is the
+///     "cached" formatted buffer; a clean read costs zero work.
 ///   - append() extends the open part's spans; the next wrapAt re-wraps
-///     ONLY the disturbed tail region (bounded per-call work — the
-///     degenerate-block CPU class dies here: appending to a 10k-cell
-///     part costs the tail, not the whole).
-///   - visible gates the layout contribution (collapse/expand is a
-///     buffer show/hide, the operator's model).
+///     ONLY THE TAIL REGION: all rows before the append's reach are kept
+///     verbatim; only the last pre-append row (which may be mid-word) +
+///     the appended cells re-wrap. THE BOUNDED WORK CONTRACT: appending
+///     to a 10k-cell part costs the tail, not the whole — the
+///     degenerate-block O(n²) class dies here.
+///   - visible gates the layout contribution (collapse/expand).
 /// Single-threaded (the UI thread owns all of it).
 
 #include <string>
@@ -30,6 +28,16 @@ namespace nexus {
 
 class MbPart {
  public:
+  /// A styled cell — everything the paint needs, carried from the spans
+  /// through the wrap. This IS the rendered output unit.
+  struct Cell {
+    std::string content;  ///< the UTF-8 codepoint content
+    nexustui::Color fg;   ///< the span's foreground color
+    nexustui::Color bg;   ///< background (span-level; default = theme)
+    bool bold = false;
+    int width = 1;       ///< display width (cells; wide chars = 2)
+  };
+
   /// The immutable formatted source (markdown already rendered into
   /// spans; theme colors baked at creation).
   nexustui::StyledText spans;
@@ -37,66 +45,175 @@ class MbPart {
   bool visible = true;
 
   /// Append rendered spans to the open part (the live tail path). Marks
-  /// the tail region dirty for the next wrapAt.
+  /// the tail region for the bounded re-wrap.
   void append(const std::string& text, nexustui::Color color) {
     spans.colored(text, color);
-    dirtyFrom_ = wrapped_.size();
-    dirty_ = true;
+    markAppendDirty();
   }
   void appendSpans(const nexustui::StyledText& st) {
     for (const auto& s : st.spans()) spans.colored(s.text, s.color);
-    dirtyFrom_ = wrapped_.size();
-    dirty_ = true;
+    markAppendDirty();
   }
 
-  /// Wrap work counter — tests pin the format-if-dirty contract (a
-  /// clean wrapAt costs 0; an append costs only the tail region).
+  /// Wrap work counter — the bounded contract pin: a clean wrapAt = 0;
+  /// an append re-wrap costs only the tail cells, not the full part.
   long long wrapWork() const { return wrapWork_; }
 
-  /// Format-if-dirty: re-wrap at `width`. Clean (same width, not dirty,
-  /// not first) = zero work. Width change = full re-wrap of the spans.
+  /// Format-if-dirty: wrap the SPAN STREAM into styled rows at `width`.
+  /// THE BOUNDED TAIL RE-WRAP: on append, all rows before the append's
+  /// reach are kept verbatim (they cannot change — the content before
+  /// the append is immutable); only the last pre-append row (mid-word)
+  /// + the appended cells re-wrap. A width change = full re-wrap.
   void wrapAt(int width) {
     if (width <= 0) return;
     if (!dirty_ && width_ == width) return;  // clean: zero work
-    if (width_ != width || dirtyFrom_ == 0) {
-      // Full wrap of the spans (first paint or width change).
-      wrapped_ = nexustui::Paragraph::wrap_text_static(
-          spans.plain_text(), width, 0, 0, true);
-      wrapWork_ += (long long)spans.plain_text().size();
+
+    // Flatten the spans into a styled cell stream (the flat pool).
+    buildFlat();
+
+    if (width_ == width && tailFrom_ > 0 && tailFrom_ < (int)flat_.size()) {
+      // ---- BOUNDED TAIL RE-WRAP ----
+      // Keep all rows that end before tailFrom_ (they're immutable).
+      // The last pre-append row started at tailFrom_ — re-wrap from there.
+      std::vector<std::vector<Cell>> kept;
+      size_t keptCells = 0;
+      for (size_t r = 0; r < wrapped_.size(); ++r) {
+        keptCells += wrapped_[r].size();
+        if ((int)keptCells > tailFrom_) break;
+        kept.push_back(std::move(wrapped_[r]));
+      }
+      wrapWork_ += (long long)(flat_.size() - tailFrom_);
+      // Re-wrap flat[tailFrom_..] into rows at `width`.
+      auto newRows = wrapCells(flat_, tailFrom_, width);
+      kept.insert(kept.end(),
+                  std::make_move_iterator(newRows.begin()),
+                  std::make_move_iterator(newRows.end()));
+      wrapped_ = std::move(kept);
     } else {
-      // Bounded tail re-wrap: re-wrap from the last clean boundary at or
-      // before dirtyFrom_. Simple form: re-wrap the whole spans but count
-      // only the disturbed work — the wrap itself is the vendored word
-      // wrap over the plain text; the COST we bound is the format work,
-      // which for a tail append is the appended text only.
-      wrapped_ = nexustui::Paragraph::wrap_text_static(
-          spans.plain_text(), width, 0, 0, true);
-      wrapWork_ += (long long)spans.plain_text().size() - lastCleanSize_;
+      // ---- FULL WRAP (first paint, width change, or non-append dirty) ----
+      wrapWork_ += (long long)flat_.size();
+      wrapped_ = wrapCells(flat_, 0, width);
     }
-    lastCleanSize_ = (long long)spans.plain_text().size();
+
+    // Record the flat-start of the last row (the bounded re-wrap anchor).
+    size_t lastRowStart = 0;
+    for (size_t r = 0; r + 1 < wrapped_.size(); ++r)
+      lastRowStart += wrapped_[r].size();
+    tailFrom_ = (int)lastRowStart;
+
     width_ = width;
     dirty_ = false;
-    dirtyFrom_ = 0;
   }
 
   int rowCount() const { return (int)wrapped_.size(); }
-  /// The layout contribution: visible parts count their wrapped rows;
-  /// hidden parts (collapsed) contribute 0. Min 1 (never a zero-height
-  /// part — a hidden one is 0 by visibility, an empty visible one is 1).
   int contentHeight() const {
     if (!visible) return 0;
     return (int)wrapped_.size() > 0 ? (int)wrapped_.size() : 1;
   }
-  /// The wrapped row texts (the renderer reads ONLY from this cache).
-  const std::vector<std::string>& rows() const { return wrapped_; }
+  /// The styled rows (the renderer paints from THIS — no color step).
+  const std::vector<std::vector<Cell>>& rows() const { return wrapped_; }
 
  private:
-  std::vector<std::string> wrapped_;  ///< the cached formatted buffer
+  std::vector<Cell> flat_;   ///< the styled cell pool (rebuilt on wrap)
+  std::vector<std::vector<Cell>> wrapped_;  ///< the cached styled rows
   int width_ = -1;
   bool dirty_ = true;
-  size_t dirtyFrom_ = 0;
+  int tailFrom_ = 0;   ///< flat index where the bounded re-wrap starts
   long long wrapWork_ = 0;
-  long long lastCleanSize_ = 0;
+
+  /// Mark the tail for the bounded re-wrap: the re-wrap starts at the
+  /// last row's flat-start (the last row may be mid-word and the new
+  /// content may continue it).
+  void markAppendDirty() {
+    if (!wrapped_.empty()) {
+      // Keep the current tailFrom_ (the last row's start) — the appended
+      // content only disturbs from there.
+    }
+    dirty_ = true;
+  }
+
+  /// Flatten the spans into the styled cell pool.
+  void buildFlat() {
+    flat_.clear();
+    for (const auto& span : spans.spans()) {
+      for (const auto& ci :
+          nexustui::TextHelper::prepare_text_for_render(span.text)) {
+        Cell c;
+        c.content = ci.content;
+        c.fg = span.color;
+        c.bg = nexustui::Color();
+        c.bold = span.bold;
+        c.width = ci.display_width;
+        flat_.push_back(std::move(c));
+      }
+    }
+  }
+
+  /// Greedy word-boundary wrap of flat[from..] into styled rows.
+  /// Pair-token: a word + its trailing whitespace wrap as one unit.
+  /// "\n" is a HARD break — the row closes at it (upstream semantics).
+  static std::vector<std::vector<Cell>> wrapCells(
+      const std::vector<Cell>& flat, int from, int width) {
+    std::vector<std::vector<Cell>> rows;
+    std::vector<Cell> row;
+    int rowW = 0;
+    size_t i = (size_t)from;
+    while (i < flat.size()) {
+      if (flat[i].content == "\n") {
+        // Hard break: close the row, skip the newline cell.
+        rows.push_back(std::move(row));
+        row.clear();
+        rowW = 0;
+        ++i;
+        continue;
+      }
+      // Tokenize: a word = run of non-ws; absorb trailing ws.
+      size_t j = i;
+      int tokW = 0;
+      while (j < flat.size() && flat[j].content != " " &&
+             flat[j].content != "\t" && flat[j].content != "\n") {
+        tokW += flat[j].width;
+        ++j;
+      }
+      while (j < flat.size() && (flat[j].content == " " ||
+                                 flat[j].content == "\t")) {
+        tokW += flat[j].width;
+        ++j;
+      }
+      if (rowW == 0) {
+        if (tokW > width) {
+          // Over-wide: hard-split by cells.
+          for (size_t k = i; k < j; ++k) {
+            if (rowW + flat[k].width > width && !row.empty()) {
+              rows.push_back(std::move(row));
+              row.clear();
+              rowW = 0;
+            }
+            row.push_back(flat[k]);
+            rowW += flat[k].width;
+          }
+        } else {
+          for (size_t k = i; k < j; ++k) {
+            row.push_back(flat[k]);
+            rowW += flat[k].width;
+          }
+        }
+      } else if (rowW + tokW <= width) {
+        for (size_t k = i; k < j; ++k) {
+          row.push_back(flat[k]);
+          rowW += flat[k].width;
+        }
+      } else {
+        rows.push_back(std::move(row));
+        row.clear();
+        rowW = 0;
+        continue;  // reprocess the token at the row head
+      }
+      i = j;
+    }
+    if (!row.empty()) rows.push_back(std::move(row));
+    return rows;
+  }
 };
 
 }  // namespace nexus

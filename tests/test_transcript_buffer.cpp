@@ -76,7 +76,7 @@ int main() {
     CHECK(tb.part(a).contentHeight() > 10);
   }
 
-  // 4. visibleRows walks only the viewport window (rows in range).
+  // 4. styledWindowRows walks only the viewport window (rows in range).
   {
     TranscriptBuffer tb;
     const int a = tb.appendPart();
@@ -85,11 +85,11 @@ int main() {
                                nexustui::Color());
     tb.formatAll(60);
     const int window = tb.part(a).contentHeight();
-    // windowRows [0, 5) = 5 rows from the start
-    auto rows = tb.windowRows(0, 5, 60);
+    // window [0, 5) = 5 rows from the start
+    auto rows = tb.styledWindowRows(0, 5, 60);
     CHECK(rows.size() == 5);
-    // windowRows [5, 10) = 5 rows from offset 5
-    auto rows5 = tb.windowRows(5, 5, 60);
+    // window [5, 5) = 5 rows from offset 5
+    auto rows5 = tb.styledWindowRows(5, 5, 60);
     CHECK(rows5.size() == 5);
   }
 

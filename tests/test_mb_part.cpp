@@ -42,7 +42,11 @@ int main() {
     CHECK(p.wrapWork() == first);  // zero new work
   }
 
-  // 2. Append extends; only the appended region re-wraps (bounded work).
+  // 2. THE BOUNDED WORK CONTRACT: append re-wraps only the TAIL (the
+  //    last row + the appended cells); all earlier rows are kept
+  //    verbatim (immutable — the content before the append cannot
+  //    change). The work counter pins it: appending to a 400-cell part
+  //    costs the tail, not the whole.
   {
     MbPart p;
     std::string longText;
@@ -53,11 +57,11 @@ int main() {
     p.append(" more text that changes the tail", nexustui::Color());
     p.wrapAt(40);
     const long long afterAppend = p.wrapWork() - base;
-    // Bounded: far less than a full 400-char re-wrap (which is > 10
-    // row-wraps); the append only disturbs the tail rows.
+    // BOUNDED: the tail re-wrap costs ~2 rows (the last row re-wrapped +
+    // the new row), NOT the full 10-row part. 2 rows × 40 cols = ~80 cells.
     CHECK(afterAppend > 0);
-    CHECK(afterAppend < 60);  // the tail only, not the whole part
-    CHECK(p.contentHeight() == 12);  // 400 spaced (10 rows) + the tail spills to 12
+    CHECK(afterAppend < 120);  // comfortably < the full 400-cell re-wrap
+    CHECK(p.contentHeight() == 12);  // 10 rows + the tail spills to 2 more
   }
 
   // 3. Width change = full re-wrap of the spans.

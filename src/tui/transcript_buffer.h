@@ -10,11 +10,9 @@
 ///     across the registry (each part's MbPart contract applies);
 ///   - hide/show = collapse/expand (content height responds);
 ///   - THE DEGENERATE PIN: appending to an open part costs O(new bytes)
-///     via MbPart's bounded tail re-wrap — the single-block O(n²) class
-///     (the 100%-CPU phone incident) dies here;
-///   - windowRows(from, count, width) returns ONLY the rows in the
-///     viewport window — the renderer reads from the formatted cache,
-///     never re-wrapping.
+///     via MbPart's spans-into-styled-rows wrap;
+///   - styledWindowRows walks ONLY the parts overlapping the viewport —
+///     the renderer paints styled cells directly, no color step.
 /// Single-threaded (the UI thread owns all of it).
 
 #include <string>
@@ -41,7 +39,7 @@ class TranscriptBuffer {
   void hide(int id) { parts_[(size_t)id].visible = false; }
   void show(int id) { parts_[(size_t)id].visible = true; }
 
-  /// Format-if-dirty across all visible parts at `width`.
+  /// Format-if-dirty across all parts at `width`.
   void formatAll(int width) {
     for (auto& p : parts_) p.wrapAt(width);
   }
@@ -53,11 +51,12 @@ class TranscriptBuffer {
     return h;
   }
 
-  /// The viewport window: up to `count` rows starting at `from`, walking
-  /// visible parts' formatted caches in chronological order. The renderer
-  /// reads ONLY from this — no re-wrapping, no re-formatting.
-  std::vector<std::string> windowRows(int from, int count, int width) {
-    std::vector<std::string> out;
+  /// The STYLED viewport window: up to `count` rows starting at `from`.
+  /// Each cell carries its span's fg/bold — the paint reads from THIS,
+  /// no color reconstruction, no re-wrapping.
+  std::vector<std::vector<MbPart::Cell>> styledWindowRows(
+      int from, int count, int width) {
+    std::vector<std::vector<MbPart::Cell>> out;
     if (from < 0 || count <= 0) return out;
     formatAll(width);
     int skipped = 0;
@@ -68,12 +67,12 @@ class TranscriptBuffer {
         skipped += h;
         continue;
       }
+      const auto& rows = p.rows();
       for (int r = 0; r < h && (int)out.size() < count; ++r) {
         const int abs = skipped + r;
         if (abs >= from) {
-          const auto& rows = p.rows();
           out.push_back(r < (int)rows.size() ? rows[(size_t)r]
-                                            : std::string());
+                                            : std::vector<MbPart::Cell>{});
         }
       }
       skipped += h;

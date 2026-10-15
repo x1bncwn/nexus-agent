@@ -378,40 +378,41 @@ class TailScroll : public ScrollableVertical {
   }
   /// Render override: OFF path = blit; ON-by-default path = upstream walk.
   void render(Buffer& buffer) override {
-    // ---- MBUF PATH (Task 3): window read + blit. The parts are the data
-    // model; the wrapped caches are format-once; the window read costs
-    // O(viewport); nothing re-wraps. ----
+    // ---- MBUF PATH (Task 3): styled window read + blit. The parts carry
+    // the SPANS; the wrap produces STYLED ROWS directly (no plain-text
+    // intermediate, no color reconstruction). The paint is
+    // O(viewport cells); wide chars paint + skip. ----
     if (mbuf_on_ && width > 0) {
       mbuf_.formatAll(width);
-      content_height = mbuf_.contentHeight() + 2;  // +2 blank under content
+      content_height = mbuf_.contentHeight() + 2;
       buffer.push_clip({x, y, width, height});
       const int maxOff = std::max(0, content_height - height);
       const int soff = std::min(scroll_offset, maxOff);
-      auto rows = mbuf_.windowRows(soff, height, width);
+      auto rows = mbuf_.styledWindowRows(soff, height, width);
       for (int row = 0; row < height; ++row) {
         const int ly = y + row;
-        for (int col = 0; col < width; ++col) {
-          // rows in-window paint; past-the-end paints blank
-          if (row < (int)rows.size()) {
-            const std::string& r = rows[(size_t)row];
-            // Render the row string (plain text — the spans carry the
-            // colors; the simple paint writes text cells at col positions)
-            if (col < (int)r.size()) {
-              // Write the char at this position (simple form: the whole
-              // row is one styled band; the offscreen path paints rich
-              // colors when needed — this is the mbuf skeleton)
-              Cell c;
-              c.content = std::string(1, r[(size_t)col]);
-              c.fg_color = fg_color.resolve(Theme::current().foreground);
-              buffer.set(x + col, ly, c);
-            } else {
-              Cell blank;
-              buffer.set(x + col, ly, blank);
+        int col = 0;
+        if (row < (int)rows.size()) {
+          for (const auto& cell : rows[(size_t)row]) {
+            if (col >= width) break;
+            Cell c;
+            c.content = cell.content;
+            c.fg_color = cell.fg;
+            c.bg_color = cell.bg;
+            c.bold = cell.bold;
+            buffer.set(x + col, ly, c);
+            if (cell.width == 2 && col + 1 < width) {
+              Cell skip;
+              skip.bg_color = cell.bg;
+              buffer.set(x + col + 1, ly, skip);
+              ++col;
             }
-          } else {
-            Cell blank;
-            buffer.set(x + col, ly, blank);
+            ++col;
           }
+        }
+        for (; col < width; ++col) {
+          Cell blank;
+          buffer.set(x + col, ly, blank);
         }
       }
       buffer.pop_clip();
