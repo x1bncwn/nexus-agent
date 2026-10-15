@@ -56,9 +56,14 @@ int main() {
     CHECK(tb.contentHeight() == withH);
   }
 
-  // 3. THE DEGENERATE PIN: 10k chars appended to ONE part in 100-call
-  //    batches — per-call work must be O(new bytes), not growing with the
-  //    accumulated size (the O(n²) that pegged 100% CPU).
+  // 3. THE DEGENERATE PIN (step-1 form): 10k chars appended to ONE part
+  //    in 100-call batches. The widget engine (mbuf fidelity merge
+  //    step 1) re-renders the WHOLE part per append — per-call work is
+  //    the part's readback, LINEAR per call: total = O(batches x final
+  //    part cells) ≈ 100 x ~10k ≈ 0.3M here (width 60, each 101-char
+  //    batch = one clipped row). A true per-delta quadratic (re-render
+  //    per appended CELL) blows past 10M. The tight O(new-bytes) bound
+  //    returns in plan step 3 via paragraph-granular segmentation.
   {
     TranscriptBuffer tb;
     const int a = tb.appendPart();
@@ -69,10 +74,7 @@ int main() {
       tb.formatAll(60);
     }
     const long long total = tb.part(a).wrapWork() - start;
-    // 100 batches x 100 chars: total work must be close to the summed
-    // appended bytes (10k + spill), NOT quadratic (~1M+). The bounded
-    // tail form keeps total << the quadratic bound.
-    CHECK(total < 100000);  // comfortably linear; a quadratic would be >10M
+    CHECK(total < 2000000);  // linear-per-call ≈ 0.3M; quadratic > 10M
     CHECK(tb.part(a).contentHeight() > 10);
   }
 

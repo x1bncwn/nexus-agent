@@ -2,23 +2,41 @@
 #define NEXUS_TUI_MB_PART_H
 
 /// \file mb_part.h
-/// MessageBuffer redesign Task 1 (2026-10-14) — the spans-as-source part
-/// model. THE CONTRACT (the qt-irc-test MessageBuffer's cached+dirty
-/// discipline, adapted per the operator's divergence ruling):
-///   - The SPANS (StyledText) are the immutable source of truth — the
-///     RENDERED output (markdown already rendered, colors baked). NO raw
-///     retention: the wrap produces STYLED ROWS directly from the spans.
-///   - wrapAt(width) is FORMAT-IF-DIRTY: the styled-rows cache is the
-///     "cached" formatted buffer; a clean read costs zero work.
-///   - append() extends the open part's spans; the next wrapAt re-wraps
-///     ONLY THE TAIL REGION: all rows before the append's reach are kept
-///     verbatim; only the last pre-append row (which may be mid-word) +
-///     the appended cells re-wrap. THE BOUNDED WORK CONTRACT: appending
-///     to a 10k-cell part costs the tail, not the whole — the
-///     degenerate-block O(n²) class dies here.
-///   - visible gates the layout contribution (collapse/expand).
+/// MessageBuffer fidelity merge, step 1 (2026-10-15) — the widget-engine
+/// part model (plans/2026-10-15-mbuf-fidelity-merge.md). THE CONTRACT:
+///   - A part OWNS its format engine: `widget` (a Paragraph for bodies;
+///     the [gutter Label][body Paragraph] Horizontal for gutter rows).
+///     THE WIDGET IS THE WRAPPER — no parallel wrap implementation
+///     survives. wrapAt(width) assigns geometry, renders the widget
+///     into the owned per-part Buffer, and READS BACK the cells into
+///     the cached styled rows(): one part cell per buffer cell
+///     {content, fg, bg, bold, width=1}. A wide glyph's skip cell
+///     (content "") reads back verbatim — the paint blits 1:1, so
+///     FIDELITY IS BY CONSTRUCTION.
+///   - `spans` stays the source of truth on the Paragraph path: a
+///     dirty wrapAt feeds them to the widget ONCE via set_styled
+///     (bumping content_version_); a clean wrapAt never re-sets and
+///     does zero widget work (the vendored wrap-layout cache
+///     contract). Compound widgets carry their content in their
+///     children and render as-is.
+///   - `widget == nullptr` → a lazily-created internal Paragraph
+///     renders `spans` through the SAME engine path (gap rows,
+///     span-only callers) — still no custom wrap code.
+///   - Dirty tracking: construction and append mark dirty; wrapAt
+///     clears. Mutations after a clean wrap go through append() /
+///     appendSpans() (the creators assign spans at creation, the live
+///     tails append; a bare `spans =` on an already-clean part is not
+///     observed).
+///   - A dirty re-render re-wraps the widget's WHOLE text in step 1;
+///     the bounded per-delta contract returns in step 3 via
+///     paragraph-granular segmentation (closed segments render once;
+///     only the open trailing segment re-renders per delta).
+///   - visible gates the layout contribution (collapse/expand);
+///     wrapAt itself is always allowed.
 /// Single-threaded (the UI thread owns all of it).
 
+#include <algorithm>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,136 +46,109 @@ namespace nexus {
 
 class MbPart {
  public:
-  /// A styled cell — everything the paint needs, carried from the spans
-  /// through the wrap. This IS the rendered output unit.
+  /// A styled cell — everything the paint needs, read back 1:1 from the
+  /// per-part render Buffer. This IS the rendered output unit: one part
+  /// cell = one buffer cell (wide-char skip cells included, verbatim).
   struct Cell {
-    std::string content;  ///< the UTF-8 codepoint content
-    nexustui::Color fg;   ///< the span's foreground color
-    nexustui::Color bg;   ///< background (span-level; default = theme)
+    std::string content;  ///< the UTF-8 codepoint content ("" = skip cell)
+    nexustui::Color fg;   ///< the cell's foreground color
+    nexustui::Color bg;   ///< the cell's background color
     bool bold = false;
-    int width = 1;       ///< display width (cells; wide chars = 2)
+    int width = 1;       ///< always 1: one part cell per buffer cell
   };
 
-  /// The immutable formatted source (markdown already rendered into
-  /// spans; theme colors baked at creation).
+  /// The formatted source (markdown already rendered into spans; theme
+  /// colors baked at creation). SOURCE OF TRUTH when the engine is a
+  /// Paragraph: a dirty wrapAt feeds it to the widget via set_styled.
+  /// Assign at creation or follow with append() — see the file banner.
   nexustui::StyledText spans;
+  /// The format engine. Non-null: THE WIDGET IS THE WRAPPER — wrapAt
+  /// renders it into the owned Buffer and reads the cells back (a
+  /// Paragraph for bodies; the compound [gutter Label][body Paragraph]
+  /// Horizontal for gutter rows). Null: the lazily-created internal
+  /// Paragraph renders `spans` through the same path (gap rows,
+  /// span-only callers). Assign before the first wrapAt. UI-thread
+  /// only; owned for the part's lifetime.
+  std::shared_ptr<nexustui::Widget> widget;
   /// Show/hide (collapse/expand): hidden parts contribute 0 height.
   bool visible = true;
-  /// Hanging indent (cells): continuation lines start at this column;
-  /// the first line starts at 0 (the gutter glyph IS the first-line
-  /// content — the widget path's [gutter Label][body Paragraph] in one
-  /// part). Set by the gutter-row creator = the glyph's cell width.
+  /// LEGACY (API compat only): the deleted flat-wrap engine's gutter
+  /// row-prefix width. The widget engine never reads it — compound
+  /// rows render their own gutter through their widget tree. Kept so
+  /// the creator call sites keep compiling through the step-2 switch.
   int hangIndent = 0;
 
-  /// Append rendered spans to the open part (the live tail path). Marks
-  /// the tail region for the bounded re-wrap.
+  /// Append rendered spans to the open part (the live tail path).
+  /// Marks the part dirty — the next wrapAt re-renders.
   void append(const std::string& text, nexustui::Color color) {
     spans.colored(text, color);
-    markAppendDirty();
+    dirty_ = true;
   }
   void appendSpans(const nexustui::StyledText& st) {
     for (const auto& s : st.spans()) spans.colored(s.text, s.color);
-    markAppendDirty();
+    dirty_ = true;
   }
 
-  /// Wrap work counter — the bounded contract pin: a clean wrapAt = 0;
-  /// an append re-wrap costs only the tail cells, not the full part.
+  /// Work counter: the buffer cells read back by renders. A clean
+  /// wrapAt adds zero (the "closed/clean part = zero work" pin).
   long long wrapWork() const { return wrapWork_; }
 
-  /// Format-if-dirty: wrap the SPAN STREAM into styled rows at `width`.
-  /// THE BOUNDED TAIL RE-WRAP: on append, all rows before the append's
-  /// reach are kept verbatim; only the last pre-append row + the
-  /// appended cells re-wrap. A width change = full re-wrap.
-  /// THE GUTTER INDENT: when hangIndent > 0, the first hangIndent cells
-  /// are the gutter prefix (row 0); the body wraps at (width - hangIndent)
-  /// and continuation rows get hangIndent blank cells prepended — the
-  /// exact layout of the widget path's [gutter Label][body Paragraph].
+  /// Format-if-dirty at `width`: render the engine widget into the
+  /// owned Buffer (geometry at origin; containers laid out first — the
+  /// paintChildOffscreen pattern), then read the cells back into the
+  /// styled-rows cache. A clean call at the cached width does ZERO
+  /// work beyond the early return. A dirty re-render re-wraps the
+  /// widget's whole text in step 1 (segmentation restores the bounded
+  /// contract in step 3).
   void wrapAt(int width) {
     if (width <= 0) return;
     if (!dirty_ && width_ == width) return;  // clean: zero work
 
-    // Flatten the spans into a styled cell stream (the flat pool).
-    buildFlat();
+    std::shared_ptr<nexustui::Widget> w = engineWidget();
 
-    // The gutter prefix: the first hangIndent cells stay on row 0.
-    // The body (flat[hangIndent..]) wraps at (width - hangIndent).
-    // Continuation rows get hangIndent blank cells prepended.
-    const int bodyFrom = hangIndent > 0 && hangIndent < (int)flat_.size()
-                             ? hangIndent : 0;
-    const int bodyWidth = hangIndent > 0 ? width - hangIndent : width;
+    // The Paragraph path: spans are the source of truth — feed ONCE
+    // per dirty wrap (set_styled bumps content_version_, so the
+    // widget's render re-wraps). Compound widgets render as-is (their
+    // children carry the content; `spans` is a shadow for compat).
+    if (auto para = std::dynamic_pointer_cast<nexustui::Paragraph>(w))
+      para->set_styled(spans);
 
-    if (width_ == width && tailFrom_ > bodyFrom &&
-        tailFrom_ < (int)flat_.size()) {
-      // ---- BOUNDED TAIL RE-WRAP ----
-      std::vector<std::vector<Cell>> kept;
-      size_t keptCells = 0;
-      for (size_t r = 0; r < wrapped_.size(); ++r) {
-        keptCells += wrapped_[r].size();
-        if ((int)keptCells > tailFrom_) break;
-        kept.push_back(std::move(wrapped_[r]));
+    // Geometry: the widget paints the part's full row width at origin.
+    w->x = 0;
+    w->y = 0;
+    w->width = width;
+    const int h = measureWidget(w);
+    w->height = h;
+    // Compound rows need their children's geometry assigned at the
+    // measured height (Container::render paints children at their
+    // ASSIGNED geometry, which only layout() assigns).
+    if (auto cont = std::dynamic_pointer_cast<nexustui::Container>(w))
+      cont->layout();
+
+    // Render + read back: one part cell per buffer cell. A wide
+    // glyph's skip cell (content "") reads back verbatim and paints
+    // 1:1 — fidelity by construction.
+    if (!buf_)
+      buf_ = std::make_unique<nexustui::Buffer>(width, h);
+    else
+      buf_->resize(width, h);
+    w->render(*buf_);
+
+    wrapped_.assign((size_t)h, std::vector<Cell>());
+    for (int r = 0; r < h; ++r) {
+      std::vector<Cell>& row = wrapped_[(size_t)r];
+      row.resize((size_t)width);
+      for (int c = 0; c < width; ++c) {
+        const nexustui::Cell& bc = buf_->get(c, r);
+        Cell& pc = row[(size_t)c];
+        pc.content = bc.content;
+        pc.fg = bc.fg_color;
+        pc.bg = bc.bg_color;
+        pc.bold = bc.bold;
+        pc.width = 1;
       }
-      wrapWork_ += (long long)(flat_.size() - tailFrom_);
-      auto newRows = wrapCells(flat_, tailFrom_, bodyWidth);
-      // Prepend the gutter blanks to continuation rows (row 0 of the
-      // new rows is the continuation of the LAST kept row — it may or
-      // may not need the indent depending on position; all new rows
-      // after the first get the indent).
-      for (size_t r = 0; r < newRows.size(); ++r) {
-        if (kept.size() > 0 || r > 0) {
-          std::vector<Cell> indented;
-          for (int g = 0; g < hangIndent; ++g) {
-            Cell blank;
-            blank.content = " ";
-            blank.width = 1;
-            indented.push_back(std::move(blank));
-          }
-          indented.insert(indented.end(),
-                          std::make_move_iterator(newRows[r].begin()),
-                          std::make_move_iterator(newRows[r].end()));
-          newRows[r] = std::move(indented);
-        }
-      }
-      kept.insert(kept.end(),
-                  std::make_move_iterator(newRows.begin()),
-                  std::make_move_iterator(newRows.end()));
-      wrapped_ = std::move(kept);
-    } else {
-      // ---- FULL WRAP (first paint, width change, or non-append dirty) ----
-      wrapWork_ += (long long)flat_.size();
-      auto bodyRows = wrapCells(flat_, bodyFrom, bodyWidth);
-      // Build row 0: the gutter prefix cells + the first body row.
-      std::vector<Cell> row0;
-      for (int g = 0; g < bodyFrom; ++g) row0.push_back(flat_[(size_t)g]);
-      if (!bodyRows.empty()) {
-        row0.insert(row0.end(),
-                    std::make_move_iterator(bodyRows[0].begin()),
-                    std::make_move_iterator(bodyRows[0].end()));
-        bodyRows[0] = std::move(row0);
-      } else if (!row0.empty()) {
-        bodyRows.push_back(std::move(row0));
-      }
-      // Prepend the gutter blanks to continuation rows.
-      for (size_t r = 1; r < bodyRows.size(); ++r) {
-        std::vector<Cell> indented;
-        for (int g = 0; g < hangIndent; ++g) {
-          Cell blank;
-          blank.content = " ";
-          blank.width = 1;
-          indented.push_back(std::move(blank));
-        }
-        indented.insert(indented.end(),
-                        std::make_move_iterator(bodyRows[r].begin()),
-                        std::make_move_iterator(bodyRows[r].end()));
-        bodyRows[r] = std::move(indented);
-      }
-      wrapped_ = std::move(bodyRows);
     }
-
-    // Record the flat-start of the last row (the bounded re-wrap anchor).
-    size_t lastRowStart = 0;
-    for (size_t r = 0; r + 1 < wrapped_.size(); ++r)
-      lastRowStart += wrapped_[r].size();
-    tailFrom_ = (int)lastRowStart;
+    wrapWork_ += (long long)h * (long long)width;
 
     width_ = width;
     dirty_ = false;
@@ -168,109 +159,66 @@ class MbPart {
     if (!visible) return 0;
     return (int)wrapped_.size() > 0 ? (int)wrapped_.size() : 1;
   }
-  /// The styled rows (the renderer paints from THIS — no color step).
+  /// The styled rows (the renderer paints from THIS — a 1:1 blit of
+  /// the widget's render; one row per buffer row, one cell per column).
   const std::vector<std::vector<Cell>>& rows() const { return wrapped_; }
 
  private:
-  std::vector<Cell> flat_;   ///< the styled cell pool (rebuilt on wrap)
   std::vector<std::vector<Cell>> wrapped_;  ///< the cached styled rows
-  int width_ = -1;
-  bool dirty_ = true;
-  int tailFrom_ = 0;   ///< flat index where the bounded re-wrap starts
+  /// The internal engine when `widget` is null (lazily created).
+  std::shared_ptr<nexustui::Paragraph> fallback_;
+  /// The per-part render surface (resized per wrap; owned).
+  std::unique_ptr<nexustui::Buffer> buf_;
+  int width_ = -1;     ///< the width the cache was rendered at
+  bool dirty_ = true;  ///< content changed since the last wrapAt
   long long wrapWork_ = 0;
 
-  /// Mark the tail for the bounded re-wrap: the re-wrap starts at the
-  /// last row's flat-start (the last row may be mid-word and the new
-  /// content may continue it).
-  void markAppendDirty() {
-    if (!wrapped_.empty()) {
-      // Keep the current tailFrom_ (the last row's start) — the appended
-      // content only disturbs from there.
+  /// The format engine: the caller's widget, or the lazily-created
+  /// internal Paragraph for span-only parts.
+  std::shared_ptr<nexustui::Widget> engineWidget() {
+    if (widget) return widget;
+    if (!fallback_) {
+      fallback_ = std::make_shared<nexustui::Paragraph>();
+      // The app's bodies embed fenced code and indented tool output;
+      // the legacy engine preserved whitespace runs — the normalize
+      // mode would flush-left them into soup.
+      fallback_->preserve_whitespace = true;
     }
-    dirty_ = true;
+    return fallback_;
   }
 
-  /// Flatten the spans into the styled cell pool.
-  void buildFlat() {
-    flat_.clear();
-    for (const auto& span : spans.spans()) {
-      for (const auto& ci :
-          nexustui::TextHelper::prepare_text_for_render(span.text)) {
-        Cell c;
-        c.content = ci.content;
-        c.fg = span.color;
-        c.bg = nexustui::Color();
-        c.bold = span.bold;
-        c.width = ci.display_width;
-        flat_.push_back(std::move(c));
-      }
+  /// fitParagraph-style height measurement (the app's proven formula):
+  /// a Paragraph measures its wrapped line count at its CURRENT width;
+  /// a Container lays its children out and aggregates (side-by-side =
+  /// max child height, stacking = sum). An explicit fixed_height above
+  /// the content measure is honored (a caller-pinned taller row paints
+  /// its extra rows blank); a stale smaller one loses to the fresh
+  /// content measure (the offscreen stale-h lesson).
+  static int measureWidget(const std::shared_ptr<nexustui::Widget>& w) {
+    if (auto p = std::dynamic_pointer_cast<nexustui::Paragraph>(w)) {
+      const int pw = p->width > 0 ? p->width : 1;
+      const auto lines = nexustui::Paragraph::wrap_text_static(
+          p->text, pw, p->first_line_indent, p->hanging_indent,
+          p->preserve_whitespace);
+      int h = std::max(1, (int)lines.size());
+      if (p->fixed_height > h) h = p->fixed_height;
+      return h;
     }
-  }
-
-  /// Greedy word-boundary wrap of flat[from..] into styled rows.
-  /// Pair-token: a word + its trailing whitespace wrap as one unit.
-  /// "\n" is a HARD break — the row closes at it (upstream semantics).
-  static std::vector<std::vector<Cell>> wrapCells(
-      const std::vector<Cell>& flat, int from, int width) {
-    std::vector<std::vector<Cell>> rows;
-    std::vector<Cell> row;
-    int rowW = 0;
-    size_t i = (size_t)from;
-    while (i < flat.size()) {
-      if (flat[i].content == "\n") {
-        // Hard break: close the row, skip the newline cell.
-        rows.push_back(std::move(row));
-        row.clear();
-        rowW = 0;
-        ++i;
-        continue;
+    if (auto c = std::dynamic_pointer_cast<nexustui::Container>(w)) {
+      c->layout();  // assigns children x/y/width at the container's width
+      const bool sideBySide =
+          std::dynamic_pointer_cast<nexustui::Horizontal>(w) != nullptr;
+      int h = 0;
+      for (const auto& child : c->get_children()) {
+        if (!child || !child->visible) continue;
+        const int ch = measureWidget(child);
+        h = sideBySide ? std::max(h, ch) : h + ch;
       }
-      // Tokenize: a word = run of non-ws; absorb trailing ws.
-      size_t j = i;
-      int tokW = 0;
-      while (j < flat.size() && flat[j].content != " " &&
-             flat[j].content != "\t" && flat[j].content != "\n") {
-        tokW += flat[j].width;
-        ++j;
-      }
-      while (j < flat.size() && (flat[j].content == " " ||
-                                 flat[j].content == "\t")) {
-        tokW += flat[j].width;
-        ++j;
-      }
-      if (rowW == 0) {
-        if (tokW > width) {
-          // Over-wide: hard-split by cells.
-          for (size_t k = i; k < j; ++k) {
-            if (rowW + flat[k].width > width && !row.empty()) {
-              rows.push_back(std::move(row));
-              row.clear();
-              rowW = 0;
-            }
-            row.push_back(flat[k]);
-            rowW += flat[k].width;
-          }
-        } else {
-          for (size_t k = i; k < j; ++k) {
-            row.push_back(flat[k]);
-            rowW += flat[k].width;
-          }
-        }
-      } else if (rowW + tokW <= width) {
-        for (size_t k = i; k < j; ++k) {
-          row.push_back(flat[k]);
-          rowW += flat[k].width;
-        }
-      } else {
-        rows.push_back(std::move(row));
-        row.clear();
-        rowW = 0;
-        continue;  // reprocess the token at the row head
-      }
-      i = j;
+      h = std::max(1, h);
+      if (c->fixed_height > h) h = c->fixed_height;
+      return h;
     }
-    if (!row.empty()) rows.push_back(std::move(row));
-    return rows;
+    return std::max(1, w->fixed_height);
   }
 };
 
