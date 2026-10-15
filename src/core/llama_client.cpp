@@ -70,6 +70,12 @@ struct SseState {
   // build; lastTouch on every visible-data delta.
   std::chrono::steady_clock::time_point armedAt{};
   std::chrono::steady_clock::time_point lastTouch{};
+  // Silent-stream budget, ms — armed from Provider.stallTimeoutS at
+  // attempt build (buildAndStartAttempt). BOTH zombie guards read it:
+  // curl LOW_SPEED_TIME is set to the same seconds, and the appdata
+  // deadline helper counts down against this. Default 60s = the
+  // 2026-09-28 contract; slow-TTFB reasoning endpoints raise it.
+  long long stallBudgetMs = 60000;
 
   void resetForAttempt(const std::string& adapterName) {
     adapter = makeAdapter(adapterName);
@@ -1129,21 +1135,30 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
     // one 3-byte delta then zero bytes for 7.5+ min while curl sat on a
     // half-killed socket — LB idle-kills mid-generation; CURLOPT_TIMEOUT is
     // a TOTAL cap (1800s) so it never fires mid-stream). LOW_SPEED_* aborts
-    // when the transfer drops below 1 byte/s for 60s. STREAMING-ONLY: a
-    // non-streaming reasoning request legitimately sits at zero bytes for
-    // minutes while the model thinks, then delivers the whole body at once
-    // — applying the guard there would falsely kill healthy long requests.
-    // Reset to 0 on the else-branch: the easy handle is recycled across
-    // attempts (sync fallback, 429 rotate, tool-iteration re-arm), and a
-    // stale low-speed cap leaking into a plain attempt would abort it at
-    // 60s of a legit pause. Single-flight cap on the rotator side (below).
+    // when the transfer drops below 1 byte/s for Provider::stallTimeoutS
+    // seconds (default 60; NIM reasoning TTFB is minute-scale true silence
+    // — 2026-10-15 live profile: 55-70s+ to first byte, so the endpoint
+    // config raises it or the guard rotates live generations away).
+    // STREAMING-ONLY: a non-streaming reasoning request legitimately sits
+    // at zero bytes for minutes while the model thinks, then delivers the
+    // whole body at once — applying the guard there would falsely kill
+    // healthy long requests. Reset to 0 on the else-branch: the easy
+    // handle is recycled across attempts (sync fallback, 429 rotate,
+    // tool-iteration re-arm), and a stale low-speed cap leaking into a
+    // plain attempt would abort it at 60s of a legit pause. Single-flight
+    // cap on the rotator side (below).
     curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
-    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_TIME, 60L);
+    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_TIME,
+                     (long)std::max(1, provider.stallTimeoutS));
     // Per-request appdata watch (see SseState): keepalives defeat the
     // LOW_SPEED byte counter; visible-data arrival is the honest stall
     // signal. State on the REQUEST, not the TU — children interleave.
+    // stallBudgetMs mirrors the LOW_SPEED seconds above (same provider
+    // knob) so both guards fire on the same silence budget.
     req.sseState->armedAt = std::chrono::steady_clock::now();
     req.sseState->lastTouch = req.sseState->armedAt;
+    req.sseState->stallBudgetMs =
+        (long long)std::max(1, provider.stallTimeoutS) * 1000;
   } else {
     curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_LIMIT, 0L);
     curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_TIME, 0L);
@@ -2688,8 +2703,10 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt) {
 // std::thread join needed because no thread was spawned.
 
 // Per-request appdata stall computation (2026-09-28): the deadline is the
-// ms remaining until the OLDEST live streaming request exceeds 60s without
-// visible data (armedAt/lastTouch on its SseState). 0 = no live stream.
+// ms remaining until the OLDEST live streaming request exceeds its silence
+// budget (SseState::stallBudgetMs, from Provider::stallTimeoutS — 60s by
+// default, raised for slow-TTFB reasoning endpoints) without visible data
+// (armedAt/lastTouch on its SseState). 0 = no live stream.
 // REQUEST-SCOPED — a child generate() on this worker can no longer disarm
 // or refresh the parent's watch (the 16m33s hang root cause).
 namespace {
@@ -2698,7 +2715,6 @@ using IP = LlamaClient::InflightPhase;
 template <typename Req>
 long long appdataStallDeadlineMs(const std::list<Req>& inflight) {
   long long best = 0;
-  constexpr int kAppdataStallSeconds = 60;  // mirrors LOW_SPEED_TIME
   const auto now = std::chrono::steady_clock::now();
   for (const auto& r : inflight) {
     if (r.phase != IP::InflightHTTP || !r.streamRequest || !r.sseState)
@@ -2706,8 +2722,9 @@ long long appdataStallDeadlineMs(const std::list<Req>& inflight) {
     const auto last = std::max(r.sseState->armedAt, r.sseState->lastTouch);
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - last);
-    const long long remain =
-        (long long)kAppdataStallSeconds * 1000 - elapsed.count();
+    const long long budget =
+        r.sseState->stallBudgetMs > 0 ? r.sseState->stallBudgetMs : 60000;
+    const long long remain = budget - elapsed.count();
     const long long clamped = remain < 1 ? 1 : remain;
     if (best == 0 || clamped < best) best = clamped;
   }
@@ -3037,16 +3054,18 @@ if (appdataStallDeadlineMs(inflight_) <= 1) {
         !r.sseState)
       continue;
     const auto last = std::max(r.sseState->armedAt, r.sseState->lastTouch);
+    const long long budget =
+        r.sseState->stallBudgetMs > 0 ? r.sseState->stallBudgetMs : 60000;
     if (std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - last)
-            .count() < 60000)
+            .count() < budget)
       continue;  // a different request expired; only the oldest fires
     Logger::log("[async-http] appdata stall (req=" +
-                    std::to_string(r.reqId) +
-                    " no visible data for 60s) — rotating",
+                    std::to_string(r.reqId) + " no visible data for " +
+                    std::to_string(budget / 1000) + "s) — rotating",
                 Logger::WARN, "llama_client");
     // Operator rule (2026-09-28): walk ALL providers before erroring —
-    // each 60s silence advances to the next one; the honest envelope
+    // each silent budget advances to the next one; the honest envelope
     // comes only when the rotator has exhausted the pool. A stalled
     // provider is not a verdict on the pool.
     ++r.sseZombieRotations;
@@ -3068,8 +3087,8 @@ if (appdataStallDeadlineMs(inflight_) <= 1) {
     curl_multi_remove_handle(multi, r.easy);
     r.phase = InflightPhase::Done;
     r.finalContent = makeErrorEnvelopeString(
-        "stream stalled (no data for 60s); all providers "
-        "exhausted");
+        "stream stalled (no data for " + std::to_string(budget / 1000) +
+        "s); all providers exhausted");
     try {
       if (r.external) externalResult_ = r.finalContent;
       emitReplyAndLog(r, replySink);
@@ -3802,7 +3821,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                   Logger::WARN, "llama_client");
       req.phase = InflightPhase::Done;
       req.finalContent = makeErrorEnvelope(
-          "stream stalled (no data for 60s); rotation budget spent");
+          "stream stalled (no data for " +
+          std::to_string((req.sseState && req.sseState->stallBudgetMs > 0
+                              ? req.sseState->stallBudgetMs
+                              : 60000) / 1000) +
+          "s); rotation budget spent");
       return false;
     }
     if (code == 0) {

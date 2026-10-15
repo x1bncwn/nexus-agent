@@ -156,6 +156,18 @@ struct Provider {
   // published prototype ships exactly that); other backends differ
   // (Anthropic: thinking.budget_tokens). Mirrors maxTokensParam.
   std::string reasoningBudgetParam = "";  // "" = don't send the budget at all
+
+  // Silent-stream stall budget, SECONDS — how long a streaming attempt
+  // may sit with no wire bytes (curl LOW_SPEED guard) / no visible deltas
+  // (the appdata clock) before the zombie guards rotate it away. Both
+  // guards read THIS value; they are deliberate mirrors. Default 60s (the
+  // 2026-09-28 zombie-watch contract). Reasoning endpoints whose TTFB is
+  // minutes of true wire silence raise it per provider: NIM glm-5.3
+  // measured 55-70s+ to first byte (2026-10-15 live profile + curl probe)
+  // — at 60 the guards rotate away a legitimately-thinking generation
+  // and the turn dies with "all providers exhausted". A true zombie
+  // (half-open socket) still rotates, just after the longer budget.
+  int stallTimeoutS = 60;
 };
 
 } // namespace nexus

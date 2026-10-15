@@ -92,6 +92,10 @@ void applyProviderBlock(const Json::Value& p, nexus::Provider& prov,
   // per-provider send_stream always overrides — a non-SSE backend can sit
   // in an otherwise-streaming rotation (and vice versa).
   prov.sendStream = p.get("send_stream", tld.sendStream).asBool();
+  // Silent-stream stall budget inherits the top-level inference default;
+  // a per-provider key overrides (NIM TTFB is minutes, fast shims 60s).
+  prov.stallTimeoutS = p.get("stall_timeout_s", tld.stallTimeoutS).asInt();
+  if (prov.stallTimeoutS < 1) prov.stallTimeoutS = 1;
   if (p.isMember("send_native_tools")) prov.sendNativeTools = p["send_native_tools"].asBool();
   if (p.isMember("sse_adapter")) prov.sseAdapter = p["sse_adapter"].asString();
   if (p.isMember("insecure_skip_tls_verify")) {
@@ -156,6 +160,11 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
     cfg.clearThinking = inf["clear_thinking"].asBool();
   if (inf.isMember("send_clear_thinking"))
     cfg.sendClearThinking = inf["send_clear_thinking"].asBool();
+  // Silent-stream stall budget: rotation-wide default for both zombie
+  // guards (LOW_SPEED + appdata clock). Reasoning endpoints with minute-scale
+  // TTFB raise this once here instead of per provider.
+  if (inf.isMember("stall_timeout_s"))
+    cfg.stallTimeoutS = inf["stall_timeout_s"].asInt();
   if (inf.isMember("reasoning_budget_tokens"))
     cfg.reasoningBudgetTokens = inf["reasoning_budget_tokens"].asInt64();
   if (inf.isMember("reasoning_budget_param"))

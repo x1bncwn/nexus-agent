@@ -94,6 +94,11 @@ struct LlamaConfig {
   // ships chat_template_kwargs.clear_thinking=true for chat scenarios.
   bool clearThinking = false;
   bool sendClearThinking = true;
+  // Silent-stream stall budget, SECONDS (rotation-wide default; per-provider
+  // overrides). Drives BOTH zombie guards: curl LOW_SPEED_TIME and the
+  // appdata (no-visible-delta) clock. Provider.stallTimeoutS docs the live
+  // NIM TTFB case; 60s stays the default for fast endpoints.
+  int stallTimeoutS = 60;
   };
 
 class LlamaClient {
