@@ -981,9 +981,13 @@ int main(int argc, char** argv) {
     fitPara(p);
     transcript->add(p);
     transcript->offscreenAppend(p);  // CPU PASS Phase 1: fixed content-y at append
-    // MBUF Task 3: the part alongside the widget (the widget is the
-    // flag-off path; the part is the data model the mbuf renderer walks).
-    transcript->mbuf_.part(transcript->mbufAppendPart(p)).spans = st;
+    // MBUF fidelity step 2: the part's ENGINE is the widget itself (the
+    // Paragraph renders into the part's buffer at wrapAt; spans feed it).
+    {
+      auto& part = transcript->mbuf_.part(transcript->mbufAppendPart(p));
+      part.spans = st;
+      part.widget = p;
+    }
     scrollTail();
     return p;
   };
@@ -1007,7 +1011,8 @@ int main(int argc, char** argv) {
     blank->fixed_height = 1;
     transcript->add(blank);
     transcript->offscreenAppend(blank);  // CPU PASS Phase 1
-    transcript->mbufAppendPart(blank);   // empty part = the gap row
+    // MBUF step 2: the blank Paragraph is the gap part's engine.
+    transcript->mbuf_.part(transcript->mbufAppendPart(blank)).widget = blank;
   };
 
   auto addGutterRow = [&](const std::string& glyph, Color glyphColor,
@@ -1027,16 +1032,12 @@ int main(int argc, char** argv) {
     gr.row->fixed_height = gr.body->fixed_height;
     transcript->add(gr.row);
     transcript->offscreenAppend(gr.row);  // CPU PASS Phase 1: gutter rows get content-y too
-    // MBUF: the gutter row = one part. The hangIndent = the glyph's cell
-    // width (the widget path's [gutter Label][body Paragraph] layout:
-    // glyph on row 0, body wraps at width-gutter, continuation rows
-    // indent by the gutter — IDENTICAL visual to the upstream path).
-    {
-      auto& part = transcript->mbuf_.part(transcript->mbufAppendPart(gr.row));
-      part.spans.colored(glyph, glyphColor);
-      part.appendSpans(bodyText);
-      part.hangIndent = gw > 0 ? gw : 2;
-    }
+    // MBUF fidelity step 2: the compound row IS the part's engine — the
+    // [gutter Label][body Paragraph] Horizontal renders the glyph + the
+    // wrapped body itself (the deleted hangIndent span-assembly was the
+    // parallel reimplementation). The body child carries content; live
+    // appends go set_styled(body) + part.markDirty() (see the reply tail).
+    transcript->mbuf_.part(transcript->mbufAppendPart(gr.row)).widget = gr.row;
     scrollTail();
     return gr;
   };
@@ -2074,16 +2075,6 @@ int main(int argc, char** argv) {
         if (thinkingPara && reasonClosedDirty) {
           StyledText closedSt;
           nexus::appendSpans(closedSt, reasonSpansCache);
-          // MBUF: append the closed spans to the part — the bounded tail
-          // re-wrap (O(new block), not O(full body)). The widget path
-          // (set_styled + fitPara + dirty) is the flag-off legacy.
-          if (transcript->mbuf_on_) {
-            auto& part =
-                transcript->mbuf_.part(transcript->mbufPartOf(thinkingPara));
-            part.spans = StyledText();  // rebuild from the cache
-            part.appendSpans(closedSt);
-            part.wrapAt(transcript->width > 0 ? transcript->width : 80);
-          } else {
           thinkingPara->set_styled(closedSt);
           // Visible iff it holds content: the paras are created hidden
           // (no blank rows at stream start); a closed block just landed.
@@ -2096,10 +2087,17 @@ int main(int argc, char** argv) {
           }
           thinkingPara->visible = closedVis;
           fitPara(thinkingPara);
-          // Offscreen: closed blocks mutate in place — mark dirty.
-          transcript->offscreenMarkDirty(thinkingPara);
+          // Step 2: the widget IS the engine — both paths feed it above;
+          // the part just needs the re-render signal (the render loop's
+          // formatAll wraps; the deleted branch re-wrapped per paint AND
+          // re-built the shadow spans).
+          if (transcript->mbuf_on_) {
+            transcript->mbuf_.part(transcript->mbufPartOf(thinkingPara))
+                .markDirty();
+          } else {
+            transcript->offscreenMarkDirty(thinkingPara);
+          }
           reasonClosedDirty = false;
-          }  // !mbuf_on_ legacy close brace
         }
         // Active tail (open block) renders fresh each paint — small.
         if (thinkTailPara) {
@@ -2109,15 +2107,6 @@ int main(int argc, char** argv) {
                 nexus::renderMarkdown(liveBody.substr(reasonRenderedUpTo.size()),
                                       miniTheme(), theme.input_placeholder,
                                       &theme.background, 0.6));
-          // MBUF: append the tail spans — the bounded re-wrap kills the
-          // degenerate single-block O(n²) (the 100%-CPU class).
-          if (transcript->mbuf_on_) {
-            auto& part =
-                transcript->mbuf_.part(transcript->mbufPartOf(thinkTailPara));
-            part.spans = StyledText();
-            part.appendSpans(tailSt);
-            part.wrapAt(transcript->width > 0 ? transcript->width : 80);
-          } else {
           thinkTailPara->set_styled(tailSt);
           // Same rule: empty tail == hidden (the blank-row artifact the
           // creation-time visible=false guards against), content shows.
@@ -2131,8 +2120,12 @@ int main(int argc, char** argv) {
           thinkTailPara->visible = tailVis;
           // Tail IS active body: identical geometry to the closed blocks.
           fitPara(thinkTailPara);
-          transcript->offscreenMarkDirty(thinkTailPara);
-          }  // !mbuf_on_ legacy close brace
+          if (transcript->mbuf_on_) {
+            transcript->mbuf_.part(transcript->mbufPartOf(thinkTailPara))
+                .markDirty();
+          } else {
+            transcript->offscreenMarkDirty(thinkTailPara);
+          }
         }
       }
     }
@@ -2165,15 +2158,6 @@ int main(int argc, char** argv) {
       StyledText liveBody;
       nexus::appendSpans(liveBody, nexus::renderMarkdown(liveReply, miniTheme(),
                                               theme.foreground, nullptr, 1.0));
-      // MBUF: append the reply spans to the row's part — O(new bytes).
-      if (transcript->mbuf_on_ && liveReplyRow) {
-        auto& part =
-            transcript->mbuf_.part(transcript->mbufPartOf(liveReplyRow));
-        part.spans = StyledText();
-        part.spans.colored("● ", theme.foreground);
-        part.appendSpans(liveBody);
-        part.wrapAt(transcript->width > 0 ? transcript->width : 80);
-      } else {
       liveReplyPara->set_styled(liveBody);
       // Measure at the PAINT width: the body lives in a "● " gutter row
       // (layout gives it width-2). The old full-width measure undercounted
@@ -2182,10 +2166,18 @@ int main(int argc, char** argv) {
       // change was (unknowingly) compensating for exactly this gutter.
       fitPara(liveReplyPara, transcript->width - 2);
       if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
-      // Offscreen: the live reply body mutates per delta — mark the ROW
-      // (the gutter Horizontal is the offscreen-tracked widget).
-      transcript->offscreenMarkDirty(liveReplyRow);
-      }  // !mbuf_on_ legacy close brace
+      // Step 2: the compound row IS the reply part's engine — the body
+      // child carries the content (fed above); the part just needs the
+      // re-render signal. The deleted branch rebuilt the shadow spans
+      // (glyph + full body) per delta — O(n) stores for a dead copy.
+      if (transcript->mbuf_on_ && liveReplyRow) {
+        transcript->mbuf_.part(transcript->mbufPartOf(liveReplyRow))
+            .markDirty();
+      } else {
+        // Offscreen: the live reply body mutates per delta — mark the ROW
+        // (the gutter Horizontal is the offscreen-tracked widget).
+        transcript->offscreenMarkDirty(liveReplyRow);
+      }
     }
   };
 

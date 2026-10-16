@@ -61,7 +61,7 @@ class TranscriptBuffer {
     formatAll(width);
     int skipped = 0;
     for (auto& p : parts_) {
-      if (!p.visible) continue;
+      if (!p.effectiveVisible()) continue;
       const int h = p.contentHeight();
       if (skipped + h <= from) {
         skipped += h;

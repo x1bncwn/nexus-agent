@@ -89,6 +89,13 @@ class MbPart {
     dirty_ = true;
   }
 
+  /// Mark dirty WITHOUT touching `spans` — for callers whose engine is a
+  /// COMPOUND widget (the [gutter][body] rows): the body child carries
+  /// the content (fed by the caller via set_styled); the part only needs
+  /// the re-render signal. Extending `spans` there would double-store
+  /// the body and grow O(n²) across deltas.
+  void markDirty() { dirty_ = true; }
+
   /// Work counter: the buffer cells read back by renders. A clean
   /// wrapAt adds zero (the "closed/clean part = zero work" pin).
   long long wrapWork() const { return wrapWork_; }
@@ -155,8 +162,16 @@ class MbPart {
   }
 
   int rowCount() const { return (int)wrapped_.size(); }
+  /// Effective visibility: the part flag AND the engine widget's. The
+  /// park/collapse machinery flips the WIDGET's flag (a dozen sites);
+  /// the part follows AT READ TIME — the same live semantics
+  /// Container::render gives invisible children, with no per-site
+  /// mirroring to maintain.
+  bool effectiveVisible() const {
+    return visible && (!widget || widget->visible);
+  }
   int contentHeight() const {
-    if (!visible) return 0;
+    if (!effectiveVisible()) return 0;
     return (int)wrapped_.size() > 0 ? (int)wrapped_.size() : 1;
   }
   /// The styled rows (the renderer paints from THIS — a 1:1 blit of
