@@ -73,8 +73,10 @@ static bool rowsMatchBuffer(const std::vector<std::vector<MbPart::Cell>>& rows,
   return true;
 }
 
-/// One fidelity case: the same spans on a direct Paragraph (rendered
-/// into a reference Buffer) and on a part (widget = a fresh Paragraph).
+/// One fidelity case: the same content on a direct Paragraph (rendered
+/// into a reference Buffer) and on a part whose widget is a Paragraph
+/// CONSTRUCTED with the content (the appendPara convention — the widget
+/// is the source of truth, never re-fed from `spans`).
 static void fidelityCase(const char* label, const nexustui::StyledText& st,
                          int width) {
   nexustui::Paragraph ref;
@@ -82,8 +84,7 @@ static void fidelityCase(const char* label, const nexustui::StyledText& st,
   const nexustui::Buffer buf = renderReference(ref, width);
 
   MbPart p;
-  p.widget = std::make_shared<nexustui::Paragraph>();
-  p.spans = st;
+  p.widget = std::make_shared<nexustui::Paragraph>(st);
   p.wrapAt(width);
   if (!rowsMatchBuffer(p.rows(), buf)) {
     std::printf("FAIL fidelity case \"%s\" at width %d\n", label, width);
@@ -110,8 +111,7 @@ int main() {
     const nexustui::StyledText st(std::string(70, 'x'));
     fidelityCase("over-wide token", st, 40);  // upstream clips, no split
     MbPart p;
-    p.widget = std::make_shared<nexustui::Paragraph>();
-    p.spans = st;
+    p.widget = std::make_shared<nexustui::Paragraph>(st);
     p.wrapAt(40);
     CHECK(p.rowCount() == 1);          // one clipped line, not a hard split
     CHECK((int)p.rows()[0].size() == 40);
@@ -125,8 +125,7 @@ int main() {
     fidelityCase("wide char", st, 20);
     // Skip cells read back VERBATIM (content "") and paint 1:1.
     MbPart p;
-    p.widget = std::make_shared<nexustui::Paragraph>();
-    p.spans = st;
+    p.widget = std::make_shared<nexustui::Paragraph>(st);
     p.wrapAt(20);
     CHECK(p.rowCount() == 1);
     const auto& r0 = p.rows()[0];
@@ -169,14 +168,39 @@ int main() {
   }
   {
     MbPart q;
-    auto w = std::make_shared<nexustui::Paragraph>();
+    auto w = std::make_shared<nexustui::Paragraph>(
+        nexustui::StyledText("widget engine clean read pin text"));
     q.widget = w;
-    q.spans.colored("widget engine clean read pin text", nexustui::Color());
     q.wrapAt(20);
     const long long wraps = (long long)w->wrap_computations_;
     CHECK(wraps >= 1);
     q.wrapAt(20);  // clean — the widget must NOT re-wrap
     CHECK((long long)w->wrap_computations_ == wraps);
+  }
+
+  // 2b. THE CLOBBER PIN (live 2026-10-16 report: the thinking header,
+  // tail, closed and parked parts rendered EMPTY on the buffer path):
+  // a caller-owned widget updated via set_styled + markDirty must
+  // re-render the WIDGET's current text — wrapAt must never re-feed the
+  // creation-time `spans` over live content.
+  {
+    const nexustui::StyledText stale(
+        "creation-time spans that must never re-appear");
+    const nexustui::StyledText live("\xe2\x88\xb4 Thinking \xc2\xb7 41 tok");
+    auto w = std::make_shared<nexustui::Paragraph>(stale);
+    MbPart p;
+    p.widget = w;
+    p.spans = stale;
+    p.wrapAt(30);
+    w->set_styled(live);  // the caller's per-change feed
+    p.markDirty();
+    p.wrapAt(30);
+    std::string painted;
+    for (const auto& row : p.rows())
+      for (const auto& cell : row)
+        if (!cell.content.empty()) painted += cell.content;
+    CHECK(painted.find("Thinking") != std::string::npos);
+    CHECK(painted.find("creation-time") == std::string::npos);
   }
 
   // 3. Append pin: append marks dirty; wrapAt re-renders; the rows

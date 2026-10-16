@@ -292,6 +292,17 @@ class TailScroll : public ScrollableVertical {
     auto it = mbufWidgetToPart_.find(w);
     return it == mbufWidgetToPart_.end() ? -1 : it->second;
   }
+  /// Mark the part owning `w` dirty — the buffer path's re-render signal,
+  /// the mbuf mirror of offscreenMarkDirty. EVERY widget mutation site
+  /// must fire this (or the part paints stale/empty forever): the live
+  /// thinking header, the tick's spinner/token refresh, the settle
+  /// merge, the final-reply overwrite, the parked-block re-render.
+  /// No-op when the widget is untracked or mbuf is off.
+  void mbufMarkDirty(const std::shared_ptr<Widget>& w) {
+    if (!mbuf_on_) return;
+    const int id = mbufPartOf(w);
+    if (id >= 0) mbuf_.part(id).markDirty();
+  }
 
   // ---- CPU PASS, PHASE 1: content-space offscreen (NEXUS_OFFSCREEN=1) ---
   // Design: plans/2026-10-13-cpu-offscreen-design.md. Each row paints ONCE
@@ -1728,6 +1739,10 @@ int main(int argc, char** argv) {
     // indent, so this re-wraps rather than shifting paint.
     thinkingPara->first_line_indent = 0;
     fitPara(thinkingPara);
+    // Buffer path: the settled header+body must re-render through the
+    // part (without this the ∴ ± Thought row never painted — the
+    // live-session "no thinking header" report, 2026-10-16).
+    transcript->mbufMarkDirty(thinkingPara);
     if (thinkHeaderPara) { thinkHeaderPara->visible = false; thinkHeaderPara.reset(); }
     if (thinkTailPara) { thinkTailPara->visible = false; thinkTailPara.reset(); }
     collapsedThink.push_back({thinkingPara, rt, summary});
@@ -2091,6 +2106,10 @@ int main(int argc, char** argv) {
         // Offscreen: the header mutates per paint (spinner/tokens) —
         // mark dirty or the offscreen shows it frozen.
         transcript->offscreenMarkDirty(thinkHeaderPara);
+        // Buffer path: same — the live "∴ Thinking · N tok" header is
+        // the ONLY visible streaming activity in hide-body mode
+        // (default); unmarked it never painted at all.
+        transcript->mbufMarkDirty(thinkHeaderPara);
       }
       if (showThinking && !liveBody.empty()) {
         // MessageBuffer model (qt-irc-test): invalidation is EVENT-DRIVEN
@@ -2273,6 +2292,7 @@ int main(int argc, char** argv) {
         thinkHeaderPara->set_styled(hdr);
         fitPara(thinkHeaderPara);
         transcript->offscreenMarkDirty(thinkHeaderPara);
+        transcript->mbufMarkDirty(thinkHeaderPara);
         // No feed.dirty = true. No paintLiveBlocks(). Body/tail repaint
         // stays delta-driven (once per CHANGE, the model's contract).
       }
@@ -2348,6 +2368,10 @@ int main(int argc, char** argv) {
             if (liveReplyRow)
               liveReplyRow->fixed_height = liveReplyPara->fixed_height;
             transcript->offscreenMarkDirty(liveReplyRow);
+            // Buffer path: the settled final text must overwrite the
+            // streamed body through the part (else the row keeps the
+            // last streamed paint, missing the envelope's final text).
+            transcript->mbufMarkDirty(liveReplyRow);
             liveConsumed = true;
           } else {
             addAgentRow(ev.text);
@@ -2539,6 +2563,7 @@ int main(int argc, char** argv) {
       blk.para->set_styled(st);
       fitPara(blk.para);
       transcript->offscreenMarkDirty(blk.para);
+      transcript->mbufMarkDirty(blk.para);
     }
     // Scroll discipline (mirror of the tool-row toggle, ~L1320):
     // content_height is stale until the next layout, and pinTail()

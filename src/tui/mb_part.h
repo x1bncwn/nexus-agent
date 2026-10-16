@@ -13,20 +13,16 @@
 ///     {content, fg, bg, bold, width=1}. A wide glyph's skip cell
 ///     (content "") reads back verbatim — the paint blits 1:1, so
 ///     FIDELITY IS BY CONSTRUCTION.
-///   - `spans` stays the source of truth on the Paragraph path: a
-///     dirty wrapAt feeds them to the widget ONCE via set_styled
-///     (bumping content_version_); a clean wrapAt never re-sets and
-///     does zero widget work (the vendored wrap-layout cache
-///     contract). Compound widgets carry their content in their
-///     children and render as-is.
-///   - `widget == nullptr` → a lazily-created internal Paragraph
-///     renders `spans` through the SAME engine path (gap rows,
-///     span-only callers) — still no custom wrap code.
+///   - OWNERSHIP OF TRUTH: when `widget` is set, THE WIDGET IS THE
+///     SOURCE (the ruling) — creators construct it with content, the
+///     live-tail sites set_styled it per change, and wrapAt renders
+///     whatever it currently holds (NEVER re-feeding `spans` — that
+///     clobbered live updates empty). When `widget == nullptr`, `spans`
+///     IS the source and feeds the fallback Paragraph per dirty wrap.
 ///   - Dirty tracking: construction and append mark dirty; wrapAt
 ///     clears. Mutations after a clean wrap go through append() /
-///     appendSpans() (the creators assign spans at creation, the live
-///     tails append; a bare `spans =` on an already-clean part is not
-///     observed).
+///     appendSpans() (span-only parts) or set_styled + markDirty()
+///     (caller-owned widgets).
 ///   - A dirty re-render re-wraps the widget's WHOLE text in step 1;
 ///     the bounded per-delta contract returns in step 3 via
 ///     paragraph-granular segmentation (closed segments render once;
@@ -113,12 +109,19 @@ class MbPart {
 
     std::shared_ptr<nexustui::Widget> w = engineWidget();
 
-    // The Paragraph path: spans are the source of truth — feed ONCE
-    // per dirty wrap (set_styled bumps content_version_, so the
-    // widget's render re-wraps). Compound widgets render as-is (their
-    // children carry the content; `spans` is a shadow for compat).
-    if (auto para = std::dynamic_pointer_cast<nexustui::Paragraph>(w))
-      para->set_styled(spans);
+    // SPAN-ONLY parts (widget == nullptr): `spans` is the source of
+    // truth — feed the fallback Paragraph once per dirty wrap. When a
+    // caller owns the widget, THE WIDGET IS THE SOURCE (the ruling):
+    // creators construct it with content, live-tail sites set_styled it
+    // per change. wrapAt must NEVER re-feed spans there — re-feeding
+    // the creation-time (usually empty) spans clobbered every live
+    // update: header/tail/closed/parked parts all rendered EMPTY on
+    // the buffer path (the live "no thinking header" report,
+    // 2026-10-16).
+    if (!widget) {
+      if (auto para = std::dynamic_pointer_cast<nexustui::Paragraph>(w))
+        para->set_styled(spans);
+    }
 
     // Geometry: the widget paints the part's full row width at origin.
     w->x = 0;
