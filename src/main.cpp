@@ -255,7 +255,9 @@ class TailScroll : public ScrollableVertical {
   // up = content up). Drag = manual scroll: breaks follow while active.
   int drag_anchor_y_ = -1;
 
-  // ---- MESSAGEBUFFER REDESIGN (NEXUS_MBUF=1, Task 3, 2026-10-14) --------
+   // ---- MESSAGEBUFFER (THE transcript path, default ON since the
+   // 2026-10-15 ruling; NEXUS_MBUF=0 = transition escape to the legacy
+   // widget-tree walk) ------------------------------------------------------
   // The TranscriptBuffer IS the data model: parts hold spans (the
   // immutable source) + wrapped-row caches (format-once). render() is a
   // window read + blit — NO widget-tree walk, NO per-delta re-wrap of
@@ -269,9 +271,14 @@ class TailScroll : public ScrollableVertical {
   /// the widget — the widget under mbuf is a placeholder that never
   /// paints).
   std::map<std::shared_ptr<Widget>, int> mbufWidgetToPart_;
-  /// Enable the mbuf path (main() calls once after parsing the env).
+  /// Enable the mbuf path. THE PATH (operator ruling 2026-10-15): default
+  /// ON — the parts + widget-engine + blit IS the transcript renderer.
+  /// NEXUS_MBUF=0 is the TRANSITION escape to the legacy widget-tree walk
+  /// (for A/B verification during the merge); it is removed once the
+  /// buffer path is verified (then this setter dies with the gate).
   void mbufEnable() {
-    mbuf_on_ = std::getenv("NEXUS_MBUF") != nullptr;
+    const char* v = std::getenv("NEXUS_MBUF");
+    mbuf_on_ = !(v && std::string(v) == "0");
   }
   /// Create a part for an appended row (the creator hook). Returns the
   /// part id. The caller owns filling the part's spans.
@@ -472,6 +479,39 @@ class TailScroll : public ScrollableVertical {
 
   bool on_event(const Event& e) override {
     if (e.is_mouse_event()) {
+      // ---- MBUF mouse routing (fidelity step 4): the parts are the
+      // layout truth under the buffer path (the child tree's geometry
+      // is stale — layout() never runs there), so map the event's
+      // CONTENT position to its part and forward with the widget placed
+      // at its on-screen position (the geometry the tree's layout would
+      // have assigned). The ClickableParagraph tap machine then runs on
+      // real coordinates — tap-to-expand works by construction.
+      // Consumed events still fall through the drag/anchor branches
+      // below (press anchor + release re-arm are container-level side
+      // effects, exactly like the tree path's combined dispatch).
+      bool mbufConsumed = false;
+      if (mbuf_on_ && !e.mouse_wheel() && e.x >= x && e.x < x + width &&
+          e.y >= y && e.y < y + height) {
+        const int cy = scroll_offset + (e.y - y);
+        int walked = 0;
+        for (int id = 0; id < mbuf_.parts(); ++id) {
+          auto& p = mbuf_.part(id);
+          if (!p.effectiveVisible()) continue;
+          const int h = p.contentHeight();
+          if (cy >= walked && cy < walked + h && p.widget) {
+            p.widget->x = x;
+            p.widget->y = y + (walked - scroll_offset);
+            p.widget->width = width;
+            p.widget->height = h;
+            if (auto cont =
+                    std::dynamic_pointer_cast<nexustui::Container>(p.widget))
+              cont->layout();  // compound rows: children at real geometry
+            mbufConsumed = p.widget->on_event(e);
+            break;
+          }
+          walked += h;
+        }
+      }
       if (e.mouse_left() && !e.mouse_motion()) {
         drag_anchor_y_ = e.y;
       } else if (e.mouse_drag() && drag_anchor_y_ >= 0) {
@@ -516,6 +556,12 @@ class TailScroll : public ScrollableVertical {
           on_rearm();
         }
       }
+      // MBUF: non-wheel mouse events never reach the base's child walk —
+      // the tree's geometry is stale under the buffer path (a stale-
+      // positioned child could consume presses meant for empty space).
+      // Wheel still falls through: handle_scrollbar_event (in the base)
+      // is the transcript's wheel scroller.
+      if (mbuf_on_ && !e.mouse_wheel()) return mbufConsumed;
     }
     return ScrollableVertical::on_event(e);
   }
@@ -821,9 +867,12 @@ int main(int argc, char** argv) {
     Logger::log("NEXUS_OFFSCREEN=1 — content-space offscreen path ACTIVE",
                 Logger::INFO, "main");
   transcript->mbufEnable();
-  if (transcript->mbuf_on_)
-    Logger::log("NEXUS_MBUF=1 — MessageBuffer transcript path ACTIVE",
-                Logger::INFO, "main");
+  Logger::log(transcript->mbuf_on_
+                  ? "MessageBuffer transcript path ACTIVE (THE path; "
+                    "NEXUS_MBUF=0 = transition escape to the legacy walk)"
+                  : "NEXUS_MBUF=0 — LEGACY widget-tree walk ACTIVE "
+                    "(transition escape; buffer path disabled)",
+              Logger::INFO, "main");
   transcript->follow = [&followTail]() { return followTail; };
   /// Drag sets the sticky hold (Phase 1): breaks follow AND parks it —
   /// the position-based re-derivation checks manualHold and must not
@@ -1758,6 +1807,11 @@ int main(int argc, char** argv) {
     r.body->set_styled(buildResultBody(r.ev, r.expanded));
     fitPara(r.body, transcript->width - r.gutterWidth);
     if (r.row) r.row->fixed_height = r.body->fixed_height;
+    // MBUF: the compound row IS the result part's engine — the toggled
+    // body must re-render through it (markDirty; the render loop wraps).
+    if (transcript->mbuf_on_ && r.row) {
+      transcript->mbuf_.part(transcript->mbufPartOf(r.row)).markDirty();
+    }
     // (1) Anchor the toggled row: an expanded 40-line block pushes its
     // "(click to collapse)" hint past the fold when the tail pin shows
     // the transcript's end — open blocks from their TOP instead
