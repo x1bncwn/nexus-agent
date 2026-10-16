@@ -199,6 +199,61 @@ void test_repair_abandons_result_that_still_fails_to_parse() {
   CHECK(!nexus::repairUnescapedArguments(raw, out));
 }
 
+// ---- Corrupted-emission gate (live 2026-10-16 session, DB rows 10115/10117):
+// the model's envelope degraded to structural-tail-in-value shapes; jsoncpp's
+// LENIENT reader parses them fine (raw newlines in strings), so without this
+// gate the entries DISPATCH and the tool-results echo mirrors the garbage back
+// to the model — a 64-round self-reinforcing loop to the iteration cap.
+void test_corrupted_name_structural_chars_rejected() {
+  // DB row 10115 shape: name swallowed the entry tail ("shell\"}" — the
+  // decoded value jsoncpp hands the gate).
+  Json::Value tc(Json::objectValue);
+  tc["arguments"] = "{\"q\":1}";
+  tc["id"] = "call_1";
+  tc["name"] = "shell\"}";
+  nexus::ParsedToolCall out;
+  std::string err;
+  CHECK(!nexus::parseToolCallEntry(tc, out, err));
+  CHECK(err.find("structural") != std::string::npos);
+}
+
+void test_corrupted_id_structural_and_control_rejected() {
+  // DB row 10117 shape: the decoded id carries the mirrored structural
+  // tail, raw newlines, and the model's own "id2bad:" fragment — jsoncpp
+  // parses the envelope leniently, so the GATE is the last line of
+  // defense before dispatch + the results echo.
+  Json::Value tc(Json::objectValue);
+  tc["arguments"] = "{\"q\":1}";
+  tc["name"] = "shell";
+  tc["id"] = std::string("call_pane_ls\",\"name\":\"shell\"}]}\n\n") +
+             "json}]}\n" + std::string("id2bad:");
+  nexus::ParsedToolCall out;
+  std::string err;
+  CHECK(!nexus::parseToolCallEntry(tc, out, err));
+  CHECK(err.find("structural") != std::string::npos);
+}
+
+void test_clean_name_and_id_still_accepted() {
+  // The shapes legit models and tools.json produce must never trip the
+  // gate: plain tool names, mcp virtuals, underscored ids.
+  for (const char* name :
+       {"shell", "read_file", "job_output", "mcp__server__tool"}) {
+    Json::Value tc = parseJson(std::string("{\"id\":\"call_1\",\"name\":\"") +
+                               name + "\",\"arguments\":\"{}\"}");
+    nexus::ParsedToolCall out;
+    std::string err;
+    CHECK(nexus::parseToolCallEntry(tc, out, err));
+    CHECK(out.name == name);
+  }
+  Json::Value tc =
+      parseJson("{\"id\":\"call_pane_ls-2\",\"name\":\"shell\","
+                "\"arguments\":\"{\\\"q\\\":\\\"caf\\u00e9\\\"}\"}");
+  nexus::ParsedToolCall out;
+  std::string err;
+  CHECK(nexus::parseToolCallEntry(tc, out, err));
+  CHECK(out.args["q"].asString() == "caf\u00e9");  // unicode payload is fine
+}
+
 }  // namespace
 
 int main() {
@@ -217,12 +272,15 @@ int main() {
   test_repair_handles_multiple_tool_calls();
   test_repair_noop_on_valid_json_or_prose();
   test_repair_abandons_result_that_still_fails_to_parse();
+  test_corrupted_name_structural_chars_rejected();
+  test_corrupted_id_structural_and_control_rejected();
+  test_clean_name_and_id_still_accepted();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) in test_tool_call_parse\n",
-                 g_failures);
+                  g_failures);
     return 1;
   }
-  std::printf("PASS: test_tool_call_parse (15 cases)\n");
+  std::printf("PASS: test_tool_call_parse (18 cases)\n");
   return 0;
 }

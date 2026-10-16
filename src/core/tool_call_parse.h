@@ -29,6 +29,31 @@ struct ParsedToolCall {
   Json::Value args;  // always a JSON object on success (empty when omitted)
 };
 
+/// True when `s` contains characters a well-formed model emission can
+/// never carry in a tool NAME or call ID: C0/C1 control bytes (jsoncpp's
+/// lenient reader accepts RAW newlines inside string values — a corrupt
+/// emission smuggles multi-line fragments through as "valid" strings) or
+/// JSON-structural bytes (the corrupted-entry echo). Live evidence
+/// (2026-10-16, session body 1.5MB): the poisoned id
+///   call_pane_ls","name":"shell"}]}\n\njson}]}"\nid2bad:
+/// parsed cleanly, DISPATCHED as a real call, and our tool-results
+/// message then quoted the garbage back to the model — a 64-round
+/// self-mirroring loop to the iteration cap. Legit shapes never trip
+/// this: tools.json names, mcp__server__tool virtuals, and provider ids
+/// (call_1, call_pane_ls) are [A-Za-z0-9_.:-] only.
+inline bool nameOrIdIsCorrupted(const std::string& s) {
+  for (const unsigned char c : s) {
+    if (c < 0x20 || c == 0x7f) return true;
+    switch (c) {
+      case '"': case '\\': case '{': case '}': case '[': case ']':
+        return true;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 // Parse + structurally validate one tool_calls[] entry. Returns true with
 // `out` filled on success; returns false with `err` describing the first
 // violation otherwise.
@@ -52,6 +77,22 @@ inline bool parseToolCallEntry(const Json::Value& tc, ParsedToolCall& out,
   }
   if (tc.isMember("id") && !tc["id"].isNull() && !tc["id"].isString()) {
     err = "'id' must be a string";
+    return false;
+  }
+  // Corrupted-emission gate (see nameOrIdIsCorrupted): a name/id carrying
+  // structural or control bytes is a mangled entry, never a real call —
+  // dispatching it poisons the tool-results echo and the model mirrors
+  // the garbage every round after (the live 64-round loop). One clean
+  // rejection lets the model re-emit instead.
+  if (nameOrIdIsCorrupted(tc["name"].asString())) {
+    err = "'name' contains JSON-structural or control characters "
+          "(corrupted emission — re-emit the whole tool_calls entry)";
+    return false;
+  }
+  if (tc.isMember("id") && tc["id"].isString() &&
+      nameOrIdIsCorrupted(tc["id"].asString())) {
+    err = "'id' contains JSON-structural or control characters "
+          "(corrupted emission — re-emit the whole tool_calls entry)";
     return false;
   }
 
