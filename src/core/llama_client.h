@@ -99,6 +99,11 @@ struct LlamaConfig {
   // appdata (no-visible-delta) clock. Provider.stallTimeoutS docs the live
   // NIM TTFB case; 60s stays the default for fast endpoints.
   int stallTimeoutS = 60;
+  // Native OpenAI tool calling (industry standard), rotation-wide default.
+  // true = ship the `tools` array + `tool_choice` and DROP the strict-
+  // envelope response_format: the server structures tool_calls and the
+  // reply is prose. Per-provider blocks override (the send_stream idiom).
+  bool sendNativeTools = false;
   };
 
 class LlamaClient {
@@ -566,6 +571,14 @@ private:
     CURLcode curlRes = CURLE_OK;
     long httpCode = 0;
     std::string body;
+    /// True when the SERVING attempt shipped native OpenAI tools (the
+    /// provider opted in AND a tools array was built). The caller uses it
+    /// to interpret the reply shape: native replies are PROSE + server-
+    /// structured tool_calls — the manual-mode strict-envelope contract
+    /// (validation + nudge) does not apply (operator ruling 2026-10-16:
+    /// the industry-standard native path; no model-specific envelope
+    /// machinery).
+    bool nativeToolsShipped = false;
   };
   RetryResult performWithRotation(CURL* curl,
                                   const Json::Value& messages,

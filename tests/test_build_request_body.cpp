@@ -143,6 +143,45 @@ static void test_no_tools_array_implies_no_tool_choice_field() {
   CHECK(!hasField(req, "tool_choice"));
 }
 
+static void test_native_tools_ships_tools_and_drops_envelope() {
+  auto p = defaultProvider();
+  p.sendNativeTools = true;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/true);
+  // Industry-standard native path: the server structures tool_calls.
+  CHECK(hasField(req, "tools"));
+  CHECK(req["tools"].size() == 1);
+  CHECK(req["tool_choice"].asString() == "auto");
+  // THE no-envelope rule: response_format is the manual-mode contract —
+  // shipping it alongside native tools would force the model's prose
+  // reply back through the JSON envelope the native path just removed.
+  CHECK(!hasField(req, "response_format"));
+}
+
+static void test_native_tools_sendToolChoice_none() {
+  auto p = defaultProvider();
+  p.sendNativeTools = true;
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/false);
+  CHECK(req["tool_choice"].asString() == "none");
+}
+
+static void test_native_without_tools_array_keeps_envelope() {
+  auto p = defaultProvider();
+  p.sendNativeTools = true;
+  Json::Value noTools;  // no ToolManager / a summary call
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), noTools,
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/true);
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+  // No tools shipped = NOT a native attempt: the manual envelope contract
+  // governs the reply (structured summaries etc. rely on it).
+  CHECK(hasField(req, "response_format"));
+}
+
 static void test_send_top_k_false_suppresses_top_k() {
   auto p = defaultProvider();
   p.sendTopK = false;
@@ -345,7 +384,8 @@ static void test_stream_follows_param_and_provider_gate() {
 }
 
 // Native tools: off by default (tools/tool_choice never ship); on -> they
-// ship alongside response_format when a tools array is present.
+// ship WITHOUT response_format when a tools array is present (the
+// industry-standard path; the envelope is the manual-mode contract).
 static void test_native_tools_off_by_default_suppresses_fields() {
   auto p = defaultProvider();
   Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
@@ -365,8 +405,10 @@ static void test_native_tools_on_emits_tools_and_auto_choice() {
   CHECK_EQ(req["tools"].size(), 1u);
   CHECK_EQ(req["tools"][0]["type"].asString(), std::string("function"));
   CHECK_EQ(req["tool_choice"].asString(), std::string("auto"));
-  // response_format still ships alongside native tools (envelope replies).
-  CHECK(hasField(req, "response_format"));
+  // The envelope is DROPPED under native tools (superseded by
+  // test_native_tools_ships_tools_and_drops_envelope — 2026-10-16 ruling:
+  // no model-specific envelope machinery; prose is the final reply).
+  CHECK(!hasField(req, "response_format"));
 }
 
 static void test_native_tools_choice_false_means_none() {
@@ -520,6 +562,9 @@ int main() {
   test_default_provider_emits_all_fields();
   test_send_tool_choice_ignored_no_field_emitted();
   test_no_tools_array_implies_no_tool_choice_field();
+  test_native_tools_ships_tools_and_drops_envelope();
+  test_native_tools_sendToolChoice_none();
+  test_native_without_tools_array_keeps_envelope();
   test_send_top_k_false_suppresses_top_k();
   test_send_repetition_penalty_false_suppresses_field();
   test_send_presence_penalty_false_suppresses_field();

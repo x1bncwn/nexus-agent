@@ -26,6 +26,7 @@ _dupe_pass = 0
 _mixed_pass = 0
 _toolslow_pass = 0
 _thinklong_sent = False
+_native_pass = 0  # nativetool mode: 0 = emit the tool round, 1 = prose final
 _ordermix_pass = 0  # ordermix: 0 = message+tools round, 1 = reasoning round
 _jobsnotice_pass = 0
 _pass_lock = threading.Lock()  # M10: counters race under
@@ -45,12 +46,18 @@ def envelope(text):
     return json.dumps({'messages': [{'message': text}], 'tool_calls': []})
 
 
-def sse_chunk(content=None, finish=None, usage=None, reasoning=None):
+def sse_chunk(content=None, finish=None, usage=None, reasoning=None,
+              tool_calls=None):
     delta = {}
     if content is not None:
         delta['content'] = content
     if reasoning is not None:
         delta['reasoning_content'] = reasoning
+    if tool_calls is not None:
+        # OpenAI native tool_calls delta (the industry shape): the FIRST
+        # fragment carries id + function.name; subsequent fragments append
+        # to function.arguments by index.
+        delta['tool_calls'] = tool_calls
     chunk = {'id': 'chatcmpl-loadtest', 'object': 'chat.completion.chunk',
              'created': int(time.time()), 'model': MODEL,
              'choices': [{'index': 0, 'delta': delta,
@@ -490,6 +497,43 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
                                      usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'nativetool':
+            # Native OpenAI tool calling E2E (2026-10-16, the no-envelope
+            # solution): round 1 streams a native tool_calls delta (the
+            # server-structured shape), round 2 streams a PROSE final
+            # reply. Stateful per process: first request = the tool round,
+            # every later request = the prose final.
+            global _native_pass
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                if _native_pass == 0:
+                    _native_pass = 1
+                    args = json.dumps({'bin': 'sh',
+                                       'args': ['-c', 'echo native-round-ok']})
+                    self._send(sse_chunk(tool_calls=[
+                        {'index': 0, 'id': 'call_nt1', 'type': 'function',
+                         'function': {'name': 'shell',
+                                      'arguments': args}}]).encode())
+                    self._send(sse_chunk(finish='tool_calls',
+                                         usage=usage_payload()).encode())
+                else:
+                    body = ('Native round complete — the tool result was '
+                            'consumed and this prose is the final reply.')
+                    self._send(sse_chunk(content='').encode())
+                    frag = 24
+                    for i in range(0, len(body), frag):
+                        self._send(sse_chunk(content=body[i:i+frag]).encode())
+                        time.sleep(0.02)
+                    self._send(sse_chunk(finish='stop',
+                                         usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass

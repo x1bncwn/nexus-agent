@@ -15,11 +15,15 @@ Json::Value buildRequestBody(const Provider& p,
   req["model"] = p.model;
   req["messages"] = messages;
 
-  // Native function-calling: off by default (manual envelope contract). When
-  // the provider opts in AND a tools array was actually built, ship it with
-  // the OpenAI tool_choice knob alongside the (still-present) response_format
-  // envelope — providers that support both get native calls, envelope replies.
-  if (p.sendNativeTools && tools.isArray() && !tools.empty()) {
+  // Native function-calling: the industry-standard tool path (operator
+  // ruling 2026-10-16 — no model-specific envelope machinery). When the
+  // provider opts in AND a tools array was actually built, ship it with
+  // tool_choice and DROP the strict-envelope response_format: the SERVER
+  // structures tool_calls (the model never hand-writes a JSON envelope),
+  // and the reply is prose. Providers without native support keep the
+  // manual-envelope contract unchanged.
+  const bool nativeTools = p.sendNativeTools && tools.isArray() && !tools.empty();
+  if (nativeTools) {
     req["tools"] = tools;
     req["tool_choice"] = sendToolChoice ? "auto" : "none";
   } else {
@@ -103,11 +107,11 @@ Json::Value buildRequestBody(const Provider& p,
     req["stream_options"]["include_usage"] = true;
   }
 
-  // response_format is ALWAYS shipped when configured and non-null. Under the
-  // manual tool-call design it is the source of truth for output shape on
-  // every turn (initial, follow-up, nudge): its envelope {messages, tool_calls}
-  // has room for both channels, so there is no need to suppress it.
-  if (p.sendResponseFormat && !responseFormat.isNull()) {
+  // response_format (the manual-envelope contract) ships ONLY on
+  // manual-mode attempts. Under native tools it is suppressed — the
+  // envelope schema would force the model's prose reply through the
+  // JSON shape the native path just freed it from.
+  if (p.sendResponseFormat && !nativeTools && !responseFormat.isNull()) {
     req["response_format"] = responseFormat;
   }
   return req;

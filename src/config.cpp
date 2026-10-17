@@ -97,6 +97,7 @@ void applyProviderBlock(const Json::Value& p, nexus::Provider& prov,
   prov.stallTimeoutS = p.get("stall_timeout_s", tld.stallTimeoutS).asInt();
   if (prov.stallTimeoutS < 1) prov.stallTimeoutS = 1;
   if (p.isMember("send_native_tools")) prov.sendNativeTools = p["send_native_tools"].asBool();
+  else prov.sendNativeTools = tld.sendNativeTools;  // rotation-wide default
   if (p.isMember("sse_adapter")) prov.sseAdapter = p["sse_adapter"].asString();
   if (p.isMember("insecure_skip_tls_verify")) {
     prov.insecureSkipTlsVerify = p["insecure_skip_tls_verify"].asBool();
@@ -165,6 +166,11 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
   // TTFB raise this once here instead of per provider.
   if (inf.isMember("stall_timeout_s"))
     cfg.stallTimeoutS = inf["stall_timeout_s"].asInt();
+  // Native OpenAI tool calling: rotation-wide default (industry standard;
+  // per-provider overrides). true = tools+tool_choice shipped, envelope
+  // response_format dropped, prose replies are final.
+  if (inf.isMember("send_native_tools"))
+    cfg.sendNativeTools = inf["send_native_tools"].asBool();
   if (inf.isMember("reasoning_budget_tokens"))
     cfg.reasoningBudgetTokens = inf["reasoning_budget_tokens"].asInt64();
   if (inf.isMember("reasoning_budget_param"))

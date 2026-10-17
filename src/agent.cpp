@@ -469,6 +469,31 @@ void Agent::forwardToolEvent(const nexus::LlamaClient::ToolEvent& te) {
 void Agent::refreshMemorySystemBlock() {
   std::string sys = cfg_.systemPrompt;
 
+  // Native-tools mode (industry standard; operator ruling 2026-10-16):
+  // the manual-envelope "# Output Format" section teaches a JSON
+  // contract this transport never asks for — swap it for the native
+  // contract (prompts/native-output-format.md). TRANSPORT-mode-specific,
+  // not model-specific: manual-envelope providers keep system.md intact.
+  if (cfg_.llama.sendNativeTools) {
+    const std::string::size_type h =
+        sys.find("\n# Output Format");
+    if (h != std::string::npos) {
+      const std::string::size_type next =
+          sys.find("\n# ", h + 1);
+      std::ifstream nativeFile("prompts/native-output-format.md");
+      std::stringstream ss;
+      ss << nativeFile.rdbuf();
+      if (!ss.str().empty()) {
+        sys = sys.substr(0, h + 1) + ss.str() +
+              (next == std::string::npos ? std::string()
+                                         : sys.substr(next));
+        Logger::log("system prompt: native-tools Output Format section "
+                    "swapped (prompts/native-output-format.md)",
+                    Logger::INFO, "agent");
+      }
+    }
+  }
+
   std::size_t skillCount = 0;
   if (skills_) {
     std::string catalog = skills_->buildCatalogBlock();

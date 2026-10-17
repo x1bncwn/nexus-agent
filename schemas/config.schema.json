@@ -132,6 +132,9 @@
           "type": "integer",
           "minimum": 1
         },
+        "send_native_tools": {
+          "type": "boolean"
+        },
         "reasoning_budget_tokens": {
           "type": "integer",
           "minimum": 0

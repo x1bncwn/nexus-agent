@@ -1,0 +1,25 @@
+{
+  "system_prompt_path": "prompts/system.md",
+  "db_path": "scripts/loadtest/loadtest.db",
+  "inference": {
+    "model": "loadtest/fake",
+    "temperature": 0.2,
+    "top_p": 0.9,
+    "max_tokens": 8192,
+    "max_context_tokens": 128000,
+    "reserved_context_tokens": 16384,
+    "stream": true,
+    "providers": [
+      {
+        "name": "loadtest",
+        "api_url": "http://127.0.0.1:8078/v1/chat/completions",
+        "api_key": "loadtest-no-key-needed",
+        "model": "loadtest/fake",
+        "role": "assistant",
+        "send_stream": true,
+        "sse_adapter": "openai"
+      }
+    ],
+    "send_native_tools": true
+  }
+}

@@ -940,10 +940,29 @@ void LlamaClient::setApiKey(const std::string& key) {
 }
 
 namespace {
-// curl header callback: captures the value of a "Retry-After:" header into the
-// `std::string` pointed to by `userptr`. curl delivers every header line
-// (including the status line and the final blank line) here, so we must
-// case-insensitively match the prefix and strip the trailing CRLF.
+/// Wrap a native-mode PROSE final reply into the internal envelope shape
+/// ({"messages":[{"message":<prose>}],"tool_calls":[]}) so the downstream
+/// contract — agent reply extraction, history, UI settle — is unchanged
+/// between native and manual tool transports (operator ruling 2026-10-16:
+/// native is the industry-standard path; no model-specific machinery).
+std::string proseAsEnvelope(const std::string& prose) {
+  Json::Value env(Json::objectValue);
+  env["messages"] = Json::Value(Json::arrayValue);
+  Json::Value m(Json::objectValue);
+  m["message"] = prose;
+  env["messages"].append(m);
+  env["tool_calls"] = Json::Value(Json::arrayValue);
+  Json::StreamWriterBuilder wb;
+  wb["indentation"] = "";
+  return Json::writeString(wb, env);
+}
+}  // namespace
+
+namespace {
+// curl header callback: captures the value of a "Retry-After:" header into
+// the `std::string` pointed to by `userptr`. curl delivers every header
+// line (including the status line and the final blank line) here, so we
+// must case-insensitively match the prefix and strip the trailing CRLF.
 size_t retryAfterHeaderCallback(char* buffer, size_t size, size_t nitems, void* userptr) {
   const size_t len = size * nitems;
   auto* out = static_cast<std::string*>(userptr);
@@ -1034,8 +1053,8 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   const bool wantStream =
       req.streamRequest && provider.sendStream && req.sseState != nullptr;
   Json::Value request = buildRequestBody(provider, req.messages, req.tools,
-                                         req.responseFormatSnap, req.sendToolChoice,
-                                         wantStream);
+                                          req.responseFormatSnap, req.sendToolChoice,
+                                          wantStream);
   // serializeRequestBody pins indentation + precision (see build_request_body.h
   // — jsoncpp's default 17-significant-digit output writes 0.95 as
   // "0.94999999999999996", which OpenRouter's Stealth upstream 400'd on).
@@ -1231,9 +1250,16 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   reqCarrier.sseState = &sse;
   reqCarrier.streamRequest = stream;
 
+  bool nativeToolsShipped = false;  // set per attempt by perform()
+
   auto perform = [&](const Provider& provider) -> HttpAttemptResult {
     const bool streamAttempt =
         reqCarrier.streamRequest && provider.sendStream;
+    // Native-mode bookkeeping: the LAST attempt's value is what served
+    // the final body (rotation overwrites per attempt; the synthesized
+    // non-streaming retry at §5d uses the same provider flags).
+    nativeToolsShipped =
+        provider.sendNativeTools && tools.isArray() && !tools.empty();
     // buildAndStartAttempt sets URL, headers, POSTFIELDS, WRITEDATA,
     // HEADERDATA, plus the static setopts (WRITEFUNCTION, SSL, etc.).
     // It stashes the per-attempt body + header-list + response
@@ -1401,6 +1427,7 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   RetryResult out;
   out.httpCode = final.httpCode;
   out.body = std::move(final.body);
+  out.nativeToolsShipped = nativeToolsShipped;
   // We don't surface the curl result code here because the caller already
   // holds the response body + HTTP code; transport errors are reflected as a
   // zero httpCode with an empty body, which the caller already handles.
@@ -2094,6 +2121,22 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // trusts that what reaches it parses as the envelope.
       content = contentStr;
 
+      // NATIVE mode (industry-standard tool calling): the serving attempt
+      // shipped native tools and suppressed the envelope response_format —
+      // prose IS the final reply (any tool calls arrived as server-
+      // structured message.tool_calls and were handled above). Wrap it into
+      // the internal envelope shape so the downstream contract (agent reply
+      // extraction, history, UI settle) is unchanged, and skip the
+      // manual-mode validation/nudge machinery entirely.
+      const bool nativeFinal =
+          result.nativeToolsShipped && !contentStr.empty();
+      if (nativeFinal) {
+        content = proseAsEnvelope(contentStr);
+        Logger::log("[llm-branch] native final reply (prose, len=" +
+                        std::to_string(contentStr.size()) + ")",
+                    Logger::DEBUG, "llama_client");
+      }
+
       // Save the ORIGINAL model output (before any nudge) for the synth
       // fallback's WARN log. The prose-vs-envelope distinction for the
       // FIRST turn is what tells us whether the model ignored response_format
@@ -2117,7 +2160,8 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // specific correction rather than a generic "please respond".
       int retryCount = 0;
       const int maxRetries = 2;
-      while (!isValidEnvelope(content) && retryCount < maxRetries) {
+      while (!nativeFinal && !isValidEnvelope(content) &&
+             retryCount < maxRetries) {
         // DIAGNOSTIC: log the trigger for this nudge attempt — which failure
         // mode we're recovering from (empty vs prose) and a 300-char snippet
         // of the offending content (newlines preserved; the shape itself is
@@ -3587,21 +3631,30 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // Mirrors generate()'s config snapshot. Local operator is admin;
       // systemPromptSnap, cfgSnap — LlamaClient globals are off-limits here.
       Json::Value toolsJson = toolManager_->getToolsJson(/*includeAdmin=*/true);
+      // NATIVE tools: the tools array rides the REQUEST (buildRequestBody
+      // ships it per-provider); the server teaches the model. The manual-
+      // envelope contract below (teaching + vocab text) is manual-mode
+      // only — teaching envelope JSON to a native request confuses the
+      // model into hand-writing the very structure the transport handles.
+      const bool nativeMode = req.cfgSnap.sendNativeTools;
+      req.tools = toolsJson;  // shipped per-attempt when the provider opts in
 
       // System prompt comes ONLY from config (no fallback, no persona).
       std::string systemContent = req.systemPromptSnap;
 
-      systemContent +=
-          "\n\nThe JSON object MUST contain both \"messages\" and \"tool_calls\" arrays. "
-          "To answer the user, put your reply text in messages[0].message and leave "
-          "tool_calls empty: {\"messages\":[{\"message\":\"<reply>\"}],\"tool_calls\":[]}. "
-          "To call a tool, leave messages empty and put the call in tool_calls: "
-          "{\"messages\":[],\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"<tool>\","
-          "\"arguments\":\"{<json-args>}\"}]}. The arguments field is a JSON STRING "
-          "containing the args object, not the object itself. Do not write any text "
-          "outside the JSON object.";
+      if (!nativeMode) {
+        systemContent +=
+            "\n\nThe JSON object MUST contain both \"messages\" and \"tool_calls\" arrays. "
+            "To answer the user, put your reply text in messages[0].message and leave "
+            "tool_calls empty: {\"messages\":[{\"message\":\"<reply>\"}],\"tool_calls\":[]}. "
+            "To call a tool, leave messages empty and put the call in tool_calls: "
+            "{\"messages\":[],\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"<tool>\","
+            "\"arguments\":\"{<json-args>\"}]}. The arguments field is a JSON STRING "
+            "containing the args object, not the object itself. Do not write any text "
+            "outside the JSON object.";
+      }
 
-      if (toolsJson.isArray() && !toolsJson.empty()) {
+      if (!nativeMode && toolsJson.isArray() && !toolsJson.empty()) {
         systemContent +=
             "\n\nTools (only call one when you genuinely need its data; otherwise just answer):\n";
         for (const auto& t : toolsJson) {
@@ -4237,6 +4290,39 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // generate():1281 (only on first final-reply attempt).
       if (!req.nudged) {
         req.firstTurnRaw = contentStr;
+      }
+
+      // NATIVE mode: the serving attempt shipped tools + tool_choice and
+      // suppressed the envelope response_format — prose IS the final reply.
+      // Wrap into the internal envelope (shared helper) and ship; the
+      // manual validation/nudge machinery never runs.
+      const bool nativeFinal =
+          req.perRequestRotator->currentProvider().sendNativeTools &&
+          req.tools.isArray() && !req.tools.empty() && !contentStr.empty();
+      if (nativeFinal) {
+        Logger::log("[llm-branch] native final reply (prose, len=" +
+                        std::to_string(contentStr.size()) + ")",
+                    Logger::DEBUG, "llama_client");
+        req.content = proseAsEnvelope(contentStr);
+        keyRotator_.advanceForNextRequest();
+        Logger::log("[rr] prompt succeeded — advancing to provider index " +
+                        std::to_string(keyRotator_.currentIndex()),
+                    Logger::INFO, "llama_client");
+        // Steer-at-turn-close parity with the manual branch below.
+        if (steerPending() > 0) {
+          Json::Value echo;
+          echo["role"] = "assistant";
+          echo["content"] = req.content;
+          req.messages.append(echo);
+          const int n = drainSteers(req.messages);
+          if (n > 0) {
+            req.phase = InflightPhase::BuildingBody;
+            return false;
+          }
+        }
+        req.phase = InflightPhase::Done;
+        req.finalContent = req.content;
+        return false;
       }
 
       if (isValidEnvelope(req.content)) {
