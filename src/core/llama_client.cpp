@@ -956,6 +956,47 @@ std::string proseAsEnvelope(const std::string& prose) {
   wb["indentation"] = "";
   return Json::writeString(wb, env);
 }
+
+/// Bound a tool result for the ToolEvent while keeping JSON-envelope
+/// results VALID. The UI's per-tool formatter re-PARSES the result
+/// (shell → stdout extraction, exit-code detection); a plain byte cap
+/// cuts the envelope mid-JSON, the UI's parse fails, and the operator
+/// sees a raw truncated dump instead of the formatted view (the live
+/// 2026-10-17 report on a >8KiB git log + status shell result). JSON
+/// objects get their string fields trimmed (largest first) until the
+/// serialized form fits; non-JSON results byte-cap exactly as before.
+std::string boundedResultPreview(const std::string& result,
+                                 std::size_t cap) {
+  if (result.size() <= cap) return result;
+  Json::Value r;
+  std::istringstream is(result);
+  if (!Json::parseFromStream(Json::CharReaderBuilder(), is, &r, nullptr) ||
+      !r.isObject()) {
+    return result.substr(0, cap);
+  }
+  for (int guard = 0; guard < 8; ++guard) {
+    Json::StreamWriterBuilder wb;
+    wb["indentation"] = "";
+    std::string s = Json::writeString(wb, r);
+    if (s.size() <= cap) return s;
+    std::string largest;
+    std::size_t largestLen = 0;
+    for (const std::string& k : r.getMemberNames()) {
+      if (r[k].isString() && r[k].asString().size() > largestLen) {
+        largest = k;
+        largestLen = r[k].asString().size();
+      }
+    }
+    if (largestLen == 0) return s;  // nothing trimmable left
+    const std::size_t over = s.size() - cap;
+    const std::size_t keep =
+        largestLen > over + 64 ? largestLen - over - 64 : 0;
+    r[largest] = r[largest].asString().substr(0, keep) + "…";
+  }
+  Json::StreamWriterBuilder wb;
+  wb["indentation"] = "";
+  return Json::writeString(wb, r);
+}
 }  // namespace
 
 namespace {
@@ -2463,12 +2504,13 @@ std::string LlamaClient::generate(const std::string& prompt) {
           // "… +N more lines" hint is accurate. isError: "Error"-prefixed
           // results AND shell-style exit_code!=0 payloads.
           constexpr std::size_t kPreviewCap = 8192;
-          std::string prev = tool_result.size() > kPreviewCap
-                                 ? tool_result.substr(0, kPreviewCap)
-                                 : tool_result;
+          // JSON-valid bounding (see boundedResultPreview): the UI
+          // re-parses the envelope — a mid-JSON byte cap degrades the
+          // result row to a raw dump.
+          std::string prev = boundedResultPreview(tool_result, kPreviewCap);
           int droppedLines = 0;
-          if (tool_result.size() > kPreviewCap) {
-            for (std::size_t ci = kPreviewCap; ci < tool_result.size(); ++ci)
+          if (tool_result.size() > prev.size()) {
+            for (std::size_t ci = prev.size(); ci < tool_result.size(); ++ci)
               if (tool_result[ci] == '\n') ++droppedLines;
           }
           bool isErr = tool_result.rfind("Error:", 0) == 0 ||
@@ -4484,12 +4526,13 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         }
         if (toolSink) {
           constexpr std::size_t kPreviewCap = 8192;
-          std::string prev = tool_result.size() > kPreviewCap
-                                 ? tool_result.substr(0, kPreviewCap)
-                                 : tool_result;
+          // JSON-valid bounding (see boundedResultPreview): the UI
+          // re-parses the envelope — a mid-JSON byte cap degrades the
+          // result row to a raw dump.
+          std::string prev = boundedResultPreview(tool_result, kPreviewCap);
           int droppedLines = 0;
-          if (tool_result.size() > kPreviewCap) {
-            for (std::size_t ci = kPreviewCap; ci < tool_result.size(); ++ci)
+          if (tool_result.size() > prev.size()) {
+            for (std::size_t ci = prev.size(); ci < tool_result.size(); ++ci)
               if (tool_result[ci] == '\n') ++droppedLines;
           }
           const bool isErr = tool_result.rfind("Error:", 0) == 0 ||

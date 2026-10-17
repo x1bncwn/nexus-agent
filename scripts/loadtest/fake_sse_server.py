@@ -516,8 +516,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if _native_pass == 0:
                     _native_pass = 1
-                    args = json.dumps({'bin': 'sh',
-                                       'args': ['-c', 'echo native-round-ok']})
+                    args = json.dumps({
+                        'bin': 'sh',
+                        'args': ['-c',
+                                 'echo native-round-ok; for i in $(seq 1 300); '
+                                 'do echo "filler line $i for the bounding '
+                                 'test"; done']})
                     self._send(sse_chunk(tool_calls=[
                         {'index': 0, 'id': 'call_nt1', 'type': 'function',
                          'function': {'name': 'shell',

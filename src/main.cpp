@@ -1446,6 +1446,8 @@ int main(int argc, char** argv) {
     std::shared_ptr<Label> dot;
     std::string name;
     bool resolved = false;
+    std::shared_ptr<Widget> row;  // the compound [dot][body] row — the part key
+                                  // for the mbuf re-render when the dot recolors
   };
   std::vector<ToolRowLive> liveToolRows;
 
@@ -1898,7 +1900,7 @@ int main(int argc, char** argv) {
       if (!marquee.empty())
         st.colored("(" + marquee + ")", theme.secondary);
       auto gr = addGutterRow("● ", theme.secondary, st);
-      liveToolRows.push_back({gr.gutter, ev.toolName, false});
+      liveToolRows.push_back({gr.gutter, ev.toolName, false, gr.row});
     } else if (ev.type == agent::AgentEvent::ToolCallEnd) {
       // Resolve the matching start row (FIFO by name: the tool loop is
       // strictly sequential on the worker thread).
@@ -1908,6 +1910,11 @@ int main(int argc, char** argv) {
         if (tr.resolved || tr.name != ev.toolName) continue;
         tr.resolved = true;
         tr.dot->fg_color = isErr ? theme.error : theme.success;
+        // Buffer path: the dot recolor is a WIDGET mutation — the row's
+        // part must re-render or the cached cells keep the pending color
+        // forever (the operator's "dots never turn green/red" report:
+        // the stock walk repainted this for free; parts need the mark).
+        transcript->mbufMarkDirty(tr.row);
         matched = true;
         break;
       }
