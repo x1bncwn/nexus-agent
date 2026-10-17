@@ -528,6 +528,24 @@ class Handler(BaseHTTPRequestHandler):
                                       'arguments': args}}]).encode())
                     self._send(sse_chunk(finish='tool_calls',
                                          usage=usage_payload()).encode())
+                elif _native_pass == 1:
+                    # The poisoned-history habit shape (live 2026-10-17):
+                    # the manual-envelope tool call written as PLAIN TEXT
+                    # with a garbage tail — must NEVER ship as the reply
+                    # (the nativeFinal guard routes it to the nudge, and
+                    # the mode-aware nudge teaches the native mechanism).
+                    _native_pass = 2
+                    garbage = ('{"messages":[],"tool_calls":[{"arguments":'
+                               '"{\\"bin\\":\\"sh\\",\\"args\\":[]}",'
+                               '"id\\":\\"call_x\\",\\"name\\":\\"shell\\"}]}'
+                               '</arg_val>')
+                    self._send(sse_chunk(content='').encode())
+                    frag = 48
+                    for i in range(0, len(garbage), frag):
+                        self._send(sse_chunk(content=garbage[i:i + frag]).encode())
+                        time.sleep(0.02)
+                    self._send(sse_chunk(finish='stop',
+                                         usage=usage_payload()).encode())
                 else:
                     body = ('Native round complete — the tool result was '
                             'consumed and this prose is the final reply.')

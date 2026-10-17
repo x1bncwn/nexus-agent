@@ -957,6 +957,32 @@ std::string proseAsEnvelope(const std::string& prose) {
   return Json::writeString(wb, env);
 }
 
+/// True when content looks like a manual-envelope tool-call attempt — the
+/// model retrying its envelope habit as PLAIN TEXT mid-native-turn (a
+/// poisoned-history attractor; live 2026-10-17: an envelope JSON + garbage
+/// tail was accepted as the "prose" final and shipped raw JSON as the
+/// answer). NEVER a final reply: such content falls through to the manual
+/// machinery (envelope parse → salvage → nudge) which either rescues the
+/// intended tool call or teaches the correct shape.
+bool looksLikeToolCallEnvelope(const std::string& s) {
+  const std::size_t b = s.find_first_not_of(" \t\r\n");
+  if (b == std::string::npos || s[b] != '{') return false;
+  return s.find("\"tool_calls\"") != std::string::npos ||
+         s.find("\"messages\"") != std::string::npos;
+}
+
+/// The mode-aware nudge for native-tools requests whose reply carried a
+/// tool-call structure as text. Manual-mode nudges teach the envelope;
+/// native-mode nudges must NOT (the envelope doesn't exist on that
+/// transport — teaching it re-seeds the exact confusion we're nudging
+/// away from).
+std::string nativeToolsNudge() {
+  return "Your previous reply contained a tool call (or JSON structure) "
+         "written as plain text. Do NOT write tool calls as text. Either "
+         "invoke the tool through the tool-calling mechanism, or reply "
+         "in plain prose for the user.";
+}
+
 /// Bound a tool result for the ToolEvent while keeping JSON-envelope
 /// results VALID. The UI's per-tool formatter re-PARSES the result
 /// (shell → stdout extraction, exit-code detection); a plain byte cap
@@ -2169,8 +2195,12 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // the internal envelope shape so the downstream contract (agent reply
       // extraction, history, UI settle) is unchanged, and skip the
       // manual-mode validation/nudge machinery entirely.
-      const bool nativeFinal =
-          result.nativeToolsShipped && !contentStr.empty();
+      // THE GUARD: envelope-shaped content is a tool-call RETRY-INTENT
+      // (the model's manual-envelope habit leaking as prose), never an
+      // answer — it falls through to the manual machinery instead.
+      const bool nativeFinal = result.nativeToolsShipped &&
+                               !contentStr.empty() &&
+                               !looksLikeToolCallEnvelope(contentStr);
       if (nativeFinal) {
         content = proseAsEnvelope(contentStr);
         Logger::log("[llm-branch] native final reply (prose, len=" +
@@ -2270,6 +2300,11 @@ std::string LlamaClient::generate(const std::string& prompt) {
                        "\"tool_calls\":[]} where <your non-empty text> is the actual "
                        "answer to the user. Both arrays must be present; tool_calls is "
                        "empty when you are answering the user.";
+          } else if (result.nativeToolsShipped) {
+            // NATIVE transport: never teach the envelope here — the shape
+            // doesn't exist on this path; re-teaching it seeds the very
+            // confusion the nudge is correcting.
+            nudgeMsg = nativeToolsNudge();
           } else {
             nudgeMsg = "Your previous response was not valid JSON matching the required "
                        "envelope. Reply ONLY with the strict JSON object "
@@ -4337,10 +4372,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // NATIVE mode: the serving attempt shipped tools + tool_choice and
       // suppressed the envelope response_format — prose IS the final reply.
       // Wrap into the internal envelope (shared helper) and ship; the
-      // manual validation/nudge machinery never runs.
+      // manual validation/nudge machinery never runs. THE GUARD: envelope-
+      // shaped content is a tool-call retry-intent (the manual-envelope
+      // habit leaking as prose), never an answer — it falls to the manual
+      // machinery (salvage → nudge) instead.
       const bool nativeFinal =
           req.perRequestRotator->currentProvider().sendNativeTools &&
-          req.tools.isArray() && !req.tools.empty() && !contentStr.empty();
+          req.tools.isArray() && !req.tools.empty() && !contentStr.empty() &&
+          !looksLikeToolCallEnvelope(contentStr);
       if (nativeFinal) {
         Logger::log("[llm-branch] native final reply (prose, len=" +
                         std::to_string(contentStr.size()) + ")",
@@ -4813,6 +4852,20 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       if (rawForEnvelope.empty()) {
         rawForEnvelope = "(no response)";
       } else {
+        // NATIVE + envelope-shaped exhaustion: the model repeatedly wrote
+        // its tool-call habit as text and never recovered. Shipping the
+        // raw garbage as the answer is worse than the honest error (the
+        // live 2026-10-17 report).
+        if (req.perRequestRotator->currentProvider().sendNativeTools &&
+            req.tools.isArray() && !req.tools.empty() &&
+            looksLikeToolCallEnvelope(rawForEnvelope)) {
+          req.finalContent = makeErrorEnvelope(
+              "Error: the model repeatedly wrote tool calls as plain text "
+              "instead of using the tool-calling mechanism; turn aborted "
+              "after the nudge budget.");
+          req.phase = InflightPhase::Done;
+          return false;
+        }
         // If content parses as the strict envelope, walk messages[] and
         // build the synthetic wrap from only non-empty entries.
         Json::Value ev;
@@ -4873,6 +4926,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                    "\"tool_calls\":[]} where <your non-empty text> is the actual "
                    "answer to the user. Both arrays must be present; tool_calls is "
                    "empty when you are answering the user.";
+      } else if (req.perRequestRotator->currentProvider().sendNativeTools &&
+                 req.tools.isArray() && !req.tools.empty()) {
+        // NATIVE transport: never teach the envelope — the shape doesn't
+        // exist on this path and re-teaching it seeds the confusion.
+        nudgeMsg = nativeToolsNudge();
       } else {
         nudgeMsg = "Your previous response was not valid JSON matching the required "
                    "envelope. Reply ONLY with the strict JSON object "
