@@ -12,11 +12,22 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <chrono>
 
 namespace agent {
 
+std::string Agent::newSessionId() {
+  using clock = std::chrono::system_clock;
+  const std::time_t now = clock::to_time_t(clock::now());
+  std::tm tm{};
+  localtime_r(&now, &tm);
+  char buf[32];
+  std::strftime(buf, sizeof(buf), "s-%Y%m%d-%H%M%S", &tm);
+  return buf;
+}
+
 Agent::Agent(const Config& cfg) : cfg_(cfg) {
-  sessionId_ = kDefaultSessionId;
+  sessionId_ = newSessionId();
   // Model catalog (context windows) lives on disk beside the database,
   // refreshed from models.dev on miss/staleness — nothing is hardcoded.
   nexus::catalogLoad(cfg_.dbPath + ".models.json");
@@ -404,7 +415,7 @@ void Agent::seedUsageFromSnapshot() {
 
 void Agent::setSession(const std::string& name) {
   const std::string finalName =
-      name.empty() ? std::string(kDefaultSessionId) : name;
+      name.empty() ? newSessionId() : name;
   if (sessionId_ == finalName) return;
   sessionId_ = finalName;
   ctx_->touchSession(sessionId_);
@@ -428,7 +439,7 @@ void Agent::setSession(const std::string& name) {
 void Agent::startWithSession(const std::string& name) {
   // Synchronous equivalent of setSession + start(): session news changes the
   // scope while the worker ISN'T running yet.
-  sessionId_ = name.empty() ? std::string(kDefaultSessionId) : name;
+  sessionId_ = name.empty() ? newSessionId() : name;
   ctx_->touchSession(sessionId_);
   llama_->setSessionId(sessionId_);
   tools_->setSession(sessionId_);  // remember + job fencing read this

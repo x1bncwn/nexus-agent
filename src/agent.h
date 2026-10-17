@@ -273,7 +273,13 @@ class Agent {
   // Sessions: history is keyed by this name. If empty at construction,
   // default "main" is used; the CLI sets it from `--session/--resume`
   // before start().
-  static constexpr const char* kDefaultSessionId = "main";
+  /// Generate a fresh, unique session id for a boot that carries no
+  /// --session/--resume (operator ruling 2026-10-17: there is NO shared
+  /// default session — a "main" default silently accumulated the whole
+  /// operator's history across every no-flag launch, resurrecting
+  /// poisoned rows into every "fresh" start). Shape: s-YYYYMMDD-HHMMSS
+  /// (unique per second; readable in /sessions).
+  static std::string newSessionId();
 };
 
 }  // namespace agent
