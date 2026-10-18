@@ -255,157 +255,56 @@ class TailScroll : public ScrollableVertical {
   // up = content up). Drag = manual scroll: breaks follow while active.
   int drag_anchor_y_ = -1;
 
-   // ---- MESSAGEBUFFER (THE transcript path, default ON since the
-   // 2026-10-15 ruling; NEXUS_MBUF=0 = transition escape to the legacy
-   // widget-tree walk) ------------------------------------------------------
-  // The TranscriptBuffer IS the data model: parts hold spans (the
-  // immutable source) + wrapped-row caches (format-once). render() is a
-  // window read + blit — NO widget-tree walk, NO per-delta re-wrap of
-  // live paragraphs (appends are O(new bytes) via MbPart's bounded tail).
-  // The offscreen Buffer/blit is REUSED as the paint surface. Env-gated
-  // OFF by default; zero cost when disabled (one cached getenv).
-  bool mbuf_on_ = false;
-  nexus::TranscriptBuffer mbuf_;
-  /// Map: app-level widget → mbuf part id (the creators register their
-  /// parts here; in-place mutations (the live tail) update the PART, not
-  /// the widget — the widget under mbuf is a placeholder that never
-  /// paints).
-  std::map<std::shared_ptr<Widget>, int> mbufWidgetToPart_;
-  /// Enable the mbuf path. THE PATH (operator ruling 2026-10-15): default
-  /// ON — the parts + widget-engine + blit IS the transcript renderer.
-  /// NEXUS_MBUF=0 is the TRANSITION escape to the legacy widget-tree walk
-  /// (for A/B verification during the merge); it is removed once the
-  /// buffer path is verified (then this setter dies with the gate).
-  void mbufEnable() {
-    const char* v = std::getenv("NEXUS_MBUF");
-    mbuf_on_ = !(v && std::string(v) == "0");
-  }
-  /// Create a part for an appended row (the creator hook). Returns the
-  /// part id. The caller owns filling the part's spans.
-  int mbufAppendPart(const std::shared_ptr<Widget>& w) {
-    const int id = mbuf_.appendPart();
-    mbufWidgetToPart_[w] = id;
-    return id;
-  }
-  /// The part for a widget (or -1 when untracked).
-  int mbufPartOf(const std::shared_ptr<Widget>& w) const {
-    auto it = mbufWidgetToPart_.find(w);
-    return it == mbufWidgetToPart_.end() ? -1 : it->second;
-  }
-  /// Mark the part owning `w` dirty — the buffer path's re-render signal,
-  /// the mbuf mirror of offscreenMarkDirty. EVERY widget mutation site
-  /// must fire this (or the part paints stale/empty forever): the live
-  /// thinking header, the tick's spinner/token refresh, the settle
-  /// merge, the final-reply overwrite, the parked-block re-render.
-  /// No-op when the widget is untracked or mbuf is off.
-  void mbufMarkDirty(const std::shared_ptr<Widget>& w) {
-    if (!mbuf_on_) return;
-    const int id = mbufPartOf(w);
-    if (id >= 0) mbuf_.part(id).markDirty();
-  }
+    // ---- MESSAGEBUFFER — THE transcript path (the 2026-10-15 ruling,
+    // single-path since 2026-10-17: the offscreen machinery and the
+    // legacy widget-tree walk are DELETED; the phone pass verified the
+    // buffer path) ----------------------------------------------------------
+   // The TranscriptBuffer IS the data model: parts own their format-
+   // engine widgets (render-once into per-part buffers, 1:1 cell
+   // readback); render() is a window read + blit. layout() sets
+   // content_height from the parts (+2 = the permanent blank window
+   // under the content) and pins the tail THERE — layout precedes render
+   // in the frame, so the pin never sees a stale height.
+   nexus::TranscriptBuffer mbuf_;
+   /// Map: app-level widget → mbuf part id (the creators register their
+   /// parts here; in-place mutations (the live tail) update the PART, not
+   /// the widget — the widget under mbuf is a placeholder that never
+   /// paints).
+   std::map<std::shared_ptr<Widget>, int> mbufWidgetToPart_;
+   /// Create a part for an appended row (the creator hook). Returns the
+   /// part id. The caller owns filling the part's spans.
+   int mbufAppendPart(const std::shared_ptr<Widget>& w) {
+     const int id = mbuf_.appendPart();
+     mbufWidgetToPart_[w] = id;
+     return id;
+   }
+   /// The part for a widget (or -1 when untracked).
+   int mbufPartOf(const std::shared_ptr<Widget>& w) const {
+     auto it = mbufWidgetToPart_.find(w);
+     return it == mbufWidgetToPart_.end() ? -1 : it->second;
+   }
+   /// Mark the part owning `w` dirty — THE re-render signal. EVERY widget
+   /// mutation site fires this (or the part paints stale/empty forever):
+   /// the live thinking header, the tick's spinner/token refresh, the
+   /// settle merge, the final-reply overwrite, the parked-block
+   /// re-render, the tool-row dot recolor.
+   void mbufMarkDirty(const std::shared_ptr<Widget>& w) {
+     const int id = mbufPartOf(w);
+     if (id >= 0) mbuf_.part(id).markDirty();
+   }
 
-  // ---- CPU PASS, PHASE 1: content-space offscreen (NEXUS_OFFSCREEN=1) ---
-  // Design: plans/2026-10-13-cpu-offscreen-design.md. Each row paints ONCE
-  // at a fixed content-y into `off_`; render() becomes a viewport blit of
-  // [scroll_offset, scroll_offset+height). The per-frame O(N_rows) paint
-  // walk (Container::render painting EVERY child) is replaced by memcpy-
-  // class copies; only rows whose content or geometry changed repaint their
-  // bounded offscreen region. App::render's current-vs-previous diff is
-  // untouched: the blit must produce a live Buffer identical to the
-  // upstream path at every offset. Env-gated OFF by default; zero cost
-  // (beyond the one cached getenv) when disabled. UI-thread only.
-  bool offscreen_on_ = false;
-  std::unique_ptr<Buffer> off_;       // content-space canvas (grows by doubling)
-  int off_alloc_ = 0;                 // allocated rows in off_
-  struct OffRow {
-    std::shared_ptr<Widget> w;         // the child (weak by shared_ptr; rows live for the session)
-    int y = 0;                         // fixed content-y (assigned at append)
-    int h = 0;                         // painted height (fixed_height post-fit)
-    int dirty_y0 = -1, dirty_y1 = -1;  // pending repaint range within the row
-  };
-  std::vector<OffRow> offRows_;
-  int offContentH_ = 0;               // sum of row heights (= content_height when in sync)
-  int offWidth_ = -1;                 // width the offscreen was last painted at
-  bool offDirtyAll_ = true;           // full repaint needed (resize/theme/first paint)
-  /// Full offscreen repaint: clears and repaints every visible row at its
-  /// content-y. Used at first paint, width change, and structural events
-  /// (parks, toggles, visibility flips). O(N_rows) but RARE — not per frame.
-  /// 2026-10-14 display-fix pass: (a) re-read each row's height from the
-  /// widget's CURRENT fixed_height (fitPara mutates it in place; the cached
-  /// r.h was stale — rows painted at their append-time height), (b) skip
-  /// invisible rows (upstream layout excludes them from content_height;
-  /// including them misaligned the pin target), (c) ensure canvas capacity
-  /// for the recomputed total, (d) LAY OUT compound rows before painting —
-  /// a Horizontal's children need x/y/width assigned or they paint stale.
-  void offscreenFullRepaint() {
-    if (!off_ || !offscreen_on_) return;
-    int needed = 0;
-    for (auto& r : offRows_) {
-      if (r.w && r.w->visible)
-        needed += r.w->fixed_height > 0 ? r.w->fixed_height : 1;
-    }
-    offscreenEnsure(needed);
-    off_->resize(width > 0 ? width : 1, off_alloc_);
-    offWidth_ = width;
-    offContentH_ = 0;
-    for (auto& r : offRows_) {
-      if (!r.w || !r.w->visible) continue;
-      r.h = r.w->fixed_height > 0 ? r.w->fixed_height : 1;
-      r.y = offContentH_;
-      r.w->x = 0;
-      r.w->y = r.y;
-      r.w->width = width;
-      r.w->height = r.h;
-      paintChildOffscreen(r);
-      offContentH_ += r.h;
-    }
-    offDirtyAll_ = false;
-  }
-  /// Paint one row into the offscreen canvas. The Buffer clip gates writes;
-  /// we push a clip the size of the row region so a row can never bleed
-  /// into its neighbor's region. Compound rows ([gutter][body] Horizontals)
-  /// get layout() first — Container::render paints children at their
-  /// ASSIGNED geometry, which only layout() assigns.
-  void paintChildOffscreen(OffRow& r) {
-    if (!off_ || !r.w) return;
-    // The offscreen is TRANSCRIPT-RELATIVE: every paint — full repaint
-    // AND the dirty pump — must zero the row's widget geometry first.
-    // The stock layout() assigns child->x = the transcript's x (2, the
-    // convo frame); a row painted after a layout pass carried that x
-    // into the offscreen and the blit added the transcript x AGAIN = a
-    // uniform +N left shift on every dirty-painted row (the operator's
-    // offscreen=1 indent report; repro'd at exactly +1 col).
-    r.w->x = 0;
-    r.w->y = r.y;
-    if (auto cont = std::dynamic_pointer_cast<Container>(r.w))
-      cont->layout();
-    off_->push_clip({0, r.y, width > 0 ? width : 1, r.h});
-    r.w->render(*off_);
-    off_->pop_clip();
-  }
-  /// Grow the offscreen canvas (doubling) to hold at least `rows` rows.
-  void offscreenEnsure(int rows) {
-    if (!offscreen_on_) return;
-    if (off_ && rows <= off_alloc_) return;
-    int alloc = off_alloc_ > 0 ? off_alloc_ : 64;
-    while (alloc < rows) alloc *= 2;
-    if (!off_) off_ = std::make_unique<Buffer>(width > 0 ? width : 1, alloc);
-    else off_->resize(width > 0 ? width : 1, alloc);
-    off_alloc_ = alloc;
-    offDirtyAll_ = true;  // resize clears — repaint everything
-  }
-  /// Render override: OFF path = blit; ON-by-default path = upstream walk.
-  void render(Buffer& buffer) override {
-    // ---- MBUF PATH (Task 3): styled window read + blit. The parts carry
-    // the SPANS; the wrap produces STYLED ROWS directly (no plain-text
-    // intermediate, no color reconstruction). The paint is
-    // O(viewport cells); wide chars paint + skip. ----
-    if (mbuf_on_ && width > 0) {
+   /// Render override: the single path — styled window read + blit.
+   void render(Buffer& buffer) override {
+    if (width > 0) {
       mbuf_.formatAll(width);
-      content_height = mbuf_.contentHeight() + 2;
+      // tailOffset() is the SAME formula the pin uses — content_height
+      // carries the +2 blank window, so the pinned viewport shows the
+      // content ending ABOVE the input row (the "padding above the input
+      // line" contract); clamping to content_height-height instead ate
+      // the window (the live report).
       buffer.push_clip({x, y, width, height});
-      const int maxOff = std::max(0, content_height - height);
-      const int soff = std::min(scroll_offset, maxOff);
+      const int maxOff = tailOffset();
+      const int soff = std::max(0, std::min(scroll_offset, maxOff));
       auto rows = mbuf_.styledWindowRows(soff, height, width);
       for (int row = 0; row < height; ++row) {
         const int ly = y + row;
@@ -446,62 +345,22 @@ class TailScroll : public ScrollableVertical {
       buffer.pop_clip();
       return;
     }
-    if (!offscreen_on_) {
-      ScrollableVertical::render(buffer);
-      return;
-    }
-    // --- OFFSCREEN PATH ---
-    if (!off_ || offDirtyAll_ || offWidth_ != width) offscreenFullRepaint();
-    // Dirty pump: repaint ONLY the rows whose region changed since the
-    // last render (append-hook + layout-sync + in-place mutations).
-    for (auto& r : offRows_) {
-      if (r.dirty_y0 < 0 || !r.w) continue;
-      // 2026-10-14 display-fix: re-read the row's height from the widget
-      // (fitPara mutates fixed_height in place — the live reply and trio
-      // rows GROW mid-stream; the cached r.h painted them clipped).
-      const int newH = r.w->fixed_height > 0 ? r.w->fixed_height : 1;
-      if (newH != r.h) {
-        // Height changed: the rows below shift content-y. Full repaint is
-        // the correct simple form (rare: in-place height changes only).
-        r.h = newH;
-        offDirtyAll_ = true;
-        break;
-      }
-      paintChildOffscreen(r);
-      r.dirty_y0 = -1; r.dirty_y1 = -1;
-    }
-    if (offDirtyAll_) offscreenFullRepaint();
-    // Blit the [scroll_offset, scroll_offset+height) window into the live
-    // buffer. Buffer::set is clip-gated; push the widget's viewport rect so
-    // the blit respects the same clip discipline as upstream render.
-    buffer.push_clip({x, y, width, height});
-    const int h = height;
-    const int maxOff = std::max(0, offContentH_ - h);
-    const int soff = std::min(scroll_offset, maxOff);
-    for (int row = 0; row < h; ++row) {
-      const int cy = soff + row;
-      const int ly = y + row;
-      for (int col = 0; col < width; ++col) {
-        buffer.set(x + col, ly, off_->get(col, cy));
-      }
-    }
-    buffer.pop_clip();
   }
 
   bool on_event(const Event& e) override {
     if (e.is_mouse_event()) {
-      // ---- MBUF mouse routing (fidelity step 4): the parts are the
-      // layout truth under the buffer path (the child tree's geometry
-      // is stale — layout() never runs there), so map the event's
-      // CONTENT position to its part and forward with the widget placed
-      // at its on-screen position (the geometry the tree's layout would
-      // have assigned). The ClickableParagraph tap machine then runs on
-      // real coordinates — tap-to-expand works by construction.
-      // Consumed events still fall through the drag/anchor branches
-      // below (press anchor + release re-arm are container-level side
-      // effects, exactly like the tree path's combined dispatch).
+      // ---- MBUF mouse routing: the parts are the layout truth (the child
+      // tree's geometry is stale — layout() never assigns it on this
+      // path), so map the event's CONTENT position to its part and
+      // forward with the widget placed at its on-screen position (the
+      // geometry the tree's layout would have assigned). The
+      // ClickableParagraph tap machine then runs on real coordinates —
+      // tap-to-expand works by construction. Consumed events still fall
+      // through the drag/anchor branches below (press anchor + release
+      // re-arm are container-level side effects, exactly like the tree
+      // path's combined dispatch).
       bool mbufConsumed = false;
-      if (mbuf_on_ && !e.mouse_wheel() && e.x >= x && e.x < x + width &&
+      if (!e.mouse_wheel() && e.x >= x && e.x < x + width &&
           e.y >= y && e.y < y + height) {
         const int cy = scroll_offset + (e.y - y);
         int walked = 0;
@@ -572,7 +431,7 @@ class TailScroll : public ScrollableVertical {
       // positioned child could consume presses meant for empty space).
       // Wheel still falls through: handle_scrollbar_event (in the base)
       // is the transcript's wheel scroller.
-      if (mbuf_on_ && !e.mouse_wheel()) return mbufConsumed;
+      if (!e.mouse_wheel()) return mbufConsumed;
     }
     return ScrollableVertical::on_event(e);
   }
@@ -616,93 +475,21 @@ class TailScroll : public ScrollableVertical {
   /// Phase 0 trace dedup for the manual-hold SKIP branch (not behavior).
   int last_pin_trace_target_ = -1000000000;
 
-  /// CPU PASS Phase 1: append hook — a child added while the offscreen path
-  /// is on gets an OffRow entry (content-y assigned from the CURRENT tail).
-  /// Called by the app's append paths (they all funnel through transcript->add).
-  void offscreenAppend(const std::shared_ptr<Widget>& w) {
-    if (!offscreen_on_) return;
-    OffRow r;
-    r.w = w;
-    r.y = offContentH_;
-    r.h = w->fixed_height > 0 ? w->fixed_height : 1;
-    r.dirty_y0 = 0;
-    r.dirty_y1 = r.h;
-    offRows_.push_back(r);
-    offscreenEnsure(offContentH_ + r.h);
-    offContentH_ += r.h;
-  }
-  /// CPU PASS Phase 1: mark a row's offscreen region dirty (the live trio,
-  /// click-to-expand, parked-block merges — the enumerated in-place set).
-  void offscreenMarkDirty(const std::shared_ptr<Widget>& w) {
-    if (!offscreen_on_) return;
-    for (auto& r : offRows_) {
-      if (r.w == w) {
-        r.dirty_y0 = 0;
-        r.dirty_y1 = r.h;
-        return;
-      }
-    }
-  }
   void layout() override {
-    if (offscreen_on_ && !offDirtyAll_ && offWidth_ == width &&
-        width > 0 && !offRows_.empty()) {
-      // CPU PASS PHASE 2: SETTLED-ROW LAYOUT SKIP. With the offscreen
-      // model in sync (same width, no pending full repaint), settled rows
-      // NEVER move (append-only, content-y fixed at append) — upstream's
-      // distribute_flex over ALL rows is pure waste. Walk ONLY the tail
-      // region: assign the last k rows' screen geometry directly from the
-      // offscreen model (y translated by scroll), refresh content_height,
-      // and skip the upstream layout entirely. The k-window covers every
-      // row that can legally change in place (the live trio, the live
-      // reply row, click-to-expand toggles); a full repaint resets the
-      // window first.
-      const size_t kWindow = 8;
-      const size_t n = offRows_.size();
-      const size_t start = n > kWindow ? n - kWindow : 0;
-      // Assign the LAST kWindow rows the same geometry upstream would:
-      // x/width from the container, height from the offscreen model.
-      int effWidth = width;
-      for (size_t i = start; i < n; ++i) {
-        auto& ch = children_[i];
-        auto& r = offRows_[i];
-        if (!ch || !r.w) continue;
-        ch->update_responsive();
-        ch->x = x;
-        ch->y = y - scroll_offset + r.y;
-        ch->width = r.w->fixed_width > 0
-                        ? r.w->fixed_width
-                        : effWidth;
-        ch->height = r.h;
-      }
-      // content_height stays authoritative: the offscreen model's sum.
-      content_height = offContentH_;
+    // THE single path: the PARTS are the layout truth (the child tree's
+    // geometry is stale — layout() never assigns it). content_height
+    // comes from the part registry (+2 = the permanent blank window
+    // under the content, the same contract the pin implements) and the
+    // pin runs HERE — layout() precedes render() in the frame, so the
+    // pin sees the current height instead of a one-frame-stale value
+    // (the "transcript not auto-scrolling" live report: the deleted
+    // legacy branches derived content_height from the stale widget
+    // tree and the render-time recompute came too late for the pin).
+    if (width > 0) {
+      mbuf_.formatAll(width);
+      content_height = mbuf_.contentHeight() + 2;
       pinTail();
       return;
-    }
-    ScrollableVertical::layout();
-    pinTail();
-    if (offscreen_on_) {
-      // Keep the offscreen model in sync after every FULL layout: upstream
-      // just assigned each child's y (translated by scroll). Re-derive each
-      // row's content-y + height from the upstream geometry so the two
-      // models can never disagree; rows whose y/h CHANGED get their
-      // offscreen region marked dirty. (Full layouts still happen at
-      // resize/first paint/append bursts; the skip path above handles the
-      // steady-state streaming frame.)
-      int cy = 0;
-      for (size_t i = 0; i < children_.size() && i < offRows_.size(); ++i) {
-        auto& ch = children_[i];
-        if (!ch || !ch->visible) continue;
-        OffRow& r = offRows_[i];
-        r.w = ch;
-        if (r.y != cy || r.h != ch->height) {
-          r.y = cy; r.h = ch->height;
-          r.dirty_y0 = 0; r.dirty_y1 = ch->height;
-        }
-        cy += ch->height;
-      }
-      offscreenEnsure(cy);
-      offContentH_ = cy;
     }
   }
 };
@@ -873,17 +660,6 @@ int main(int argc, char** argv) {
   };
   // Transcript: scrolling list of fitted, styled message paragraphs, framed.
   auto transcript = std::make_shared<TailScroll>();
-  transcript->offscreen_on_ = std::getenv("NEXUS_OFFSCREEN") != nullptr;
-  if (transcript->offscreen_on_)
-    Logger::log("NEXUS_OFFSCREEN=1 — content-space offscreen path ACTIVE",
-                Logger::INFO, "main");
-  transcript->mbufEnable();
-  Logger::log(transcript->mbuf_on_
-                  ? "MessageBuffer transcript path ACTIVE (THE path; "
-                    "NEXUS_MBUF=0 = transition escape to the legacy walk)"
-                  : "NEXUS_MBUF=0 — LEGACY widget-tree walk ACTIVE "
-                    "(transition escape; buffer path disabled)",
-              Logger::INFO, "main");
   transcript->follow = [&followTail]() { return followTail; };
   /// Drag sets the sticky hold (Phase 1): breaks follow AND parks it —
   /// the position-based re-derivation checks manualHold and must not
@@ -1040,7 +816,6 @@ int main(int argc, char** argv) {
                             // focused_widget_ swap that killed typing
     fitPara(p);
     transcript->add(p);
-    transcript->offscreenAppend(p);  // CPU PASS Phase 1: fixed content-y at append
     // MBUF fidelity step 2: the part's ENGINE is the widget itself (the
     // Paragraph renders into the part's buffer at wrapAt; spans feed it).
     {
@@ -1070,7 +845,6 @@ int main(int argc, char** argv) {
     blank->selectable = false;
     blank->fixed_height = 1;
     transcript->add(blank);
-    transcript->offscreenAppend(blank);  // CPU PASS Phase 1
     // MBUF step 2: the blank Paragraph is the gap part's engine.
     transcript->mbuf_.part(transcript->mbufAppendPart(blank)).widget = blank;
   };
@@ -1091,7 +865,6 @@ int main(int argc, char** argv) {
     fitPara(gr.body, rowW);
     gr.row->fixed_height = gr.body->fixed_height;
     transcript->add(gr.row);
-    transcript->offscreenAppend(gr.row);  // CPU PASS Phase 1: gutter rows get content-y too
     // MBUF fidelity step 2: the compound row IS the part's engine — the
     // [gutter Label][body Paragraph] Horizontal renders the glyph + the
     // wrapped body itself (the deleted hangIndent span-assembly was the
@@ -1826,7 +1599,7 @@ int main(int argc, char** argv) {
     if (r.row) r.row->fixed_height = r.body->fixed_height;
     // MBUF: the compound row IS the result part's engine — the toggled
     // body must re-render through it (markDirty; the render loop wraps).
-    if (transcript->mbuf_on_ && r.row) {
+    if (r.row) {
       transcript->mbuf_.part(transcript->mbufPartOf(r.row)).markDirty();
     }
     // (1) Anchor the toggled row: an expanded 40-line block pushes its
@@ -2110,9 +1883,6 @@ int main(int argc, char** argv) {
       if (thinkHeaderPara) {
         thinkHeaderPara->set_styled(hdr);
         fitPara(thinkHeaderPara);
-        // Offscreen: the header mutates per paint (spinner/tokens) —
-        // mark dirty or the offscreen shows it frozen.
-        transcript->offscreenMarkDirty(thinkHeaderPara);
         // Buffer path: same — the live "∴ Thinking · N tok" header is
         // the ONLY visible streaming activity in hide-body mode
         // (default); unmarked it never painted at all.
@@ -2171,12 +1941,7 @@ int main(int argc, char** argv) {
           // the part just needs the re-render signal (the render loop's
           // formatAll wraps; the deleted branch re-wrapped per paint AND
           // re-built the shadow spans).
-          if (transcript->mbuf_on_) {
-            transcript->mbuf_.part(transcript->mbufPartOf(thinkingPara))
-                .markDirty();
-          } else {
-            transcript->offscreenMarkDirty(thinkingPara);
-          }
+          transcript->mbufMarkDirty(thinkingPara);
           reasonClosedDirty = false;
         }
         // Active tail (open block) renders fresh each paint — small.
@@ -2200,12 +1965,7 @@ int main(int argc, char** argv) {
           thinkTailPara->visible = tailVis;
           // Tail IS active body: identical geometry to the closed blocks.
           fitPara(thinkTailPara);
-          if (transcript->mbuf_on_) {
-            transcript->mbuf_.part(transcript->mbufPartOf(thinkTailPara))
-                .markDirty();
-          } else {
-            transcript->offscreenMarkDirty(thinkTailPara);
-          }
+          transcript->mbufMarkDirty(thinkTailPara);
         }
       }
     }
@@ -2250,14 +2010,8 @@ int main(int argc, char** argv) {
       // child carries the content (fed above); the part just needs the
       // re-render signal. The deleted branch rebuilt the shadow spans
       // (glyph + full body) per delta — O(n) stores for a dead copy.
-      if (transcript->mbuf_on_ && liveReplyRow) {
-        transcript->mbuf_.part(transcript->mbufPartOf(liveReplyRow))
-            .markDirty();
-      } else {
-        // Offscreen: the live reply body mutates per delta — mark the ROW
-        // (the gutter Horizontal is the offscreen-tracked widget).
-        transcript->offscreenMarkDirty(liveReplyRow);
-      }
+      if (liveReplyRow)
+        transcript->mbufMarkDirty(liveReplyRow);
     }
   };
 
@@ -2298,7 +2052,6 @@ int main(int argc, char** argv) {
         hdr.colored(hdrLabel, dimColor);
         thinkHeaderPara->set_styled(hdr);
         fitPara(thinkHeaderPara);
-        transcript->offscreenMarkDirty(thinkHeaderPara);
         transcript->mbufMarkDirty(thinkHeaderPara);
         // No feed.dirty = true. No paintLiveBlocks(). Body/tail repaint
         // stays delta-driven (once per CHANGE, the model's contract).
@@ -2374,7 +2127,6 @@ int main(int argc, char** argv) {
             fitPara(liveReplyPara, transcript->width - 2);
             if (liveReplyRow)
               liveReplyRow->fixed_height = liveReplyPara->fixed_height;
-            transcript->offscreenMarkDirty(liveReplyRow);
             // Buffer path: the settled final text must overwrite the
             // streamed body through the part (else the row keeps the
             // last streamed paint, missing the envelope's final text).
@@ -2569,7 +2321,6 @@ int main(int argc, char** argv) {
       }
       blk.para->set_styled(st);
       fitPara(blk.para);
-      transcript->offscreenMarkDirty(blk.para);
       transcript->mbufMarkDirty(blk.para);
     }
     // Scroll discipline (mirror of the tool-row toggle, ~L1320):
@@ -2612,12 +2363,10 @@ int main(int argc, char** argv) {
         if (thinkTailPara) {
           thinkTailPara->set_styled(StyledText());
           thinkTailPara->visible = false;
-          transcript->offscreenMarkDirty(thinkTailPara);
         }
         if (thinkingPara) {
           thinkingPara->set_styled(StyledText());
           thinkingPara->visible = false;
-          transcript->offscreenMarkDirty(thinkingPara);
         }
         // Reset the render cache: re-expanding mid-stream rebuilds the
         // closed blocks from the full liveBody (one-time O(body) pass

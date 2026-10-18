@@ -523,8 +523,9 @@ class Handler(BaseHTTPRequestHandler):
                     for i in range(0, len(body), 30):
                         self._send(sse_chunk(content=body[i:i + 30]).encode())
                         time.sleep(0.01)
-                    args1 = '{"bin":"sh","args":["-c","ctest --test'
-                    args2 = 'dir build -R subagent --output-on-failure"]}'
+                    args1 = ('{"bin":"sh","args":["-c","cd /home/x1bncwn'
+                             '/claude/nexus-agent && ctest --test')
+                    args2 = '-dir build -R subagent --output-on-failure"]}'
                     self._send(sse_chunk(tool_calls=[
                         {'index': 0, 'id': 'call_mix', 'type': 'function',
                          'function': {'name': 'shell',
