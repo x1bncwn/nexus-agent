@@ -78,6 +78,29 @@ public:
         continue;
       std::ifstream f(p, std::ios::binary);
       if (!f.is_open()) continue;
+      // BINARY DETECTION (grep's own rule, content-decided — NO name or
+      // extension lists): a NUL byte in the leading chunk means not-text.
+      // Binary content is NEVER dumped into the transcript (the live
+      // corruption: grep over a SQLite db painted raw page bytes). At
+      // most ONE "Binary file matches" line per file, matching upstream
+      // grep's semantics.
+      {
+        std::string probe(8192, '\0');
+        f.read(probe.data(), (std::streamsize)probe.size());
+        probe.resize((size_t)f.gcount());
+        if (probe.find('\0') != std::string::npos) {
+          if (std::regex_search(probe, re)) {
+            out += "Binary file " + p.generic_string() + " matches\n";
+            if (++matches >= 200) {
+              out += "...(capped at 200 matches)\n";
+              return out;
+            }
+          }
+          continue;
+        }
+        f.clear();
+        f.seekg(0);
+      }
       std::string line;
       int lineno = 0;
       while (std::getline(f, line)) {

@@ -46,6 +46,21 @@ public:
     const std::string path = args["path"].asString();
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return "Error: cannot open " + path;
+    // BINARY DETECTION (content-decided, no name/extension lists): a NUL
+    // byte in the leading chunk means not-text — reading on would paint
+    // raw page bytes into the transcript (the live corruption class).
+    // Report honestly and refuse, like every reader does.
+    {
+      std::string probe(8192, '\0');
+      f.read(probe.data(), (std::streamsize)probe.size());
+      probe.resize((size_t)f.gcount());
+      if (probe.find('\0') != std::string::npos)
+        return "Error: binary file (contains NUL bytes) — read_file is a "
+               "text tool; use the shell tool with strings/xdd for binary "
+               "inspection";
+      f.clear();
+      f.seekg(0);
+    }
     int offset = 1, maxLines = 1000;
     // Canonical first, then aliases (claudex naming).
     {
