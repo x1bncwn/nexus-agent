@@ -1757,7 +1757,10 @@ std::string LlamaClient::generate(const std::string& prompt) {
       "{\"messages\":[],\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"<tool>\","
       "\"arguments\":\"{<json-args>}\"}]}. The arguments field is a JSON STRING "
       "containing the args object, not the object itself. Do not write any text "
-      "outside the JSON object.";
+      "outside the JSON object. "
+      "messages[0].message is your reply TO THE USER; tool arguments are "
+      "MACHINE PARAMETERS — never put your answer or conversation inside "
+      "a tool call's arguments.";
 
   // Compact tool list — one line per tool. Skips the bloated parameter JSON
   // schema; just name + description + the parameter names. This is enough
