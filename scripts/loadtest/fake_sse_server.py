@@ -27,6 +27,7 @@ _mixed_pass = 0
 _toolslow_pass = 0
 _thinklong_sent = False
 _native_pass = 0  # nativetool mode: 0 = emit the tool round, 1 = prose final
+_mix_pass = 0     # nativemix mode: 0 = the content+tool_calls mixed round, 1 = prose final
 _ordermix_pass = 0  # ordermix: 0 = message+tools round, 1 = reasoning round
 _jobsnotice_pass = 0
 _pass_lock = threading.Lock()  # M10: counters race under
@@ -497,6 +498,51 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
                                      usage=usage_payload()).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'nativemix':
+            # REPRO MODE (2026-10-17 live crash): a content+tool_calls
+            # MIXED turn — prose deltas, then native tool_calls fragments
+            # (id+name first, arguments split as a continuation), then a
+            # prose final. The live session died with a jsoncpp
+            # "requires objectValue" throw on exactly this mix.
+            global _mix_pass
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                if _mix_pass == 0:
+                    _mix_pass = 1
+                    body = ('21 of 22 passed; the run hit the tool cap while '
+                            'the final suite was still executing. Re-running '
+                            'that one suite in the background:')
+                    for i in range(0, len(body), 30):
+                        self._send(sse_chunk(content=body[i:i + 30]).encode())
+                        time.sleep(0.01)
+                    args1 = '{"bin":"sh","args":["-c","ctest --test'
+                    args2 = 'dir build -R subagent --output-on-failure"]}'
+                    self._send(sse_chunk(tool_calls=[
+                        {'index': 0, 'id': 'call_mix', 'type': 'function',
+                         'function': {'name': 'shell',
+                                      'arguments': args1}}]).encode())
+                    if os.environ.get('MIX_CONTINUATION', '1') == '1':
+                        self._send(sse_chunk(tool_calls=[
+                            {'index': 0,
+                             'function': {'arguments': args2}}]).encode())
+                    self._send(sse_chunk(finish='tool_calls',
+                                         usage=usage_payload()).encode())
+                else:
+                    body = 'Mixed round complete — this prose is the final reply.'
+                    self._send(sse_chunk(content='').encode())
+                    for i in range(0, len(body), 24):
+                        self._send(sse_chunk(content=body[i:i + 24]).encode())
+                        time.sleep(0.01)
+                    self._send(sse_chunk(finish='stop',
+                                         usage=usage_payload()).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass

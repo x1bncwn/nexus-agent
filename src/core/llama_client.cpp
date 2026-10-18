@@ -310,6 +310,31 @@ std::string httpDiagnosticSuffix(uint64_t reqId,
          " body[0..300]=" + bodySnip;
 }
 
+/// THE typed-parse contract for every structured payload this client
+/// reads (envelopes, chat-completion responses, tool results, model
+/// lists). jsoncpp's lenient default reader parses "21 of 22 passed..."
+/// as the INTEGER 21 (failIfExtra=false silently ignores the tail), and
+/// the subsequent isMember()/operator[] on that non-object root THREW
+/// "Json::Value::find(begin, end): requires objectValue or nullValue",
+/// killing whole turns at the dispatch catch (live 2026-10-17;
+/// reproduced by MODE=nativemix — any model reply beginning with a
+/// digit). A JSON OBJECT is part of these payloads' definitions: a
+/// scalar or array root parses as FAILURE, never as a value that
+/// reaches member access.
+bool parseJsonObject(const std::string& s, Json::Value& out) {
+  out = Json::Value();
+  if (s.empty()) return false;
+  Json::CharReaderBuilder b;
+  b["failIfExtra"] = true;  // "{...} trailing garbage" is not an object
+  std::istringstream is(s);
+  std::string errs;
+  Json::Value v;
+  if (!Json::parseFromStream(b, is, &v, &errs)) return false;
+  if (!v.isObject()) return false;
+  out = std::move(v);
+  return true;
+}
+
 // Extract human-readable text from a response_format envelope so the
 // persisted assistant row stores clean text (not raw envelope JSON the model
 // would see as noise when replayed via get_conversation_history). The envelope
@@ -322,10 +347,7 @@ std::string httpDiagnosticSuffix(uint64_t reqId,
 static std::string extractReadableAssistantText(const std::string& envelopeStr) {
   if (envelopeStr.empty()) return "";
   Json::Value env;
-  std::istringstream iss(envelopeStr);
-  Json::CharReaderBuilder reader;
-  std::string errs;
-  if (!Json::parseFromStream(reader, iss, &env, &errs)) return envelopeStr;
+  if (!parseJsonObject(envelopeStr, env)) return envelopeStr;
   if (!env.isMember("messages") || !env["messages"].isArray()) return envelopeStr;
   std::string out;
   for (const auto& m : env["messages"]) {
@@ -1594,12 +1616,7 @@ std::vector<std::string> LlamaClient::listModels() {
   }
 
   Json::Value root;
-  {
-    Json::CharReaderBuilder rb;
-    std::string errs;
-    std::istringstream iss(body);
-    if (!Json::parseFromStream(rb, iss, &root, &errs)) return out;
-  }
+  if (!parseJsonObject(body, root)) return out;
   if (root.isMember("data") && root["data"].isArray()) {
     for (const auto& m : root["data"]) {
       if (m.isMember("id") && m["id"].isString())
@@ -1612,6 +1629,10 @@ std::vector<std::string> LlamaClient::listModels() {
 void LlamaClient::noteUsage_(const Json::Value& root) {
   if (!root.isMember("usage")) return;
   const Json::Value& usage = root["usage"];
+  // The usage payload is BY DEFINITION an object (the typed-parse
+  // contract): a scalar/array usage field from a broken provider
+  // response must not reach the member access below.
+  if (!usage.isObject()) return;
   const long long in = usage.get("prompt_tokens", 0).asLargestInt();
   const long long out = usage.get("completion_tokens", 0).asLargestInt();
   // Cached prefix: see token_accounting.h — `uncachedInput` is the real
@@ -2011,11 +2032,10 @@ std::string LlamaClient::generate(const std::string& prompt) {
       break;
     }
 
-    // Parse the chat-completion envelope.
+    // Parse the chat-completion envelope (OBJECT contract — see
+    // parseJsonObject).
     Json::Value root;
-    std::string errs;
-    std::istringstream iss(response_data);
-    if (!Json::parseFromStream(readerBuilder, iss, &root, &errs)) {
+    if (!parseJsonObject(response_data, root)) {
       content = makeErrorEnvelope("JSON parse error");
       break;
     }
@@ -2076,14 +2096,13 @@ std::string LlamaClient::generate(const std::string& prompt) {
                   Logger::DEBUG, "llama_client");
     }
 
-    // Try to parse contentStr as the strict envelope.
+    // Try to parse contentStr as the strict envelope. parseJsonObject
+    // enforces the OBJECT contract — a digit-leading reply parses as the
+    // integer it literally is, never as an envelope (jsoncpp's lenient
+    // default silently accepted "21 of 22 passed..." as 21 and the
+    // member access below then threw; live 2026-10-17).
     Json::Value envelope;
-    bool envelopeParsed = false;
-    if (!contentStr.empty()) {
-      std::istringstream envStream(contentStr);
-      std::string envErrs;
-      envelopeParsed = Json::parseFromStream(readerBuilder, envStream, &envelope, &envErrs);
-    }
+    bool envelopeParsed = parseJsonObject(contentStr, envelope);
     if (!envelopeParsed && !contentStr.empty()) {
       // Salvage pass: some models emit tool-call arguments as a JSON string
       // with UNESCAPED inner quotes ("arguments":"{"timezone": "US"}") which
@@ -2100,10 +2119,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
                                                : repaired + "\""),
                     Logger::WARN, "llama_client");
         contentStr = repaired;
-        envelope.clear();
-        std::istringstream envStream(contentStr);
-        std::string envErrs;
-        envelopeParsed = Json::parseFromStream(readerBuilder, envStream, &envelope, &envErrs);
+        envelopeParsed = parseJsonObject(contentStr, envelope);
       }
     }
 
@@ -2333,9 +2349,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
           continue;
         }
         Json::Value nudgeRoot;
-        std::istringstream nudgeStream(nudgeResp);
-        std::string nudgeErrs;
-        if (!Json::parseFromStream(readerBuilder, nudgeStream, &nudgeRoot, &nudgeErrs)) {
+        if (!parseJsonObject(nudgeResp, nudgeRoot)) {
           retryCount++;
           continue;
         }
@@ -4164,9 +4178,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // 200 OK — record rate-limiter usage, then parse the envelope.
     {
       Json::Value root;
-      std::istringstream iss(req.responseBody);
-      std::string errs;
-      if (Json::parseFromStream(readerBuilder, iss, &root, &errs)) {
+      if (parseJsonObject(req.responseBody, root)) {
         noteUsage_(root);
       }
     }
@@ -4191,11 +4203,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // per request by the caller's salvagedOnce flag.
   case InflightPhase::ParsingReply: {
     Json::Value root;
-    std::istringstream iss(req.responseBody);
-    std::string errs;
-    if (!Json::parseFromStream(readerBuilder, iss, &root, &errs)) {
-      // Outer envelope (OpenAI/NIM shape) didn't parse. Treat as malformed
-      // content → NudgePending.
+    if (!parseJsonObject(req.responseBody, root)) {
+      // Outer envelope (OpenAI/NIM shape) didn't parse as an OBJECT —
+      // treat as malformed content → NudgePending.
       req.content = "";  // nothing extractable
       req.phase = InflightPhase::NudgePending;
       return stepInflight(req);
@@ -4283,13 +4293,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     }
 
     // Try parsing contentStr as the strict envelope {messages, tool_calls}.
+    // parseJsonObject enforces the OBJECT contract (a digit-leading reply
+    // must never reach the member access below).
     Json::Value envelope;
-    bool envelopeParsed = false;
-    if (!contentStr.empty()) {
-      std::istringstream envStream(contentStr);
-      std::string envErrs;
-      envelopeParsed = Json::parseFromStream(readerBuilder, envStream, &envelope, &envErrs);
-    }
+    bool envelopeParsed = parseJsonObject(contentStr, envelope);
     if (!envelopeParsed && !contentStr.empty()) {
       // Salvage pass for unescaped-arguments emissions — mirrors generate()
       // (see that comment; observed live on stealth/ox-alpha, 2026-08-22).
@@ -4301,10 +4308,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                                                : repaired + "\""),
                     Logger::WARN, "llama_client");
         contentStr = repaired;
-        envelope.clear();
-        std::istringstream envStream(contentStr);
-        std::string envErrs;
-        envelopeParsed = Json::parseFromStream(readerBuilder, envStream, &envelope, &envErrs);
+        envelopeParsed = parseJsonObject(contentStr, envelope);
       }
     }
 
@@ -4457,9 +4461,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // the synthetic envelope string for the assistant echo. (See comment
     // in ParsingReply for why we don't carry toolCallsArray as a member.)
     Json::Value envelope;
-    std::istringstream iss(req.content);
-    std::string errs;
-    if (!Json::parseFromStream(readerBuilder, iss, &envelope, &errs) ||
+    if (!parseJsonObject(req.content, envelope) ||
         !envelope.isMember("tool_calls") || !envelope["tool_calls"].isArray()) {
       // Shouldn't happen — we came here from ParsingReply's tool branch
       // which already validated envelope shape. Treat as a final-reply
