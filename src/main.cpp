@@ -297,11 +297,8 @@ class TailScroll : public ScrollableVertical {
    void render(Buffer& buffer) override {
     if (width > 0) {
       mbuf_.formatAll(width);
-      // tailOffset() is the SAME formula the pin uses — content_height
-      // carries the +2 blank window, so the pinned viewport shows the
-      // content ending ABOVE the input row (the "padding above the input
-      // line" contract); clamping to content_height-height instead ate
-      // the window (the live report).
+      // tailOffset() is the SAME formula the pin uses — the +1 window
+      // keeps the content's last row one row above the input line.
       buffer.push_clip({x, y, width, height});
       const int maxOff = tailOffset();
       const int soff = std::max(0, std::min(scroll_offset, maxOff));
@@ -314,18 +311,17 @@ class TailScroll : public ScrollableVertical {
             if (col >= width) break;
             Cell c;
             c.content = cell.content;
-            // Span colors carry through; when the span's color is
-            // DEFAULT (the theme-level fallbacks like foreground),
-            // resolve against the widget's base — the same contract
-            // Paragraph::render honors (the operator's color report:
-            // theme.secondary IS a real Color and showed; foreground
-            // is is_default and vanished without this fallback).
+            // FG: default spans resolve against the theme foreground (the
+            // Paragraph contract — text must never vanish).
+            // BG: DEFAULT STAYS DEFAULT — the transcript rides the
+            // TERMINAL's own background (operator ruling 2026-10-18: no
+            // panel bg for transcript rows); only EXPLICIT bgs paint
+            // (the you-line band, tool rows, error bands — the engine's
+            // readback carries them as real colors).
             c.fg_color = cell.fg.is_default
                              ? fg_color.resolve(Theme::current().foreground)
                              : cell.fg;
-            c.bg_color = cell.bg.is_default
-                             ? bg_color.resolve(Theme::current().panel_bg)
-                             : cell.bg;
+            c.bg_color = cell.bg;
             c.bold = cell.bold;
             buffer.set(x + col, ly, c);
             if (cell.width == 2 && col + 1 < width) {
@@ -443,7 +439,10 @@ class TailScroll : public ScrollableVertical {
   // toggling the offset by ±1 every frame was the scroll bounce).
   int tailOffset() const {
     if (height <= 0 || content_height <= height) return 0;
-    return content_height - height + 2;  // +2 blank rows under the content
+    // +1: the content's last row sits ONE row above the input line (the
+    // operator's 2026-10-18 ruling — the legacy +2 read as too much
+    // padding under the reply).
+    return content_height - height + 1;
   }
   void pinTail() {
     if (follow() && height > 0) {
@@ -487,7 +486,11 @@ class TailScroll : public ScrollableVertical {
     // tree and the render-time recompute came too late for the pin).
     if (width > 0) {
       mbuf_.formatAll(width);
-      content_height = mbuf_.contentHeight() + 2;
+      // NO +2 here: the blank window is tailOffset()'s job (its formula
+      // is content_height - height + 2) — adding it here too compounded
+      // to 4 blank rows under the content (the operator's "too much
+      // padding" report). content_height is the REAL content height.
+      content_height = mbuf_.contentHeight();
       pinTail();
       return;
     }
@@ -1032,7 +1035,11 @@ int main(int argc, char** argv) {
   // Bare pipe separator: spacing is baked into each section's content so the
   // spinner cell is symmetric instead of inheriting a leading space.
   status->separator = "│";
-  status->add_section({}, 3, Alignment::Center);  // [0] spinner, " ● "
+  // [0] spinner: width 1, LEFT — the rail cell (1) + the icon = the SAME
+  // one-space lead every transcript row has (the you-row's band). The old
+  // 3-wide centered cell added its own pad: the spinner sat +1 past
+  // everything else (operator capture 2026-10-18: ' yo' vs '  ● │').
+  status->add_section({}, 1, Alignment::Left);  // [0] spinner
   status->add_section({}, 0, Alignment::Left);    // [1] model · effort
   status->add_section({}, 0, Alignment::Left);    // [2] FLEX FILLER (pinned)
   status->fillIdx = 2;
@@ -1057,10 +1064,8 @@ int main(int argc, char** argv) {
     std::string icon = busy ? kBrailleFrames[spinPos % kBrailleN]
                             : "●";  // filled circle when idle
     // Busy spinner is the one place motion + the signature violet accent
-    // meet; idle settles to a calm green dot.
-    // Spinner at ONE space total (2026-10-10 operator directive): the
-    // status_rail cell IS the single leading space — no second in-section
-    // pad. Matches the thinking header's ∴ alignment.
+    // meet; idle settles to a calm green dot. The glyph lands at the
+    // rail column — the exact lead every transcript row uses.
     status->sections[0].styled_content =
         StyledText().colored_bold(icon, busy ? th.primary : th.success);
     if (busy && tickSpinner) spinPos++;
