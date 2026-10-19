@@ -31,6 +31,16 @@ using namespace nexustui;
 // fixed_width/fixed_height onto width/height (MenuDialog does it manually in
 // show()); and ScrollableVertical scrolls on arrows without moving focus.
 // This dialog owns selection + scroll so Up/Down/Enter/Esc always work.
+class PickerDialog;
+
+/// The open picker, if any. The app's own registered keys (Enter/Esc/arrows
+/// — all pre-existing handlers) check this FIRST and route to the picker
+/// when one is open; no key is ever re-registered or unregistered, so
+/// nothing can be lost (the collision-erase class my earlier registration
+/// approach produced: the picker's uninstall wiped the app's submit,
+/// cancel, and scroll handlers — Enter/Esc/arrows dead after any picker).
+std::shared_ptr<PickerDialog> g_activePicker;
+
 class PickerDialog : public Dialog {
  public:
   std::shared_ptr<ScrollableVertical> list;
@@ -48,17 +58,16 @@ class PickerDialog : public Dialog {
 
   explicit PickerDialog(App *app) : Dialog(app, BorderStyle::Rounded) {}
 
-  // Shadow Dialog::open (non-virtual — the call sites hold PickerDialog
-  // shared_ptrs so the static dispatch lands here): register the nav-key
-  // route as part of OPENING so no call site can forget it.
+  // The app's own registered keys (Enter/Esc/arrows) route through
+  // g_activePicker — the dialog NEVER registers or unregisters keys.
   void open() {
     Dialog::open();
-    install_keys();
+    g_activePicker = std::static_pointer_cast<PickerDialog>(shared_from_this());
   }
 
   void dismiss() {
     // close() → App::close_dialog hides us; also run the one-shot hook.
-    uninstall_keys();
+    if (g_activePicker.get() == this) g_activePicker.reset();
     close();
     if (on_close) {
       auto f = std::move(on_close);
@@ -67,60 +76,17 @@ class PickerDialog : public Dialog {
     }
   }
 
-  /// KEY ROUTING (the live "tab to picker / no arrow navigation" report):
-  /// the Input is the focused widget and swallows every key event, so the
-  /// dialog's on_event never sees arrows — the user had to TAB into the
-  /// dialog before any nav key worked. Registered keys fire FIRST in the
-  /// dispatch order, so while ANY picker is open we register the nav set
-  /// (Up/Down/Enter/Esc) at the App level and route them here. This makes
-  /// every PickerDialog (sessions/models/theme) keyboard-complete on open,
-  /// no focus grab needed.
-  void install_keys() {
-    if (!app_) return;
-    auto self = std::weak_ptr<PickerDialog>(
-        std::static_pointer_cast<PickerDialog>(shared_from_this()));
-    auto route = [this, self](const std::function<void(PickerDialog&)>& fn) {
-      if (auto p = self.lock()) fn(*p);
-    };
-    // consume=false: when the picker is CLOSED (or dead) the route is a
-    // no-op and the event falls through to the focused widget — a stale
-    // registration can never eat the Input's keys (the live "Enter dead
-    // after /models or /sessions" report).
-    const bool kConsume = false;
-    app_->register_key(1065, [route]() { route([](PickerDialog& p) {
-                                     if (p.is_open) p.select(p.selected - 1);
-                                   }); }, false, false, false, kConsume);
-    app_->register_key(1066, [route]() { route([](PickerDialog& p) {
-                                     if (p.is_open) p.select(p.selected + 1);
-                                   }); }, false, false, false, kConsume);
-    app_->register_key(27, [route]() {
-      route([](PickerDialog& p) {
-        if (p.is_open) p.dismiss();
-      });
-    }, false, false, false, kConsume);
-    // Enter: the ghost-swallow flag must be honored through the registered
-    // path too (the same physical Enter that opened the picker).
-    for (int k : {10, 13}) {
-      app_->register_key(k, [route]() {
-        route([](PickerDialog& p) {
-          if (!p.is_open) return;
-          if (p.swallow_next_enter) {
-            p.swallow_next_enter = false;
-            return;
-          }
-          if (p.selected < (int)p.actions.size()) p.actions[p.selected]();
-        });
-      }, false, false, false, kConsume);
-    }
-  }
-
-  void uninstall_keys() {
-    if (!app_) return;
-    app_->unregister_key(1065);
-    app_->unregister_key(1066);
-    app_->unregister_key(27);
-    app_->unregister_key(10);
-    app_->unregister_key(13);
+  /// The app's pre-existing registered key handlers call these through
+  /// g_activePicker when a picker is open (arrows navigate, Enter picks,
+  /// Esc dismisses). No registration happens here — the collision-erase
+  /// class is structurally impossible.
+  void routeUp() { if (is_open) select(selected - 1); }
+  void routeDown() { if (is_open) select(selected + 1); }
+  void routeEscape() { if (is_open) dismiss(); }
+  void routeEnter() {
+    if (!is_open) return;
+    if (swallow_next_enter) { swallow_next_enter = false; return; }
+    if (selected < (int)actions.size()) actions[selected]();
   }
 
   void select(int i) {
@@ -2779,13 +2745,28 @@ int main(int argc, char** argv) {
       if (!agent.submit(text)) appendLine("!error", "agent is shutting down");
     }
   };
-  auto onEnter = [&]() { submitInput(false); };
+  auto onEnter = [&]() {
+    // An open picker owns Enter (pick the selected row). The app NEVER
+    // re-registers keys — the picker routes through this pre-existing
+    // handler (the collision-erase class: re-registering + unregistering
+    // on close permanently killed the submit handler).
+    if (g_activePicker && g_activePicker->is_open) {
+      g_activePicker->routeEnter();
+      return;
+    }
+    submitInput(false);
+  };
   app.register_key(13, onEnter, false, false, false, /*consume=*/false);
   app.register_key(10, onEnter, false, false, false, /*consume=*/false);
   // Allow both ESC (kbd-aware terminals send bare ESC) and Ctrl+G (a more
   // terminal-safe alternative: consult the key_codes binding for details —
   // either works to interrupt a running generation.
   auto cancel = [&]() {
+    // An open picker owns Esc (dismiss + return focus to the input).
+    if (g_activePicker && g_activePicker->is_open) {
+      g_activePicker->routeEscape();
+      return;
+    }
     // When a dialog (like the model picker) is on screen, Esc belongs to it
     // (registered keys fire before dialog dispatch in nexustui and would
     // otherwise swallow the keypress AND interrupt the generation).
@@ -2817,6 +2798,12 @@ int main(int argc, char** argv) {
   // Ctrl+e / Ctrl+y / arrows — PageUp/PageDown (1001/1002) are their own
   // emitted keys in nexustui.
   auto scrollBy = [&](int delta) {
+    // An open picker owns the arrows (row navigation).
+    if (g_activePicker && g_activePicker->is_open) {
+      if (delta < 0) g_activePicker->routeUp();
+      else g_activePicker->routeDown();
+      return;
+    }
     if (delta == 0) return;
     int maxScroll =
         std::max(0, transcript->content_height - transcript->height);
