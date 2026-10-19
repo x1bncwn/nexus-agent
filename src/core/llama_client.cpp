@@ -3984,6 +3984,25 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         Logger::log("[async-cancel] req=" + std::to_string(req.reqId) +
                         " aborted by operator",
                     Logger::INFO, "llama_client");
+        // PENDING STEER DRAIN (the kimi turn-close contract — a turn must
+        // never END with unconsumed steers; live 2026-10-19: an interrupt
+        // dropped the operator's steered words on the floor). A cancel with
+        // steers pending keeps the turn OPEN: drain them as the next user
+        // messages and re-arm — the model answers the steer next round. A
+        // SECOND Esc (no pending steers) closes the turn as before.
+        if (steerPending() > 0) {
+          const int n = drainSteers(req.messages);
+          if (n > 0) {
+            Logger::log("[async-cancel] req=" + std::to_string(req.reqId) +
+                            " kept open: drained " + std::to_string(n) +
+                            " pending steer(s); re-arming",
+                        Logger::INFO, "llama_client");
+            resetCancel();  // the operator's interrupt was consumed by the
+                            // drain — a fresh request answers the steer
+            req.phase = InflightPhase::BuildingBody;
+            return false;  // BuildingBody kick re-arms a fresh attempt
+          }
+        }
         req.phase = InflightPhase::Done;
         req.finalContent = makeErrorEnvelope("(turn interrupted)");
         return false;
