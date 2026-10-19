@@ -48,14 +48,79 @@ class PickerDialog : public Dialog {
 
   explicit PickerDialog(App *app) : Dialog(app, BorderStyle::Rounded) {}
 
+  // Shadow Dialog::open (non-virtual — the call sites hold PickerDialog
+  // shared_ptrs so the static dispatch lands here): register the nav-key
+  // route as part of OPENING so no call site can forget it.
+  void open() {
+    Dialog::open();
+    install_keys();
+  }
+
   void dismiss() {
     // close() → App::close_dialog hides us; also run the one-shot hook.
+    uninstall_keys();
     close();
     if (on_close) {
       auto f = std::move(on_close);
       on_close = nullptr;
       f();
     }
+  }
+
+  /// KEY ROUTING (the live "tab to picker / no arrow navigation" report):
+  /// the Input is the focused widget and swallows every key event, so the
+  /// dialog's on_event never sees arrows — the user had to TAB into the
+  /// dialog before any nav key worked. Registered keys fire FIRST in the
+  /// dispatch order, so while ANY picker is open we register the nav set
+  /// (Up/Down/Enter/Esc) at the App level and route them here. This makes
+  /// every PickerDialog (sessions/models/theme) keyboard-complete on open,
+  /// no focus grab needed.
+  void install_keys() {
+    if (!app_) return;
+    auto self = std::weak_ptr<PickerDialog>(
+        std::static_pointer_cast<PickerDialog>(shared_from_this()));
+    auto route = [this, self](const std::function<void(PickerDialog&)>& fn) {
+      if (auto p = self.lock()) fn(*p);
+    };
+    // consume=false: when the picker is CLOSED (or dead) the route is a
+    // no-op and the event falls through to the focused widget — a stale
+    // registration can never eat the Input's keys (the live "Enter dead
+    // after /models or /sessions" report).
+    const bool kConsume = false;
+    app_->register_key(1065, [route]() { route([](PickerDialog& p) {
+                                     if (p.is_open) p.select(p.selected - 1);
+                                   }); }, false, false, false, kConsume);
+    app_->register_key(1066, [route]() { route([](PickerDialog& p) {
+                                     if (p.is_open) p.select(p.selected + 1);
+                                   }); }, false, false, false, kConsume);
+    app_->register_key(27, [route]() {
+      route([](PickerDialog& p) {
+        if (p.is_open) p.dismiss();
+      });
+    }, false, false, false, kConsume);
+    // Enter: the ghost-swallow flag must be honored through the registered
+    // path too (the same physical Enter that opened the picker).
+    for (int k : {10, 13}) {
+      app_->register_key(k, [route]() {
+        route([](PickerDialog& p) {
+          if (!p.is_open) return;
+          if (p.swallow_next_enter) {
+            p.swallow_next_enter = false;
+            return;
+          }
+          if (p.selected < (int)p.actions.size()) p.actions[p.selected]();
+        });
+      }, false, false, false, kConsume);
+    }
+  }
+
+  void uninstall_keys() {
+    if (!app_) return;
+    app_->unregister_key(1065);
+    app_->unregister_key(1066);
+    app_->unregister_key(27);
+    app_->unregister_key(10);
+    app_->unregister_key(13);
   }
 
   void select(int i) {
@@ -2511,9 +2576,14 @@ int main(int argc, char** argv) {
            // One pick action shared by click, Enter (dlg->actions), and the
            // Up/Down row highlight (dlg->rows) so the picker works by keyboard.
            auto pick = [id, dlg_weak = std::weak_ptr<PickerDialog>(dlg),
-                        &agent, &app, &appendLine]() {
+                        &agent, &app, &appendLine, &setStatus, &busyNow]() {
              agent.setSession(id);
              appendLine("·cmd", "session → " + id);
+             // The seeded usage snapshot (peak window tokens) reads through
+             // the status bar — repaint it NOW or the gauge stays frozen
+             // until the next busy transition (the live "gauge isn't
+             // moving on session load" report).
+             setStatus(busyNow.load(), /*tickSpinner=*/false);
              if (auto d = dlg_weak.lock()) d->dismiss();
            };
            btn->set_on_click(pick);
