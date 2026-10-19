@@ -466,9 +466,20 @@ class TailScroll : public ScrollableVertical {
       // MBUF: non-wheel mouse events never reach the base's child walk —
       // the tree's geometry is stale under the buffer path (a stale-
       // positioned child could consume presses meant for empty space).
-      // Wheel still falls through: handle_scrollbar_event (in the base)
-      // is the transcript's wheel scroller.
       if (!e.mouse_wheel()) return mbufConsumed;
+      // WHEEL = manual scroll: break tail-follow on ANY wheel-up (the
+      // live report: "have to PageUp before wheel works after turn
+      // close" — the position re-derivation in paintLiveBlocks is
+      // delta-driven and dead after BusyChanged "0"). Wheel-down within
+      // 1 row of the tail = explicit re-arm (the bottom-release gesture).
+      if (e.mouse_wheel()) {
+        if (e.mouse_wheel_up()) {
+          on_manual_scroll();
+        } else if (e.mouse_wheel_down() &&
+                   scroll_offset >= tailOffset() - 1) {
+          on_rearm();
+        }
+      }
     }
     return ScrollableVertical::on_event(e);
   }

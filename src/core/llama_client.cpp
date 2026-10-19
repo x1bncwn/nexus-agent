@@ -325,7 +325,13 @@ bool parseJsonObject(const std::string& s, Json::Value& out) {
   out = Json::Value();
   if (s.empty()) return false;
   Json::CharReaderBuilder b;
-  b["failIfExtra"] = true;  // "{...} trailing garbage" is not an object
+  // NO failIfExtra: the model legitimately emits trailing content after
+  // its JSON (a newline, a closing code-fence backtick, prose) — the
+  // strict setting rejected VALID tool-call envelopes and the round
+  // died as "final-turn" with the calls lost (the live "premature
+  // turn end" class, 2026-10-19: len=258 clean envelope, parse=0,
+  // two skill calls lost). The isObject() check below IS the guard
+  // that kills the integer-root crash; failIfExtra was overkill.
   std::istringstream is(s);
   std::string errs;
   Json::Value v;
