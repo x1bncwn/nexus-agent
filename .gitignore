@@ -19,3 +19,6 @@ nexus-agent-*.log
 # models.dev context catalog cache (fetched at runtime)
 nexus-agent.db.models.json
 __pycache__/
+
+# session exports (local transcripts, e.g. session-ses_*.md) — never commit
+session-*.md
