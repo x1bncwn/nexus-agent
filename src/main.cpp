@@ -387,7 +387,17 @@ class TailScroll : public ScrollableVertical {
       // re-arm are container-level side effects, exactly like the tree
       // path's combined dispatch).
       bool mbufConsumed = false;
-      if (!e.mouse_wheel() && e.x >= x && e.x < x + width &&
+      // FORWARD ONLY PRESS + RELEASE to part widgets (tap-to-expand's
+      // state machine needs them). DRAGS and MOTION are SCROLL intent —
+      // the container owns them. Forwarding drags let any part widget
+      // that returns true eat the event before the drag branch below
+      // could run (the live report: "have to PageUp before drag-scroll
+      // works" — the press anchored, the drag was consumed by the part,
+      // and the pin snapped back every frame).
+      const bool isPress = e.mouse_left() && !e.mouse_motion();
+      const bool isRelease = e.mouse_release();
+      if (!e.mouse_wheel() && (isPress || isRelease) &&
+          e.x >= x && e.x < x + width &&
           e.y >= y && e.y < y + height) {
         const int cy = scroll_offset + (e.y - y);
         int walked = 0;
