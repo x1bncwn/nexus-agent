@@ -1262,9 +1262,36 @@ int main(int argc, char** argv) {
       }
     }
     if (name == "shell") {
-      std::string cmd = a.get("bin", "").asString();
-      if (a.isMember("args") && a["args"].isArray())
-        for (const auto& av : a["args"]) cmd += " " + av.asString();
+      // Cover the SCHEMA's declared shapes (tools.json): bin+args (one
+      // command), pipeline (unix |), sequence (unix &&). A shape the
+      // marquee doesn't render shows as BARE "shell" — the live report.
+      auto stageJoin = [](const Json::Value& stages,
+                         const char* sep) -> std::string {
+        std::string s;
+        bool firstStage = true;
+        for (const auto& st : stages) {
+          if (!st.isArray()) continue;
+          if (!firstStage) s += sep;
+          firstStage = false;
+          bool firstWord = true;
+          for (const auto& w : st) {
+            if (!firstWord) s += " ";
+            firstWord = false;
+            s += w.asString();
+          }
+        }
+        return s;
+      };
+      std::string cmd;
+      if (a.isMember("pipeline") && a["pipeline"].isArray())
+        cmd = stageJoin(a["pipeline"], " | ");
+      else if (a.isMember("sequence") && a["sequence"].isArray())
+        cmd = stageJoin(a["sequence"], " && ");
+      else {
+        cmd = a.get("bin", "").asString();
+        if (a.isMember("args") && a["args"].isArray())
+          for (const auto& av : a["args"]) cmd += " " + av.asString();
+      }
       return oneLine(cmd, 100);
     }
     if (name == "read_file" || name == "write_file" || name == "edit_file") {
