@@ -7,6 +7,7 @@
 #include "tools/tool_manager.h"
 #include "tools/subagent.h"
 #include "tool_call_parse.h"
+#include "envelope_text.h"
 #include "context_compaction.h"
 #include "http_retry.h"
 #include "sse_adapter.h"
@@ -310,92 +311,18 @@ std::string httpDiagnosticSuffix(uint64_t reqId,
          " body[0..300]=" + bodySnip;
 }
 
-/// THE typed-parse contract for every structured payload this client
-/// reads (envelopes, chat-completion responses, tool results, model
-/// lists). jsoncpp's lenient default reader parses "21 of 22 passed..."
-/// as the INTEGER 21 (failIfExtra=false silently ignores the tail), and
-/// the subsequent isMember()/operator[] on that non-object root THREW
-/// "Json::Value::find(begin, end): requires objectValue or nullValue",
-/// killing whole turns at the dispatch catch (live 2026-10-17;
-/// reproduced by MODE=nativemix — any model reply beginning with a
-/// digit). A JSON OBJECT is part of these payloads' definitions: a
-/// scalar or array root parses as FAILURE, never as a value that
-/// reaches member access.
-bool parseJsonObject(const std::string& s, Json::Value& out) {
-  out = Json::Value();
-  if (s.empty()) return false;
-  Json::CharReaderBuilder b;
-  // NO failIfExtra: the model legitimately emits trailing content after
-  // its JSON (a newline, a closing code-fence backtick, prose) — the
-  // strict setting rejected VALID tool-call envelopes and the round
-  // died as "final-turn" with the calls lost (the live "premature
-  // turn end" class, 2026-10-19: len=258 clean envelope, parse=0,
-  // two skill calls lost). The isObject() check below IS the guard
-  // that kills the integer-root crash; failIfExtra was overkill.
-  std::istringstream is(s);
-  std::string errs;
-  Json::Value v;
-  if (!Json::parseFromStream(b, is, &v, &errs)) return false;
-  if (!v.isObject()) return false;
-  out = std::move(v);
-  return true;
-}
+// parseJsonObject lives in envelope_text.h — the typed-parse gate: a
+// JSON OBJECT is part of every structured payload's definition; scalar
+// or array roots parse as FAILURE (the 2026-10-17 integer-root crash),
+// while trailing content after valid JSON is TOLERATED (failIfExtra
+// rejected VALID tool-call envelopes and the round died as final-turn
+// with the calls lost — the 2026-10-19 premature-turn-end class).
 
-// Extract human-readable text from a response_format envelope so the
-// persisted assistant row stores clean text (not raw envelope JSON the model
-// would see as noise when replayed via get_conversation_history). The envelope
-// is `{"messages":[{"message":"..."}, ...], "tool_calls":[...]}`; this returns
-// the per-message strings joined by "\n". If `envelopeStr` isn't envelope JSON
-// (error-path strings, raw-text degenerate replies, the empty-nudge case),
-// returns `envelopeStr` unchanged so failures and raw text still get recorded
-// verbatim — we never silently lose a row by failing to parse. Returns "" only
-// when `envelopeStr` itself is empty.
-// HISTORY HYGIENE (the self-seeding loop breaker, 2026-10-19): envelope-
-// shaped content must NEVER persist as assistant prose — every leak stored
-// verbatim teaches the next long turn to leak again (the agent's live
-// diagnosis: "history is saturated with it"). When the envelope can't
-// parse (truncated leak, garbage tail), persist a SHORT honest marker
-// instead of the raw JSON.
-static std::string sanitizeAssistantProse(const std::string& raw) {
-  if (raw.empty()) return "";
-  const std::size_t b = raw.find_first_not_of(" \t\r\n");
-  if (b == std::string::npos) return "";
-  // Envelope-shaped: starts with `{` and contains a tool-call key —
-  // this is a leak, not a reply. Persist the marker, not the shape.
-  if (raw[b] == '{') {
-    if (raw.find("\"tool_calls\"") != std::string::npos ||
-        raw.find("\"messages\"") != std::string::npos) {
-      return "[tool-call envelope leaked as text — see transcript, "
-             "not a reply]";
-    }
-  }
-  return raw;
-}
-
-static std::string extractReadableAssistantText(const std::string& envelopeStr) {
-  if (envelopeStr.empty()) return "";
-  Json::Value env;
-  if (!parseJsonObject(envelopeStr, env)) {
-    // The envelope didn't parse — the raw text might be a truncated
-    // leak. History hygiene: NEVER persist envelope-shaped raw text.
-    return sanitizeAssistantProse(envelopeStr);
-  }
-  if (!env.isMember("messages") || !env["messages"].isArray()) {
-    return sanitizeAssistantProse(envelopeStr);
-  }
-  std::string out;
-  for (const auto& m : env["messages"]) {
-    std::string piece = m.get("message", "").asString();
-    // Per-message hygiene: an individual message that is itself
-    // envelope-shaped JSON is a nested leak.
-    if (!piece.empty()) piece = sanitizeAssistantProse(piece);
-    if (!out.empty()) out += "\n";
-    out += piece;
-  }
-  // Empty messages payload (tool-call-only turn) — fall back to a marker
-  // (NOT the raw envelope: that's the self-seeding shape).
-  return out.empty() ? "[tool-call turn — no prose reply]" : out;
-}
+// sanitizeAssistantProse + extractReadableAssistantText live in
+// envelope_text.h — history hygiene: envelope-shaped prose NEVER
+// persists as assistant text (the self-seeding loop breaker,
+// 2026-10-19); clean envelopes yield the joined messages[].message
+// strings; failures and raw text still record verbatim.
 
 // Valijson-based response validation against the response_format schema.
 // Returns true if the response is valid according to the schema AND passes
@@ -1015,19 +942,9 @@ std::string proseAsEnvelope(const std::string& prose) {
   return Json::writeString(wb, env);
 }
 
-/// True when content looks like a manual-envelope tool-call attempt — the
-/// model retrying its envelope habit as PLAIN TEXT mid-native-turn (a
-/// poisoned-history attractor; live 2026-10-17: an envelope JSON + garbage
-/// tail was accepted as the "prose" final and shipped raw JSON as the
-/// answer). NEVER a final reply: such content falls through to the manual
-/// machinery (envelope parse → salvage → nudge) which either rescues the
-/// intended tool call or teaches the correct shape.
-bool looksLikeToolCallEnvelope(const std::string& s) {
-  const std::size_t b = s.find_first_not_of(" \t\r\n");
-  if (b == std::string::npos || s[b] != '{') return false;
-  return s.find("\"tool_calls\"") != std::string::npos ||
-         s.find("\"messages\"") != std::string::npos;
-}
+// looksLikeToolCallEnvelope lives in envelope_text.h (the native-final
+// guard: envelope-shaped content is never accepted as the prose final —
+// it falls through to the manual salvage/nudge machinery).
 
 /// The mode-aware nudge for native-tools requests whose reply carried a
 /// tool-call structure as text. Manual-mode nudges teach the envelope;
@@ -2140,9 +2057,17 @@ std::string LlamaClient::generate(const std::string& prompt) {
     // integer it literally is, never as an envelope (jsoncpp's lenient
     // default silently accepted "21 of 22 passed..." as 21 and the
     // member access below then threw; live 2026-10-17).
+    //
+    // NATIVE-MODE EXCLUSION (operator ruling 2026-10-20): when the request
+    // shipped native tools, the manual envelope does NOT exist on this
+    // transport — parsing or salvaging envelope-shaped content teaches
+    // the model the leak "works". Envelope-shaped content in native mode
+    // goes to the NUDGE, never to the salvage.
     Json::Value envelope;
-    bool envelopeParsed = parseJsonObject(contentStr, envelope);
-    if (!envelopeParsed && !contentStr.empty()) {
+    bool envelopeParsed = false;
+    if (!result.nativeToolsShipped) {
+      envelopeParsed = parseJsonObject(contentStr, envelope);
+      if (!envelopeParsed && !contentStr.empty()) {
       // Salvage pass: some models emit tool-call arguments as a JSON string
       // with UNESCAPED inner quotes ("arguments":"{"timezone": "US"}") which
       // makes the whole envelope unparseable and would burn the nudge loop on
@@ -2159,6 +2084,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
                     Logger::WARN, "llama_client");
         contentStr = repaired;
         envelopeParsed = parseJsonObject(contentStr, envelope);
+      }
       }
     }
 
@@ -2285,7 +2211,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // message is tailored to which failure mode we saw so the model gets a
       // specific correction rather than a generic "please respond".
       int retryCount = 0;
-      const int maxRetries = 2;
+      const int maxRetries = 4;  // native-mode leaks need more correction rounds
       while (!nativeFinal && !isValidEnvelope(content) &&
              retryCount < maxRetries) {
         // DIAGNOSTIC: log the trigger for this nudge attempt — which failure
@@ -4353,20 +4279,35 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // Try parsing contentStr as the strict envelope {messages, tool_calls}.
     // parseJsonObject enforces the OBJECT contract (a digit-leading reply
     // must never reach the member access below).
+    //
+    // NATIVE-MODE EXCLUSION (operator ruling 2026-10-20): when the request
+    // shipped native tools, the manual envelope does NOT exist on this
+    // transport — parsing or salvaging envelope-shaped content teaches
+    // the model the leak "works" (the live diagnosis: the salvage path
+    // caught envelope-as-text and dispatched the calls, positively
+    // reinforcing the exact behavior we're trying to eliminate). In
+    // native mode, envelope-shaped content goes to the NUDGE (which
+    // teaches the tool-calling mechanism), never to the salvage.
+    const bool nativeTransport =
+        req.perRequestRotator->currentProvider().sendNativeTools &&
+        req.tools.isArray() && !req.tools.empty();
     Json::Value envelope;
-    bool envelopeParsed = parseJsonObject(contentStr, envelope);
-    if (!envelopeParsed && !contentStr.empty()) {
-      // Salvage pass for unescaped-arguments emissions — mirrors generate()
-      // (see that comment; observed live on stealth/ox-alpha, 2026-08-22).
-      std::string repaired;
-      if (nexus::repairUnescapedArguments(contentStr, repaired)) {
-        Logger::log("[llm-repair] unescaped tool-call arguments string salvaged" +
-                        std::string(" snip=\"") +
-                        (repaired.size() > 200 ? repaired.substr(0, 200) + "...\""
-                                               : repaired + "\""),
-                    Logger::WARN, "llama_client");
-        contentStr = repaired;
-        envelopeParsed = parseJsonObject(contentStr, envelope);
+    bool envelopeParsed = false;
+    if (!nativeTransport) {
+      envelopeParsed = parseJsonObject(contentStr, envelope);
+      if (!envelopeParsed && !contentStr.empty()) {
+        // Salvage pass for unescaped-arguments emissions — mirrors generate()
+        // (see that comment; observed live on stealth/ox-alpha, 2026-08-22).
+        std::string repaired;
+        if (nexus::repairUnescapedArguments(contentStr, repaired)) {
+          Logger::log("[llm-repair] unescaped tool-call arguments string salvaged" +
+                          std::string(" snip=\"") +
+                          (repaired.size() > 200 ? repaired.substr(0, 200) + "...\""
+                                                 : repaired + "\""),
+                      Logger::WARN, "llama_client");
+          contentStr = repaired;
+          envelopeParsed = parseJsonObject(contentStr, envelope);
+        }
       }
     }
 
@@ -4886,7 +4827,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // NudgePending — malformed envelope; nudge up to maxRetries=2.
   // ============================================================
   case InflightPhase::NudgePending: {
-    const int maxRetries = 2;
+    const int maxRetries = 4; // native-mode leaks need more correction rounds (operator 2026-10-20)
     if (req.nudgeCount >= maxRetries) {
       // Synth-fallback: wrap raw text in a minimal envelope + WARN log.
       // Mirrors generate():1460-1536. Uses req.firstTurnRaw for the first-turn
