@@ -350,21 +350,51 @@ bool parseJsonObject(const std::string& s, Json::Value& out) {
 // returns `envelopeStr` unchanged so failures and raw text still get recorded
 // verbatim — we never silently lose a row by failing to parse. Returns "" only
 // when `envelopeStr` itself is empty.
+// HISTORY HYGIENE (the self-seeding loop breaker, 2026-10-19): envelope-
+// shaped content must NEVER persist as assistant prose — every leak stored
+// verbatim teaches the next long turn to leak again (the agent's live
+// diagnosis: "history is saturated with it"). When the envelope can't
+// parse (truncated leak, garbage tail), persist a SHORT honest marker
+// instead of the raw JSON.
+static std::string sanitizeAssistantProse(const std::string& raw) {
+  if (raw.empty()) return "";
+  const std::size_t b = raw.find_first_not_of(" \t\r\n");
+  if (b == std::string::npos) return "";
+  // Envelope-shaped: starts with `{` and contains a tool-call key —
+  // this is a leak, not a reply. Persist the marker, not the shape.
+  if (raw[b] == '{') {
+    if (raw.find("\"tool_calls\"") != std::string::npos ||
+        raw.find("\"messages\"") != std::string::npos) {
+      return "[tool-call envelope leaked as text — see transcript, "
+             "not a reply]";
+    }
+  }
+  return raw;
+}
+
 static std::string extractReadableAssistantText(const std::string& envelopeStr) {
   if (envelopeStr.empty()) return "";
   Json::Value env;
-  if (!parseJsonObject(envelopeStr, env)) return envelopeStr;
-  if (!env.isMember("messages") || !env["messages"].isArray()) return envelopeStr;
+  if (!parseJsonObject(envelopeStr, env)) {
+    // The envelope didn't parse — the raw text might be a truncated
+    // leak. History hygiene: NEVER persist envelope-shaped raw text.
+    return sanitizeAssistantProse(envelopeStr);
+  }
+  if (!env.isMember("messages") || !env["messages"].isArray()) {
+    return sanitizeAssistantProse(envelopeStr);
+  }
   std::string out;
   for (const auto& m : env["messages"]) {
     std::string piece = m.get("message", "").asString();
+    // Per-message hygiene: an individual message that is itself
+    // envelope-shaped JSON is a nested leak.
+    if (!piece.empty()) piece = sanitizeAssistantProse(piece);
     if (!out.empty()) out += "\n";
     out += piece;
   }
-  // Empty messages payload (tool-call-only turn) — fall back to the original
-  // envelope so the row isn't a blank. The history viewer can flag empty
-  // assistant payloads as suspicious; either way we don't lose the row.
-  return out.empty() ? envelopeStr : out;
+  // Empty messages payload (tool-call-only turn) — fall back to a marker
+  // (NOT the raw envelope: that's the self-seeding shape).
+  return out.empty() ? "[tool-call turn — no prose reply]" : out;
 }
 
 // Valijson-based response validation against the response_format schema.
