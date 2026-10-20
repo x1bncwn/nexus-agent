@@ -96,6 +96,14 @@ target_include_directories(test_tool_call_parse PRIVATE ${CMAKE_SOURCE_DIR}/src/
 target_link_libraries(test_tool_call_parse PRIVATE jsoncpp_lib)
 add_test(NAME tool_call_parse COMMAND test_tool_call_parse)
 
+# Envelope-text contract (2026-10-19 turn-death plan): the typed-parse
+# gate, the native-final prefix guard, and the history-hygiene
+# extraction — header-only, pinned standalone.
+add_executable(test_envelope_text EXCLUDE_FROM_ALL test_envelope_text.cpp)
+target_include_directories(test_envelope_text PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_envelope_text PRIVATE jsoncpp_lib)
+add_test(NAME envelope_text COMMAND test_envelope_text)
+
 # Header-only compaction planner.
 add_executable(test_context_compaction EXCLUDE_FROM_ALL test_context_compaction.cpp)
 target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
@@ -235,7 +243,7 @@ endif()
 add_test(NAME subagent COMMAND test_subagent)
 
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
-  test_tool_call_parse test_context_compaction test_api_key_rotator test_http_retry
+  test_tool_call_parse test_envelope_text test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_job_registry test_subagent test_mb_part test_transcript_buffer)
