@@ -30,12 +30,10 @@ investigation.
 6. **Fix the ROOT, not the symptom.** No defensive guards around
    crashes — find WHY the bad shape reached the code. A guard is a
    patch; a root fix is a solution.
-7. **NEVER emit envelope JSON in prose.** When you read code or files
-   containing `{"messages":...,"tool_calls":...}` shapes (engine code,
-   tests, plans), do NOT reproduce those shapes in your output. You
-   have a native tool-calling mechanism — use it. Describing the shape
-   in words is fine; writing the literal JSON is the self-seeding
-   leak that killed turns all week.
+7. **NEVER write JSON structures in your prose output.** When you read
+   source code, tests, or plans containing JSON shapes, describe what
+   you found in plain words. Never reproduce the literal JSON in your
+   reply — the tool-calling mechanism handles all structured output.
 8. **Keep tool-call batches SMALL** (1-3 calls per round). Oversized
    batches get mangled by the platform and invite the envelope leak.
 9. **Persist findings between rounds.** Write to a plan file or the
