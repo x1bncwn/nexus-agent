@@ -15,11 +15,18 @@
 //     tc.get("name","").asString() path threw Json::Exception here).
 //  8. Missing/null/empty "arguments" default to an empty object.
 //  9. Non-object entry (bare string / number element) → rejected.
+// 10. PARSE-CONTRACT PIN (the 2026-10-19 premature-turn-death root):
+//     jsoncpp's DEFAULT CharReaderBuilder (NO failIfExtra) accepts a
+//     valid JSON object with trailing content (newline, backtick, prose)
+//     — the strict failIfExtra=true setting rejected these, and the
+//     tool-call envelope was silently lost. The isObject() check IS
+//     the integer-root guard; failIfExtra was overkill.
 #include "tool_call_parse.h"
 
 #include <json/json.h>
 
 #include <cstdio>
+#include <sstream>
 #include <string>
 
 namespace {
@@ -254,6 +261,58 @@ void test_clean_name_and_id_still_accepted() {
   CHECK(out.args["q"].asString() == "caf\u00e9");  // unicode payload is fine
 }
 
+// ---- PARSE-CONTRACT PIN (the 2026-10-19 turn-death root) ---------------
+// jsoncpp's DEFAULT builder accepts valid JSON with trailing content;
+// the isObject() check is the ONLY root-type guard. failIfExtra=true
+// rejected valid envelope JSON with a trailing newline → the envelope
+// branch skipped the calls → the lenient final-reply path accepted the
+// same JSON → the turn closed with tool calls silently lost.
+void test_parse_contract_trailing_content() {
+  auto parseDefault = [](const std::string& raw, Json::Value* out) {
+    Json::CharReaderBuilder b;  // NO failIfExtra — the default is lenient
+    std::istringstream is(raw);
+    std::string errs;
+    return Json::parseFromStream(b, is, out, &errs);
+  };
+  Json::Value v;
+
+  // Valid envelope + trailing newline → must PARSE (failIfExtra killed it)
+  CHECK(parseDefault(
+      "{\"messages\":[],\"tool_calls\":[]}\n", &v));
+  CHECK(v.isObject());
+
+  // Valid envelope + trailing backtick (code-fence closer) → must PARSE
+  CHECK(parseDefault(
+      "{\"messages\":[],\"tool_calls\":[]}`", &v));
+  CHECK(v.isObject());
+
+  // Valid envelope + trailing prose → must PARSE
+  CHECK(parseDefault(
+      "{\"messages\":[],\"tool_calls\":[]} some text after", &v));
+  CHECK(v.isObject());
+
+  // Integer-root (digit-leading prose) → parses as a NUMBER (jsoncpp's
+  // lenient default) — the isObject() check is the guard that rejects
+  // it. This is the exact crash shape from 2026-10-17.
+  CHECK(parseDefault("21 of 22 passed...", &v));
+  CHECK(!v.isObject());  // NOT an object — the caller MUST reject
+
+  // Empty string → no parse
+  CHECK(!parseDefault("", &v));
+
+  // Bare number → parses as int, NOT an object
+  CHECK(parseDefault("42", &v));
+  CHECK(!v.isObject());
+
+  // Bare string → parses as string, NOT an object
+  CHECK(parseDefault("\"hello\"", &v));
+  CHECK(!v.isObject());
+
+  // Bare array → parses as array, NOT an object
+  CHECK(parseDefault("[1,2,3]", &v));
+  CHECK(!v.isObject());
+}
+
 }  // namespace
 
 int main() {
@@ -275,12 +334,13 @@ int main() {
   test_corrupted_name_structural_chars_rejected();
   test_corrupted_id_structural_and_control_rejected();
   test_clean_name_and_id_still_accepted();
+  test_parse_contract_trailing_content();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) in test_tool_call_parse\n",
                   g_failures);
     return 1;
   }
-  std::printf("PASS: test_tool_call_parse (18 cases)\n");
+  std::printf("PASS: test_tool_call_parse (19 cases)\n");
   return 0;
 }
