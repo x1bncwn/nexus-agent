@@ -165,7 +165,7 @@
     },
     {
       "name": "shell",
-      "description": "Run commands directly via execvp (NO shell). Shapes \u2014 send EXACTLY ONE: {\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]} (one command); {\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",\"x\"]]} (unix |: each stage's stdout feeds the next's stdin); {\"sequence\":[[\"cmake\",\"--build\",\"build\"],[\"ctest\",\"--test-dir\",\"build\"]]} (unix &&: stages run one after another, stop on first failure, outputs concatenate). A free-form `command` string is rejected by design (no shell). Anything with `||`, `&&`, `;`, redirects, or globbing must be decomposed into these shapes first.",
+      "description": "Run commands directly via execvp (NO shell). Shapes \u2014 send EXACTLY ONE: {\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]} (one command); {\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",\"x\"]]} (unix |: each stage's stdout feeds the next's stdin — CONCURRENT, only for literal piping like curl | grep); {\"sequence\":[[\"cmake\",\"--build\",\"build\"],[\"ctest\",\"--test-dir\",\"build\"]]} (unix &&: stages run one after another, stop on first failure, outputs concatenate — use this for build → test → verify chains). A free-form `command` string is rejected by design (no shell). Anything with `||`, `&&`, `;`, redirects, or globbing must be decomposed into these shapes first.",
       "handler": "libtool_shell.so",
       "admin_only": false,
       "parameters": {
