@@ -2212,7 +2212,13 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // specific correction rather than a generic "please respond".
       int retryCount = 0;
       const int maxRetries = 4;  // native-mode leaks need more correction rounds
-      while (!nativeFinal && !isValidEnvelope(content) &&
+      // NATIVE-MODE: isValidEnvelope validates against the MANUAL envelope
+      // schema — a leaked envelope IS a valid envelope, so it would pass and
+      // exit the loop as "valid" with the tool calls lost. In native mode
+      // the ONLY valid exit is nativeFinal (clean prose); envelope-shaped
+      // content keeps the loop running (nudge) until recovery or budget.
+      while (!nativeFinal &&
+             (result.nativeToolsShipped || !isValidEnvelope(content)) &&
              retryCount < maxRetries) {
         // DIAGNOSTIC: log the trigger for this nudge attempt — which failure
         // mode we're recovering from (empty vs prose) and a 300-char snippet
@@ -4409,7 +4415,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         return false;
       }
 
-      if (isValidEnvelope(req.content)) {
+      // NATIVE-MODE: isValidEnvelope validates against the MANUAL envelope
+      // schema — a leaked envelope IS a valid envelope, so it would pass and
+      // close the turn with the leak as the reply. In native mode the ONLY
+      // valid final is nativeFinal (clean prose); envelope-shaped content
+      // goes to the nudge, NEVER to the isValidEnvelope path (the live
+      // 12:21:13 premature close: leak #3, no nudge, [rr] advancing, tool
+      // calls lost — the agent's own forensics).
+      if (!nativeTransport && isValidEnvelope(req.content)) {
         // Round-robin across prompts (qt-irc contract): this prompt
         // SUCCEEDED — the next one starts on the next provider.
         keyRotator_.advanceForNextRequest();
