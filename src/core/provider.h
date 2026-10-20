@@ -64,10 +64,10 @@ struct Provider {
   // Thinking-mode control (NVIDIA NIM): when true, the request carries
   // "chat_template_kwargs": {"enable_thinking": false} so think-capable
   // models (nemotron etc.) can't leak chain-of-thought into `content`.
-  bool sendTopK = true;
-  bool sendRepetitionPenalty = true;
-  bool sendPresencePenalty = true;
-  bool sendFrequencyPenalty = true;
+  bool sendTopK = false;               // llama-family only; OpenAI-style endpoints reject or ignore it
+  bool sendRepetitionPenalty = false;  // llama-family only
+  bool sendPresencePenalty = false;    // OpenAI-standard but opencode doesn't ship it; reduces request noise
+  bool sendFrequencyPenalty = false;   // OpenAI-standard but opencode doesn't ship it; reduces request noise
   bool sendSeed = false;        // default off: keeps legacy request bodies byte-identical
   bool sendResponseFormat = true;
 

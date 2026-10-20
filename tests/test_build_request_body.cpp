@@ -106,12 +106,12 @@ static void test_default_provider_emits_all_fields() {
   CHECK(!hasField(req, "tool_choice"));
   CHECK(hasField(req, "temperature"));
   CHECK(hasField(req, "top_p"));
-  CHECK(hasField(req, "top_k"));           // sendTopK=true default
+  CHECK(!hasField(req, "top_k"));   // DEFAULT OFF (operator ruling 2026-10-20)
   CHECK(hasField(req, "max_tokens"));     // default param name
   CHECK(!hasField(req, "max_completion_tokens"));
-  CHECK(hasField(req, "presence_penalty"));
-  CHECK(hasField(req, "frequency_penalty"));   // sendFrequencyPenalty=true default
-  CHECK(hasField(req, "repetition_penalty"));
+  CHECK(!hasField(req, "presence_penalty"));   // DEFAULT OFF
+  CHECK(!hasField(req, "frequency_penalty"));   // DEFAULT OFF
+  CHECK(!hasField(req, "repetition_penalty")); // DEFAULT OFF
   // sendSeed defaults to false, so `seed` MUST NOT ship by default — even when
   // p.seed holds the conventional -1 "let server pick" sentinel. Providers
   // whose schema would reject seed need it gated off by default.
@@ -221,6 +221,7 @@ static void test_send_frequency_penalty_false_suppresses_field() {
 
 static void test_frequency_penalty_value_propagates() {
   auto p = defaultProvider();
+  p.sendFrequencyPenalty = true;  // DEFAULT OFF — opt in for the value pin
   p.frequencyPenalty = 0.75f;
   Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
                                           Json::Value{}, /*sendToolChoice=*/false);
@@ -444,6 +445,11 @@ static void test_knob_serialization_has_no_float_artifacts() {
   p.topP = 0.95;
   p.frequencyPenalty = 1.0;
   p.repetitionPenalty = 0.8;
+  // These knobs are DEFAULT OFF (operator ruling 2026-10-20: opencode ships
+  // none of them for glm-5.3; sending by default was request noise). The
+  // serialization pin still verifies precision — opt in for the test.
+  p.sendFrequencyPenalty = true;
+  p.sendRepetitionPenalty = true;
   Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
                                           Json::Value{}, /*sendToolChoice=*/false);
   std::string wire = nexus::serializeRequestBody(req);
