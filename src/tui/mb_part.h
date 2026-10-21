@@ -126,7 +126,18 @@ class MbPart {
     // Geometry: the widget paints the part's full row width at origin.
     w->x = 0;
     w->y = 0;
-    w->width = width;
+    // Don't overwrite the widget's width with the FULL part width — the
+    // caller (fitPara) may have set it NARROWER for left+right margins
+    // (the live "reasoning truncated at right edge" fix: body paragraphs
+    // wrap at width-4). The widget renders at ITS OWN width; the buffer
+    // is the full part width; the extra right cells stay blank.
+    if (auto p = std::dynamic_pointer_cast<nexustui::Paragraph>(w)) {
+      // Paragraph: honor the caller-set width (it may be narrower).
+      // On resize the caller re-fits, so this is always current.
+      if (p->width <= 0 || p->width > width) p->width = width;
+    } else {
+      w->width = width;
+    }
     const int h = measureWidget(w);
     w->height = h;
     // Compound rows need their children's geometry assigned at the
