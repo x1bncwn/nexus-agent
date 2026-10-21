@@ -961,12 +961,7 @@ int main(int argc, char** argv) {
                           StyledText().colored(text, theme.error)).body;
     StyledText st;
     if (who == "you") {
-      // Operator rows: plain band + leading space. No glyph — the ❯ was
-      // East-Asian-AMBIGUOUS width: nexustui painted it 2-cell (skip cell eats
-      // the following space) while fonts render it narrow, which showed as
-      // "❯w" with color bleeding into the text. The input rail is the
-      // affordance now.
-      st.colored(" " + text, theme.foreground);
+      st.colored(text, theme.foreground);
     } else if (who == "agent") {
       st.colored(text, theme.foreground);
     } else if (who == "·cmd") {
@@ -1600,7 +1595,7 @@ int main(int argc, char** argv) {
     // keep the uniform 2-cell indent. The wrap cache keys on the
     // indent, so this re-wraps rather than shifting paint.
     thinkingPara->first_line_indent = 0;
-    fitPara(thinkingPara, transcript->width > 4 ? transcript->width - 4 : 1);
+    fitPara(thinkingPara, transcript->width > 2 ? transcript->width - 2 : 1);
     // Buffer path: the settled header+body must re-render through the
     // part (without this the ∴ ± Thought row never painted — the
     // live-session "no thinking header" report, 2026-10-16).
@@ -1900,25 +1895,17 @@ int main(int argc, char** argv) {
         thinkTailPara->visible = false;
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the
-        // vendored char-count span fix. UNIFORM BODY INDENT: the first
-        // visual line indents 2 exactly like every continuation — a
-        // flush first line read as a stray indent level (operator
-        // report). The HEADER is its own para and stays flush.
-        // RIGHT MARGIN: the single-path model renders edge-to-edge —
-        // measure at width-4 so BOTH sides carry breathing room
-        // (the live "reasoning truncated at right edge" + "padding on
-        // BOTH SIDES" ruling).
+        // UNIFORM PADDING: all content starts at the SAME left edge
+        // (the root layout's left pad). NO paragraph-level indent —
+        // the thinking body aligns flush with the header, the you-row,
+        // and the gutter glyphs. Right margin via the -2 in fitPara.
         for (auto* p : {thinkingPara.get(), thinkTailPara.get()}) {
           p->preserve_whitespace = true;
-          p->first_line_indent = 2;
-          p->hanging_indent = 2;
-        }
-        fitPara(thinkingPara,
-                transcript->width > 4 ? transcript->width - 4 : 1);
-        reasonClosedDirty = false;
-        // Body geometry from birth; the frame's 2-col pads carry the
-        // edge margin structurally — no per-row subtractions.
-        fitPara(thinkingPara, transcript->width > 4 ? transcript->width - 4 : 1);
+          p->first_line_indent = 0;
+           p->hanging_indent = 0;
+         }
+         reasonClosedDirty = false;
+         fitPara(thinkingPara, transcript->width > 2 ? transcript->width - 2 : 1);
       }
       const Color dimColor = theme.input_placeholder;
       size_t rlen = 0;
@@ -2029,7 +2016,7 @@ int main(int argc, char** argv) {
                         " (content_height oscillation suspect)");
           }
           thinkingPara->visible = closedVis;
-          fitPara(thinkingPara, transcript->width > 4 ? transcript->width - 4 : 1);
+          fitPara(thinkingPara, transcript->width > 2 ? transcript->width - 2 : 1);
           // Step 2: the widget IS the engine — both paths feed it above;
           // the part just needs the re-render signal (the render loop's
           // formatAll wraps; the deleted branch re-wrapped per paint AND
@@ -2057,7 +2044,7 @@ int main(int argc, char** argv) {
           }
           thinkTailPara->visible = tailVis;
           // Tail IS active body: identical geometry to the closed blocks.
-          fitPara(thinkTailPara, transcript->width > 4 ? transcript->width - 4 : 1);
+          fitPara(thinkTailPara, transcript->width > 2 ? transcript->width - 2 : 1);
           transcript->mbufMarkDirty(thinkTailPara);
         }
       }
@@ -2097,7 +2084,7 @@ int main(int argc, char** argv) {
       // wrapped lines and the render's `line_idx < height` clipped the
       // reply tail — the "-2" removed by the 2026-10-10 even-margins
       // change was (unknowingly) compensating for exactly this gutter.
-      fitPara(liveReplyPara, transcript->width > 4 ? transcript->width - 4 : 1);
+      fitPara(liveReplyPara, transcript->width > 2 ? transcript->width - 2 : 1);
       if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
       // Step 2: the compound row IS the reply part's engine — the body
       // child carries the content (fed above); the part just needs the
@@ -2217,7 +2204,7 @@ int main(int argc, char** argv) {
             // render's `line_idx < height` clipped the reply tail
             // (operator: "we only saw to '+ NAVIGATOR'" — log had the
             // full envelope).
-            fitPara(liveReplyPara, transcript->width > 4 ? transcript->width - 4 : 1);
+            fitPara(liveReplyPara, transcript->width > 2 ? transcript->width - 2 : 1);
             if (liveReplyRow)
               liveReplyRow->fixed_height = liveReplyPara->fixed_height;
             // Buffer path: the settled final text must overwrite the
