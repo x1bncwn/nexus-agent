@@ -868,7 +868,13 @@ void LlamaClient::setSeed(int seed) {
 
 void LlamaClient::resetWindowPeak() {
   std::lock_guard<std::mutex> lock(mutex_);
-  usageTotals_.peakWindowTokens = 0;
+  // Session/model switch: re-peak to the LAST KNOWN occupancy, NOT zero.
+  // The seed (seedUsageFromSnapshot) runs FIRST in setSession; zeroing
+  // here immediately after wipes the seeded gauge value (the live "gauge
+  // shows 0 on session load" — the log showed seed=19441 then
+  // setStatus read 0). Compaction callers expect a drop to the current
+  // input tokens; the seeded lastInputTokens IS the correct floor.
+  usageTotals_.peakWindowTokens = usageTotals_.lastInputTokens;
 }
 
 void LlamaClient::setModel(const std::string& model) {

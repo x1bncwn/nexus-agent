@@ -1181,6 +1181,9 @@ int main(int argc, char** argv) {
     // gauge shows the session PEAK and only ever falls at compaction /
     // model change / session switch (which reset the peak).
     const long long used = u.peakWindowTokens;
+    Logger::log("[setStatus] used=" + std::to_string(used) +
+                    " peak=" + std::to_string(u.peakWindowTokens),
+                Logger::INFO, "main");
     long long maxTok = agent.maxContextTokens();
     int pct = maxTok > 0 ? (int)(used * 100 / maxTok) : 0;
     if (pct > 99) pct = 99;

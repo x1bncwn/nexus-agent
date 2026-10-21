@@ -412,7 +412,13 @@ void Agent::seedUsageFromSnapshot() {
   } catch (const std::exception&) {
     any = false;  // corrupt snapshot — start the counters clean
   }
-  if (any) llama_->seedUsageTotals(prompt, inTok, outTok);
+  if (any) {
+    Logger::log("[usage-seed] session=" + sessionId_ +
+                    " prompt=" + std::to_string(prompt) +
+                    " peak=" + std::to_string(prompt),
+                Logger::INFO, "agent");
+    llama_->seedUsageTotals(prompt, inTok, outTok);
+  }
 }
 
 void Agent::setSession(const std::string& name) {
