@@ -8,6 +8,7 @@
 #include "tools/subagent.h"
 #include "tool_call_parse.h"
 #include "envelope_text.h"
+#include "length_cut.h"
 #include "context_compaction.h"
 #include "http_retry.h"
 #include "sse_adapter.h"
@@ -3753,6 +3754,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // plan.needed (rare, cache-covered).
       const int fetchN = nexus::kHistoryFetchRows;
       auto history = ctxManager_->getHistory(req.sessionIdSnap, fetchN);
+      Logger::log("[request-build] req=" + std::to_string(req.reqId) +
+                      " session=" + req.sessionIdSnap +
+                      " history_msgs=" + std::to_string(history.size()),
+                  Logger::INFO, "llama_client");
       req.messages = Json::Value(Json::arrayValue);
       Json::Value systemMsg;
       systemMsg["role"] = "system";
@@ -4256,6 +4261,21 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         buildAndStartAttempt(req, p2);
         req.phase = InflightPhase::InflightHTTP;
         return true;  // caller re-adds to multi immediately
+      }
+      // Budget-exhausted cut (plan A.3, 2026-10-19): the 4th length cut
+      // with no continuations left. Surface the TRUE cause honestly —
+      // Info row + WARN log — then fall through to the join below so the
+      // cut text still ships as the reply (cut text is REAL content, never
+      // replaced by an error envelope; the message warns it may be
+      // incomplete).
+      if (nexus::lengthCutExhausted(finishReason, cutWithoutDone,
+                                    req.continuationCount)) {
+        const std::string msg =
+            nexus::lengthCutExhaustedMessage(req.continuationCount);
+        Logger::log("[length-exhausted] req=" +
+                        std::to_string(req.reqId) + " " + msg,
+                    Logger::WARN, "llama_client");
+        if (auto is = infoSinkSnapshot()) is(msg);
       }
       if (!req.continuationParts.empty()) {
         // Final slice after continuation(s): join before validation.

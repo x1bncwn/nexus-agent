@@ -72,19 +72,21 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   llama_->loadSchema("schemas/default.json");
   llama_->applySchema("default");
   llama_->setContextManager(ctx_);
-  llama_->setToolManager(tools_);
-  llama_->setSessionId(sessionId_);
+   llama_->setToolManager(tools_);
+   llama_->setSessionId(sessionId_);
 
-  // Register the default session in the sessions registry. Without this, a
-  // run that never leaves "main" never lands in the sessions table — and
-  // listSessions() selects FROM that table, so --resume and /sessions would
-  // skip the very session the user just /quit out of.
-  ctx_->touchSession(sessionId_);
+   // DO NOT touchSession here (2026-10-20): the auto-created session has
+   // zero messages; touching it registers last_used=NOW which makes it the
+   // "most recent" in --resume's listSessions() ordering — stealing the
+   // --resume slot from the REAL session with actual history. The session
+   // is registered on the FIRST PROMPT SUBMIT (startWithSession or the
+   // submit path), not at boot.
+   // ctx_->touchSession(sessionId_);  // REMOVED — see above
 
-  // Load the session's remembered memories into the system prompt preamble.
-  // (At construction the worker isn't running; this is the one-time reload
-  // for both the default "main" session and any session the CLI later picks.)
-  refreshMemorySystemBlock();
+   // Load the session's remembered memories into the system prompt preamble.
+   // (At construction the worker isn't running; this is the one-time reload
+   // for both the default "main" session and any session the CLI later picks.)
+   refreshMemorySystemBlock();
   seedUsageFromSnapshot();
 
   // Background jobs (dsh packages/jobs port): registry is worker-thread
