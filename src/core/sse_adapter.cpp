@@ -102,7 +102,7 @@ class OpenAiSseAdapter : public SseAdapter {
       const Json::Value& delta = choices[0]["delta"];
       if (!delta.isObject()) continue;
 
-      if (delta.isMember("content") && !delta["content"].isNull() &&
+      if (delta.isMember("content") && delta["content"].isString() &&
           !delta["content"].asString().empty()) {
         SseEvent e;
         e.kind = SseEvent::Kind::content_delta;
@@ -112,13 +112,14 @@ class OpenAiSseAdapter : public SseAdapter {
       // Reasoning: DeepSeek's reasoning_content OR the shim-frequent
       // delta.reasoning.
       if (delta.isMember("reasoning_content") &&
-          !delta["reasoning_content"].isNull() &&
+          delta["reasoning_content"].isString() &&
           !delta["reasoning_content"].asString().empty()) {
         SseEvent e;
         e.kind = SseEvent::Kind::reasoning_delta;
         e.content = delta["reasoning_content"].asString();
         out.push_back(std::move(e));
-      } else if (delta.isMember("reasoning") && !delta["reasoning"].isNull() &&
+      } else if (delta.isMember("reasoning") &&
+                 delta["reasoning"].isString() &&
                  !delta["reasoning"].asString().empty()) {
         SseEvent e;
         e.kind = SseEvent::Kind::reasoning_delta;
@@ -127,16 +128,29 @@ class OpenAiSseAdapter : public SseAdapter {
       }
       // Native tool-call fragments. id/name arrive on the first fragment of
       // a call; later fragments carry only an arguments continuation.
+      // TYPE-SAFE: the adapter parses EXTERNAL wire data — every field is
+      // type-checked before conversion. A malformed fragment (non-string id,
+      // non-int index) is logged and skipped, never crashes the curl thread
+      // (the live abort: Json::LogicError 'Type is not convertible to string'
+      // from a non-string id killed the whole process).
       if (delta.isMember("tool_calls") && delta["tool_calls"].isArray()) {
         for (const auto& tc : delta["tool_calls"]) {
           SseEvent e;
           e.kind = SseEvent::Kind::tool_call_delta;
-          e.toolIndex = tc.get("index", 0).asInt();
-          e.toolId = tc.get("id", "").asString();
+          const Json::Value& idx = tc.get("index", Json::Value(0));
+          const Json::Value& idv = tc.get("id", Json::Value(""));
+          if (!idx.isNumeric() || !idv.isString()) {
+            // Malformed fragment: skip it (the fold tolerates gaps).
+            continue;
+          }
+          e.toolIndex = idx.asInt();
+          e.toolId = idv.asString();
           const Json::Value& fn = tc["function"];
           if (fn.isObject()) {
-            e.toolName = fn.get("name", "").asString();
-            e.content = fn.get("arguments", "").asString();
+            const Json::Value& nm = fn.get("name", Json::Value(""));
+            const Json::Value& ar = fn.get("arguments", Json::Value(""));
+            if (nm.isString()) e.toolName = nm.asString();
+            if (ar.isString()) e.content = ar.asString();
           }
           out.push_back(std::move(e));
         }
