@@ -59,6 +59,30 @@ Json::Value buildRequestBody(const Provider& p,
 // ("0.95", "0.8", "1") while staying far inside any knob's meaningful range.
 std::string serializeRequestBody(const Json::Value& req);
 
+/// Clamp the OUTPUT token budget so the request fits the model's context
+/// window. max_tokens is the OUTPUT budget and the prompt tokens ride ON
+/// TOP of it: a config that sets max_tokens equal to the context window
+/// makes every request exceed it, and NIM rejects the whole turn with
+///   HTTP 400 {"details":{"type":"context_length","limit":262144,
+///                         "actual":262324}}
+/// (verified live 2026-10-30 on NIM minimaxai/minimax-m3.1-flash).
+///
+/// `promptTokens` is the estimated prompt occupancy (chars/4 heuristic);
+/// `margin` is the headroom kept for the estimate's error. Returns
+/// `maxTokens` unchanged when it already fits, or the largest budget that
+/// does. An unknown window (contextWindow <= 0) means "unresolved" and
+/// leaves the budget untouched — the caller warns instead of guessing.
+inline int clampOutputBudget(int maxTokens,
+                             int contextWindow,
+                             int promptTokens,
+                             int margin = 2048) {
+  if (contextWindow <= 0 || maxTokens <= 0) return maxTokens;
+  const long long room =
+      static_cast<long long>(contextWindow) - promptTokens - margin;
+  if (room <= 0) return maxTokens;  // the prompt alone already overflows
+  return room < maxTokens ? static_cast<int>(room) : maxTokens;
+}
+
 } // namespace nexus
 
 #endif // NEXUS_BUILD_REQUEST_BODY_H

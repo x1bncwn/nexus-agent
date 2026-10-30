@@ -30,7 +30,11 @@ _native_pass = 0  # nativetool mode: 0 = emit the tool round, 1 = prose final
 _mix_pass = 0     # nativemix mode: 0 = the content+tool_calls mixed round, 1 = prose final
 _collapsed_pass = 0  # collapsed mode: 0 = the bare flattened tool-call leak, 1 = prose final
 _sublane_pass = 0   # sublane mode: the child's request counter (reasoning + tool + final)
-_subbg_pass = 0     # subbg mode: the background child's request counter
+_subbg_pass = {}    # subbg mode: PER-REQUESTER request counters
+                     # ({"parent": n, "child": n}) — the old global
+                     # counter handed the child's scripted tool call to
+                     # the PARENT's follow-up request, so the child never
+                     # ran a tool and its lane had no tool rows)
 _dialect_pass = 0    # dialect mode: 0 = the .content-dialect envelope leak, 1 = prose final
 _compact_pass = 0   # compact mode: request counter for varied prose replies
 _steerwindow_pass = 0  # steerwindow mode: 0 = the sleep-4 tool round, 1 = prose final
@@ -275,33 +279,46 @@ class Handler(BaseHTTPRequestHandler):
             # child's lane has content to navigate into; the parent's
             # post-settle request answers plainly.
             global _subbg_pass
-            which = _subbg_pass
-            _subbg_pass += 1
+            # PER-REQUESTER scripting: the child's request carries its own
+            # prompt text, so the child's scripted rounds (the tool call +
+            # the final) stay with the child. The parent keeps its own
+            # counter (the launch call, then the settle replies).
+            # The parent's follow-up request carries the child's prompt
+            # TEXT in its history (the subagent call's arguments), so the
+            # child's own prompt alone does not identify the child — the
+            # harness's parent prompt is the discriminator.
+            is_child = (b'do the background work' in raw and
+                        b'launch a background child' not in raw)
+            key = 'child' if is_child else 'parent'
+            which = _subbg_pass.get(key, 0)
+            _subbg_pass[key] = which + 1
             reason = ('background child reasoning, round %d: decide the '
                       'tool, then wrap up' % which)
-            if which == 0:
-                call = json.dumps({
-                    'messages': [],
-                    'tool_calls': [
-                        {'id': 'call_subbg', 'name': 'subagent',
-                         'arguments': json.dumps(
-                             {'description': 'bg lane',
-                              'prompt': 'do the background work',
-                              'background': True})}
-                    ]})
-            elif which == 1:
-                call = json.dumps({
-                    'messages': [],
-                    'tool_calls': [
-                        {'id': 'call_lane_bg', 'name': 'shell',
-                         'arguments': json.dumps(
-                             {'bin': 'sh',
-                              'args': ['-c', 'echo subbg-tool-ok']})}
-                    ]})
-            elif which == 2:
-                call = envelope('background child reply')
+            if is_child:
+                if which == 0:
+                    call = json.dumps({
+                        'messages': [],
+                        'tool_calls': [
+                            {'id': 'call_lane_bg', 'name': 'shell',
+                             'arguments': json.dumps(
+                                 {'bin': 'sh',
+                                  'args': ['-c', 'echo subbg-tool-ok']})}
+                        ]})
+                else:
+                    call = envelope('background child reply')
             else:
-                call = envelope('parent saw the background child settle')
+                if which == 0:
+                    call = json.dumps({
+                        'messages': [],
+                        'tool_calls': [
+                            {'id': 'call_subbg', 'name': 'subagent',
+                             'arguments': json.dumps(
+                                 {'description': 'bg lane',
+                                  'prompt': 'do the background work',
+                                  'background': True})}
+                        ]})
+                else:
+                    call = envelope('parent saw the background child settle')
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')

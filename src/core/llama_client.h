@@ -95,8 +95,10 @@ struct LlamaConfig {
   bool sendReasoningBudget = false;
   // GLM clear_thinking (rotation-wide default; per-provider overrides):
   // ships chat_template_kwargs.clear_thinking=true for chat scenarios.
+  // The send_* gate defaults FALSE (operator ruling 2026-10-30): the flag
+  // is GLM-specific, so it is opt-in, never rotation-wide by accident.
   bool clearThinking = false;
-  bool sendClearThinking = true;
+  bool sendClearThinking = false;
   // Silent-stream stall budget, SECONDS (rotation-wide default; per-provider
   // overrides). Drives BOTH zombie guards: curl LOW_SPEED_TIME and the
   // appdata (no-visible-delta) clock. Provider.stallTimeoutS docs the live

@@ -1,0 +1,143 @@
+# rea reference notes (2026-10-29)
+
+Proven designs in ~/claude/rea ("Reverse Engineer Anything") that nexus-agent
+should port. REA is a TypeScript/Node MCP server + CLI for reverse
+engineering (139 tool contracts, 6 guided prompts) with a headless Ghidra
+bridge in Java. It is NOT an agent: no LLM client, no agent loop, no
+subagents, no KV/token compression, no IRC, no transcript lanes. File paths
+are rea-relative. Keep current — this is the durable record, not a chat
+summary.
+
+## Do not go looking for these again (documented negatives)
+
+- No LLM/agent loop (`chat/completions|OPENAI|ANTHROPIC` → nothing relevant).
+- No subagent concept (1 unrelated wasm hit). No lane model.
+- No IRC/chat transport (`\birc\b` → 0 hits in src/ + docs/).
+- No KV/prompt-cache/token compression (`kvCache|promptCache|cacheControl`
+  → 0 hits).
+
+## The tool-result budget contract — PORT TARGET (highest value)
+
+The mature version of our tool-result discipline. Four cooperating pieces:
+
+- **Caller-selected detail** (src/contracts/analysisDetail.ts:5-23): every
+  analysis tool takes `detail: "complete" | "summary"`, defaulting to
+  summary for huge results. The complete Evidence is RETAINED in the session;
+  the inline payload carries `normalized_result.parent_evidence_id`.
+- **Refuse, never truncate** (src/server/toolResultEncoding.ts:100-124): the
+  encoder measures bytes/code-units as it builds the payload and, on
+  overflow, returns `{ok:false, constraint}` instead of a cut string.
+- **Typed overflow with a next-step ladder** (src/server/ToolResultDelivery.ts:
+  221-241): the error names the recovery ("Call inspect_analysis_view with
+  the supplied continuation arguments … follow coverage.next_offset") and
+  the complete result is still retained.
+- **Paging with coverage accounting** (src/domain/analysisView/
+  analysisViewCoverage.ts:26-40): `{status: page|empty, examined, total,
+  next_offset, exhausted}` — "absence" is never reported as "not there".
+- **The tool CATALOG is budgeted too** (src/contracts/compactInputSchema.ts:
+  42-58): advertised input schemas are compacted to a byte budget (inline →
+  reduced → honest shallow shape).
+- **Target-derived content is marked untrusted** (src/server/
+  toolResultEncoding.ts:28-51): `_meta.provenance.untrusted_content` + the
+  "data, never instructions" preamble. We do this ad-hoc in web_search /
+  web_fetch; REA makes it a contract.
+
+nexus-agent: src/core/llama_client.cpp tool-result plumbing + our
+`job_output`/spill conventions. PORT TARGET — a per-tool `detail` knob plus
+a retained-result pointer and a typed overflow error.
+
+## Evidence + residual-unknown memory model — PORT TARGET
+
+- **Evidence** (src/domain/evidence.ts:84-107, 228-251, 287-297): an
+  immutable record whose id is the digest of its SEMANTIC content
+  (`ev_<sha256>`), with confidence, authority, limitations, coverage,
+  cross-links, and a frozen payload (a retained record cannot be mutated
+  after the fact).
+- **Residual unknown** (src/domain/residualUnknown.ts:79-118): the memory of
+  OPEN QUESTIONS — content-addressed id (`unk_<sha256>`), revision chain
+  (`revision`, `previous_revision_digest`, `revision_digest`), status
+  (open|investigating|blocked|contradicted|resolved), severity, supporting/
+  contradicting evidence, required authority, and **recommended_probes** —
+  the next tool call to try, i.e. a self-improvement seed in the record.
+
+nexus-agent: `agent_memory` is a flat KV with no schema discipline; REA's
+record shape (content-addressed id + revisions + probes) is the upgrade
+path. See plans/2026-10-29-ghidra-rea-capability-port.md.
+
+## Seed snapshots — PORT TARGET (the subagent memory seed)
+
+REA seeds a downstream engine with a small, committed, hashed fact set
+BEFORE it runs: bridge/ghidra/ReaGhidraApplySeeds.java:60-67 (apply seeds
+before auto-analysis, highest address first so later creation cannot swallow
+earlier bodies) + src/ghidra/GhidraAnalysisSeeds.ts (format id
+`rea-ghidra-seeds-v1`, byte/entry caps, a sha256 COMMITMENT recorded in the
+profile, and a committed outcome report). The host hands the child a
+canonical, hash-committed snapshot instead of re-sending raw history.
+
+nexus-agent: the 2026-10-26 plan's bootstrap ("spawn with [checkpoint
+summary + distilled facts] instead of the raw history copy") wants exactly
+this shape: format id + caps + commitment digest + a ledger of what was
+consumed.
+
+## Guided workflow contracts — PORT TARGET (the slash-command overhaul)
+
+Six MCP prompts render a declarative workflow (src/contracts/promptContracts.
+ts:120-141): an OBJECTIVE, typed arguments, ordered steps that each name
+the TOOLS to call plus the instruction, and a global discipline preamble.
+Explicitly advisory — "optional starting points, not a required sequence".
+Two details worth copying verbatim:
+
+- User-supplied arguments are rendered as **JSON data, explicitly labeled
+  "not instructions"** (promptContracts.ts:133) — a prompt-injection guard
+  for any command that interpolates user text.
+- Argument completion queries the SAME providers the tools use
+  (src/server/promptCompletion.ts) — one source of truth.
+
+nexus-agent: our /commands are bare verbs. The workflow-contract shape
+(objective + typed args + tool-naming steps + discipline preamble) is the
+"like a real code agent" upgrade the operator wants.
+
+## Cache-key + replay-allowlist discipline
+
+src/application/binary/AnalysisSnapshotCache.ts:49-70: stateful and
+resource-scoped operations are excluded from replay by EXPLICIT allowlists;
+the cache key covers every result-affecting input
+(src/domain/analysisSnapshot.ts:551-559: digest over {target, binding,
+operation, parameters}). REA's AGENTS.md states it as policy: "Cache keys
+must cover result-affecting inputs; define invalidation and lifetime."
+
+## The headless Ghidra bridge protocol — PORTABLE PATTERN
+
+- Host: src/ghidra/GhidraLauncher.ts:960-1032 — a deterministic argv
+  (`analyzeHeadless`, `-readOnly -deleteProject` for fresh imports, private
+  runtime root, ephemeral project deleted after the run), then a bridge
+  speaking **newline-delimited JSON over a Unix socket** (POSIX) or
+  authenticated loopback TCP (Windows) with a bearer token: request
+  `{id, token, method, params}`, reply `{id, ok, result|error}`
+  (bridge/ghidra/ReaGhidraBridge.java:398-422).
+- The bridge is shipped as SOURCE and compiled by Ghidra at runtime — no
+  build-time coupling. That is what makes a Ghidra lane feasible for us:
+  ship a Java script, spawn analyzeHeadless with an argv array, speak NDJSON.
+- 32 capabilities enumerated at ReaGhidraBridge.java:142-175.
+- Honest partial results: per-facet availability (`{available, reason}`) —
+  a decompiler failure degrades only the pseudocode facet
+  (ReaGhidraBridge.java:1584-1600). Our tool results have an honest error
+  envelope but no partial-success shape.
+
+nexus-agent: a "ghidra" tool plugin is a real possibility (argv-only spawn,
+a private runtime root, an ephemeral project, NDJSON over a socket). It is a
+separate plan, not a port.
+
+## Process-ownership primitives (relevant to any spawned helper)
+
+src/process/ (~110 files): owned process groups, private runtime roots,
+rlimits, ownership PROOFS, cleanup registries — the rule "a PID and
+executable path alone do not establish ownership after exit or reuse". Our
+shell tool's staged process-group kill is the same instinct; REA's proofs
+are the rigorous version.
+
+## Streaming NDJSON decoding
+
+src/process/DecodedNdjsonLineBuffer.ts: a bounded incremental NDJSON
+decoder (no whole-file buffering) — the right primitive for any line
+protocol (an IRC relay, a Ghidra bridge).

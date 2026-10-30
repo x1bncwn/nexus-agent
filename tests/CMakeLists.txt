@@ -201,6 +201,12 @@ add_executable(test_lane_nav EXCLUDE_FROM_ALL test_lane_nav.cpp)
 target_include_directories(test_lane_nav PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME lane_nav COMMAND test_lane_nav)
 
+# Status-bar width fitting: the pure fit decision (title truncates first,
+# the hint degrades last, the nav marker yields last of all).
+add_executable(test_status_fit EXCLUDE_FROM_ALL test_status_fit.cpp)
+target_include_directories(test_status_fit PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME status_fit COMMAND test_status_fit)
+
 # ClickableParagraph: the transcript tool-result click-to-expand state
 # machine (press/release tolerance, widget-local anchoring, wheel
 # pass-through). Synthetic Mouse events only — no terminal.
@@ -272,4 +278,4 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_job_registry test_subagent test_mb_part test_transcript_buffer
-  test_lane_nav)
+  test_lane_nav test_status_fit)

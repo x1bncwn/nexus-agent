@@ -25,6 +25,7 @@
 #include "tui/mb_part.h"
 #include "tui/transcript_buffer.h"
 #include "tui/lane_nav.h"
+#include "tui/status_fit.h"
 
 using namespace nexustui;
 
@@ -1476,30 +1477,19 @@ int main(int argc, char** argv) {
     // is width-fitted there. (The [2] filler width self-syncs at render
     // time — PinnedStatusBar.)
   };
-  /// The nav segment (the 2026-10-26 plan, Task 4): the running-children
-  /// count, the focused lane's identity, or — while the ctrl+x LEADER is
-  /// armed — the family tree the arrows walk (live lanes first).
+  /// The nav segment (the 2026-10-26 plan, Task 4): the focused lane's
+  /// identity, or the running-children count. ONLY event-driven state
+  /// lives here: the leader tree was removed because a TIME-based segment
+  /// cannot be rendered by an event-driven TUI — it froze on screen at the
+  /// last paint, outliving the 2s leader window. Lane navigation is taught
+  /// in the TRANSCRIPT instead (opencode's contract: "ctrl+x down view
+  /// subagents" under the launch).
   status->beforeRender = [&](StatusBar& bar) {
     int running = 0;
     for (const auto& [sid, lane] : childLanes)
       if (!lane.settled) ++running;
     std::string text;
-    if (navLeaderActive()) {
-      const auto order = navOrder();
-      text = " main";
-      for (std::size_t i = 0; i < order.size(); ++i) {
-        auto it = childLanes.find(order[i]);
-        const std::string label =
-            (it != childLanes.end() && !it->second.description.empty())
-                ? it->second.description
-                : order[i];
-        text += (i + 1 == order.size()) ? " └─ " : " ├─ ";
-        text += label;
-        text += (it != childLanes.end() && it->second.settled) ? " (done)"
-                                                             : " (live)";
-      }
-      text += " · ↓/↑ switch · ctrl+d interrupt ";
-    } else if (!focusedSession.empty()) {
+    if (!focusedSession.empty()) {
       auto it = childLanes.find(focusedSession);
       const std::string label =
           (it != childLanes.end() && !it->second.description.empty())
@@ -1512,11 +1502,14 @@ int main(int argc, char** argv) {
     bar.sections[4].styled_content =
         text.empty() ? StyledText() : dimStyled(text);
 
-    // Fit the bar to the terminal: the model title is the only shrinkable
-    // section, so it truncates before anything right-pinned (the context
-    // gauge, the lane segment, the key hint) gets clipped offscreen.
-    // Degradation ladder: full hint → bindings-only hint → no hint →
-    // truncated nav → no nav; the gauge is never sacrificed.
+    // Fit the bar to the terminal: the model title is the ONLY shrinkable
+    // section, so it truncates BEFORE anything right-pinned (the context
+    // gauge, the lane marker, the key hint) is clipped or degraded. The
+    // ladder is recomputed from scratch every frame — the old one compared
+    // the spare width against the FULL title and degraded the hint first,
+    // which chopped "ctrl+p commands" to "ctrl+p" even when the title could
+    // have lost a single cell instead (and the degradation never recovered:
+    // the ladder only ever degraded).
     auto dispText = [](const std::string& s) {
       int w = 0;
       for (const auto& ci : TextHelper::prepare_text_for_render(s))
@@ -1543,43 +1536,30 @@ int main(int argc, char** argv) {
     const int sepTotal = (int)(bar.sections.size() - 1) * sepW;
     const int w0 = dispText(bar.sections[0].styled_content.plain_text());
     const int w3 = dispText(bar.sections[3].styled_content.plain_text());
-    int w4 = dispText(bar.sections[4].styled_content.plain_text());
+    const int w4 = dispText(bar.sections[4].styled_content.plain_text());
     // The bar teaches ONE binding (the opencode contract: the bar carries
     // "ctrl+p commands"; the lane navigation hint lives in the TRANSCRIPT,
     // right under the subagent launch — see the child affordance row).
-    bar.sections[5].styled_content = dimStyled(" ctrl+p commands ");
-    int w5 = dispText(bar.sections[5].styled_content.plain_text());
+    const std::string hintFull = " ctrl+p commands ";
+    const std::string hintCompact = " ctrl+p ";
+    const int w5Full = dispText(hintFull);
+    const int w5Compact = dispText(hintCompact);
     const int titleW = dispText(liveTitle);
-    auto budgetNow = [&]() {
-      return bar.width - (sepTotal + w0 + w3 + w4 + w5);
-    };
-    int budget = budgetNow();
-    if (budget < titleW) {
-      bar.sections[5].styled_content = dimStyled(" ctrl+p ");
-      w5 = dispText(bar.sections[5].styled_content.plain_text());
-      budget = budgetNow();
-    }
-    if (budget < 6) {
-      bar.sections[5].styled_content = StyledText();
-      w5 = 0;
-      budget = budgetNow();
-    }
-    if (budget < 6 && w4 > 0) {
-      const int cap = std::max(0, w4 - (6 - budget));
+    const auto fit = nexus::tui::fitStatusBar(bar.width, w0 + w3, w4, titleW,
+                                               w5Full, w5Compact, sepTotal);
+    const std::string hintText =
+        fit.hintWidth >= w5Full ? hintFull
+                                 : (fit.hintWidth > 0 ? hintCompact : std::string());
+    bar.sections[5].styled_content =
+        hintText.empty() ? StyledText() : dimStyled(hintText);
+    if (fit.navWidth != w4) {
       const std::string nav =
-          truncCells(bar.sections[4].styled_content.plain_text(), cap);
+          truncCells(bar.sections[4].styled_content.plain_text(), fit.navWidth);
       bar.sections[4].styled_content =
           nav.empty() ? StyledText() : dimStyled(nav);
-      w4 = dispText(nav);
-      budget = budgetNow();
-    }
-    if (budget < 0 && w4 > 0) {
-      bar.sections[4].styled_content = StyledText();
-      w4 = 0;
-      budget = budgetNow();
     }
     bar.sections[1].styled_content =
-        StyledText().colored_bold(truncCells(liveTitle, budget),
+        StyledText().colored_bold(truncCells(liveTitle, fit.titleAllow),
                                   Theme::current().foreground);
   };
   status->tab_stop = false;

@@ -77,23 +77,26 @@ $T capture-pane -p -t nexus-lane > "$OUT/lane-pane-idle.txt"
 $T send-keys -t nexus-lane "launch a background child" Enter
 
 # Let the parent launch the child, the child stream + settle, and the
-# settle notice reach the parent. Poll for the lane affordance instead of
-# sleeping a fixed span (the child settles on the fake server's schedule).
+# settle notice reach the parent. Poll for the lane AFFORDANCE ROW (the
+# parent's "↳ bg lane — running") — the plain text "bg lane" also appears
+# in the parent's own tool result, so it is not a lane signal.
 lane=0; i=0
 while [ "$i" -lt 60 ]; do
-  if $T capture-pane -p -t nexus-lane 2>/dev/null | grep -q "bg lane"; then
+  if $T capture-pane -p -t nexus-lane 2>/dev/null | grep -q "bg lane — running"; then
     lane=1; break
   fi
   sleep 1; i=$((i+1))
 done
-sleep 3
+sleep 4
 $T capture-pane -p -t nexus-lane > "$OUT/lane-pane-main.txt"
 
-# The ctrl+x LEADER + Down: focus the child's lane.
+# The ctrl+x LEADER + Down: focus the child's lane. The leader window is
+# 2s; the "· viewing …" marker is EVENT-driven (it paints when the focus
+# changes), so no timeout wait is needed for it to appear.
 $T send-keys -t nexus-lane C-x
 sleep 1
 $T send-keys -t nexus-lane Down
-sleep 2
+sleep 3
 $T capture-pane -p -t nexus-lane > "$OUT/lane-pane-child.txt"
 
 # Esc: back to the parent (the main transcript's rows are back).
@@ -129,7 +132,8 @@ PASS=0
 TOTAL=6
 
 # 1) the child's session rows exist (reasoning + tool rounds recorded
-#    under the CHILD session id)
+#    under the CHILD session id — the child's OWN tool round, which the
+#    per-requester fake script now gives to the child)
 if grep -q "CHILD_SESSIONS=1" /dev/null; then :; fi
 child_rows=$(python3 - <<'PY'
 import sqlite3
@@ -151,32 +155,41 @@ else
   echo "FAIL lane rows: no child-session tool_start/tool_end rows"
 fi
 
-# 2) the main transcript's background affordance row
-if grep -q "bg lane" "$OUT/lane-pane-main.txt"; then
+# 2) the main transcript's background affordance row. The row flips to
+#    "— done" when the child settles, so the stable part is the row itself
+#    ("↳ bg lane —"), not the running/done word.
+if grep -q "↳ bg lane —" "$OUT/lane-pane-main.txt"; then
   echo "PASS affordance row: the background child has a main-transcript row"
   PASS=$((PASS+1))
 else
-  echo "FAIL affordance row: no 'bg lane' row in the main pane"
+  echo "FAIL affordance row: no '↳ bg lane —' row in the main pane"
 fi
 
-# 3) the navigation: the child's lane paints its own content
-if grep -q "Thinking" "$OUT/lane-pane-child.txt"; then
-  echo "PASS nav: the child's lane paints its reasoning"
+# 3) the navigation: the child's lane paints its own reasoning AND its own
+#    tool round (the tool row exists only if the CHILD ran the tool)
+if grep -q "background child reasoning" "$OUT/lane-pane-child.txt" &&
+   grep -q "subbg-tool-ok" "$OUT/lane-pane-child.txt"; then
+  echo "PASS nav: the child's lane paints its reasoning + tool round"
   PASS=$((PASS+1))
 else
-  echo "FAIL nav: the child's lane did not paint its reasoning"
+  echo "FAIL nav: the child's lane did not paint its reasoning + tool round"
 fi
 
-# 4) Esc returns to the parent
+# 4) the focus is on the child (the persistent '· viewing …' marker) and
+#    Esc returns to the parent: the child's lane content is gone and the
+#    parent's own rows are back.
 if grep -q "viewing" "$OUT/lane-pane-child.txt" &&
-   ! grep -q "viewing" "$OUT/lane-pane-back.txt"; then
+   ! grep -q "viewing" "$OUT/lane-pane-back.txt" &&
+   ! grep -q "background child reasoning" "$OUT/lane-pane-back.txt" &&
+   grep -q "launch a background child" "$OUT/lane-pane-back.txt"; then
   echo "PASS esc: Esc returned to the parent transcript"
   PASS=$((PASS+1))
 else
   echo "FAIL esc: the focus did not return to the parent"
 fi
 
-# 5) idle bar: no permanent ctrl+x affordance
+# 5) idle bar: no permanent ctrl+x affordance (the bar teaches ONE
+#    binding: "ctrl+p commands")
 if ! grep -q "ctrl+x" "$OUT/lane-pane-idle.txt"; then
   echo "PASS idle hint: no ctrl+x affordance before any subagent exists"
   PASS=$((PASS+1))
@@ -184,12 +197,14 @@ else
   echo "FAIL idle hint: the bar advertises ctrl+x with no subagent"
 fi
 
-# 6) with a child lane alive: the ctrl+x hint appears beside the indicator
-if grep -q "ctrl+x lanes" "$OUT/lane-pane-main.txt"; then
-  echo "PASS lane hint: ctrl+x taught while the subagent lane exists"
+# 6) with a child lane alive: the TRANSCRIPT teaches the lane navigation
+#    (opencode: "ctrl+x down view subagents" under the subagent launch);
+#    the bar keeps only "ctrl+p commands"
+if grep -q "ctrl+x down view subagents" "$OUT/lane-pane-main.txt"; then
+  echo "PASS lane hint: the transcript teaches ctrl+x down while the lane exists"
   PASS=$((PASS+1))
 else
-  echo "FAIL lane hint: ctrl+x missing with a live subagent"
+  echo "FAIL lane hint: no 'ctrl+x down view subagents' row under the launch"
 fi
 
 echo "===== $PASS/$TOTAL asserts passed ====="

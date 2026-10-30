@@ -1607,6 +1607,20 @@ class VTParser {
   bool in_sequence() const { return state_ != State::Start; }
 
   /// @brief Process a single byte of input
+  /// Flush a PENDING lone ESC (the Escape state with no following byte) as
+  /// a plain Key event. Without this a bare Escape keypress is swallowed:
+  /// the parser waits for the rest of a possible escape sequence, the
+  /// reader's grace period expires, and the ESC never becomes an event
+  /// (the app's Esc handlers never fire).
+  bool flushEscape(Event& event) {
+    if (state_ != State::Escape) return false;
+    state_ = State::Start;
+    event = Event();
+    event.type = EventType::Key;
+    event.key = 27;
+    return true;
+  }
+
   /// @param c The character to process
   /// @return An Event if a complete sequence or key was parsed, otherwise
   /// EventType::None
@@ -2776,10 +2790,16 @@ class Terminal {
         FD_SET(STDIN_FILENO, &fds);
         // 50ms buffer for fragmented packets (e.g. lengthy paste data)
         struct timeval tv = {0, 50000};
-        if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) break;
+        if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) {
+          // The grace period expired: a pending lone ESC is a REAL keypress
+          // (the sequence never came) — deliver it instead of dropping it.
+          if (parser_.flushEscape(event)) return event;
+          break;
+        }
       }
     }
 #endif
+    if (parser_.flushEscape(event)) return event;
     return event;
   }
 

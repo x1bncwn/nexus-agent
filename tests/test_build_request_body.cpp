@@ -542,26 +542,59 @@ static void test_reasoning_knobs() {
 // explicitly"). Ships as chat_template_kwargs.clear_thinking alongside
 // enable_thinking; must not clobber the sibling kwarg.
 static void test_clear_thinking() {
+  // OPT-IN ONLY (operator ruling 2026-10-30): clear_thinking is a GLM-5.x
+  // chat-template flag, so the default gate is OFF — even with the value
+  // flag set, nothing ships unless the provider opts in.
   auto p = defaultProvider();
   p.clearThinking = true;
   Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
                                             Json::Value{}, false);
+  CHECK(!req.isMember("chat_template_kwargs") ||
+        !req["chat_template_kwargs"].isMember("clear_thinking"));
+
+  // The gate ON + the value ON: the kwarg ships, and it does not clobber
+  // the sibling enable_thinking.
+  auto q = defaultProvider();
+  q.clearThinking = true;
+  q.sendClearThinking = true;
+  req = nexus::buildRequestBody(q, sampleMessages(), Json::Value{},
+                                Json::Value{}, false);
   CHECK(req["chat_template_kwargs"]["clear_thinking"].asBool() == true);
+  CHECK(req["chat_template_kwargs"].isMember("enable_thinking"));
 
   // Default off: the GLM template default (false) applies server-side.
-  auto q = defaultProvider();
-  req = nexus::buildRequestBody(q, sampleMessages(), Json::Value{},
+  auto r = defaultProvider();
+  req = nexus::buildRequestBody(r, sampleMessages(), Json::Value{},
                                 Json::Value{}, false);
   CHECK(!req.isMember("chat_template_kwargs") ||
         !req["chat_template_kwargs"].isMember("clear_thinking"));
 
   // Gate OFF (per-provider escape hatch): value set but nothing ships.
-  q.clearThinking = true;
-  q.sendClearThinking = false;
-  req = nexus::buildRequestBody(q, sampleMessages(), Json::Value{},
+  r.clearThinking = true;
+  r.sendClearThinking = false;
+  req = nexus::buildRequestBody(r, sampleMessages(), Json::Value{},
                                 Json::Value{}, false);
   CHECK(!req.isMember("chat_template_kwargs") ||
         !req["chat_template_kwargs"].isMember("clear_thinking"));
+}
+
+// The output-budget clamp (2026-10-30): max_tokens is the OUTPUT budget and
+// the prompt rides on top of it. NIM rejects a request whose total exceeds
+// the context window (HTTP 400 "context_length": limit=262144,
+// actual=262324) — a config that set max_tokens equal to the window
+// 400'd every turn.
+static void test_output_budget_clamp() {
+  // Fits: unchanged.
+  CHECK_EQ(nexus::clampOutputBudget(65536, 262144, 62310), 65536);
+  // Too big: clamped to window - prompt - margin.
+  CHECK_EQ(nexus::clampOutputBudget(262144, 262144, 62310), 262144 - 62310 - 2048);
+  // An unresolved window means "unknown" -> untouched (the caller warns).
+  CHECK_EQ(nexus::clampOutputBudget(262144, 0, 62310), 262144);
+  // The prompt alone already overflows -> untouched (clamping to zero would
+  // be a lie about the budget).
+  CHECK_EQ(nexus::clampOutputBudget(262144, 1000, 5000), 262144);
+  // A non-positive budget is left alone.
+  CHECK_EQ(nexus::clampOutputBudget(0, 262144, 100), 0);
 }
 
 int main() {
@@ -597,6 +630,7 @@ int main() {
   test_disable_thinking_ships_chat_template_kwargs();
   test_reasoning_knobs();
   test_clear_thinking();
+  test_output_budget_clamp();
 
   if (g_failures == 0) {
     std::printf("ALL BUILD-REQUEST-BODY TESTS PASSED\n");

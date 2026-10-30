@@ -78,6 +78,12 @@ struct SseState {
   // deadline helper counts down against this. Default 60s = the
   // 2026-09-28 contract; slow-TTFB reasoning endpoints raise it.
   long long stallBudgetMs = 60000;
+  // The first bytes off the wire, verbatim (bounded). The SSE callback owns
+  // the bytes on a streaming attempt, so req.responseBody stays EMPTY — a
+  // 4xx error body (the server's own explanation of the rejection) was
+  // therefore LOST and the diagnostic printed "(empty)". This head keeps
+  // that explanation available for the error path.
+  std::string rawHead;
 
   void resetForAttempt(const std::string& adapterName) {
     adapter = makeAdapter(adapterName);
@@ -88,6 +94,7 @@ struct SseState {
     gotDone = false;
     hardFail = false;
     finishReason.clear();
+    rawHead.clear();
   }
 };
 
@@ -153,6 +160,13 @@ size_t SseWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
   auto* s = static_cast<nexus::SseState*>(userdata);
   const size_t n = size * nmemb;
   if (!s || !s->adapter) return 0;  // abort transfer (CURLE_WRITE_ERROR)
+  // Keep the first bytes verbatim (bounded): on a non-200 the server's
+  // error body arrives here — the SSE adapter cannot parse it, so without
+  // this head the rejection reason is lost.
+  if (s->rawHead.size() < 4096) {
+    const size_t room = 4096 - s->rawHead.size();
+    s->rawHead.append(ptr, std::min(room, n));
+  }
   // Wire-level aliveness (2026-09-28): ANY bytes — including keepalives —
   // prove the connection is live and the generation may still be thinking.
   // The stall clock touches HERE, not on visible deltas: reasoning models
@@ -1160,6 +1174,44 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   Json::Value request = buildRequestBody(provider, req.messages, req.tools,
                                           req.responseFormatSnap, req.sendToolChoice,
                                           wantStream);
+  // Output-budget clamp (2026-10-30): max_tokens is the OUTPUT budget, but
+  // a config that sets it equal to the model's CONTEXT window makes EVERY
+  // request exceed that window — the prompt tokens ride ON TOP of max_tokens
+  // and NIM rejects the whole request:
+  //   HTTP 400 {"details":{"type":"context_length","limit":262144,
+  //                         "actual":262324}}
+  // The window is resolved at runtime (catalog), so clamp here — where both
+  // numbers are known — instead of failing every turn. The operator's fix
+  // (max_tokens=65536) stays in the config; this is the guard rail.
+  if (req.cfgSnap.maxContextTokens > 0) {
+    int promptTokens = 0;
+    for (const auto& m : req.messages) {
+      if (m.isObject() && m["content"].isString())
+        promptTokens += nexus::estimateTokens(m["content"].asString());
+    }
+    if (req.tools.isArray() && !req.tools.empty()) {
+      Json::StreamWriterBuilder wb;
+      wb["indentation"] = "";
+      promptTokens += nexus::estimateTokens(Json::writeString(wb, req.tools));
+    }
+    // Headroom for the estimate's error (chars/4 under-counts dense text).
+    const int room = nexus::clampOutputBudget(provider.maxTokens,
+                                              req.cfgSnap.maxContextTokens,
+                                              promptTokens);
+    const std::string maxName = provider.maxTokensParam.empty()
+                                    ? std::string("max_tokens")
+                                    : provider.maxTokensParam;
+    if (room < provider.maxTokens && request.isMember(maxName) &&
+        request[maxName].asInt() > room) {
+      Logger::log("[request-build] clamped " + maxName + " " +
+                      std::to_string(request[maxName].asInt()) + " -> " +
+                      std::to_string(room) + " (context " +
+                      std::to_string(req.cfgSnap.maxContextTokens) +
+                      ", prompt ~" + std::to_string(promptTokens) + " tokens)",
+                  Logger::WARN, "llama_client");
+      request[maxName] = room;
+    }
+  }
   // serializeRequestBody pins indentation + precision (see build_request_body.h
   // — jsoncpp's default 17-significant-digit output writes 0.95 as
   // "0.94999999999999996", which OpenRouter's Stealth upstream 400'd on).
@@ -1387,6 +1439,11 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
     result.httpCode = httpCode;
     result.body = std::move(reqCarrier.responseBody);
     result.retryAfterHeader = reqCarrier.retryAfterThisAttempt;
+    // A streaming attempt never fills responseBody (the SSE callback owns
+    // the bytes), so the server's own rejection reason was lost and the
+    // diagnostic printed "(empty)". Fall back to the raw wire head.
+    if (result.body.empty() && httpCode != 200 && !sse.rawHead.empty())
+      result.body = sse.rawHead;
 
     if (streamAttempt) {
       // Flush the adapter's trailing partial frame (some servers end without
@@ -4324,7 +4381,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       Logger::log("[async-http] hard-bail " +
                       httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
                                            req.lastCurlRes, req.easy,
-                                           req.responseBody));
+                                           !req.responseBody.empty()
+                                               ? req.responseBody
+                                               : (req.sseState
+                                                      ? req.sseState->rawHead
+                                                      : std::string())));
       // 400-with-context-overflow: one deterministic salvage attempt (the
       // pruner in llama_client.cpp rewrite) then a re-arm; never loop.
       if (code == 400 && nexus::isContextLengthOverflow(code, req.responseBody) &&

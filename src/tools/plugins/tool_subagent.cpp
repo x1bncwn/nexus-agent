@@ -64,6 +64,11 @@ class SubagentTool {
       req.description = args["description"].asString();
       req.prompt = args["prompt"].asString();
       req.model = model;
+      // The BACKGROUND flag rides the request: the lane's events carry it,
+      // and the parent's transcript paints the "↳ <desc> — running"
+      // affordance row for a background child (a foreground child keeps
+      // the parent's inline rows instead).
+      req.background = true;
       const std::string result = g_runner->runBackground({req}, err);
       if (result.empty()) return "Error: " + err;
       return result;

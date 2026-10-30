@@ -97,3 +97,11 @@ an operator ruling (it would be a new patch (8), not a restoration).
    the hint at EVERY width; a zero-width filler hit the same path at 60
    columns. The lookahead keeps a dropped trailing section from leaving a
    dangling separator.
+
+9. (2026-10-30) The key parser FLUSHES a pending lone ESC as a Key event
+   (27) when the reader's 50ms grace period expires without the rest of an
+   escape sequence. Upstream's parser entered its Escape state on 0x1b and
+   only emitted an event when a FOLLOWING byte arrived ("Alt + key"), so a
+   bare Escape keypress was swallowed entirely — the app's Esc handlers
+   (cancel the turn, return to the parent lane) never fired. Measured: the
+   ctrl+x lane navigation could not leave a child lane with Esc.

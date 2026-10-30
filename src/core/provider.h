@@ -127,13 +127,13 @@ struct Provider {
   // templates (DeepSeek etc.) ignore the extra kwarg.
   bool clearThinking = false;
 
-  // Capability gate for clearThinking, the send_* idiom. Default TRUE
-  // (unlike send_reasoning_budget): the kwarg rides chat_template_kwargs,
-  // whose pass-through contract means non-supporting templates ignore it —
-  // live-verified by enable_thinking shipping on every request without
-  // 400s. This gate is an escape hatch for a yet-unseen strict validator,
-  // not a proven-rejection guard; the value flag itself stays opt-in.
-  bool sendClearThinking = true;
+  // Capability gate for clearThinking, the send_* idiom. Default FALSE
+  // (operator ruling 2026-10-30): clear_thinking is a GLM-5.x chat-template
+  // flag, so it must be OPT-IN per provider — a rotation-wide default of
+  // true shipped it to every model (MiniMax on NIM included) on the
+  // strength of "templates ignore unknown kwargs". Set
+  // "send_clear_thinking": true on the GLM provider block to restore it.
+  bool sendClearThinking = false;
 
   // Optional reasoning budget ("low"/"medium"/"high") forwarded as the
   // provider-side `reasoning_effort` field when non-empty. Models that don't
