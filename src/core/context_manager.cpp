@@ -6,6 +6,18 @@
 
 namespace nexus {
 
+namespace {
+/// Epoch milliseconds — the unit for ALL timestamps in this store (see
+/// context_manager.h). Defined before every use site (the first is the
+/// session-registry stamp in addMessage).
+long long nowMs() {
+  return static_cast<long long>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+}  // namespace
+
 ContextManager::ContextManager(const std::string& dbPath,
                              const std::string& protectedSessionId)
     : dbPath_(dbPath), protectedSessionId_(protectedSessionId) {
@@ -18,6 +30,18 @@ ContextManager::ContextManager(const std::string& dbPath,
     }
     return;
   }
+
+  // BUSY TIMEOUT (plan C, 2026-10-22): the app runs TWO writer connections
+  // on the same file (the engine's history writer + the UI-thread
+  // transcript-event recorder). WAL allows one writer at a time and the
+  // DEFAULT busy timeout is 0, so a colliding INSERT returned SQLITE_BUSY
+  // immediately. The recorder's writes are best-effort (silently dropped),
+  // which lost exactly the rows that raced engine history persistence (live
+  // repro: glob's tool_end + the final reply line missing while the pane
+  // painted both). A 5s ceiling makes colliding writers WAIT — the real
+  // contention window is sub-millisecond, so the observable cost is nil and
+  // BOTH writers (history + recorder) stop racing each other.
+  sqlite3_busy_timeout(db_, 5000);
 
   // Single table, fixed name keyed by session id. WAL keeps agent-thread
   // writes and any future readers (e.g. session-export tools) from blocking
@@ -51,6 +75,34 @@ ContextManager::ContextManager(const std::string& dbPath,
       "  value TEXT NOT NULL,"
       "  updated_at INTEGER NOT NULL,"
       "  PRIMARY KEY (session_scope, key)"
+      ");"
+      // transcript_events: plan C resume replay (design:
+      // plans/2026-10-21-plan-c-resume-replay.md). One row per painted
+      // transcript row — what the UI painters consumed, in order.
+      // Payloads hold PREVIEWS (never full tool results); kind-specific
+      // JSON fields. PRIMARY KEY (session_id, seq) makes replay order
+      // structural.
+      "CREATE TABLE IF NOT EXISTS transcript_events ("
+      "  session_id TEXT NOT NULL,"
+      "  seq INTEGER NOT NULL,"        // 0,1,2,... strictly chronological
+      "  kind TEXT NOT NULL,"
+      "  payload TEXT NOT NULL,"       // JSON object, kind-specific fields
+      "  ts INTEGER NOT NULL,"         // epoch ms (ordering audit only)
+      "  PRIMARY KEY (session_id, seq)"
+      ");"
+      // compactions: the durable context checkpoint (design:
+      // plans/2026-10-25-memory-system-fixes.md). One row per COMPLETED
+      // compaction, append-only; latest rowid wins. `covers_id` is the
+      // max conversation_history id the summary replaces — covered rows
+      // are excluded at request-build (projection), never deleted.
+      "CREATE TABLE IF NOT EXISTS compactions ("
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      "  session_id TEXT NOT NULL,"
+      "  summary TEXT NOT NULL,"
+      "  covers_id INTEGER NOT NULL,"
+      "  tokens_before INTEGER NOT NULL,"
+      "  tokens_after INTEGER NOT NULL,"
+      "  created_at INTEGER NOT NULL"  // epoch ms
       ");";
   if (sqlite3_exec(db_, ddl, nullptr, nullptr, &err) != SQLITE_OK) {
     std::cerr << "ContextManager: schema init failed: "
@@ -85,6 +137,27 @@ void ContextManager::addMessage(const std::string& sessionId, Message msg) {
   sqlite3_bind_int64(stmt, 5, msg.timestamp);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
+
+  /// Session-registry stamp (plan C, 2026-10-22): a session becomes
+  /// listable/resumable when it gains REAL content — its first history
+  /// row. The constructor's blanket stamp was removed (1c5e2d5: the
+  /// auto-created EMPTY session stole --resume's most-recent slot), but
+  /// that left no-flag boots invisible to --resume and /sessions forever
+  /// (live e2e: round A recorded events into a session --resume could
+  /// never find, so round B replayed a days-old session instead). Inline
+  /// upsert — dbMutex_ is already held here and touchSession() re-locks.
+  const char* touchSql =
+      "INSERT INTO sessions (session_id, created_at, last_used)"
+      " VALUES (?, ?, ?)"
+      " ON CONFLICT(session_id) DO UPDATE SET last_used = excluded.last_used;";
+  if (sqlite3_prepare_v2(db_, touchSql, -1, &stmt, nullptr) == SQLITE_OK) {
+    long long now = nowMs();
+    sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, now);
+    sqlite3_bind_int64(stmt, 3, now);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
 }
 
 namespace {
@@ -179,15 +252,6 @@ bool ContextManager::backupDatabase(const std::string& outPath) {
 // agent memory: session-scoped key-value store consulted by the agent worker
 // at session start and exposed to the model via the `remember` tool
 // (see builtin_tools.cpp).
-
-namespace {
-long long nowMs() {
-  return static_cast<long long>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::system_clock::now().time_since_epoch())
-          .count());
-}
-}  // namespace
 
 void ContextManager::setMemory(const std::string& sessionScope,
                                const std::string& key, const std::string& value) {
@@ -309,10 +373,14 @@ bool ContextManager::eraseSession(const std::string& sessionId) {
   const char* sql1 = "DELETE FROM conversation_history WHERE session_id = ?;";
   const char* sql2 = "DELETE FROM agent_memory WHERE session_scope = ?;";
   const char* sql3 = "DELETE FROM sessions WHERE session_id = ?;";
+  // transcript_events cascade with the rest (plan C: a deleted session's
+  // replay rows must not linger as ghosts).
+  const char* sql4 = "DELETE FROM transcript_events WHERE session_id = ?;";
+  const char* sql5 = "DELETE FROM compactions WHERE session_id = ?;";
   sqlite3_stmt* stmt = nullptr;
 
   bool any = false;
-  for (const char* sql : {sql1, sql2, sql3}) {
+  for (const char* sql : {sql1, sql2, sql3, sql4, sql5}) {
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) continue;
     sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt);
@@ -340,6 +408,113 @@ void ContextManager::touchSession(const std::string& sessionId) {
   sqlite3_finalize(stmt);
 }
 
+void ContextManager::recordTranscriptEvent(const std::string& sessionId,
+                                            const std::string& kind,
+                                            const std::string& jsonPayload) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_) return;
+  // seq = MAX(seq)+1 under the same lock as the INSERT: the UI thread is
+  // the only writer, but the mutex makes the read-modify-write atomic
+  // against any future second writer.
+  const char* seqSql =
+      "SELECT COALESCE(MAX(seq), -1) + 1 FROM transcript_events"
+      " WHERE session_id = ?;";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, seqSql, -1, &stmt, nullptr) != SQLITE_OK) return;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  long long seq = 0;
+  if (sqlite3_step(stmt) == SQLITE_ROW) seq = sqlite3_column_int64(stmt, 0);
+  sqlite3_finalize(stmt);
+
+  const char* insSql =
+      "INSERT INTO transcript_events (session_id, seq, kind, payload, ts)"
+      " VALUES (?, ?, ?, ?, ?);";
+  if (sqlite3_prepare_v2(db_, insSql, -1, &stmt, nullptr) != SQLITE_OK) return;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 2, seq);
+  sqlite3_bind_text(stmt, 3, kind.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 4, jsonPayload.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 5, nowMs());
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+}
+
+std::vector<ContextManager::TranscriptEvent>
+ContextManager::getTranscriptEvents(const std::string& sessionId) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  std::vector<TranscriptEvent> out;
+  if (!db_) return out;
+  const char* sql =
+      "SELECT seq, kind, payload, ts FROM transcript_events"
+      " WHERE session_id = ? ORDER BY seq ASC;";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    TranscriptEvent ev;
+    ev.seq = sqlite3_column_int64(stmt, 0);
+    const unsigned char* k = sqlite3_column_text(stmt, 1);
+    const unsigned char* p = sqlite3_column_text(stmt, 2);
+    ev.kind = k ? reinterpret_cast<const char*>(k) : "";
+    ev.payload = p ? reinterpret_cast<const char*>(p) : "";
+    ev.ts = sqlite3_column_int64(stmt, 3);
+    out.push_back(std::move(ev));
+  }
+  sqlite3_finalize(stmt);
+  return out;
+}
+
+bool ContextManager::recordCompaction(const std::string& sessionId,
+                                      const std::string& summary,
+                                      long long coversId,
+                                      long long tokensBefore,
+                                      long long tokensAfter) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_ || sessionId.empty()) return false;
+  const char* sql =
+      "INSERT INTO compactions"
+      " (session_id, summary, covers_id, tokens_before, tokens_after,"
+      "  created_at)"
+      " VALUES (?, ?, ?, ?, ?, ?);";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, summary.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 3, coversId);
+  sqlite3_bind_int64(stmt, 4, tokensBefore);
+  sqlite3_bind_int64(stmt, 5, tokensAfter);
+  sqlite3_bind_int64(stmt, 6, nowMs());
+  const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  return ok;
+}
+
+bool ContextManager::latestCompaction(const std::string& sessionId,
+                                      CompactionRow& out) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_) return false;
+  const char* sql =
+      "SELECT covers_id, summary, tokens_before, tokens_after, created_at"
+      " FROM compactions WHERE session_id = ?"
+      " ORDER BY id DESC LIMIT 1;";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  bool found = false;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    found = true;
+    out.coversId = sqlite3_column_int64(stmt, 0);
+    const unsigned char* s = sqlite3_column_text(stmt, 1);
+    out.summary = s ? reinterpret_cast<const char*>(s) : "";
+    out.tokensBefore = sqlite3_column_int64(stmt, 2);
+    out.tokensAfter = sqlite3_column_int64(stmt, 3);
+    out.createdAt = sqlite3_column_int64(stmt, 4);
+  }
+  sqlite3_finalize(stmt);
+  return found;
+}
 
 long long ContextManager::lastUserPromptRowId(const std::string& sessionId) {
   // The CURRENT turn's opening prompt: the newest user row whose content is

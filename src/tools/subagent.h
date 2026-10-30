@@ -47,6 +47,7 @@
 #include <string>
 
 #include "core/llama_client.h"
+#include "tools/tool_manager.h"
 
 namespace nexus {
 
@@ -65,6 +66,11 @@ class SubagentRunner {
                  LlamaConfig parentConfig,
                  std::string pluginLibDir = "tools/lib");
   ~SubagentRunner() = default;
+  /// Move-only: the background registry owns live child engines
+  /// (unique_ptr members); a copied runner would double-own children.
+  SubagentRunner(SubagentRunner&&) = default;
+  SubagentRunner(const SubagentRunner&) = delete;
+  SubagentRunner& operator=(const SubagentRunner&) = delete;
 
   // Parent's composed system prompt provider (Agent wires
   // llama_->currentSystemPrompt()).
@@ -77,6 +83,66 @@ class SubagentRunner {
       std::function<void(const LlamaClient::ToolEvent&)> fn) {
     toolEventForwarder_ = std::move(fn);
   }
+
+  /// The child event lane (the 2026-10-26 subagent plan, Task 1): ONE
+  /// stream per child carrying its whole visible activity — reasoning
+  /// deltas, final text, tool rounds, and the settle — every event
+  /// tagged with the child's session id. The one-shot runner previously
+  /// suppressed the child's streams entirely (the parent saw one final
+  /// result); this lane is what per-child transcript buffers consume
+  /// (Task 3) and what navigation shows (Task 4). Emitted on the worker
+  /// thread inside the parent's subagent tool call — the UI marshals
+  /// via App::post.
+  struct ChildEvent {
+    enum class Kind { Reason, Text, ToolStart, ToolEnd, Settled };
+    Kind kind = Kind::Reason;
+    std::string childSession;  ///< the "<parent>-sub-<seq>" session id
+    std::string description;   ///< the delegated task's description
+    bool background = false;   ///< true: a detached child (the parent's
+                               ///< turn closed; it settles as a notice)
+    std::string text;          ///< Reason/Text deltas; the settle body
+    LlamaClient::ToolEvent tool;  ///< ToolStart/ToolEnd payloads
+  };
+  /// The child's PERMISSION requests ride the PARENT's channel (opencode's
+  /// contract, the operator's ruling 2026-10-28): the operator is asked in
+  /// the PARENT session — the child never asks on its own. The forwarder
+  /// returns the parent's verdict; the child's call WAITS for it (the
+  /// handler may block — the worker parks on the parent's ask promise).
+  /// Unset = the child's gated tools run ungated (the pre-2026-10-28
+  /// behavior).
+  using PermissionFn = std::function<nexus::ToolManager::Permission(
+      const std::string& toolName, const Json::Value& args,
+      const std::string& childSession, const std::string& description)>;
+  void setPermissionForwarder(PermissionFn fn) {
+    permissionForwarder_ = std::move(fn);
+  }
+  /// The tools the children must consult the parent's gate for (the
+  /// parent's permissions.gated_tools — the same list, so a child can
+  /// never edit a file the parent couldn't).
+  void setGatedTools(std::vector<std::string> names) {
+    gatedTools_ = std::move(names);
+  }
+
+  /// Route every child event to `fn` (unset = the child streams
+  /// nowhere, the legacy one-shot behavior).
+  void setChildEventSink(std::function<void(const ChildEvent&)> fn) {
+    childEventSink_ = std::move(fn);
+  }
+
+
+
+  /// Wire one child engine's sinks onto the lane: the stream sink
+  /// (reasoning/text deltas) plus a tool-event wrapper that TAGS each
+  /// event with the child session before forwarding. Shared by the
+  /// sync run() path and beginChild (runParallel); call once per child.
+  /// `description` rides every event so the UI can label the lane
+  /// without a second lookup.
+  /// Static so the file-local beginChild helper can use it — the sink is
+  /// threaded in explicitly there.
+  static void wireChildEventLaneTo(
+      LlamaClient& childClient, const std::string& childSession,
+      const std::string& description, bool background,
+      const std::function<void(const ChildEvent&)>& sink);
   // Active session (the parent the child forks from) — updated by the
   // Agent on setSession, like the jobs/remember scopes.
   void setSession(const std::string& s) { session_ = s; }
@@ -88,7 +154,8 @@ class SubagentRunner {
   std::string run(const std::string& description, const std::string& prompt,
                   const std::string& modelOverride, std::string& error);
 
-  // === P3 parallel children =================================================
+  /// P3 parallel children: one delegated request/result per wave,
+  /// bounded by maxParallel.
   // One delegated request/result pair. callId maps results back to the
   // caller's envelope tool-call id. testApiUrl overrides the child's
   // provider endpoint (TEST-ONLY — production leaves it empty).
@@ -96,6 +163,8 @@ class SubagentRunner {
     std::string callId;
     std::string description;
     std::string prompt;
+    std::string model;       ///< optional model override (empty = parent's)
+    bool background = false; ///< true: register + return immediately
     std::string testApiUrl;
   };
   /// Per-child outcome. `body` is the child's final envelope text (the
@@ -111,6 +180,42 @@ class SubagentRunner {
     long long tokensOut = 0;
     std::size_t order = 0;
   };
+
+  /// BACKGROUND children (the 2026-10-26 plan, Task 2): register the
+  /// children and return IMMEDIATELY — the parent's turn closes while
+  /// the registry drives them to completion. Each settle emits a
+  /// Settled ChildEvent AND one settle NOTICE through this sink (the
+  /// Agent wires it to the next-user-message contract — the job-settle
+  /// pattern). Called on the worker thread.
+  void setSettleSink(std::function<void(const std::string&)> fn) {
+    settleSink_ = std::move(fn);
+  }
+  /// Register children as background lanes and return the tool result
+  /// immediately. Live children are bounded by maxParallel_; the rest
+  /// queue and promote as lanes free. Empty result + `error` on refusal.
+  std::string runBackground(std::vector<ChildRequest> children,
+                            std::string& error);
+  /// One non-blocking drive pass: kick/pump every live child, capture
+  /// finishes (Settled + notice), promote queued children. The engine's
+  /// top-of-loop hook calls this; its single wait multiplexes the
+  /// children's fds (collectBackgroundFds) + deadlines
+  /// (backgroundDeadlineMs) so there is no cadence and no polling.
+  void pumpBackground();
+  /// Any live or queued background child (the idle-wait shortener).
+  bool hasBackground() const;
+  /// Kill every background child (App shutdown / the operator's
+  /// interrupt): live children finalize as cancelled at the next pump.
+  void cancelAllBackground(const std::string& reason);
+  /// Interrupt ONE background child (the picker's ctrl+d): the child
+  /// finalizes as cancelled at the next pump — its client is torn down
+  /// and its settle notice carries the reason. False when the id is
+  /// unknown or the child already finished.
+  bool cancelBackgroundChild(const std::string& childSession,
+                             const std::string& reason);
+  /// The live children's poll fds, for the engine's single wait.
+  void collectBackgroundFds(std::vector<int>& out);
+  /// The earliest live-child deadline in ms (0 = none) — the wait cap.
+  long long backgroundDeadlineMs();
 
   /// Bounds (config subagent.max_parallel / max_depth via Agent).
   void setMaxParallel(int n) { maxParallel_ = n > 0 ? n : 1; }
@@ -141,7 +246,31 @@ class SubagentRunner {
   std::string pluginLibDir_;
   std::function<std::string()> systemPromptProvider_;
   std::function<void(const LlamaClient::ToolEvent&)> toolEventForwarder_;
+  std::function<void(const ChildEvent&)> childEventSink_;
+  std::function<void(const std::string&)> settleSink_;
+  PermissionFn permissionForwarder_;
+  std::vector<std::string> gatedTools_;
   std::string session_;
+
+  /// One registered background child (Task 2). Live children are driven
+  /// by pumpBackground; queued ones wait for a free lane. Worker-thread
+  /// only — the registry lives on the runner the worker owns.
+  /// Move-only (the engine client is uniquely owned).
+  struct BackgroundChild {
+    ChildRequest req;
+    std::unique_ptr<LlamaClient> client;  ///< null while queued
+    std::string childSession;
+    bool done = false;
+    bool cancelRequested = false;   ///< the operator interrupted THIS child
+    std::string cancelReason;
+    BackgroundChild() = default;
+    BackgroundChild(BackgroundChild&&) = default;
+    BackgroundChild& operator=(BackgroundChild&&) = default;
+    BackgroundChild(const BackgroundChild&) = delete;
+    BackgroundChild& operator=(const BackgroundChild&) = delete;
+  };
+  std::vector<BackgroundChild> background_;
+  std::string backgroundCancelReason_;  ///< non-empty = kill at next pump
   int maxParallel_ = 3;   // config subagent.max_parallel
   int maxDepth_ = 1;      // config subagent.max_depth (replaces the
                           // hardcoded cap for parallel; run() keeps the

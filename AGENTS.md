@@ -2,6 +2,28 @@
 
 Guidance for AI coding agents working in this repository.
 
+## Mission (operator directive, 2026-10-23)
+
+**Create the most high-performance, efficient, intelligent, accurate, and knowledgeable agent there ever was.** Do not be afraid to test the limits; use all available resources for reference. High performance and very low resource usage are first-class goals — every design decision is measured against them. At some point, this work merges back to `master`.
+
+## Reference codebases (use all available resources)
+
+Proven designs live locally — consult them BEFORE inventing anything. When a
+reference solves a problem we face, study its implementation completely, then
+port the design to our contracts. Portable improvements discovered in each
+codebase are documented as **durable markdown** under `plans/reference-notes/`
+(one doc per codebase, kept current — never one-shot chat summaries).
+
+- `~/claude/opencode` — opencode TUI app (Solid-based TUI, session storage/resume, message/part model)
+- `~/claude/opentui` — opencode's TUI framework (opencode's rendering layer)
+- `~/claude/claude-code` — Claude Code CLI (resume rendering, JSONL transcript, message pipeline)
+- `~/claude/kimi-code` — kimi-code (input semantics port source)
+- `~/claude/Claudex` — Claudex
+- `~/claude/deepseek-harness` — deepseek-harness (subagent + web-policy ports; **dsh lives here** — jobs/shell hardening)
+- `~/claude/deepseek-recipe` — deepseek-recipe
+- `~/claude/DeepInfer` — DeepInfer
+- `~/claude/qt-irc-test` — qt-irc-test (ToolManager, skill manager, MessageBuffer, **memory seed/writer/distill-condense logic**)
+
 ## Project overview
 
 **nexus-agent** is a single-binary, C++17 interactive LLM coding agent with a terminal UI (TUI). It talks to OpenAI-compatible chat-completions endpoints (the default config targets NVIDIA NIM), runs a tool-call loop (native OpenAI tools by default; manual-envelope for providers that need it), streams replies via SSE, and persists conversation history in SQLite.
@@ -173,7 +195,7 @@ plans/                        Design/plan documents
 
 ## Architecture conventions (important)
 
-- **Actor model, no ad-hoc threads.** The Agent worker is spawned via `concurrency::spawn` (`src/core/messagequeue.hpp`) and ALL work flows through **one ordered mailbox of `nexus::PromptRequest`** (Kind::{Prompt,Control} — `/init`/`/compact`/model fetches ride as Control verbs handled inline). The worker loop IS the curl-multi dispatch loop (`Agent::run()` → `processAsyncBatch`): a single `curl_multi_wait` multiplexes the mailbox eventfd + curl sockets + job pipes — event-driven, NO `receiveTimeout(0)` polling anywhere. `AgentInboxMsg` (`src/core/agent_inbox.h`) is DEPRECATED (kept for QA archeology). Do not introduce new threads; send PromptRequests to the mailbox.
+- **Actor model; threads only where they earn their keep (guidance change 2026-10-23 — the old "no new threads" absolute is retired).** The Agent worker is spawned via `concurrency::spawn` (`src/core/messagequeue.hpp`) and ALL work flows through **one ordered mailbox of `nexus::PromptRequest`** (Kind::{Prompt,Control} — `/init`/`/compact`/model fetches ride as Control verbs handled inline). The worker loop IS the curl-multi dispatch loop (`Agent::run()` → `processAsyncBatch`): a single `curl_multi_wait` multiplexes the mailbox eventfd + curl sockets + job pipes — event-driven, NO `receiveTimeout(0)` polling anywhere. `AgentInboxMsg` (`src/core/agent_inbox.h`) is DEPRECATED (kept for QA archeology). Threads are now PERMITTED, used **very carefully where applicable**: the mailbox remains the default; any new thread must be a deliberate, measured decision with a documented lifetime + join contract, justified by the performance/resource goals — never an ad-hoc spawn.
 - **UI backflow.** The worker emits `AgentEvent`s (`ReplyChunk`, `TextChunk`, `ReasonChunk`, `BusyChanged`, `Info`, `Error`, `ModelsFetched`, `AskQuestion`, `ToolCallStart`, `ToolCallEnd`) through the `EventSink` callback. The sink is invoked **on the worker thread** — recipients must marshal onto the UI thread (`cpptui::App::post`). Tool events are STRUCTURED (no "[tool]…" strings): `LlamaClient::ToolEvent{start,name,argPreview,resultPreview,…}` → UI paints gutter rows (`● name(args)` + `↳ result`).
 - **Interactive tools**: `ask_user` and `remember` are the two that leave the worker thread. `ask_user` blocks it (worker waits for the next UI keystroke) — the handler reaches the `tool_ask_user` plugin via the ABI setter `tool_set_ask_handler`; just be careful with `pendingAsk_`. `remember` writes into the `agent_memory` table (SQLite KV) and is session-scoped.
 - **Namespaces:** `agent::` for top-level app glue (Agent, Config), `nexus::` for the core library, `concurrency::` for the message-queue kit.

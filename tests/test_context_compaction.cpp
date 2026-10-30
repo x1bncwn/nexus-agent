@@ -91,6 +91,34 @@ void test_keep_recent_covers_everything_no_compaction() {
   CHECK(plan.recent.size() == 10);
 }
 
+/// /compact FORCES the pass (its documented contract, restored 2026-10-25
+/// after the live "nothing to compact" refusal at 31% of the window): the
+/// trigger and the minimum-overflow economy check are bypassed; only the
+/// degenerate shapes (empty, everything inside the keep-recent tail)
+/// still no-op.
+void test_forced_pass_compacts_below_the_trigger() {
+  // ~550 estimated tokens on a 100K budget — far below any trigger; the
+  // forced pass still summarizes everything outside the keep-recent tail.
+  std::vector<nexus::CompactionMsg> h;
+  for (int i = 0; i < 10; ++i) h.push_back(row(i, "user", std::string(200, 'e')));
+  auto plan = nexus::planCompaction(h, 100000, /*reserved*/0, 3,
+                                     /*force=*/true);
+  CHECK(plan.needed);
+  CHECK(plan.toSummarize.size() == 7);
+  CHECK(plan.recent.size() == 3);
+}
+
+void test_forced_pass_still_honors_keep_recent_floor() {
+  // Everything fits the tail: force cannot produce an empty summarize
+  // side — the honest no-op.
+  std::vector<nexus::CompactionMsg> h;
+  for (int i = 0; i < 10; ++i) h.push_back(row(i, "user", std::string(200, 'f')));
+  auto plan = nexus::planCompaction(h, 100000, /*reserved*/0, 10,
+                                     /*force=*/true);
+  CHECK(!plan.needed);
+  CHECK(plan.recent.size() == 10);
+}
+
 // The reserved-room trigger fires before the 85% ratio trigger: budget 10000
 // and reserved 2000 means crossing 8000 tokens is enough — the pending reply
 // still fits inside the open 2000. (8000 >= the 60% floor, so no flooring.)
@@ -207,22 +235,111 @@ void test_prompt_carries_rows_and_prose_contract() {
   CHECK(p.find("[user] deploy is Friday") != std::string::npos);
   CHECK(p.find("[assistant] noted, merge freeze until then") != std::string::npos);
   CHECK(p.find("No JSON") != std::string::npos);
-  // Prefix constant is stable — callers stamp it onto the summary message.
-  CHECK(std::string(nexus::kCompactionPrefix).find("summarized") != std::string::npos);
+}
+
+/// Consolidating re-compaction (the plan's Task 3): the update prompt
+/// embeds the previous checkpoint verbatim and instructs ONE
+/// consolidated summary; the fresh prompt carries no checkpoint section.
+void test_consolidating_update_prompt() {
+  std::vector<nexus::CompactionMsg> o = {
+      row(10, "user", "release cut"),
+      row(11, "assistant", "tagged v2"),
+  };
+  const std::string prev = "part one: the rewrite landed";
+  const std::string up = nexus::buildCompactionPrompt(o, prev);
+  CHECK(up.find(prev) != std::string::npos);                    // embedded
+  CHECK(up.find("ONE consolidated summary") != std::string::npos);
+  CHECK(up.find("[user] release cut") != std::string::npos);    // rows too
+  const std::string fresh = nexus::buildCompactionPrompt(o);
+  CHECK(fresh.find("checkpoint ---") == std::string::npos);     // no section
+}
+
+/// The smaller-than-shadow guard (dsh region.ts:418-421): a summary
+/// that is not smaller than the span it shadows is refused; empty is
+/// refused outright.
+void test_summary_is_smaller_guard() {
+  std::vector<nexus::CompactionMsg> big;
+  for (int i = 0; i < 50; ++i)
+    big.push_back(row(i, "user", std::string(400, 'x')));
+  CHECK(nexus::summaryIsSmaller("short summary", big));          // fine
+  CHECK(!nexus::summaryIsSmaller(std::string(40000, 'y'), big)); // bloated
+  CHECK(!nexus::summaryIsSmaller("", big));                      // empty
+  CHECK(!nexus::summaryIsSmaller("s", {}));                      // nothing shadowed
+}
+
+/// CONSOLIDATION BASELINE (final review finding 2): a consolidating
+/// update shadows prev + the new rows — the guard must compare against
+/// BOTH. With prev >> new rows, a summary bigger than the new rows but
+/// smaller than prev+rows is a GOOD consolidation; the row-only
+/// baseline refused it forever and wedged re-compaction.
+void test_summary_is_smaller_consolidation_baseline() {
+  const std::string prev = std::string(4000, 'p');  // ~1000 tok
+  std::vector<nexus::CompactionMsg> few;
+  for (int i = 0; i < 4; ++i)
+    few.push_back(row(i, "user", std::string(200, 'n')));  // ~200 tok total
+  // ~300 tok summary: bigger than the 200-tok delta, MUCH smaller than
+  // prev+delta (~1200) — a good consolidation.
+  const std::string summary = std::string(1200, 's');
+  CHECK(nexus::summaryIsSmaller(summary, few, prev));        // passes
+  CHECK(!nexus::summaryIsSmaller(std::string(8000, 's'), few, prev));
+  CHECK(!nexus::summaryIsSmaller("", few, prev));
+  // Two-arg call unchanged for fresh (no-prev) passes.
+  CHECK(nexus::summaryIsSmaller("short", few) ==
+        nexus::summaryIsSmaller("short", few, ""));
 }
 
 }  // namespace
 
+/// trimCovered: the request-shape projection — rows with id STRICTLY
+/// greater than coversId survive, order preserved (the boundary row id ==
+/// coversId is COVERED; the plan's Task 2 contract).
+void test_trim_covered_projection() {
+  std::vector<nexus::CompactionMsg> h;
+  for (long long i = 1; i <= 6; ++i)
+    h.push_back(row(i, "user", "m" + std::to_string(i)));
+  auto kept = nexus::trimCovered(h, /*coversId=*/3);
+  CHECK(kept.size() == 3);
+  CHECK(kept.front().id == 4);   // strictly greater: 3 is covered
+  CHECK(kept.back().id == 6);
+  CHECK(kept[0].id < kept[1].id && kept[1].id < kept[2].id);
+  auto none = nexus::trimCovered(h, 6);
+  CHECK(none.empty());
+  auto all = nexus::trimCovered(h, 0);
+  CHECK(all.size() == 6);
+  CHECK(nexus::trimCovered({}, 5).empty());
+}
+
+/// checkpointMessage: the ONE framed user message that replaces the
+/// covered span (dsh framing, opencode single-message shape).
+void test_checkpoint_message_framing() {
+  const std::string msg = nexus::checkpointMessage("the session summary");
+  CHECK(msg.find("<conversation-checkpoint>") != std::string::npos);
+  CHECK(msg.find("</conversation-checkpoint>") != std::string::npos);
+  CHECK(msg.find("the session summary") != std::string::npos);  // verbatim
+  CHECK(msg.find("established background") != std::string::npos);  // preamble
+  // Token estimate for gauge math: positive, sane bound (chars/4-ish).
+  CHECK(nexus::checkpointTokensEstimate("the session summary") > 0);
+  CHECK(nexus::checkpointTokensEstimate("the session summary") <
+        4 * (long long)std::string("the session summary").size() + 16);
+}
+
 int main() {
   test_estimate_tokens();
+  test_trim_covered_projection();
+  test_checkpoint_message_framing();
   test_disabled_budget_is_verbatim_passthrough();
   test_under_budget_ships_verbatim();
   test_over_budget_splits_oldest_overflow();
   test_tiny_overflow_not_worth_a_call();
   test_keep_recent_covers_everything_no_compaction();
+  test_forced_pass_compacts_below_the_trigger();
+  test_forced_pass_still_honors_keep_recent_floor();
   test_reserved_trigger_fires_before_ratio();  // was defined but never run
   test_oversized_reserve_floored_at_sixty_percent();
   test_prompt_carries_rows_and_prose_contract();
+  test_consolidating_update_prompt();
+  test_summary_is_smaller_guard();
+  test_summary_is_smaller_consolidation_baseline();
   test_headroom_trigger_fires_early();
   test_pruner_shrinks_tool_rows_and_preserves_prose();
   test_pruner_respects_utf8_boundaries();

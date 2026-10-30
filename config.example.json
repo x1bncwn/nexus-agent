@@ -3,6 +3,7 @@
   "db_path": "nexus-agent.db",
   "inference": {
     "model": "openai/gpt-oss-120b",
+    "catalog_provider": "nvidia",
     "temperature": 0.2,
     "top_p": 0.9,
     "max_tokens": 8192,

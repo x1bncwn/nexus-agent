@@ -26,9 +26,9 @@ std::string executeRemember(const Json::Value& args) {
       args.isMember("value") && args["value"].isString()
           ? args["value"].asString() : std::string();
   const std::string scope =
-      (args.isMember("session") && args["session"].isString() &&
-       !args["session"].asString().empty())
-          ? args["session"].asString() : std::string("main");
+      (args.isMember("scope") && args["scope"].isString() &&
+       !args["scope"].asString().empty())
+          ? args["scope"].asString() : std::string("main");
   if (action == "set") {
     if (key.empty() || value.empty()) return "Error: set needs key+value";
     g_ctx->setMemory(scope, key, value);

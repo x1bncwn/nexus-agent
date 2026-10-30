@@ -34,6 +34,12 @@ struct Provider {
   std::string apiKey;
   std::string model;
 
+  /// models.dev provider id this endpoint serves (e.g. "nvidia"). Links the
+  /// provider to its catalog entry; empty = fall back to `name`, then to the
+  /// ambiguity-safe global lookup. Used ONLY for context-window resolution —
+  /// never for request routing and never matched against apiUrl.
+  std::string catalogProvider;
+
   // Knobs are double (NOT float): these values are serialized verbatim into
   // the request body by jsoncpp. A 32-bit float can't represent e.g. 0.95,
   // and the float→double widening makes jsoncpp emit "0.949999988079071" —

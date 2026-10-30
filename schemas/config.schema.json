@@ -78,6 +78,9 @@
         "model": {
           "type": "string"
         },
+        "catalog_provider": {
+          "type": "string"
+        },
         "temperature": {
           "type": "number",
           "minimum": 0,
@@ -173,6 +176,9 @@
                 "type": "string"
               },
               "model": {
+                "type": "string"
+              },
+              "catalog_provider": {
                 "type": "string"
               },
               "temperature": {

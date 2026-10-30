@@ -113,6 +113,57 @@ public:
   // --resume). Newest-first by last-used time.
   std::vector<std::pair<std::string, long long>> listSessions();
 
+  // === transcript events (plan C resume replay) ============================
+  // One row per painted transcript row, in paint order. Kinds and payload
+  // fields: "line" (who, text), "tool_start" (name, arg marquee preview),
+  // "tool_end" (name, preview, bytes, more_lines, is_error),
+  // "thought_settled" (title, body capped by the writer).
+  // `payload` is a JSON OBJECT string; parse failures on read are SKIPPED
+  // (a corrupt row must never break a resume).
+  struct TranscriptEvent {
+    long long seq = 0;
+    std::string kind;
+    std::string payload;  // raw JSON object string, kind-specific fields
+    long long ts = 0;
+  };
+
+  /// Append one event; seq is MAX(seq)+1 for the session (mutex-guarded).
+  /// `ts` set to now (ms). No-op when the DB failed to open.
+  void recordTranscriptEvent(const std::string& sessionId,
+                             const std::string& kind,
+                             const std::string& jsonPayload);
+
+  /// All events for the session ordered by seq (empty = pre-table session).
+  std::vector<TranscriptEvent> getTranscriptEvents(
+      const std::string& sessionId);
+
+  // === compactions (the memory-system fixes plan, 2026-10-25) =============
+  // The durable per-session context checkpoint: ONE row per COMPLETED
+  // compaction (append-only — a consolidating re-compaction appends the
+  // new checkpoint, never updates the old row), read back as "latest".
+  // `covers_id` is the MAX conversation_history row id the summary
+  // replaces; request-build ships [checkpoint message] + rows with
+  // id > covers_id — covered rows are NEVER deleted (request-shape
+  // projection, the opencode boundary-read model).
+  struct CompactionRow {
+    long long coversId = 0;
+    std::string summary;
+    long long tokensBefore = 0;  /// estimated tokens of the shadowed span
+    long long tokensAfter = 0;   /// estimated tokens of the checkpoint
+    long long createdAt = 0;     /// epoch ms
+  };
+
+  /// Append one completed checkpoint; `createdAt` = now (ms). No-op when
+  /// the DB failed to open. Returns false on prepare/step failure.
+  bool recordCompaction(const std::string& sessionId,
+                        const std::string& summary, long long coversId,
+                        long long tokensBefore, long long tokensAfter);
+
+  /// The newest checkpoint for the session (by rowid — insertion order).
+  /// False when the session has none.
+  bool latestCompaction(const std::string& sessionId, CompactionRow& out);
+
+
   // Delete the memory row AND all conversation rows for a session. The CLI
   // name for this is /session delete — kept together so the two tables
   // can't disagree.

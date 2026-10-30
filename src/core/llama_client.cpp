@@ -193,25 +193,34 @@ std::string synthesizeNonStreamingBody(const nexus::SseState& s) {
   return nexus::serializeRequestBody(root);
 }
 
-// Resolve a model's context window against the disk-cached catalog
-// (model_catalog.*). On a MISS with a stale/missing cache, do ONE
-// synchronous refresh (models.dev) and retry — first-run costs a single
-// small fetch, steady-state costs nothing. Definition must live at THIS
-// scope (plain nexus, same as init/setModel callers) so the linkage matches.
-static long long resolveCatalogForModel(const std::string& model) {
-  long long cat = nexus::catalogContextLength(model);
-  if (cat > 0) return cat;
-  if (nexus::catalogIsStale()) {
-    std::string err;
-    if (nexus::catalogRefresh("", &err)) {
-      cat = nexus::catalogContextLength(model);
-      if (cat > 0) return cat;
-    } else {
-      Logger::log("[catalog] refresh failed: " + err, Logger::WARN,
-                  "llama_client");
-    }
+/// Catalog provider id for this configuration: the first provider block's
+/// explicit `catalog_provider`, else its `name` (the config record identity,
+/// the opencode `canonical` analog). Empty = global-only lookup.
+static std::string catalogProviderFor(const nexus::LlamaConfig& cfg) {
+  for (const auto& p : cfg.providers) {
+    if (!p.catalogProvider.empty()) return p.catalogProvider;
+    if (!p.name.empty()) return p.name;
   }
-  return cat;  // still 0 → unresolved; the caller warns loudly
+  return "";
+}
+
+// Resolve a model's context window against the disk-cached catalog
+// (model_catalog.*), scoped to the configured provider. On a MISS do ONE
+// synchronous refresh (models.dev) and retry — cache AGE is not a valid
+// miss signal (a cache refreshed days ago can lack a model released since).
+// First miss costs a single small fetch per process; steady state costs
+// nothing. Definition must live at THIS scope (plain nexus, same as
+// init/setModel callers) so the linkage matches.
+static long long resolveCatalogForModel(const std::string& model,
+                                        const std::string& catalogProvider) {
+  std::string err;
+  return nexus::catalogResolve(
+      model, catalogProvider, [&err]() {
+        if (nexus::catalogRefresh("", &err)) return true;
+        Logger::log("[catalog] refresh failed: " + err, Logger::WARN,
+                    "llama_client");
+        return false;
+      });
 }
 
 namespace {
@@ -547,6 +556,21 @@ void LlamaClient::setJobDeadlineProvider(JobDeadlineHook hook) {
   jobDeadlineHook_ = std::move(hook);
 }
 
+void LlamaClient::setSubagentPump(JobPumpHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  subagentPump_ = std::move(hook);
+}
+
+void LlamaClient::setSubagentFdsCollector(JobFdsHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  subagentFdsHook_ = std::move(hook);
+}
+
+void LlamaClient::setSubagentDeadlineProvider(JobDeadlineHook hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  subagentDeadlineHook_ = std::move(hook);
+}
+
 void LlamaClient::setInfoSink(InfoSink sink) {
   std::lock_guard<std::mutex> lock(mutex_);
   infoSink_ = std::move(sink);
@@ -627,9 +651,14 @@ bool LlamaClient::init(const LlamaConfig& config) {
   // models.dev on miss, cached on disk — never hardcoded in code);
   // (3) otherwise 0 = unresolved, warned loudly, never a fallback number.
   {
-    long long cat = resolveCatalogForModel(config_.model);
+    const std::string catalogProvider = catalogProviderFor(config_);
+    const std::string where = "provider=" +
+                              (catalogProvider.empty() ? std::string("<none>")
+                                                       : catalogProvider) +
+                              " model=" + config_.model;
+    long long cat = resolveCatalogForModel(config_.model, catalogProvider);
     if (config_.maxContextTokensSet) {
-      Logger::log("[catalog] model=" + config_.model + " → context=" +
+      Logger::log("[catalog] " + where + " → context=" +
                       std::to_string(config_.maxContextTokens) +
                       " (operator override; catalog " +
                       (cat > 0 ? std::to_string(cat) : std::string("n/a")) +
@@ -637,12 +666,12 @@ bool LlamaClient::init(const LlamaConfig& config) {
                   Logger::INFO, "llama_client");
     } else if (cat > 0) {
       config_.maxContextTokens = cat;
-      Logger::log("[catalog] start model=" + config_.model + " → context=" +
+      Logger::log("[catalog] start " + where + " → context=" +
                       std::to_string(cat) + " tokens",
                   Logger::INFO, "llama_client");
     } else {
-      Logger::log("[catalog] UNKNOWN model '" + config_.model +
-                      "': context window unresolved"
+      Logger::log("[catalog] UNKNOWN " + where +
+                      ": context window unresolved"
                       " — set inference.max_context_tokens",
                   Logger::WARN, "llama_client");
     }
@@ -868,12 +897,33 @@ void LlamaClient::setSeed(int seed) {
 
 void LlamaClient::resetWindowPeak() {
   std::lock_guard<std::mutex> lock(mutex_);
-  // Session/model switch: re-peak to the LAST KNOWN occupancy, NOT zero.
-  // The seed (seedUsageFromSnapshot) runs FIRST in setSession; zeroing
-  // here immediately after wipes the seeded gauge value (the live "gauge
-  // shows 0 on session load" — the log showed seed=19441 then
-  // setStatus read 0). Compaction callers expect a drop to the current
-  // input tokens; the seeded lastInputTokens IS the correct floor.
+  /// THE GAUGE IS THE SHAPE THE NEXT REQUEST SHIPS (operator ruling
+  /// 2026-10-25: no stored historical peaks, no stacked patch points).
+  /// Monotonic WITHIN a shape (noteUsage_ peaks = max on every
+  /// response — no per-request movement); ONE DROP at each sanctioned
+  /// shape change (session/model switch, compaction — the existing
+  /// reset points), landing on the DERIVED occupancy of the new shape.
+  /// A durable checkpoint changes the shape: the occupancy = the
+  /// checkpoint summary + exactly the rows request-build ships
+  /// (id > covers_id) — computed from the same tables, never the stale
+  /// stored peak (which describes a context that no longer exists: the
+  /// live "resumed with --resume, gauge still shows the uncompacted
+  /// size"). No checkpoint: the shape is unchanged — the MEASURED
+  /// lastInputTokens stands. Mutex order is llama→ctx (dbMutex_); no
+  /// reverse path exists.
+  if (ctxManager_ && !currentSessionId_.empty()) {
+    ContextManager::CompactionRow ckpt;
+    if (ctxManager_->latestCompaction(currentSessionId_, ckpt)) {
+      long long est = nexus::checkpointTokensEstimate(ckpt.summary);
+      const auto hist =
+          ctxManager_->getHistory(currentSessionId_, nexus::kHistoryFetchRows);
+      for (const auto& m : hist)
+        if (m.id > ckpt.coversId)
+          est += nexus::estimateTokens(m.content);
+      usageTotals_.peakWindowTokens = std::max(est, 1LL);
+      return;
+    }
+  }
   usageTotals_.peakWindowTokens = usageTotals_.lastInputTokens;
 }
 
@@ -884,12 +934,18 @@ void LlamaClient::setModel(const std::string& model) {
   // Context window precedence (same as init, since /model and /sessions can
   // switch models live): (1) an explicit inference.max_context_tokens ALWAYS
   // wins — until we interrogate the provider for a real context length,
-  // operator config is more trustworthy than the bundled substring catalog;
+  // operator config is more trustworthy than the provider-scoped catalog;
   // (2) otherwise the catalog supplies the model's window; (3) otherwise 0 =
   // unresolved + loud warning. Never carry the previous model's window over.
-  long long cat = resolveCatalogForModel(model);  // refresh-on-miss inside
+  const std::string catalogProvider = catalogProviderFor(config_);
+  const std::string where = "provider=" +
+                            (catalogProvider.empty() ? std::string("<none>")
+                                                     : catalogProvider) +
+                            " model=" + model;
+  long long cat =
+      resolveCatalogForModel(model, catalogProvider);  // refresh-on-miss inside
   if (config_.maxContextTokensSet) {
-    Logger::log("[catalog] model=" + model + " → keeping operator window " +
+    Logger::log("[catalog] " + where + " → keeping operator window " +
                     std::to_string(config_.maxContextTokens) +
                     " (catalog " + (cat > 0 ? std::to_string(cat)
                                             : std::string("n/a")) +
@@ -897,13 +953,13 @@ void LlamaClient::setModel(const std::string& model) {
                 Logger::INFO, "llama_client");
   } else if (cat > 0) {
     config_.maxContextTokens = cat;
-    Logger::log("[catalog] model=" + model + " → context=" +
+    Logger::log("[catalog] " + where + " → context=" +
                     std::to_string(cat) + " tokens",
                 Logger::INFO, "llama_client");
   } else {
     config_.maxContextTokens = 0;
-    Logger::log("[catalog] UNKNOWN model '" + model +
-                    "': context window unresolved; set "
+    Logger::log("[catalog] UNKNOWN " + where +
+                    ": context window unresolved; set "
                     "inference.max_context_tokens",
                 Logger::WARN, "llama_client");
   }
@@ -1776,11 +1832,21 @@ std::string LlamaClient::generate(const std::string& prompt) {
   messages.append(systemMsg);
 
   if (cfg.maxContextTokens > 0) {
+    // THE DURABLE CHECKPOINT (the memory-system fixes plan, Task 4):
+    // the request-shape projection. The latest `compactions` row for the
+    // session defines what ships — covered rows (id <= covers_id) are
+    // excluded, ONE framed user message replaces them, and the shape
+    // SURVIVES RESTART (the table is the source; the old in-memory
+    // cache is superseded and dies in Task 6).
     std::vector<nexus::CompactionMsg> cmsgs;
     cmsgs.reserve(history.size());
     for (const auto& msg : history)
       cmsgs.push_back({msg.id, msg.role, msg.content});
-    auto plan = nexus::planCompaction(cmsgs, cfg.maxContextTokens,
+    nexus::ContextManager::CompactionRow ckpt;
+    bool haveCkpt = ctxManager_->latestCompaction(currentSessionId_, ckpt);
+    std::vector<nexus::CompactionMsg> effective =
+        haveCkpt ? nexus::trimCovered(cmsgs, ckpt.coversId) : cmsgs;
+    auto plan = nexus::planCompaction(effective, cfg.maxContextTokens,
                                       cfg.reservedContextTokens,
                                       nexus::kKeepRecentVerbatim);
     if (plan.needed) {
@@ -1802,26 +1868,81 @@ std::string LlamaClient::generate(const std::string& prompt) {
           m.content = cm.content;
           return m;
         }());
+      // CONSOLIDATING UPDATE (Task 3): a previous checkpoint is embedded
+      // so the model returns ONE consolidated summary, not a stack.
+      const std::string prev = haveCkpt ? ckpt.summary : std::string();
       std::string summary =
-          compactedHistorySummary(currentSessionId_, overflowMsgs);
-    resetWindowPeak();  // compaction: occupancy drops by design
-      if (!summary.empty()) {
-        Json::Value sumMsg;
-        sumMsg["role"] = "user";
-        sumMsg["content"] = std::string(nexus::kCompactionPrefix) + summary;
-        messages.append(sumMsg);
-        Logger::log("[compaction] summarized " +
-                        std::to_string(plan.toSummarize.size()) +
-                        " older message(s); shipping " +
-                        std::to_string(plan.recent.size()) + " verbatim",
-                    Logger::INFO, "llama_client");
-        if (auto info = infoSinkSnapshot())
-          info("compacted: keeping " + std::to_string(plan.recent.size()) +
-               " most-recent message(s) verbatim");
+          compactedHistorySummary(currentSessionId_, overflowMsgs, prev);
+      long long before = nexus::checkpointTokensEstimate(prev);
+      for (const auto& cm : plan.toSummarize)
+        before += nexus::estimateTokens(cm.content);
+      const long long after = nexus::checkpointTokensEstimate(summary);
+      // THE SMALLER-THAN-SHADOW GUARD (Task 3 + final review finding 2):
+      // the baseline is prev + the new rows (a consolidating update
+      // shadows BOTH). A summary that would GROW the context is refused;
+      // the previous shape still applies below.
+      if (!summary.empty() &&
+          nexus::summaryIsSmaller(summary, plan.toSummarize, prev)) {
+        const long long newCovers = plan.toSummarize.back().id;
+        // PERSIST GATES THE APPLY (final review finding 4): the ship
+        // shape only advances when the row landed — a failed write must
+        // not leave the in-memory shape ahead of the table (a silent
+        // shape flip on the next request).
+        if (ctxManager_->recordCompaction(currentSessionId_, summary,
+                                           newCovers, before, after)) {
+          resetWindowPeak();  // the gauge drops to the compacted shape
+          ckpt.summary = summary;
+          ckpt.coversId = newCovers;
+          haveCkpt = true;
+          effective = nexus::trimCovered(cmsgs, newCovers);
+          Logger::log("[compaction] checkpoint recorded: covers_id=" +
+                          std::to_string(newCovers) + " tokens " +
+                          std::to_string(before) + "->" +
+                          std::to_string(after) + "; shipping " +
+                          std::to_string(effective.size()) + " verbatim",
+                      Logger::INFO, "llama_client");
+          // THE SUMMARY IS VISIBLE (the reference contract — claude-code
+          // paints the summary as a transcript message; opencode persists
+          // a compaction message row): the operator SEES what the context
+          // became, not just the counts.
+          if (auto info = infoSinkSnapshot()) {
+            info("compacted " + std::to_string(plan.toSummarize.size()) +
+                 " row(s) (~" + std::to_string(before) +
+                 " tokens) — the context is now this summary:");
+            info(summary);
+          }
+        } else {
+          Logger::log("[compaction] checkpoint persist FAILED; shipping "
+                      "previous shape",
+                      Logger::WARN, "llama_client");
+        }
+      } else if (!summary.empty()) {
+        Logger::log("[compaction] checkpoint REFUSED: summary not smaller "
+                    "than the shadowed span; shipping previous shape",
+                    Logger::WARN, "llama_client");
       } else if (auto info = infoSinkSnapshot()) {
-        info("compaction skipped: summarizer returned nothing (history "
-             "ships verbatim)");
+        info("compaction skipped: summarizer returned nothing (keeping the "
+             "most-recent window verbatim)");
       }
+    }
+    if (haveCkpt) {
+      Json::Value sumMsg;
+      sumMsg["role"] = "user";
+      sumMsg["content"] = nexus::checkpointMessage(ckpt.summary);
+      messages.append(sumMsg);
+      for (const auto& cm : effective) {
+        Json::Value jsonMsg;
+        jsonMsg["role"] = cm.role;
+        jsonMsg["content"] = cm.content;
+        messages.append(jsonMsg);
+      }
+    } else if (plan.needed) {
+      // COMPACTED-FAIL FALLBACK (final review finding 1): the trigger
+      // fired but no checkpoint resulted (summarizer failed/refused/
+      // unpersisted) — shipping the FULL history would exceed the
+      // window and 400 the turn. Ship the in-budget sliding window
+      // (plan.recent) exactly as the pre-plan behavior did; compaction
+      // never fails the turn.
       for (const auto& cm : plan.recent) {
         Json::Value jsonMsg;
         jsonMsg["role"] = cm.role;
@@ -2185,10 +2306,21 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // manual-mode validation/nudge machinery entirely.
       // THE GUARD: envelope-shaped content is a tool-call RETRY-INTENT
       // (the model's manual-envelope habit leaking as prose), never an
-      // answer — it falls through to the manual machinery instead.
+       // answer — it falls through to the manual machinery instead.
+      /// THE STRUCTURAL GATE (2026-10-24, "no hacks" ruling): on the
+      /// native transport the reply channel is PROSE — a final reply
+      /// NEVER OPENS WITH '{' (opensWithBrace). Any brace-rooted
+      /// content is a tool-call emission in some dialect, complete or
+      /// truncated; the live shapes were the collapsed entry
+      /// {"bin":...,"id":...,"type":"shell"} (2026-10-22 16:18:11) and
+      /// the bare arguments {"bin":...,"args":...,"background":true}
+      /// (2026-10-24) — both painted raw JSON as the answer when the
+      /// guards of the day only knew their own dialect. Nudged instead,
+      /// the model re-emits through the native mechanism and the
+      /// formatted rows paint.
       const bool nativeFinal = result.nativeToolsShipped &&
                                !contentStr.empty() &&
-                               !looksLikeToolCallEnvelope(contentStr);
+                               !opensWithBrace(contentStr);
       if (nativeFinal) {
         content = proseAsEnvelope(contentStr);
         Logger::log("[llm-branch] native final reply (prose, len=" +
@@ -2218,7 +2350,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // message is tailored to which failure mode we saw so the model gets a
       // specific correction rather than a generic "please respond".
       int retryCount = 0;
-      const int maxRetries = 4;  // native-mode leaks need more correction rounds
+      const int maxRetries = 8;  // native-mode leaks need more correction rounds (operator 2026-10-24: budget 8)
       // NATIVE-MODE: isValidEnvelope validates against the MANUAL envelope
       // schema — a leaked envelope IS a valid envelope, so it would pass and
       // exit the loop as "valid" with the tool calls lost. In native mode
@@ -2287,7 +2419,15 @@ std::string LlamaClient::generate(const std::string& prompt) {
             }
             return true;
           }();
-          if (emptyMsgTrigger) {
+          if (emptyMsgTrigger && !result.nativeToolsShipped) {
+            // NATIVE-MODE EXCLUSION (live 2026-10-22 13:38: the model's
+            // .content-dialect envelope classified empty_msg in a NATIVE
+            // session and this branch taught the manual envelope shape —
+            // re-seeding the exact habit the nudge exists to correct; the
+            // model then narrated "the platform salvaged my calls"). The
+            // envelope does not exist on the native transport: empty_msg
+            // there is just another tool-call retry-intent — the native
+            // nudge below teaches the native mechanism instead.
             nudgeMsg = "Your previous envelope parsed but every messages[].message "
                        "was an empty string. Reply ONLY with the strict JSON object "
                        "{\"messages\":[{\"message\":\"<your non-empty text>\"}],"
@@ -2646,21 +2786,9 @@ std::string LlamaClient::generateRaw(const std::string& prompt) {
 }
 
 std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
-                                                 const std::vector<Message>& overflow) {
+                                                 const std::vector<Message>& overflow,
+                                                 const std::string& prevSummary) {
   if (overflow.empty() || sessionId.empty()) return "";
-
-  const long long newestId = overflow.back().id;
-
-  // Cache hit: same overflow coverage as last time — reuse verbatim so a
-  // busy session doesn't pay a summarizer round-trip on every single turn.
-  {
-    std::lock_guard<std::mutex> lock(compactionMutex_);
-    auto it = compactionCache_.find(sessionId);
-    if (it != compactionCache_.end() && it->second.coversId == newestId &&
-        !it->second.summary.empty()) {
-      return it->second.summary;
-    }
-  }
 
   std::vector<nexus::CompactionMsg> cmsgs;
   cmsgs.reserve(overflow.size());
@@ -2671,11 +2799,12 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
   try {
     // Plain-prose summary via the main provider pool (no response_format, no
     // role filtering). A summary must be prose; callers reject JSON-looking
-    // summaries below.
-    summary = generateRaw(nexus::buildCompactionPrompt(cmsgs));
+    // summaries below. prevSummary non-empty = the consolidating update
+    // (Task 3): ONE consolidated checkpoint replaces the stack.
+    summary = generateRaw(nexus::buildCompactionPrompt(cmsgs, prevSummary));
   } catch (...) {
-    Logger::log("Context compaction: summarizer call threw; falling back to "
-                "sliding window",
+    Logger::log("Context compaction: summarizer call threw; the caller "
+                "keeps its previous shape",
                 Logger::WARN, "llama_client");
     return "";
   }
@@ -2690,14 +2819,12 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
       summary.clear();
   }
   if (summary.empty()) {
-    Logger::log("Context compaction: empty/invalid summary; falling back to "
-                "sliding window",
+    Logger::log("Context compaction: empty/invalid summary; the caller "
+                "keeps its previous shape",
                 Logger::WARN, "llama_client");
     return "";
   }
 
-  std::lock_guard<std::mutex> lock(compactionMutex_);
-  compactionCache_[sessionId] = {summary, newestId};
   return summary;
 }
 
@@ -3360,12 +3487,18 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
   JobPumpHook jobPump;
   JobFdsHook jobFdsHook;
   JobDeadlineHook jobDeadlineHook;
+  JobPumpHook subagentPump;
+  JobFdsHook subagentFdsHook;
+  JobDeadlineHook subagentDeadlineHook;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     replySink = replySink_;
     jobPump = jobPump_;
     jobFdsHook = jobFdsHook_;
     jobDeadlineHook = jobDeadlineHook_;
+    subagentPump = subagentPump_;
+    subagentFdsHook = subagentFdsHook_;
+    subagentDeadlineHook = subagentDeadlineHook_;
   }
 
   // Container is std::list<InflightRequest>. List chosen because the
@@ -3404,6 +3537,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
     // event in the single wait below, so there is NO pump cadence and NO
     // polling: an idle job costs zero wakeups.
     if (jobPump) jobPump();
+    if (subagentPump) subagentPump();  // background children (Task 2)
 
     // 0.5 Appdata-stall expiry (shared with the external-drive path).
     handleAppdataExpiry(multi, replySink, turnSink);
@@ -3475,6 +3609,7 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
       }
       std::vector<int> jobFds;
       if (jobFdsHook) jobFdsHook(jobFds);
+      if (subagentFdsHook) subagentFdsHook(jobFds);
       for (int fd : jobFds) {
         if (extra.size() >= 16) break;  // curl_waitfd array sanity cap
         curl_waitfd w;
@@ -3497,6 +3632,12 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
       if (jobDeadlineHook) {
         long long jd = jobDeadlineHook();  // 0 = no staged-kill pending
         if (jd > 0 && jd < (long long)waitMs) waitMs = (int)jd;
+      }
+      if (subagentDeadlineHook) {
+        // Background children (Task 2): 0 = none live; otherwise the
+        // earliest child deadline caps the wait so their pump fires.
+        long long sd2 = subagentDeadlineHook();
+        if (sd2 > 0 && sd2 < (long long)waitMs) waitMs = (int)sd2;
       }
       {
         long long sd = appdataStallDeadlineMs(inflight);  // 0 = none live
@@ -3772,11 +3913,20 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
 
       bool shipped = false;
       if (req.cfgSnap.maxContextTokens > 0) {
+        // THE DURABLE CHECKPOINT (the memory-system fixes plan, Task 4) —
+        // the async twin of generate()'s block; identical semantics: the
+        // latest `compactions` row defines the shipped shape, covered
+        // rows excluded by id, ONE framed message replaces them, the
+        // shape survives restart (the table is the source).
         std::vector<nexus::CompactionMsg> cmsgs;
         cmsgs.reserve(history.size());
         for (const auto& msg : history)
           cmsgs.push_back({msg.id, msg.role, msg.content});
-        auto plan = nexus::planCompaction(cmsgs, req.cfgSnap.maxContextTokens,
+        nexus::ContextManager::CompactionRow ckpt;
+        bool haveCkpt = ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
+        std::vector<nexus::CompactionMsg> effective =
+            haveCkpt ? nexus::trimCovered(cmsgs, ckpt.coversId) : cmsgs;
+        auto plan = nexus::planCompaction(effective, req.cfgSnap.maxContextTokens,
                                         req.cfgSnap.reservedContextTokens,
                                         nexus::kKeepRecentVerbatim);
         if (plan.needed) {
@@ -3795,24 +3945,78 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             m.content = cm.content;
             overflowMsgs.push_back(std::move(m));
           }
+          // CONSOLIDATING UPDATE (Task 3): the previous checkpoint is
+          // embedded in the summarizer prompt.
+          const std::string prev = haveCkpt ? ckpt.summary : std::string();
           std::string summary =
-              compactedHistorySummary(req.sessionIdSnap, overflowMsgs);
-    resetWindowPeak();  // compaction: occupancy drops by design
-          if (!summary.empty()) {
-            Json::Value sumMsg;
-            sumMsg["role"] = "user";
-            sumMsg["content"] = std::string(nexus::kCompactionPrefix) + summary;
-            req.messages.append(sumMsg);
-            Logger::log("[compaction] summarized " +
-                            std::to_string(plan.toSummarize.size()) +
-                            " older message(s); shipping " +
-                            std::to_string(plan.recent.size()) + " verbatim",
-                        Logger::INFO, "llama_client");
-            if (auto info = infoSinkSnapshot())
-              info("compacted: keeping " +
-                   std::to_string(plan.recent.size()) +
-                   " most-recent message(s) verbatim");
+              compactedHistorySummary(req.sessionIdSnap, overflowMsgs, prev);
+          long long before = nexus::checkpointTokensEstimate(prev);
+          for (const auto& cm : plan.toSummarize)
+            before += nexus::estimateTokens(cm.content);
+          const long long after = nexus::checkpointTokensEstimate(summary);
+          // THE SMALLER-THAN-SHADOW GUARD (Task 3 + final review finding
+          // 2): baseline = prev + the new rows. THE PERSIST GATE
+          // (finding 4): the ship shape advances only when the row
+          // landed; resetWindowPeak only on a REAL compaction
+          // (finding 5).
+          if (!summary.empty() &&
+              nexus::summaryIsSmaller(summary, plan.toSummarize, prev)) {
+            const long long newCovers = plan.toSummarize.back().id;
+            if (ctxManager_->recordCompaction(req.sessionIdSnap, summary,
+                                              newCovers, before, after)) {
+              resetWindowPeak();  // the gauge drops to the compacted shape
+              ckpt.summary = summary;
+              ckpt.coversId = newCovers;
+              haveCkpt = true;
+              effective = nexus::trimCovered(cmsgs, newCovers);
+              Logger::log("[compaction] checkpoint recorded: covers_id=" +
+                              std::to_string(newCovers) + " tokens " +
+                              std::to_string(before) + "->" +
+                              std::to_string(after) + "; shipping " +
+                              std::to_string(effective.size()) + " verbatim",
+                          Logger::INFO, "llama_client");
+              // THE SUMMARY IS VISIBLE (the reference contract — the
+              // operator SEES what the context became): both Info rows
+              // paint in the transcript AND record for resume replay.
+              if (auto info = infoSinkSnapshot()) {
+                info("compacted " + std::to_string(plan.toSummarize.size()) +
+                     " row(s) (~" + std::to_string(before) +
+                     " tokens) — the context is now this summary:");
+                info(summary);
+              }
+            } else {
+              Logger::log("[compaction] checkpoint persist FAILED; shipping "
+                          "previous shape",
+                          Logger::WARN, "llama_client");
+            }
+          } else if (!summary.empty()) {
+            Logger::log("[compaction] checkpoint REFUSED: summary not "
+                        "smaller than the shadowed span; shipping previous "
+                        "shape",
+                        Logger::WARN, "llama_client");
+          } else if (auto info = infoSinkSnapshot()) {
+            // Twin parity with generate() (final review finding 6): the
+            // skipped-compaction Info reaches the live TUI path too.
+            info("compaction skipped: summarizer returned nothing (keeping "
+                 "the most-recent window verbatim)");
           }
+        }
+        if (haveCkpt) {
+          Json::Value sumMsg;
+          sumMsg["role"] = "user";
+          sumMsg["content"] = nexus::checkpointMessage(ckpt.summary);
+          req.messages.append(sumMsg);
+          for (const auto& cm : effective) {
+            Json::Value jsonMsg;
+            jsonMsg["role"] = cm.role;
+            jsonMsg["content"] = cm.content;
+            req.messages.append(jsonMsg);
+          }
+          shipped = true;
+        } else if (plan.needed) {
+          // COMPACTED-FAIL FALLBACK (final review finding 1): the
+          // trigger fired but no checkpoint resulted — ship the
+          // in-budget sliding window; compaction never fails the turn.
           for (const auto& cm : plan.recent) {
             Json::Value jsonMsg;
             jsonMsg["role"] = cm.role;
@@ -4410,11 +4614,17 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // manual validation/nudge machinery never runs. THE GUARD: envelope-
       // shaped content is a tool-call retry-intent (the manual-envelope
       // habit leaking as prose), never an answer — it falls to the manual
-      // machinery (salvage → nudge) instead.
+      // machinery (salvage → nudge) instead. THE STRUCTURAL GATE
+      // (2026-10-24, "no hacks" ruling): on the native transport the
+      /// reply channel is PROSE — a final reply NEVER OPENS WITH '{'
+      /// (opensWithBrace). Any brace-rooted content is a tool-call
+      /// emission in some dialect, complete or truncated. The nudge
+      /// loop below teaches the native mechanism; a model that means to
+      /// hand the user JSON fences it in markdown, per the contract.
       const bool nativeFinal =
           req.perRequestRotator->currentProvider().sendNativeTools &&
           req.tools.isArray() && !req.tools.empty() && !contentStr.empty() &&
-          !looksLikeToolCallEnvelope(contentStr);
+          !opensWithBrace(contentStr);
       if (nativeFinal) {
         Logger::log("[llm-branch] native final reply (prose, len=" +
                         std::to_string(contentStr.size()) + ")",
@@ -4692,6 +4902,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           } else {
             cr.description = d.get("description", "").asString();
             cr.prompt = d.get("prompt", "").asString();
+            cr.model = d.get("model", "").isString()
+                           ? d.get("model", "").asString()
+                           : std::string();
+            cr.background = d.get("background", false).isBool() &&
+                            d.get("background", false).asBool();
           }
           children.push_back(std::move(cr));
         }
@@ -4701,11 +4916,18 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                                   cr.description, "", 0, 0, false});
         std::map<std::string, std::string> byId;
         std::vector<nexus::SubagentRunner::ChildRequest> dispatch;
+        std::vector<nexus::SubagentRunner::ChildRequest> background;
         for (auto& cr : children) {
           if (cr.prompt.empty()) {
             byId[cr.callId] =
                 "Error: subagent requires non-empty 'description' and "
                 "'prompt' parameters";
+          } else if (cr.background) {
+            // BACKGROUND spawn (the 2026-10-26 plan, Task 2/3): the child
+            // is registered and driven by the registry's pump — the tool
+            // result returns IMMEDIATELY and the child settles later as a
+            // notice (the parent's turn closes meanwhile).
+            background.push_back(cr);
           } else {
             dispatch.push_back(cr);
           }
@@ -4714,6 +4936,16 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           auto waveResults =
               subagentRunner_->runParallel(dispatch, cancelRequested_);
           for (auto& wr : waveResults) byId[wr.callId] = wr.body;
+        }
+        if (!background.empty()) {
+          std::string bgErr;
+          const std::string launch =
+              subagentRunner_->runBackground(background, bgErr);
+          const std::string body = launch.empty()
+                                       ? ("Error: background subagent refused: " +
+                                          bgErr)
+                                       : launch;
+          for (auto& cr : background) byId[cr.callId] = body;
         }
         for (auto* e : subagentEntries) {
           const std::string body = byId.count(e->call.id)
@@ -4866,7 +5098,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // NudgePending — malformed envelope; nudge up to maxRetries=2.
   // ============================================================
   case InflightPhase::NudgePending: {
-    const int maxRetries = 4; // native-mode leaks need more correction rounds (operator 2026-10-20)
+    const int maxRetries = 8; // native-mode leaks need more correction rounds (operator 2026-10-24: budget 8)
     if (req.nudgeCount >= maxRetries) {
       // Synth-fallback: wrap raw text in a minimal envelope + WARN log.
       // Mirrors generate():1460-1536. Uses req.firstTurnRaw for the first-turn
@@ -4892,13 +5124,38 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       if (rawForEnvelope.empty()) {
         rawForEnvelope = "(no response)";
       } else {
-        // NATIVE + envelope-shaped exhaustion: the model repeatedly wrote
-        // its tool-call habit as text and never recovered. Shipping the
-        // raw garbage as the answer is worse than the honest error (the
-        // live 2026-10-17 report).
+        /// NATIVE + brace-rooted exhaustion: the model repeatedly wrote
+        /// its tool-call habit as text — any brace-rooted dialect
+        /// (envelope, collapsed entry, bare arguments, truncated) — and
+        /// never recovered. Shipping the raw garbage as the answer is
+        /// worse than the honest error (the live 2026-10-17 report; the
+        /// structural gate 2026-10-24 — one character rule, no
+        /// key-guessing).
         if (req.perRequestRotator->currentProvider().sendNativeTools &&
             req.tools.isArray() && !req.tools.empty() &&
-            looksLikeToolCallEnvelope(rawForEnvelope)) {
+            opensWithBrace(rawForEnvelope)) {
+          /// NEVER CLOSE ON AN UNCONSUMED STEER (the standing rule — the
+          /// interrupt and clean-close sites all drain; this abort path
+          /// dropped the steer instead, the live "steer never reached the
+          /// model on aborted turns" symptom). Drain exactly like the
+          /// sibling close sites: pending steers become the next user
+          /// messages, the turn re-arms with a fresh nudge budget, and
+          /// the model answers the steer next round.
+          if (steerPending() > 0) {
+            Json::Value echo;
+            echo["role"] = "assistant";
+            echo["content"] = req.content;  // what the model just sent
+            req.messages.append(echo);
+            const int n = drainSteers(req.messages);
+            if (n > 0) {
+              Logger::log("[async-abort] req=" + std::to_string(req.reqId) +
+                              " kept open: drained " + std::to_string(n) +
+                              " pending steer(s); re-arming",
+                          Logger::INFO, "llama_client");
+              req.phase = InflightPhase::BuildingBody;
+              return false;
+            }
+          }
           req.finalContent = makeErrorEnvelope(
               "Error: the model repeatedly wrote tool calls as plain text "
               "instead of using the tool-calling mechanism; turn aborted "
@@ -4959,7 +5216,19 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         }
         return true;
       }();
-      if (emptyMsgTrigger) {
+      /// NATIVE-MODE EXCLUSION (the sync twin at the empty_msg branch;
+      /// live 2026-10-22 13:38: the .content-dialect envelope classified
+      /// empty_msg in a NATIVE session and this branch taught the manual
+      /// envelope shape — re-seeding the habit the nudge exists to
+      /// correct). The envelope does not exist on the native transport:
+      /// empty_msg there is another tool-call retry-intent — the native
+      /// nudge below teaches the native mechanism instead.
+      const bool nativeTransport =
+          req.perRequestRotator->currentProvider().sendNativeTools &&
+          req.tools.isArray() && !req.tools.empty();
+      if (emptyMsgTrigger && !nativeTransport) {
+        Logger::log("[llm-nudge] msg=manual-empty-msg-teach", Logger::DEBUG,
+                    "llama_client");
         nudgeMsg = "Your previous envelope parsed but every messages[].message "
                    "was an empty string. Reply ONLY with the strict JSON object "
                    "{\"messages\":[{\"message\":\"<your non-empty text>\"}],"
@@ -4970,8 +5239,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                  req.tools.isArray() && !req.tools.empty()) {
         // NATIVE transport: never teach the envelope — the shape doesn't
         // exist on this path and re-teaching it seeds the confusion.
+        Logger::log("[llm-nudge] msg=native-mechanism", Logger::DEBUG,
+                    "llama_client");
         nudgeMsg = nativeToolsNudge();
       } else {
+        Logger::log("[llm-nudge] msg=manual-envelope-teach", Logger::DEBUG,
+                    "llama_client");
         nudgeMsg = "Your previous response was not valid JSON matching the required "
                    "envelope. Reply ONLY with the strict JSON object "
                    "{\"messages\":[{\"message\":\"<your text>\"}],\"tool_calls\":[]} "

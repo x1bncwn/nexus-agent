@@ -78,6 +78,23 @@ inline bool looksLikeToolCallEnvelope(const std::string& s) {
          s.find("\"messages\"") != std::string::npos;
 }
 
+/// NATIVE-FINAL STRUCTURAL GATE: on the native transport the reply
+/// channel is PROSE (prompts/native-output-format.md) — a final reply
+/// NEVER OPENS WITH '{'. Any brace-rooted content is a tool-call
+/// emission in some dialect, complete or truncated, keys known or not:
+/// the full envelope {"messages":...}, the collapsed entry
+/// {"id":...,"type":"shell"} (live 2026-10-22 16:18:11), the bare
+/// arguments {"bin":...,"args":...,"background":true} (live 2026-10-24),
+/// and every brace-rooted shape not yet seen route to the nudge, never
+/// to the reply channel. One character class, no key-guessing, no
+/// catalog probes, no parsing — truncation cannot dodge it the way it
+/// dodged the day's dialect-specific guards. A model that means to
+/// hand the user JSON fences it in markdown, per the native contract.
+inline bool opensWithBrace(const std::string& s) {
+  const std::size_t b = s.find_first_not_of(" \t\r\n");
+  return b != std::string::npos && s[b] == '{';
+}
+
 /// History hygiene: replace envelope-shaped raw text with a SHORT honest
 /// marker; everything else passes through unchanged (error-path strings
 /// and degenerate raw-text replies are recorded verbatim — we never
@@ -102,8 +119,12 @@ inline std::string sanitizeAssistantProse(const std::string& raw) {
 /// persisted assistant row stores clean text (joined messages[].message,
 /// "\n"-separated), not raw envelope JSON that getHistory would replay as
 /// noise. Non-envelope strings pass through the hygiene gate verbatim; a
-/// tool-call-only envelope (empty messages) yields the no-prose marker —
-/// never the raw envelope (that is the self-seeding shape).
+/// tool-call-only envelope (empty messages) yields EMPTY — never the raw
+/// envelope (that is the self-seeding shape) and never a placeholder
+/// string (operator ruling 2026-10-24: "we should never get this
+/// message" — the old "[tool-call turn — no prose reply]" marker
+/// polluted history until the model PARROTED it back as live output).
+/// Callers skip painting/recording empty replies.
 inline std::string extractReadableAssistantText(const std::string& envelopeStr) {
   if (envelopeStr.empty()) return "";
   Json::Value env;
@@ -113,6 +134,11 @@ inline std::string extractReadableAssistantText(const std::string& envelopeStr) 
     return sanitizeAssistantProse(envelopeStr);
   }
   if (!env.isMember("messages") || !env["messages"].isArray()) {
+    // A tool_calls-only object (no messages member) is a tool round —
+    // EMPTY, same as the empty-messages case below.
+    if (env.isMember("tool_calls") && env["tool_calls"].isArray() &&
+        !env["tool_calls"].empty())
+      return "";
     return sanitizeAssistantProse(envelopeStr);
   }
   std::string out;
@@ -124,9 +150,8 @@ inline std::string extractReadableAssistantText(const std::string& envelopeStr) 
     if (!out.empty()) out += "\n";
     out += piece;
   }
-  // Empty messages payload (tool-call-only turn) — fall back to a marker
-  // (NOT the raw envelope: that's the self-seeding shape).
-  return out.empty() ? "[tool-call turn — no prose reply]" : out;
+  // Tool-call-only round: no prose to show — EMPTY (the marker is dead).
+  return out;
 }
 
 }  // namespace nexus

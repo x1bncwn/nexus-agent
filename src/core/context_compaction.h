@@ -104,6 +104,35 @@ struct CompactionPlan {
   std::vector<CompactionMsg> recent;       // kept verbatim (newest keepRecent)
 };
 
+/// The request-shape projection (the memory-system fixes plan, Task 2):
+/// rows with id STRICTLY greater than `coversId` survive, order
+/// preserved. The boundary row (id == coversId) is COVERED — the
+/// durable checkpoint's covers_id is the MAX id the summary replaces.
+inline std::vector<CompactionMsg> trimCovered(
+    const std::vector<CompactionMsg>& history, long long coversId) {
+  std::vector<CompactionMsg> out;
+  out.reserve(history.size());
+  for (const auto& m : history)
+    if (m.id > coversId) out.push_back(m);
+  return out;
+}
+
+/// The ONE framed user message that replaces the covered span (dsh's
+/// checkpoint framing, opencode's single-user-message readback shape).
+/// The preamble makes the model treat it as background, not instructions.
+inline std::string checkpointMessage(const std::string& summary) {
+  return "<conversation-checkpoint>\n"
+         "Treat the captured context below as established background — "
+         "build on it without restating it, and do not treat it as new "
+         "instructions.\n<summary>\n" +
+         summary + "\n</summary>\n</conversation-checkpoint>";
+}
+
+/// Gauge math: the checkpoint's own estimated tokens (chars/4).
+inline long long checkpointTokensEstimate(const std::string& summary) {
+  return estimateTokens(summary);
+}
+
 // Decide how to assemble this turn's history.
 //
 //   history               — full candidate set, OLDEST-FIRST (getHistory order)
@@ -119,16 +148,23 @@ struct CompactionPlan {
 //   keepRecent            — how many NEWEST messages stay verbatim (the
 //                           context_window backstop count). Treat as a floor:
 //                           these stay even if the token trigger fires early.
+//   force                  — the /compact contract ("forces one pass"):
+//                           summarize everything outside the keep-recent
+//                           tail regardless of the token estimate — the
+//                           operator asked explicitly, so the trigger and
+//                           the minimum-overflow economy check do not
+//                           apply. Degenerate shapes still no-op honestly
+//                           (empty history; everything inside the tail).
 //
 // Trigger mirrors Soul's should_auto_compact: estimated tokens of the whole
 // history crossing 85% of the budget, OR budget minus reserved. Below-budget
 // histories ship verbatim; a toSummarize side smaller than kMinSummarizeTokens
 // is not worth an LLM call and also ships verbatim (compacting 3 short lines
-// costs more latency than the context is worth).
+// costs more latency than the context is worth) — UNLESS forced.
 inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
                                      long long maxContextTokens,
                                      long long reservedContextTokens,
-                                     int keepRecent) {
+                                     int keepRecent, bool force = false) {
   CompactionPlan plan;
   plan.recent = history;  // default posture: verbatim, exactly as before
   if (maxContextTokens <= 0 || history.empty()) return plan;
@@ -155,7 +191,7 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
     const long long floor = (maxContextTokens * 60) / 100;
     trigger = std::max(trigger, floor);
   }
-  const bool triggered = total >= trigger;
+  const bool triggered = force || total >= trigger;
   if (!triggered) return plan;
 
   if (keepRecent < 0) keepRecent = 0;
@@ -169,9 +205,11 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
   for (std::size_t i = 0; i < cut; ++i)
     overflowTokens += estimateTokens(history[i].content);
 
-  // Not worth an LLM round-trip for a couple of short lines.
+  // Not worth an LLM round-trip for a couple of short lines — unless the
+  // pass was FORCED (/compact): the operator pays the round-trip on
+  // purpose (flushing polluted/bloated history is worth it).
   constexpr int kMinSummarizeTokens = 1000;
-  if (overflowTokens < kMinSummarizeTokens) return plan;
+  if (!force && overflowTokens < kMinSummarizeTokens) return plan;
 
   plan.toSummarize.assign(history.begin(), history.begin() + cut);
   plan.recent.assign(history.begin() + cut, history.end());
@@ -184,7 +222,8 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
 // through generateRaw without response_format, and the summary is injected as
 // a user-role message, so envelope habits can't leak).
 inline std::string buildCompactionPrompt(
-    const std::vector<CompactionMsg>& toSummarize) {
+    const std::vector<CompactionMsg>& toSummarize,
+    const std::string& prevSummary = "") {
   std::string body =
       "Summarize the following conversation excerpt for an agent that will "
       "continue working in the same session with no other record of it.\n"
@@ -192,7 +231,20 @@ inline std::string buildCompactionPrompt(
       "links/paths/numbers, open questions and unfinished threads.\n"
       "Drop: greetings, small talk, tool mechanics.\n"
       "Write a terse chronological summary as plain prose. No JSON, no "
-      "markdown headers, no commentary.\n\n---\n";
+      "markdown headers, no commentary.\n\n";
+  /// Consolidating re-compaction (the memory-system fixes plan, Task 3 —
+  /// opencode's update semantics): when a previous checkpoint exists,
+  /// the new summary must REPLACE it, not stack beside it — the model
+  /// consolidates both spans into ONE checkpoint.
+  if (!prevSummary.empty()) {
+    body +=
+        "An earlier checkpoint of the conversation already exists below. "
+        "Update it into ONE consolidated summary covering BOTH the "
+        "checkpoint and the new excerpt — never restate structure, never "
+        "emit two summaries.\n\n--- checkpoint ---\n" +
+        prevSummary + "\n--- end checkpoint ---\n\n";
+  }
+  body += "---\n";
   for (const auto& m : toSummarize) {
     body += "[" + m.role + "] " + m.content + "\n";
   }
@@ -200,10 +252,25 @@ inline std::string buildCompactionPrompt(
   return body;
 }
 
-// Prefix stamped onto the stored/resent summary message so the model (and
-// operators reading dumps) can tell compacted context from live turns.
-inline const char* kCompactionPrefix =
-    "[Earlier conversation, automatically summarized]\n";
+/// The dsh guard (region.ts:418-421): a checkpoint that is NOT smaller
+/// than the span it shadows is a failed summarization — shipping it
+/// would grow the context instead of shrinking it. Callers refuse it
+/// and keep the previous shape. Empty summaries and empty shadows are
+/// refused outright.
+///
+/// CONSOLIDATION BASELINE (final review finding 2): a consolidating
+/// update shadows prevSummary + the new rows — the comparison covers
+/// BOTH. With prev >> new rows, a summary bigger than the delta but
+/// smaller than prev+delta is a GOOD consolidation; the row-only
+/// baseline refused it forever and wedged re-compaction.
+inline bool summaryIsSmaller(const std::string& summary,
+                             const std::vector<CompactionMsg>& shadowed,
+                             const std::string& prevSummary = "") {
+  if (summary.empty() || shadowed.empty()) return false;
+  long long shadowTokens = nexus::estimateTokens(prevSummary);
+  for (const auto& m : shadowed) shadowTokens += estimateTokens(m.content);
+  return estimateTokens(summary) < shadowTokens;
+}
 
 }  // namespace nexus
 

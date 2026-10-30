@@ -38,6 +38,9 @@ struct LlamaConfig {
   std::vector<std::string> apiKeys;   // legacy pool (one URL, multiple keys); superseded by `providers` when non-empty
   std::vector<Provider> providers;    // multi-provider pool; when non-empty, used for 429 rotation across providers
   std::string model;
+  /// Rotation-wide default for Provider::catalogProvider (a provider block
+  /// overrides): the models.dev provider id this pool serves.
+  std::string catalogProvider;
   // double, not float — see Provider's comment: floats widen to ugly
   // decimal artifacts ("0.949999988079071") that upstreams reject.
   double temperature = 0.2;
@@ -250,6 +253,13 @@ public:
   void setJobPump(JobPumpHook hook);
   void setJobFdsCollector(JobFdsHook hook);
   void setJobDeadlineProvider(JobDeadlineHook hook);
+  /// Background-subagent hooks (the 2026-10-26 plan, Task 2) — the same
+  /// triple the jobs use: pump at the loop top, fds + deadline in the
+  /// single wait. The runner is worker-owned; the hooks fire on the
+  /// worker thread.
+  void setSubagentPump(JobPumpHook hook);
+  void setSubagentFdsCollector(JobFdsHook hook);
+  void setSubagentDeadlineProvider(JobDeadlineHook hook);
   InfoSink infoSinkSnapshot() const;
 
   // Rate limiting
@@ -464,25 +474,23 @@ private:
                           const ControlSink& controlSink,
                           const TurnSink& turnSink, bool external);
 
-  // === Context compaction summary cache (context_compaction.h) ==========
-  // Keyed by session id; an entry survives until the overflow it covers
-  // grows (newest summarized row id changes), then it is recomputed once
-  // and reused by every subsequent turn until that happens again. Guarded
-  // by compactionMutex_ — the sync generate() path and the async batch loop
-  // can both reach the summarizer.
-  struct CompactionCacheEntry {
-    std::string summary;
-    long long coversId = -1;  // newest db row id folded into `summary`
-  };
-  std::mutex compactionMutex_;
-  std::map<std::string, CompactionCacheEntry> compactionCache_;
+  // (The in-memory compaction summary cache is RETIRED — the
+  // `compactions` table is the durable source (the memory-system fixes
+  // plan, Task 6): request-build reads latestCompaction() and the shape
+  // survives restart; the old std::map died with the process and left
+  // forced /compact a no-op.)
 
  public:
   // Cached-or-fresh plain-text summary of `overflow` (oldest-first rows) for
   // a session. Returns "" when summarization failed or produced nothing —
   // the caller MUST fall back to the plain sliding window on "".
+  // `prevSummary` non-empty = the CONSOLIDATING UPDATE (the
+  // memory-system fixes plan, Task 3): the previous checkpoint is
+  // embedded so the model returns ONE consolidated summary covering
+  // both spans — never a stack.
   std::string compactedHistorySummary(const std::string& sessionId,
-                                      const std::vector<Message>& overflow);
+                                      const std::vector<Message>& overflow,
+                                      const std::string& prevSummary = "");
 
  private:
   std::shared_ptr<ContextManager> ctxManager_;
@@ -515,6 +523,9 @@ private:
   JobPumpHook jobPump_;
   JobFdsHook jobFdsHook_;
   JobDeadlineHook jobDeadlineHook_;
+  JobPumpHook subagentPump_;
+  JobFdsHook subagentFdsHook_;
+  JobDeadlineHook subagentDeadlineHook_;
 
   // Steer queue (see steer() above) — own mutex; the generate() loop drains
   // it without touching mutex_, so no interaction with config locks.

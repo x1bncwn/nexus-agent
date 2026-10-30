@@ -49,6 +49,10 @@ void applyProviderBlock(const Json::Value& p, nexus::Provider& prov,
   prov.apiKey = p.get("api_key", p.get("key", prov.apiKey)).asString();
   prov.model = p.get("model", tld.model.empty() ? prov.model : tld.model)
                    .asString();
+  // models.dev linkage: explicit id wins; empty falls back to the provider's
+  // `name` at resolution time (never to the API URL).
+  prov.catalogProvider =
+      p.get("catalog_provider", tld.catalogProvider).asString();
   if (p.isMember("temperature")) prov.temperature = p["temperature"].asDouble();
   else prov.temperature = tld.temperature;
   if (p.isMember("top_p")) prov.topP = p["top_p"].asDouble();
@@ -123,6 +127,8 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
   cfg.apiUrl = inf.get("api_url", inf.get("url", cfg.apiUrl)).asString();
   cfg.apiKey = inf.get("api_key", cfg.apiKey).asString();
   cfg.model = inf.get("model", cfg.model).asString();
+  cfg.catalogProvider =
+      inf.get("catalog_provider", cfg.catalogProvider).asString();
   if (inf.isMember("temperature")) cfg.temperature = inf["temperature"].asDouble();
   if (inf.isMember("top_p")) cfg.topP = inf["top_p"].asDouble();
   if (inf.isMember("top_k")) cfg.topK = inf["top_k"].asInt();

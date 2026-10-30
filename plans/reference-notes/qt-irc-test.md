@@ -1,0 +1,100 @@
+# qt-irc-test reference notes (2026-10-24)
+
+Proven designs in ~/claude/qt-irc-test that nexus-agent already ports or
+should port. File paths are qt-irc-test-relative; nexus-agent equivalents
+noted. Keep current — this is the durable record, not a chat summary.
+
+## ToolManager (src/bot/tool_manager.{h,cpp}) — PORTED
+
+- tools.json declares name/description/parameters/handler per tool; the
+  .so for each tool is dlopen'd (loadToolLibrary), symbols resolved via
+  dlsym (`execute`, optional `setScript` for multi-script bridges).
+- reload() short-circuits on tools.json mtime; force=true re-resolves
+  symbols after a .so rebuild with no config touch (ReloadReport carries
+  loadedNames/failedNames/skippedUnchanged). A bad config leaves the
+  previous tool set intact (atomic swap under mutex_).
+- executeTool schema-validates args, injects host into a declared
+  `server` property when the caller omitted it, and adminOnly gates the
+  model-visible catalog (getToolsJson(isAdmin)).
+- nexus-agent: src/tools/tool_manager.{h,cpp} + tool_abi.h add the
+  dlopen ABI with optional setters (context manager, job registry,
+  skill manager, ask handler). PORT COMPLETE.
+
+## Skill manager (src/bot/skill_manager.{h,cpp}) — PORTED
+
+- SKILL.md frontmatter (name/description) parsed into a catalog; bodies
+  load on demand — the two-phase contract (catalog in the system prompt,
+  body via the skill tool). nexus-agent: src/tools/skill_manager.{h,cpp}.
+  PORT COMPLETE.
+
+## MessageBuffer (src/ui/messagebuffer.{h,cpp}) — PORTED, then exceeded
+
+- Buffers keyed by (server, channel); QVector<RawMessage> + a cached
+  formatted QString + a dirty flag; format-on-dirty; markDirty per
+  mutation site. nexus-agent's TranscriptBuffer generalizes this: parts
+  keyed by id, styledWindowRows as the viewport read. PORT COMPLETE.
+
+## Memory system — THE GAP (src/bot/memory_seed.{h,cpp},
+src/bot/memory_writer.{h,cpp}, memory_seed_helpers.cpp)
+
+Nexus-agent has agent_memory (KV: set/get/list/delete, session-scoped)
+but NONE of the distill/condense machinery. This is the known gap
+(handoff queue item 4 — memory-system gap analysis). The qt-irc-test
+design, in full:
+
+- **Live writer** (memory_writer.h): writeMemoryNote INSERTs into
+  irc_<host>_memory with source tags — session-start / periodic /
+  shutdown / operator / model — plus nick, sessionId, epoch timestamp,
+  and a denormalized UTC date. Steady-clock lastWrite stamped on
+  success so callers can report note age.
+- **Distill worker** (memory_seed.h MemorySeedWorker): background
+  thread; loop = getNextUndistilledSession (oldest session not yet in
+  the distill_ledger) → getHistory(full) → buildDistillPrompt →
+  generateRaw (SAME provider rotation + 429 retry as the live path —
+  no separate client) → parseDistillJsonChecked → classifyDistillFacts
+  → inserts; marks the session distilled even on zero facts so it
+  never re-pick-loops. Catches up, then idles 60s.
+- **buildDistillPrompt**: spec-pinned header + turn rows (newest at
+  bottom, order preserved from input) + closing rule; optional
+  knownFacts section renders already-stored facts as a do-not-restate
+  list so re-distill passes emit the empty list or byte-identical
+  restatements instead of paraphrased duplicates (observed live
+  2026-08-23).
+- **parseDistillJsonChecked** (two-layer, mirrors the chat envelope
+  gate): structural (JSON array) then strict schema (every item exactly
+  fact + source_hint, additionalProperties false) — all-or-nothing.
+  Quality floors (2-alnum) skip individual items, not the body.
+- **classifyDistillFacts**: NEW / BYTE-IDENTICAL / VARIANT against
+  already-stored rows (normalized-content keyed); variants DELETE the
+  old row FIRST then INSERT the new one — the order matters because a
+  partial UNIQUE index on content_norm makes INSERT-then-DELETE lose
+  the new row to OR-IGNORE collision (the live IGNORE-spam root cause).
+- **Condense pass** (runCondensePass, same worker, interval-cadence):
+  builds a condense prompt over ALL stored distill rows with their ids;
+  the provider returns an explicit action list (delete/update/add by id)
+  validated by parseCondenseActions under a strict anyOf grammar
+  (schemas/condense.json); worker applies under unknown-id-ignore +
+  a destructive-action cap.
+- **Ledger** (context_manager): distill_ledger tracks per-session
+  distilled state + lastDistilledId (MAX(h.id) distilled this pass) so
+  only genuinely new turns re-enter the queue.
+
+## Portable to nexus-agent (recommendation)
+
+1. Distill/condense machinery against agent_memory + conversation_
+   history: the ledger, the two-layer parse gates, the classify rules,
+   and the delete-before-insert variant discipline all transfer
+   directly. The worker would ride the existing actor mailbox instead
+   of a raw thread (or a deliberate, documented worker thread per the
+   2026-10-23 guidance).
+2. Known-facts section in EVERY re-pass prompt (cheap, kills paraphrase
+   duplication).
+3. Source tags on memory rows (operator/model/periodic/…) — agent_
+   memory's bare KV has no provenance today.
+
+## Tests (qt-irc-test)
+
+tests/test_memory.cpp + test_memory_seed.cpp pin the writer, the prompt
+shapes, both parse gates, and classifyDistillFacts — all pure-logic, no
+Qt in the include graph (forward-declared Message/MemoryRow so test TUs
+stay light). Mirror this split when porting.

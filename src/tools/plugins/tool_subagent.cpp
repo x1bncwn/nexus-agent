@@ -51,8 +51,24 @@ class SubagentTool {
     const std::string model =
         args.isMember("model") && args["model"].isString()
             ? args["model"].asString() : std::string();
+    // BACKGROUND spawn (the 2026-10-26 plan, Task 2/3): the child is
+    // registered and driven by the registry's pump — the tool returns
+    // IMMEDIATELY and the child settles later as a notice. The parent's
+    // turn closes while the child keeps working.
+    const bool background = args.isMember("background") &&
+                            args["background"].isBool() &&
+                            args["background"].asBool();
     std::string err;
-    std::string result = g_runner->run(args["description"].asString(),
+    if (background) {
+      SubagentRunner::ChildRequest req;
+      req.description = args["description"].asString();
+      req.prompt = args["prompt"].asString();
+      req.model = model;
+      const std::string result = g_runner->runBackground({req}, err);
+      if (result.empty()) return "Error: " + err;
+      return result;
+    }
+    const std::string result = g_runner->run(args["description"].asString(),
                                       args["prompt"].asString(), model, err);
     if (result.empty()) return "Error: " + err;
     return result;

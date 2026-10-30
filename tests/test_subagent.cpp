@@ -827,6 +827,185 @@ void test_output_surfacing_bounds() {
   std::filesystem::current_path(pre);
 }
 
+/// Task 1 of the 2026-10-26 plan: the CHILD EVENT LANE. A child's
+/// reasoning deltas, tool rounds, and settle are streamed to a per-child
+/// sink, EVERY event tagged with the child's session id — the streams
+/// the one-shot runner suppresses today. Pinned end-to-end against
+/// MODE=sublane (reasoning + a manual-envelope shell call + final).
+void test_child_event_lane() {
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+
+  pid_t srv = spawnFakeServer(8095, "sublane");
+  waitServerReady(8095);
+
+  const std::string db = (std::filesystem::temp_directory_path() /
+                          ("nx-lane-" + std::to_string(::getpid()) + ".db"))
+                             .string();
+  std::filesystem::remove(db);
+  auto ctx = std::make_shared<ContextManager>(db);
+  ctx->touchSession("parent");
+  LlamaConfig cfg;
+  cfg.apiUrl = "http://127.0.0.1:8095/v1/chat/completions";
+  cfg.apiKey = "test";
+  cfg.model = "loadtest/fake";
+  cfg.stream = true;
+  SubagentRunner runner(ctx, nullptr, cfg);
+  runner.setSession("parent");
+  runner.setMaxParallel(1);
+  runner.setMaxDepth(1);
+  runner.setSystemPromptProvider([] { return std::string("sys"); });
+
+  /// Collect every ChildEvent; assert the full ordered sequence.
+  std::mutex m;
+  std::vector<SubagentRunner::ChildEvent> events;
+  runner.setChildEventSink([&](const SubagentRunner::ChildEvent& ev) {
+    std::lock_guard<std::mutex> lk(m);
+    events.push_back(ev);
+  });
+
+  std::atomic<bool> noCancel{false};
+  std::vector<SubagentRunner::ChildRequest> cs = {
+      {"c0", "lane test", "go work", "http://127.0.0.1:8095/v1/chat/completions"}};
+  auto results = runner.runParallel(cs, noCancel);
+  CHECK(results.size() == 1);
+  CHECK(results[0].ok);
+
+  std::lock_guard<std::mutex> lk(m);
+  CHECK(!events.empty());
+  // Every event carries the SAME non-empty child session id.
+  std::string childSession;
+  for (const auto& ev : events) {
+    CHECK(!ev.childSession.empty());
+    if (childSession.empty()) childSession = ev.childSession;
+    CHECK(ev.childSession == childSession);
+  }
+  // The ordered shape: Reason ... ToolStart ... ToolEnd ... Settled (the
+  // final reasoning round streams between ToolEnd and Settled).
+  auto firstReason = std::find_if(events.begin(), events.end(), [](auto& e) {
+    return e.kind == SubagentRunner::ChildEvent::Kind::Reason; });
+  auto toolStart = std::find_if(events.begin(), events.end(), [](auto& e) {
+    return e.kind == SubagentRunner::ChildEvent::Kind::ToolStart; });
+  auto toolEnd = std::find_if(events.begin(), events.end(), [](auto& e) {
+    return e.kind == SubagentRunner::ChildEvent::Kind::ToolEnd; });
+  auto settled = std::find_if(events.begin(), events.end(), [](auto& e) {
+    return e.kind == SubagentRunner::ChildEvent::Kind::Settled; });
+  CHECK(firstReason != events.end());
+  CHECK(toolStart != events.end());
+  CHECK(toolEnd != events.end());
+  CHECK(settled != events.end());
+  CHECK(firstReason < toolStart);
+  CHECK(toolStart < toolEnd);
+  CHECK(toolEnd < settled);
+  // Reason deltas carry the stream text; tool events carry the tool name.
+  CHECK(firstReason->text.find("planning the lane work") != std::string::npos);
+  CHECK(toolStart->tool.name == "shell");
+
+  kill(srv, SIGKILL);
+  ::waitpid(srv, nullptr, 0);
+  std::filesystem::current_path(pre);
+}
+
+/// Task 2 of the 2026-10-26 plan: BACKGROUND children. runBackground
+/// registers children and returns IMMEDIATELY (the parent turn closes);
+/// the registry drives them to completion via pump steps (the engine's
+/// wake hooks stand in for the manual loop here); each settle emits a
+/// Settled ChildEvent AND a settle NOTICE (the next-user-message
+/// contract). Cancellation kills every live child.
+void test_run_background() {
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+
+  pid_t srv = spawnFakeServer(8096, "subparallel");
+  waitServerReady(8096);
+
+  const std::string db = (std::filesystem::temp_directory_path() /
+                          ("nx-bg-" + std::to_string(::getpid()) + ".db"))
+                             .string();
+  std::filesystem::remove(db);
+  auto ctx = std::make_shared<ContextManager>(db);
+  ctx->touchSession("parent");
+  LlamaConfig cfg;
+  cfg.apiUrl = "http://127.0.0.1:8096/v1/chat/completions";
+  cfg.apiKey = "test";
+  cfg.model = "loadtest/fake";
+  cfg.stream = true;
+  SubagentRunner runner(ctx, nullptr, cfg);
+  runner.setSession("parent");
+  runner.setMaxParallel(2);
+  runner.setMaxDepth(1);
+  runner.setSystemPromptProvider([] { return std::string("sys"); });
+
+  std::mutex m;
+  std::vector<SubagentRunner::ChildEvent> laneEvents;
+  std::vector<std::string> notices;
+  runner.setChildEventSink([&](const SubagentRunner::ChildEvent& ev) {
+    std::lock_guard<std::mutex> lk(m);
+    laneEvents.push_back(ev);
+  });
+  runner.setSettleSink([&](const std::string& notice) {
+    std::lock_guard<std::mutex> lk(m);
+    notices.push_back(notice);
+  });
+
+  // Returns IMMEDIATELY — the children (2s each, 3 of them, 2 lanes)
+  // are still live.
+  std::string err;
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string result = runner.runBackground(
+      {{"b0", "bg zero", "go", "http://127.0.0.1:8096/v1/chat/completions"},
+       {"b1", "bg one", "go", "http://127.0.0.1:8096/v1/chat/completions"},
+       {"b2", "bg two", "go", "http://127.0.0.1:8096/v1/chat/completions"}},
+      err);
+  const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  CHECK(!result.empty());
+  CHECK(result.find("background") != std::string::npos);
+  CHECK(wall < 500);  // immediate return; children still streaming
+  CHECK(runner.hasBackground());
+
+  // Drive the registry with pump steps (the engine's hooks do this in
+  // production): 2 lanes x ~2s + 1 promoted child ≈ ≤ 6s of pumping.
+  for (int i = 0; i < 400 && runner.hasBackground(); ++i) {
+    runner.pumpBackground();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  CHECK(!runner.hasBackground());  // everything settled
+
+  {
+    std::lock_guard<std::mutex> lk(m);
+    // One notice per child, each carrying the child's result tail.
+    CHECK(notices.size() == 3);
+    for (const auto& n : notices)
+      CHECK(n.find("subchild reply") != std::string::npos);
+    // The lane saw the settles too (the child buffers park on them).
+    const size_t settled = std::count_if(
+        laneEvents.begin(), laneEvents.end(), [](const auto& e) {
+          return e.kind == SubagentRunner::ChildEvent::Kind::Settled;
+        });
+    CHECK(settled == 3);
+  }
+
+  // Cancellation: a second background batch killed mid-flight.
+  const std::string r2 = runner.runBackground(
+      {{"b3", "bg three", "go", "http://127.0.0.1:8096/v1/chat/completions"},
+       {"b4", "bg four", "go", "http://127.0.0.1:8096/v1/chat/completions"}},
+      err);
+  CHECK(!r2.empty());
+  CHECK(runner.hasBackground());
+  runner.cancelAllBackground("operator interrupt");
+  for (int i = 0; i < 50 && runner.hasBackground(); ++i) {
+    runner.pumpBackground();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  CHECK(!runner.hasBackground());
+
+  kill(srv, SIGKILL);
+  ::waitpid(srv, nullptr, 0);
+  std::filesystem::current_path(pre);
+}
+
 }  // namespace
 
 int main() {
@@ -841,6 +1020,8 @@ int main() {
   test_engine_grouping();
   test_attribution_prefix();
   test_output_surfacing_bounds();
+  test_child_event_lane();
+  test_run_background();
   if (failures > 0) {
     std::printf("subagent: %d failure(s)\n", failures);
     return 1;

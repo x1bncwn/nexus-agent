@@ -134,7 +134,7 @@
     },
     {
       "name": "remember",
-      "description": "Write the current session's memories are where the model tucks durable facts the TUI/session start re-injects. Args: {action: set|get|list|clear, key?, value?}",
+      "description": "Store and recall durable facts the TUI re-injects into the system prompt at session start. Scope: WITHOUT a `scope` arg the fact is GLOBAL (the shared \"main\" scope \u2014 visible to every session); pass scope: \"<session-id>\" to write a session-local fact instead. Args: {action: set|get|list|clear, key?, value?, scope?}",
       "handler": "libtool_remember.so",
       "admin_only": false,
       "parameters": {
@@ -157,6 +157,10 @@
           "value": {
             "description": "memory value (needed for set)",
             "type": "string"
+          },
+          "scope": {
+            "description": "optional scope: omit for the GLOBAL \"main\" scope (the default, visible across sessions); pass a session id for a session-local fact",
+            "type": "string"
           }
         },
         "required": [],
@@ -165,7 +169,7 @@
     },
     {
       "name": "shell",
-      "description": "Run commands directly via execvp (NO shell). Shapes \u2014 send EXACTLY ONE: {\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]} (one command); {\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",\"x\"]]} (unix |: each stage's stdout feeds the next's stdin — CONCURRENT, only for literal piping like curl | grep); {\"sequence\":[[\"cmake\",\"--build\",\"build\"],[\"ctest\",\"--test-dir\",\"build\"]]} (unix &&: stages run one after another, stop on first failure, outputs concatenate — use this for build → test → verify chains). A free-form `command` string is rejected by design (no shell). Anything with `||`, `&&`, `;`, redirects, or globbing must be decomposed into these shapes first.",
+      "description": "Run commands directly via execvp (NO shell). Shapes \u2014 send EXACTLY ONE: {\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]} (one command); {\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",\"x\"]]} (unix |: each stage's stdout feeds the next's stdin \u2014 CONCURRENT, only for literal piping like curl | grep); {\"sequence\":[[\"cmake\",\"--build\",\"build\"],[\"ctest\",\"--test-dir\",\"build\"]]} (unix &&: stages run one after another, stop on first failure, outputs concatenate \u2014 use this for build \u2192 test \u2192 verify chains). A free-form `command` string is rejected by design (no shell). Anything with `||`, `&&`, `;`, redirects, or globbing must be decomposed into these shapes first.",
       "handler": "libtool_shell.so",
       "admin_only": false,
       "parameters": {
@@ -422,12 +426,16 @@
     },
     {
       "name": "subagent",
-      "description": "Launch a one-shot subagent (child agent) for a delegated task. It inherits your conversation history up to your last complete turn and runs with its own tool budget (it cannot ask the user questions or spawn further subagents). Use for self-contained work: broad code searches, multi-file analysis, drafting. Args: {\"description\": string, \"prompt\": string, \"model\"?: string}. Returns the child's final reply text.",
+      "description": "Launch a subagent (child agent) for a delegated task. It inherits your conversation history up to your last complete turn and runs with its own tool budget (it cannot ask the user questions or spawn further subagents). Use for self-contained work: broad code searches, multi-file analysis, drafting. Args: {\"description\": string, \"prompt\": string, \"model\"?: string, \"background\"?: boolean}. Returns the child's final reply text. With background:true the child runs detached: the call returns immediately, the child keeps working while you continue, and each finished child arrives later as a notice carrying its result (you will be notified automatically — do NOT poll).",
       "handler": "libtool_subagent.so",
       "admin_only": false,
       "parameters": {
         "type": "object",
         "properties": {
+          "background": {
+            "type": "boolean",
+            "description": "true: run detached — the call returns immediately and the child's result arrives later as a notice (do not poll)."
+          },
           "description": {
             "type": "string",
             "description": "A short (3-5 word) description of the delegated task, for display."

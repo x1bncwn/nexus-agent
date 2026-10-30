@@ -35,6 +35,35 @@ void sweepStaleReplySpills() {
 }
 }  // namespace
 
+void SubagentRunner::wireChildEventLaneTo(
+    LlamaClient& childClient, const std::string& childSession,
+    const std::string& description, bool background,
+    const std::function<void(const ChildEvent&)>& sink) {
+  if (!sink) return;
+  LlamaClient::StreamSink stream;
+  stream.onReasoning = [sink, childSession, description, background](
+                           const std::string& delta) {
+    ChildEvent ev;
+    ev.kind = ChildEvent::Kind::Reason;
+    ev.childSession = childSession;
+    ev.description = description;
+    ev.background = background;
+    ev.text = delta;
+    sink(ev);
+  };
+  stream.onText = [sink, childSession, description, background](
+                      const std::string& delta) {
+    ChildEvent ev;
+    ev.kind = ChildEvent::Kind::Text;
+    ev.childSession = childSession;
+    ev.description = description;
+    ev.background = background;
+    ev.text = delta;
+    sink(ev);
+  };
+  childClient.setStreamSink(std::move(stream));
+}
+
 SubagentRunner::SubagentRunner(std::shared_ptr<ContextManager> ctx,
                                std::shared_ptr<SkillManager> skills,
                                LlamaConfig parentConfig,
@@ -264,6 +293,17 @@ std::string SubagentRunner::run(const std::string& description,
   childTools->setSkillManager(skills_);
   childTools->setJobRegistry(nullptr);
   childTools->setPluginLibDir(pluginLibDir_);
+  /// The child's gate: the SAME gated tools as the parent's, but the
+  /// VERDICT comes from the parent's channel (the operator is asked in
+  /// the parent session — opencode's contract).
+  if (!gatedTools_.empty()) childTools->setGatedTools(gatedTools_);
+  if (permissionForwarder_) {
+    childTools->setPermissionHandler(
+        [fn = permissionForwarder_, child, description](
+            const std::string& toolName, const Json::Value& args) {
+          return fn(toolName, args, child, description);
+        });
+  }
   {
     const std::string childManifest = pluginLibDir_ + "/../child-tools.json";
     auto rep = childTools->loadFromFile(childManifest, /*force=*/true);
@@ -287,10 +327,30 @@ std::string SubagentRunner::run(const std::string& description,
   childClient.setSessionId(child);
   if (systemPromptProvider_)
     childClient.setSystemPrompt(systemPromptProvider_());
-  if (toolEventForwarder_)
+  // Tool events fan out to BOTH lanes: the parent's inline gutter rows
+  // (the legacy forwarder) and the per-child event lane (tagged).
+  if (childEventSink_) {
+    auto toolSink = toolEventForwarder_;
+    auto childSink = childEventSink_;
+    childClient.setToolEventSink(
+        [toolSink, childSink, child, description](
+            const LlamaClient::ToolEvent& ev) {
+          if (toolSink) toolSink(ev);
+          ChildEvent ce;
+          ce.kind = ev.start ? ChildEvent::Kind::ToolStart
+                              : ChildEvent::Kind::ToolEnd;
+          ce.childSession = child;
+          ce.description = description;
+          ce.tool = ev;
+          childSink(ce);
+        });
+    wireChildEventLaneTo(childClient, child, description,
+                         /*background=*/false, childEventSink_);
+  } else if (toolEventForwarder_) {
     childClient.setToolEventSink(toolEventForwarder_);
-  // stream/reply sinks stay unset: the child streams nowhere (the parent
-  // sees one final result).
+  }
+  // The reply sink stays unset: the final body returns through the tool
+  // result; the lane carries the streaming half.
 
   std::string result = childClient.generate(prompt);
   if (result.empty()) {
@@ -320,12 +380,20 @@ std::string SubagentRunner::run(const std::string& description,
   std::string body = boundedReplyWithSpill(decoded, &spill);
   if (decodedReplyIsEmpty(decoded))
     body = "(subagent returned no output)";
+  if (childEventSink_) {
+    ChildEvent settled;
+    settled.kind = ChildEvent::Kind::Settled;
+    settled.childSession = child;
+    settled.description = description;
+    settled.text = body;
+    childEventSink_(settled);
+  }
   return "Subagent '" + description + "' completed.\n\n" + body;
 }
 
 
-// === P3 parallel children ====================================================
-//
+/// P3 parallel children: the union-pump engine over externally-driven
+/// child instances (see LlamaClient's external-drive API).
 // One union pump over externally-driven child instances (see
 // LlamaClient's external-drive API): waves of maxParallel_, zero new
 // threads, no mailbox admission. The caller (the engine's tool round)
@@ -342,6 +410,9 @@ std::unique_ptr<LlamaClient> beginChild(
     const std::string& pluginLibDir,
     const std::function<std::string()>& systemPromptProvider,
     const std::function<void(const LlamaClient::ToolEvent&)>& forwarder,
+    const std::function<void(const SubagentRunner::ChildEvent&)>& childSink,
+    const SubagentRunner::PermissionFn& permissionForwarder,
+    const std::vector<std::string>& gatedTools,
     const std::string& childSession, std::string* error) {
   // Session prep (touch/seq/depth/history copy) happened in
   // prepChildSession — the caller owns it (C1/C2 fix).
@@ -351,11 +422,24 @@ std::unique_ptr<LlamaClient> beginChild(
   childTools->setSkillManager(skills);
   childTools->setJobRegistry(nullptr);
   childTools->setPluginLibDir(pluginLibDir);
+  /// The child's gate: the parent's gated-tool list, with the VERDICT
+  /// coming from the parent's channel (the operator is asked in the
+  /// parent session — opencode's contract).
+  if (!gatedTools.empty()) childTools->setGatedTools(gatedTools);
+  if (permissionForwarder) {
+    const std::string description = req.description;
+    childTools->setPermissionHandler(
+        [fn = permissionForwarder, childSession, description](
+            const std::string& toolName, const Json::Value& args) {
+          return fn(toolName, args, childSession, description);
+        });
+  }
   childTools->loadFromFile(pluginLibDir + "/../child-tools.json",
                           /*force=*/true);
 
   auto client = std::make_unique<LlamaClient>();
   LlamaConfig cfg = parentConfig;
+  if (!req.model.empty()) cfg.model = req.model;
   if (!req.testApiUrl.empty()) cfg.apiUrl = req.testApiUrl;
   client->init(cfg);
   client->loadSchema("schemas/default.json");
@@ -364,15 +448,36 @@ std::unique_ptr<LlamaClient> beginChild(
   client->setToolManager(childTools);
   client->setSessionId(childSession);
   if (systemPromptProvider) client->setSystemPrompt(systemPromptProvider());
-  if (forwarder) {
+  if (forwarder || childSink) {
     // Attribution prefix (spec: "[<desc ~24>]" on the existing gutter row
     // shape — no new widget): interleaved parallel children stay readable.
+    const std::string description = req.description;
+    const bool background = req.background;
     std::string tag = truncateUtf8(req.description, 24);
-    client->setToolEventSink([forwarder, tag](const LlamaClient::ToolEvent& ev) {
-      LlamaClient::ToolEvent e2 = ev;
-      e2.name = "[" + tag + "] " + ev.name;
-      forwarder(e2);
-    });
+    client->setToolEventSink(
+        [forwarder, childSink, tag, childSession, description, background](
+            const LlamaClient::ToolEvent& ev) {
+          LlamaClient::ToolEvent e2 = ev;
+          e2.name = "[" + tag + "] " + ev.name;
+          if (forwarder) forwarder(e2);
+          if (childSink) {
+            SubagentRunner::ChildEvent ce;
+            ce.kind = ev.start ? SubagentRunner::ChildEvent::Kind::ToolStart
+                               : SubagentRunner::ChildEvent::Kind::ToolEnd;
+            ce.childSession = childSession;
+            ce.description = description;
+            ce.background = background;
+            ce.tool = ev;  // the RAW event — the attribution tag is for
+                           // the parent's inline rows; the child's own
+                           // buffer paints it as its native tool row
+            childSink(ce);
+          }
+        });
+  }
+  if (childSink) {
+    SubagentRunner::wireChildEventLaneTo(*client, childSession,
+                                         req.description, req.background,
+                                         childSink);
   }
   if (!client->beginTurn(req.prompt)) {
     if (error) *error = "child turn could not begin";
@@ -457,7 +562,9 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
       }
       auto client = beginChild(children[i], parentConfig_, ctx_, skills_,
                                pluginLibDir_, systemPromptProvider_,
-                               toolEventForwarder_, childSession, &err);
+                               toolEventForwarder_, childEventSink_,
+                               permissionForwarder_, gatedTools_,
+                               childSession, &err);
       LiveChild lc;
       lc.req = children[i];
       lc.childSession = childSession;
@@ -555,6 +662,13 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
           r.tokensOut = usage.outputTokens;
           out.push_back(std::move(r));
           lc.done = true;
+          if (childEventSink_) {
+            ChildEvent settled;
+            settled.kind = ChildEvent::Kind::Settled;
+            settled.childSession = lc.childSession;
+            settled.text = payload;
+            childEventSink_(settled);
+          }
         }
       }
     }
@@ -568,6 +682,182 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
               return a.order < b.order;
             });
   return out;
+}
+
+std::string SubagentRunner::runBackground(std::vector<ChildRequest> children,
+                                         std::string& error) {
+  if (children.empty()) return "background: no children requested";
+  const int childDepth = parentDepth() + 1;
+  if (childDepth > maxDepth_) {
+    error = "subagent delegation depth exceeded (max " +
+            std::to_string(maxDepth_) + ")";
+    return {};
+  }
+  if (!ctx_ || session_.empty()) {
+    error = "no active session";
+    return {};
+  }
+  backgroundCancelReason_.clear();
+  std::string ids;
+  for (auto& c : children) {
+    std::string err;
+    long long seeded = 0;
+    const std::string childSession =
+        prepChildSession(childDepth, seeded, "bg", err);
+    if (childSession.empty()) {
+      error = err;
+      return {};
+    }
+    BackgroundChild bc;
+    bc.req = c;
+    bc.childSession = childSession;
+    background_.push_back(std::move(bc));
+    if (!ids.empty()) ids += ", ";
+    ids += c.description + " (" + childSession + ")";
+  }
+  Logger::log("[subagent] background: " + std::to_string(children.size()) +
+                  " child(ren) registered: " + ids,
+              Logger::INFO, "subagent");
+  return "background: " + std::to_string(children.size()) +
+         " subagent(s) launched — " + ids +
+         ". You will be notified automatically when each finishes; the "
+         "notice carries its result. Do NOT poll or sleep — work on "
+         "non-overlapping tasks or briefly say what you launched and "
+         "end the turn.";
+}
+
+void SubagentRunner::pumpBackground() {
+  if (background_.empty()) return;
+  const bool cancelled = !backgroundCancelReason_.empty();
+
+  // Promote queued children into free lanes (maxParallel_ live bound).
+  if (!cancelled) {
+    int live = 0;
+    for (const auto& bc : background_)
+      if (!bc.done && bc.client) ++live;
+    for (auto& bc : background_) {
+      if (live >= maxParallel_) break;
+      if (bc.done || bc.client) continue;
+      std::string err;
+      auto client = beginChild(bc.req, parentConfig_, ctx_, skills_,
+                               pluginLibDir_, systemPromptProvider_,
+                               toolEventForwarder_, childEventSink_,
+                               permissionForwarder_, gatedTools_,
+                               bc.childSession, &err);
+      if (client) {
+        bc.client = std::move(client);
+        ++live;
+      } else {
+        Logger::log("[subagent] background promote failed: " + err,
+                    Logger::WARN, "subagent");
+        bc.done = true;
+        if (settleSink_)
+          settleSink_("[subagent failed: " + bc.req.description + "]\n" + err);
+      }
+    }
+  }
+
+  for (auto& bc : background_) {
+    if (bc.done) continue;
+    if (bc.cancelRequested) {
+      // The operator interrupted THIS child (the picker's ctrl+d): tear
+      // the client down and settle it as cancelled (the notice rides the
+      // settle sink — the parent learns the child stopped).
+      bc.client.reset();
+      bc.done = true;
+      if (settleSink_)
+        settleSink_("[subagent cancelled: " + bc.req.description + "] " +
+                    bc.cancelReason);
+      continue;
+    }
+    if (cancelled) {
+      bc.client.reset();  // teardown aborts the in-flight turn; queued
+                          // children never start
+      bc.done = true;
+      if (settleSink_)
+        settleSink_("[subagent cancelled: " + bc.req.description + "] " +
+                    backgroundCancelReason_);
+      continue;
+    }
+    if (!bc.client) continue;  // queued: waiting for a free lane
+    if (!bc.client->pumpActiveTurn()) {
+      const std::string body = bc.client->takeTurnResult();
+      bc.done = true;
+      std::string msg;
+      const bool ok = childOutcomeOk(body, &msg);
+      std::string decoded = ok ? decodeChildResult(body) : std::string();
+      std::string spill;
+      std::string payload =
+          ok ? boundedReplyWithSpill(decoded, &spill) : std::string();
+      if (ok && decodedReplyIsEmpty(decoded))
+        payload = "(subagent returned no output)";
+      if (childEventSink_) {
+        ChildEvent settled;
+        settled.kind = ChildEvent::Kind::Settled;
+        settled.childSession = bc.childSession;
+        settled.description = bc.req.description;
+        settled.background = bc.req.background;
+        settled.text = payload;
+        childEventSink_(settled);
+      }
+      if (settleSink_) {
+        settleSink_(!ok
+                        ? "[subagent failed: " + bc.req.description + "]\n" +
+                              (msg.empty() ? body : msg)
+                        : "[subagent settled: " + bc.req.description + "]\n" +
+                              payload);
+      }
+      bc.client.reset();
+    }
+  }
+  if (cancelled || background_.empty()) return;
+  // Drop finished entries once nothing references them (the registry is
+  // small; the sweep keeps hasBackground() honest).
+  background_.erase(
+      std::remove_if(background_.begin(), background_.end(),
+                     [](const BackgroundChild& bc) { return bc.done; }),
+      background_.end());
+}
+
+bool SubagentRunner::hasBackground() const {
+  for (const auto& bc : background_)
+    if (!bc.done) return true;
+  return false;
+}
+
+void SubagentRunner::cancelAllBackground(const std::string& reason) {
+  if (backgroundCancelReason_.empty() && hasBackground())
+    backgroundCancelReason_ = reason;
+}
+
+bool SubagentRunner::cancelBackgroundChild(const std::string& childSession,
+                                           const std::string& reason) {
+  for (auto& bc : background_) {
+    if (bc.done || bc.childSession != childSession) continue;
+    bc.cancelRequested = true;
+    bc.cancelReason = reason;
+    return true;
+  }
+  return false;
+}
+
+void SubagentRunner::collectBackgroundFds(std::vector<int>& out) {
+  for (auto& bc : background_) {
+    if (bc.done || !bc.client) continue;
+    pollfd fds[64];
+    const int n = bc.client->collectWaitFds(fds, 64);
+    for (int i = 0; i < n; ++i) out.push_back(fds[i].fd);
+  }
+}
+
+long long SubagentRunner::backgroundDeadlineMs() {
+  long long minDl = -1;
+  for (auto& bc : background_) {
+    if (bc.done || !bc.client) continue;
+    const long long d = bc.client->nextDeadlineMs();
+    if (d >= 0 && (minDl < 0 || d < minDl)) minDl = d;
+  }
+  return minDl < 0 ? 0 : minDl;
 }
 
 }  // namespace nexus

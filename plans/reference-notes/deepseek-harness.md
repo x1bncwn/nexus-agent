@@ -1,0 +1,87 @@
+# deepseek-harness (dsh) — reference notes for nexus-agent
+
+Source tree: `~/claude/deepseek-harness`. All-plugin Cordis agent harness
+(TypeScript, pnpm workspaces). nexus-agent already ported several of its
+subsystems; this doc records what we ported, where the port lives, and what
+remains portable but unported.
+
+## Already ported into nexus-agent
+
+| dsh package | nexus-agent home | Notes |
+|---|---|---|
+| `packages/jobs` (+ `jobs-local`, `tool-jobs`) | `src/tools/job_registry.{h,cpp}` | `<kind>-N` ids, bounded output ring (256KiB live / 16KiB settled) with spill files, owner-session fence, staged TERM→KILL, settle-notice-as-user-message. dsh contract README confirms our port matches the design: contract/impl separation, owner-fenced access, first-wins settlement, events released after waiters. |
+| `packages/subagent` (+ `fork-in-process`) | `src/tools/subagent.{h,cpp}` | History-boundary seed copy (last complete turn prefix), depth gating, reduced child tool set, parallel waves (P3). dsh's `maxActiveSubagents` capacity pool (default 8, per activation tree, admit-rejects without queueing) is NOT ported — we have waves of 3 via config but no per-tree capacity accounting. |
+| web policy | `src/tools/web_policy.{h,cpp}` | SSRF guards, same-origin redirects, content-type/charset, HTML→text, search merge. |
+| shell hardening | `src/tools/plugins/tool_shell.cpp` | argv-only execvp, staged process-group kill, tail retention + spill, env scrub. |
+| skills two-phase | `src/tools/skill_manager.{h,cpp}` | dsh/DeepSeek catalog-body split (name/desc in prompt, body via tool). |
+
+## Portable, not yet ported
+
+- **`packages/guard`** (`repeat-tool-reminder`, `timeout-policy`): loop/tool
+  guards. repeat-tool-reminder injects a reminder when the model repeats the
+  same tool call; timeout-policy bounds tool execution. nexus-agent has
+  MAX_TOOL_ITERATIONS and the 60s shell timeout but no repeat-detection
+  guard. Candidate for a cheap port: hash (name + normalized args), warn at
+  first repeat, hard-block at N.
+- **`packages/schedule`** (`schedule`, `tool-schedule`): scheduled
+  follow-ups — delayed self-prompt with persistence across restart.
+  nexus-agent has self_prompt (in-memory, 8-chain cap) but nothing durable.
+- **`packages/spill`** (`spill`, `spill-local`, `spill-policy`): output
+  spill as a first-class package family with a policy layer. We spill
+  per-tool (shell tails, subagent 64KiB head+tail) but have no unified
+  spill policy.
+- **`packages/compaction`**: context compaction as its own package with
+  per-file coverage gates. Ours lives in `context_compaction.h` +
+  `compactedHistorySummary`. Their docs emphasize "KV Cache effect" per
+  package — a prefix-stability discipline worth auditing ours against.
+- **`packages/feedback`, `packages/goal`, `packages/plan`, `packages/todo`**:
+  human feedback capture, session goals, logged planning, todo_write.
+  nexus-agent has the `think` tool but no logged-plan or goal persistence.
+- **`packages/session-query`**: durable session browsing/search/export.
+  Our transcript_events table (plan C) is the seed of this.
+- **`packages/preset`**: agent composition presets — child presets
+  selected independently of the parent (dsh `agentPreset` cold resume).
+  For us: subagent children currently inherit everything.
+
+## Key design rules worth copying
+
+1. **Contract/implementation separation**: abstract service class throws on
+   direct load; compositions fail loudly at load time, never register an
+   empty capability.
+2. **Ownership fences are authorization, not secrecy**: ids are
+   predictable; every control op re-checks the owner session id.
+3. **Settlement is first-wins**: one terminal record, release waiters, THEN
+   one round of event delivery; the settle event says whether a live wait
+   already collected it (no double-notice).
+4. **Admission rejects, never queues, at capacity** — a parent waiting on
+   descendants must not wait on its own slot.
+5. **Archive admission**: a workspace-level seam asks each subsystem to
+   report running work per session and stop it one-at-a-time so one
+   refusing member doesn't strand siblings. nexus-agent equivalent: our
+   shutdown kills jobs via the worker control verb; a session-archive
+   equivalent (stop jobs + cancel subagent descendants on session switch)
+   does not exist.
+6. **Per-package KV-cache-effect discipline**: every capability doc must
+   state what prefix changes it causes. Our system-prompt rebuilds
+   (memory block, skills catalog) violate nothing today, but the discipline
+   is the right one for the future.
+
+## Harness engineering worth stealing
+
+- `test:coverage` per-file 100% gate on packages/*/*/src; `test:snapshot`
+  = keyless recorded-session replay through shipped profiles (our
+  transcript_events replay is the same idea — record what painters
+  consumed, replay deterministically).
+- Monotonic `SCHEMA_VERSION` for SQLite + never mutate committed
+  generations (append version-named successors instead).
+- `doc-sync` gates + generated docs projection — READMEs carry front-matter
+  (description, kind) and CI checks they stay current.
+
+## Open items for nexus-agent
+
+- Subagent per-tree capacity (`maxActiveSubagents` analog) — currently only
+  wave size 3.
+- Session-archive admission: on session switch/quit, stop jobs + cancel
+  live subagent descendants with parent cause, one at a time.
+- Durable scheduled follow-ups (schedule package analog).
+- Repeat-tool guard.

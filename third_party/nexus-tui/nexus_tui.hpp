@@ -13143,6 +13143,18 @@ class StatusBar : public Widget {
     int sep_width = 0;
     for (const auto &sc : sep_chars) sep_width += sc.display_width;
 
+    // Natural width of a section, used by the empty-section skip and by the
+    // separator lookahead (a bridge is drawn ONLY toward a section that
+    // actually paints).
+    auto natural_width = [](const Section &s) {
+      if (s.fixed_width > 0) return s.fixed_width;
+      int w = 0;
+      for (const auto &ci :
+           TextHelper::prepare_text_for_render(s.styled_content.plain_text()))
+        w += ci.display_width;
+      return w;
+    };
+
     for (size_t idx = 0; idx < sections.size(); ++idx) {
       const auto &sec = sections[idx];
       auto chars =
@@ -13150,10 +13162,11 @@ class StatusBar : public Widget {
       int content_display_width = 0;
       for (const auto &ci : chars) content_display_width += ci.display_width;
 
-      int sec_width =
-          sec.fixed_width > 0 ? sec.fixed_width : content_display_width;
+      int sec_width = natural_width(sec);
       if (cx + sec_width > x + width) sec_width = x + width - cx;
-      if (sec_width <= 0) break;
+      // A zero-width section is EMPTY, not the end of the bar: skip it (and
+      // its separator) so right-pinned sections after it still paint.
+      if (sec_width <= 0) continue;
 
       int text_start_dx = 0;
       if (sec.align == Alignment::Center)
@@ -13196,8 +13209,12 @@ class StatusBar : public Widget {
 
       cx += sec_width;
 
-      // Draw separator
-      if (idx < sections.size() - 1 && cx + sep_width <= x + width) {
+      // Draw separator — only when a later section will paint; otherwise an
+      // empty tail section would leave a dangling separator at the edge.
+      bool has_next = false;
+      for (size_t j = idx + 1; j < sections.size(); ++j)
+        if (natural_width(sections[j]) > 0) { has_next = true; break; }
+      if (has_next && idx < sections.size() - 1 && cx + sep_width <= x + width) {
         int sep_cx = 0;
         for (const auto &sc : sep_chars) {
           Cell c;

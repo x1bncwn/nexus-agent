@@ -3,6 +3,7 @@
 // Network refresh is exercised against a file:// fixture (no live network).
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <string>
 #include <unistd.h>
@@ -30,7 +31,9 @@ int main() {
   const std::string cache = tmpPath("catalog-cache");
   {
     std::ofstream f(cache);
-    f << R"({"fetched_at": 1758000000, "models": {
+    // Deliberately fresh timestamp: a v1 cache is stale BY FORMAT regardless
+    // of age (it carries no provider identity).
+    f << R"({"fetched_at": )" << (long long)std::time(nullptr) << R"(, "models": {
         "z-ai/glm-5.3": 1048576,
         "deepseek-ai/deepseek-v4-pro": 1048576,
         "moonshotai/kimi-k3": 1048576,
@@ -39,6 +42,7 @@ int main() {
       }})";
   }
   catalogLoad(cache);
+  CHECK(catalogIsStale());
 
   CHECK(catalogContextLength("") == 0);
   CHECK(catalogContextLength("totally/unknown-model-99") == 0);
@@ -53,6 +57,55 @@ int main() {
   // Suffixful ids: "deepseek-v4-pro-0813" must still land on the v4 row.
   CHECK(catalogContextLength("deepseek-ai/deepseek-v4-pro-0813") == 1048576);
 
+  /// v2 cache: provider identity preserved.
+  const std::string v2 = tmpPath("catalog-v2");
+  {
+    std::ofstream f(v2);
+    f << R"({"version": 2, "fetched_at": 1, "providers": {
+        "nvidia": {"models": {
+          "minimaxai/minimax-m3.1-flash": {"context": 262144},
+          "deepseek-ai/deepseek-v4.1-flash": {"context": 1000000},
+          "shared/model-a": {"context": 32000}
+        }},
+        "openrouter": {"models": {
+          "minimaxai/minimax-m3.1-flash": {"context": 1048576},
+          "shared/model-a": {"context": 32000}
+        }}
+      }})";
+  }
+  catalogLoad(v2);
+  CHECK(catalogContextLength("minimaxai/minimax-m3.1-flash", "nvidia") == 262144);
+  CHECK(catalogContextLength("minimaxai/minimax-m3.1-flash", "openrouter") == 1048576);
+  CHECK(catalogContextLength("MINIMAXAI/MINIMAX-M3.1-FLASH", "NVIDIA") == 262144);
+  // Divergent providers → ambiguous → 0 (never a random provider's window).
+  CHECK(catalogContextLength("minimaxai/minimax-m3.1-flash") == 0);
+  // Agreement across providers resolves.
+  CHECK(catalogContextLength("shared/model-a") == 32000);
+  // Sparse-key suffix still resolves INSIDE the chosen provider.
+  CHECK(catalogContextLength("deepseek-ai/deepseek-v4.1-flash-1017",
+                             "nvidia") == 1000000);
+  CHECK(catalogContextLength("minimaxai/minimax-m3.1-flash",
+                             "unknown-provider") == 0);
+
+  /// Miss → refresh ONCE per process (regardless of cache age), then retry.
+  const std::string wire = tmpPath("catalog-v2-wire");
+  {
+    std::ofstream f(wire);
+    f << R"({"nvidia": {"models": {
+           "late/model-x": {"limit": {"context": 777777}}
+         }}})";
+  }
+  int refreshCalls = 0;
+  auto refresh = [&]() {
+    ++refreshCalls;
+    std::string e;
+    return catalogRefresh(v2, &e, "file://" + wire);
+  };
+  CHECK(catalogResolve("late/model-x", "nvidia", refresh) == 777777);
+  CHECK(refreshCalls == 1);
+  CHECK(catalogResolve("still/missing", "nvidia", refresh) == 0);
+  CHECK(refreshCalls == 1);
+
   // --- 2. refresh via a file:// fixture (no network) ----------------------
   const std::string fixture = tmpPath("catalog-fixture");
   {
@@ -61,10 +114,12 @@ int main() {
     // {context}}}.
     f << R"({"nvidia": {"models": {
            "acme/acme-mega-1": {"limit": {"context": 222222}},
-           "acme/acme-tiny":   {"limit": {"context": 4096}}
+           "acme/acme-tiny":   {"limit": {"context": 4096}},
+           "shared/dual-1":    {"limit": {"context": 111000}}
          }},
          "other-vendor": {"models": {
-           "other/vision-1": {"limit": {"context": 65536}}
+           "other/vision-1": {"limit": {"context": 65536}},
+           "shared/dual-1":  {"limit": {"context": 222000}}
          }}})";
   }
   std::string err;
@@ -72,6 +127,21 @@ int main() {
   CHECK(err.empty());
   CHECK(catalogContextLength("acme/acme-mega-1") == 222222);
   CHECK(catalogContextLength("vision-1") == 65536);
+  CHECK(catalogContextLength("shared/dual-1", "nvidia") == 111000);
+  CHECK(catalogContextLength("shared/dual-1", "other-vendor") == 222000);
+  CHECK(catalogContextLength("shared/dual-1") == 0);
+  // The refresh rewrote the cache in v2 (provider identity preserved).
+  {
+    std::ifstream in(cache);
+    std::string body((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    CHECK(body.find("\"version\"") != std::string::npos);
+    CHECK(body.find("\"providers\"") != std::string::npos);
+  }
+  catalogLoad(cache);
+  CHECK(catalogContextLength("shared/dual-1", "nvidia") == 111000);
+  CHECK(catalogContextLength("shared/dual-1", "other-vendor") == 222000);
+  CHECK(catalogContextLength("shared/dual-1") == 0);
   // Old entries are GONE after a fresh refresh (the cache IS the source).
   CHECK(catalogContextLength("z-ai/glm-5.3") == 0);
 

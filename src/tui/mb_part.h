@@ -126,18 +126,7 @@ class MbPart {
     // Geometry: the widget paints the part's full row width at origin.
     w->x = 0;
     w->y = 0;
-    // Don't overwrite the widget's width with the FULL part width — the
-    // caller (fitPara) may have set it NARROWER for left+right margins
-    // (the live "reasoning truncated at right edge" fix: body paragraphs
-    // wrap at width-4). The widget renders at ITS OWN width; the buffer
-    // is the full part width; the extra right cells stay blank.
-    if (auto p = std::dynamic_pointer_cast<nexustui::Paragraph>(w)) {
-      // Paragraph: honor the caller-set width (it may be narrower).
-      // On resize the caller re-fits, so this is always current.
-      if (p->width <= 0 || p->width > width) p->width = width;
-    } else {
-      w->width = width;
-    }
+    w->width = width;
     const int h = measureWidget(w);
     w->height = h;
     // Compound rows need their children's geometry assigned at the
@@ -221,8 +210,20 @@ class MbPart {
   /// a Container lays its children out and aggregates (side-by-side =
   /// max child height, stacking = sum). An explicit fixed_height above
   /// the content measure is honored (a caller-pinned taller row paints
-  /// its extra rows blank); a stale smaller one loses to the fresh
+  /// its extra rows blank); a stale SMALLER one loses to the fresh
   /// content measure (the offscreen stale-h lesson).
+  ///
+  /// STALE-FIT CLIP (live 2026-10-23, replay "many gaps" report): the
+  /// measured height is WRITTEN BACK into the Paragraph's fixed_height.
+  /// Paragraph::render paints at most its ASSIGNED height
+  /// (`line_idx < height`), and the compound Container::layout that
+  /// assigns it reads fixed_height — a fit from a DIFFERENT width (the
+  /// boot-replay rows fitted at fitParagraph's width-100 fallback)
+  /// would otherwise CLIP the paint to fewer rows than the content
+  /// measures, leaving the rest of the reserved height blank. With the
+  /// write-back, the render bound is derived from content AT THE RENDER
+  /// WIDTH — measure and paint agree by construction at ANY width, with
+  /// no dependence on when the caller last refitted.
   static int measureWidget(const std::shared_ptr<nexustui::Widget>& w) {
     if (auto p = std::dynamic_pointer_cast<nexustui::Paragraph>(w)) {
       const int pw = p->width > 0 ? p->width : 1;
@@ -231,6 +232,7 @@ class MbPart {
           p->preserve_whitespace);
       int h = std::max(1, (int)lines.size());
       if (p->fixed_height > h) h = p->fixed_height;
+      p->fixed_height = h;  // render bound == measured content (see banner)
       return h;
     }
     if (auto c = std::dynamic_pointer_cast<nexustui::Container>(w)) {

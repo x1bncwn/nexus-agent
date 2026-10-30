@@ -130,6 +130,45 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
       [this] { return llama_->currentSystemPrompt(); });
   subagents_->setToolEventForwarder(
       [this](const nexus::LlamaClient::ToolEvent& te) { forwardToolEvent(te); });
+  /// Background children (the 2026-10-26 plan, Task 2): the wake triple
+  /// (pump at the loop top, fds + deadline in the single wait) — the
+  /// job-hook pattern, wired to the runner's registry.
+  llama_->setSubagentPump([this]() -> int {
+    subagents_->pumpBackground();
+    return 0;  // the JobPumpHook shape: the jobs use a drain count; the
+               // registry's drive is its own wake, nothing to report
+  });
+  llama_->setSubagentFdsCollector(
+      [this](std::vector<int>& fds) {
+        subagents_->collectBackgroundFds(fds);
+      });
+  llama_->setSubagentDeadlineProvider(
+      [this] { return subagents_->backgroundDeadlineMs(); });
+  /// The child event lane (Task 1 wiring + Task 3 routing): every child
+  /// event rides the AgentEvent sink as ChildActivity — the UI owns the
+  /// per-lane transcript buffers.
+  subagents_->setChildEventSink([this](const auto& ce) {
+    forwardChildEvent(ce);
+  });
+  /// The child's permission requests ride the PARENT's channel (the
+  /// 2026-10-28 opencode port): the request is owned by the child, but
+  /// only the root session answers it — the operator is asked in the
+  /// parent, and the child's lane tints the blocked command meanwhile.
+  subagents_->setGatedTools(cfg_.permissionGatedTools);
+  subagents_->setPermissionForwarder(
+      [this](const std::string& toolName, const Json::Value& args,
+             const std::string& childSession, const std::string& description) {
+        return requestChildToolPermission(toolName, args, childSession,
+                                           description);
+      });
+  /// The settle contract (the job-settle pattern): each finished
+  /// background child arrives as the next user turn carrying its result
+  /// — an un-awaited settle surfaces automatically, never lost.
+  subagents_->setSettleSink([this](const std::string& notice) {
+    concurrency::send(
+        inferenceTid_,
+        nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt, notice});
+  });
   tools_->setSubagentRunner(subagents_);
   // P3: the engine groups same-round subagent calls through the same
   // runner; the knobs come from config (subagent.max_parallel/max_depth).
@@ -291,6 +330,39 @@ void Agent::answerAsk(const std::string& answer) {
 // safe default for an unattended/ambiguous answer.
 nexus::ToolManager::Permission Agent::requestToolPermission(
     const std::string& toolName, const Json::Value& args) {
+  return askPermission(toolName, args, "");
+}
+
+/// A CHILD's permission request (the 2026-10-28 opencode port): the
+/// child's blocked call asks THROUGH the parent — the operator answers in
+/// the parent session, never inside the child. The child's lane tints the
+/// blocked command while the request is pending (opencode's warning
+/// color); the tint is cleared when the verdict arrives.
+nexus::ToolManager::Permission Agent::requestChildToolPermission(
+    const std::string& toolName, const Json::Value& args,
+    const std::string& childSession, const std::string& description) {
+  // The pending marker goes out BEFORE the ask: the child's lane tints
+  // the blocked command while the operator decides.
+  if (sink_)
+    sink_({AgentEvent::ChildPermissionPending, childSession, toolName});
+  const std::string context =
+      description.empty()
+          ? (" in subagent " + childSession)
+          : (" in subagent '" + description + "'");
+  const nexus::ToolManager::Permission verdict =
+      askPermission(toolName, args, context);
+  if (sink_)
+    sink_({AgentEvent::ChildPermissionResolved, childSession, toolName});
+  return verdict;
+}
+
+/// The shared ask body (the permission gate): builds the question, parks
+/// the worker on the ask promise (identical flow to askTrampoline — the
+/// operator's UI paints the AskQuestion event, their next keystroke
+/// resolves it), parses the verdict.
+nexus::ToolManager::Permission Agent::askPermission(
+    const std::string& toolName, const Json::Value& args,
+    const std::string& context) {
   // Mode gates (config permissions.mode): yolo never consults; session
   // honors prior grants (the operator approved once; edits flow until
   // restart). "ask" (default) prompts every gated call.
@@ -320,6 +392,7 @@ nexus::ToolManager::Permission Agent::requestToolPermission(
   if (what.size() > 80) what = what.substr(0, 77) + "...";
   std::string question = "Allow " + toolName;
   if (!what.empty()) question += " (" + what + ")";
+  if (!context.empty()) question += context;
   question += "? [y/n]";
 
   std::promise<std::string> p;
@@ -456,6 +529,13 @@ void Agent::startWithSession(const std::string& name) {
   if (subagents_) subagents_->setSession(sessionId_);
   refreshMemorySystemBlock();
   seedUsageFromSnapshot();  // same 0-gauge fix as setSession
+  // GAUGE = THE SHAPE THE NEXT REQUEST SHIPS (setSession parity): the
+  // seed restored the STORED peak — for a compacted session that value
+  // describes the pre-compaction context and must be replaced by the
+  // DERIVED occupancy (checkpoint + shipped rows). The operator's live
+  // report: resumed with --resume, gauge still shows the uncompacted
+  // size — 2026-10-25.
+  llama_->resetWindowPeak();
 }
 
 std::string Agent::sessionName() const { return sessionId_; }
@@ -473,6 +553,29 @@ void Agent::forwardToolEvent(const nexus::LlamaClient::ToolEvent& te) {
   ev.resultBytes = te.resultBytes;
   ev.resultMoreLines = te.resultMoreLines;
   ev.isError = te.isError;
+  sink_(ev);
+}
+
+/// The child event lane forward (Task 3): one ChildActivity AgentEvent
+/// per child stream event. Fired on the worker thread (inside the
+/// parent's tool call or the registry's pump); the UI marshals via its
+/// own App::post as usual.
+void Agent::forwardChildEvent(
+    const nexus::SubagentRunner::ChildEvent& ce) {
+  if (!sink_) return;
+  AgentEvent ev;
+  ev.type = AgentEvent::ChildActivity;
+  ev.childSession = ce.childSession;
+  ev.childDescription = ce.description;
+  ev.childBackground = ce.background;
+  ev.childKind = (int)ce.kind;
+  ev.text = ce.text;
+  ev.toolName = ce.tool.name;
+  ev.toolArg = ce.tool.argPreview;
+  ev.toolResult = ce.tool.resultPreview;
+  ev.resultBytes = ce.tool.resultBytes;
+  ev.resultMoreLines = ce.tool.resultMoreLines;
+  ev.isError = ce.tool.isError;
   sink_(ev);
 }
 
@@ -526,12 +629,33 @@ void Agent::refreshMemorySystemBlock() {
     }
   }
 
-  auto mems = ctx_->listMemories(sessionId_, 32);
-  if (!mems.empty()) {
+  /// BOTH SCOPES (the memory-system fixes plan, Task 6): "main" carries
+  /// the global facts (remember's DEFAULT scope) and the session scope
+  /// carries session-local ones — the old writer/reader scope split made
+  /// plain `remember` writes invisible to named sessions (the gap
+  /// analysis #3). Session wins on key collision. The block is
+  /// BYTE-CAPPED (claude-code's memdir bound class): rows render
+  /// newest-first per scope, SESSION ROWS FIRST (they're the most
+  /// relevant to the running session; main-first would starve them
+  /// under the cap), and an oversized row is SKIPPED, not fatal — one
+  /// giant value must not eat the prompt OR erase the other rows.
+  constexpr std::size_t kMemoryBlockByteCap = 8192;
+  auto sessMems = ctx_->listMemories(sessionId_, 32);
+  std::set<std::string> sessKeys;
+  for (const auto& m : sessMems) sessKeys.insert(m.key);
+  std::string memBlock;
+  auto addMemRow = [&](const std::string& key,
+                       const std::string& value) {
+    const std::string line = "- " + key + ": " + value + "\n";
+    if (memBlock.size() + line.size() > kMemoryBlockByteCap) return;  // skip
+    memBlock += line;
+  };
+  for (const auto& m : sessMems) addMemRow(m.key, m.value);
+  for (const auto& m : ctx_->listMemories("main", 32))
+    if (!sessKeys.count(m.key)) addMemRow(m.key, m.value);
+  if (!memBlock.empty()) {
     sys += "\n\n# Session memories (remembered facts — always live).\n";
-    for (const auto& m : mems) {
-      sys += "- " + m.key + ": " + m.value + "\n";
-    }
+    sys += memBlock;
     sys += "They persist restart/compaction. Use `remember` to update.";
   }
 
@@ -539,10 +663,13 @@ void Agent::refreshMemorySystemBlock() {
   // may have shrunk the memory block to empty and the OLD composed prompt
   // must not linger in the client.
   llama_->setSystemPrompt(sys);
-  if (!mems.empty() || skillCount > 0) {
+  const std::size_t memoryRowCount =
+      std::count(memBlock.begin(), memBlock.end(), '\n');
+  if (memoryRowCount > 0 || skillCount > 0) {
     Logger::log("system prompt composed (skills=" +
                     std::to_string(skillCount) +
-                    ", memories=" + std::to_string(mems.size()) + ")",
+                    ", memories=" + std::to_string(memoryRowCount) +
+                    " (" + std::to_string(memBlock.size()) + "b)",
                 Logger::INFO, "agent");
   }
 }
@@ -593,6 +720,10 @@ void Agent::stop() {
     // Abort any in-flight HTTP so an active transfer doesn't outlive the
     // 30-minute request timeout inside the shutdown path.
     llama_->cancelCurrent();
+    /// Background children die with the process (the plan's ruling):
+    /// cancel them BEFORE the worker joins — the registry teardown
+    /// aborts their in-flight turns at the final pump.
+    if (subagents_) subagents_->cancelAllBackground("app shutdown");
     if (inferenceTid_.id != std::thread::id()) {
       // Wake blocking receive() in the worker.
       concurrency::stop(inferenceTid_);
@@ -648,6 +779,20 @@ void Agent::compactNow() {
 // and /init no longer hand-emit BusyChanged at all (that was Fix E's
 // failure domain; the pairing is now structural).
 void Agent::onControlPayload(const std::string& verb) {
+  // One-child interrupt (the picker's ctrl+d): the registry lives on the
+  // worker, so the request arrives through the CONTROL channel.
+  if (verb.rfind("cancelChild:", 0) == 0) {
+    const std::string child = verb.substr(std::string("cancelChild:").size());
+    const bool hit = subagents_ &&
+                     subagents_->cancelBackgroundChild(
+                         child, "interrupted by the operator");
+    if (sink_)
+      sink_({AgentEvent::Info,
+             hit ? ("subagent " + child + " — interrupting")
+                 : ("subagent " + child + " — not running")});
+    return;
+  }
+
   if (verb == "fetchModels") {
     auto ids = llama_->listModels();
     if (sink_) sink_({AgentEvent::Info,
@@ -676,6 +821,21 @@ void Agent::onControlPayload(const std::string& verb) {
   }
 
   if (verb == "compact") {
+    // BUSY PAIRING (operator ruling 2026-10-25: "shouldn't turn be
+    // active?"): the summarizer is a real LLM round-trip — the UI must
+    // show it. This verb runs INLINE on the worker, serialized with the
+    // mailbox, so no turn admission can interleave with the pair — the
+    // Fix E mismatch class can't occur here. The RAII guard drains to
+    // "0" on EVERY exit path (the 2026-10-25 half-edit left the pair
+    // dangling AND referenced a non-existent busy accessor).
+    if (sink_) sink_({AgentEvent::BusyChanged, "1"});
+    struct BusyDrain {
+      Agent* self;
+      ~BusyDrain() {
+        if (self->sink_)
+          self->sink_({AgentEvent::BusyChanged, "0"});
+      }
+    } busyDrain{this};
     if (sink_) sink_({AgentEvent::Info, "compact: requesting summary of context…"});
     try {
       // Pull the pending high-watermark compaction set, run the summarizer.
@@ -684,10 +844,17 @@ void Agent::onControlPayload(const std::string& verb) {
         if (sink_) sink_({AgentEvent::Info, "nothing to compact yet"});
         return;
       }
+      // The durable checkpoint defines the effective history: rows it
+      // covers are ALREADY summarized — a forced pass consolidates
+      // them onward; it never re-summarizes the covered span.
+      nexus::ContextManager::CompactionRow ckpt;
+      const bool haveCkpt = ctx_->latestCompaction(sessionId_, ckpt);
       std::vector<nexus::CompactionMsg> cmsgs;
       cmsgs.reserve(history.size());
       for (const auto& m : history)
         cmsgs.push_back({m.id, m.role, m.content});
+      std::vector<nexus::CompactionMsg> effective =
+          haveCkpt ? nexus::trimCovered(cmsgs, ckpt.coversId) : cmsgs;
       // Use the RESOLVED model window from the llama client (catalog-config
       // resolved at init); explicit operator overrides win.
       const long long window = llama_->getMaxContextTokens();
@@ -699,22 +866,27 @@ void Agent::onControlPayload(const std::string& verb) {
                      "compact on a guessed window"});
         return;
       }
-      auto plan = nexus::planCompaction(cmsgs, window,
+      // /compact FORCES the pass (its documented contract): the trigger
+      // and the minimum-overflow economy check are bypassed — the
+      // operator pays the summarizer round-trip on purpose (flushing
+      // polluted/bloated history below the window is the whole point).
+      auto plan = nexus::planCompaction(effective, window,
                                         llama_->getReservedContextTokens(),
-                                        nexus::kKeepRecentVerbatim);
+                                        nexus::kKeepRecentVerbatim,
+                                        /*force=*/true);
       if (!plan.needed) {
         if (sink_)
           sink_({AgentEvent::Info,
-                 "context is within the " + std::to_string(window / 1000) +
-                     "K token window — nothing to compact"});
+                 "the whole history is inside the keep-recent tail — "
+                 "nothing older to summarize"});
         return;
       }
       if (sink_)
         sink_({AgentEvent::Info, "compact: summarizing " +
                                      std::to_string(plan.toSummarize.size()) +
                                      " older message(s)…"});
-      int summarized = (int)plan.toSummarize.size();
-      int kept = (int)plan.recent.size();
+      const int summarized = (int)plan.toSummarize.size();
+      const int kept = (int)plan.recent.size();
       std::vector<nexus::Message> overflowMsgs;
       overflowMsgs.reserve(plan.toSummarize.size());
       for (const auto& cm : plan.toSummarize) {
@@ -724,17 +896,43 @@ void Agent::onControlPayload(const std::string& verb) {
         m.content = cm.content;
         overflowMsgs.push_back(std::move(m));
       }
+      // CONSOLIDATING UPDATE: the previous checkpoint is embedded; the
+      // result replaces it (never stacks).
+      const std::string prev = haveCkpt ? ckpt.summary : std::string();
       std::string summary =
-          llama_->compactedHistorySummary(sessionId_, overflowMsgs);
-      if (!summary.empty()) {
-        if (sink_)
-          sink_({AgentEvent::Info,
-                 "compacted " + std::to_string(summarized) +
-                     " older turns into one summary; keeping " +
-                     std::to_string(kept) + " verbatim"});
-      } else {
-        if (sink_) sink_({AgentEvent::Info,
-                          "summary was empty (still ok)"});
+          llama_->compactedHistorySummary(sessionId_, overflowMsgs, prev);
+      // PERSIST + REBASE + HONEST FEEDBACK (Task 5): the checkpoint
+      // becomes the durable request shape; the gauge drops; the Info
+      // row says what actually happens next.
+      long long before = nexus::checkpointTokensEstimate(prev);
+      for (const auto& cm : plan.toSummarize)
+        before += nexus::estimateTokens(cm.content);
+      const long long after = nexus::checkpointTokensEstimate(summary);
+      if (!summary.empty() &&
+          nexus::summaryIsSmaller(summary, plan.toSummarize, prev)) {
+        const long long newCovers = plan.toSummarize.back().id;
+        if (ctx_->recordCompaction(sessionId_, summary, newCovers,
+                                   before, after)) {
+          llama_->resetWindowPeak();  // the gauge drops to the compacted shape
+          // THE SUMMARY IS VISIBLE (the reference contract — claude-code
+          // paints the compact summary as a transcript message; opencode
+          // persists a compaction message row): the operator SEES what
+          // the context became, not just the counts.
+          if (sink_) {
+            sink_({AgentEvent::Info,
+                   "compacted " + std::to_string(summarized) +
+                       " row(s) (~" + std::to_string(before) +
+                       " tokens shadowed) — the context is now this "
+                       "summary:"});
+            sink_({AgentEvent::Info, summary});
+          }
+        } else if (sink_) {
+          sink_({AgentEvent::Error, "compact: failed to persist the checkpoint"});
+        }
+      } else if (sink_) {
+        sink_({AgentEvent::Error,
+               "compact: summarizer returned nothing usable — nothing "
+               "compacted (history ships as-is)"});
       }
     } catch (const std::exception& e) {
       if (sink_) sink_({AgentEvent::Error, e.what()});

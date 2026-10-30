@@ -24,6 +24,7 @@
 #include "tui/clickable_paragraph.h"
 #include "tui/mb_part.h"
 #include "tui/transcript_buffer.h"
+#include "tui/lane_nav.h"
 
 using namespace nexustui;
 
@@ -223,7 +224,12 @@ StyledText dimStyled(const std::string& text) {
 class PinnedStatusBar : public StatusBar {
  public:
   size_t fillIdx = 0;
+  /// The live-section updater (the subagent affordance): called at RENDER
+  /// time, so the running-children count and the ctrl+x leader window
+  /// never lag behind the bar.
+  std::function<void(StatusBar&)> beforeRender;
   void render(Buffer& b) override {
+    if (beforeRender) beforeRender(*this);
     if (width > 0 && fillIdx < sections.size()) {
       auto dispW = [](const StyledText& st) {
         int w = 0;
@@ -309,31 +315,83 @@ class TailScroll : public ScrollableVertical {
      mbufWidgetToPart_[w] = id;
      return id;
    }
-   /// The part for a widget (or -1 when untracked).
-   int mbufPartOf(const std::shared_ptr<Widget>& w) const {
-     auto it = mbufWidgetToPart_.find(w);
-     return it == mbufWidgetToPart_.end() ? -1 : it->second;
-   }
-   /// Mark the part owning `w` dirty — THE re-render signal. EVERY widget
-   /// mutation site fires this (or the part paints stale/empty forever):
-   /// the live thinking header, the tick's spinner/token refresh, the
-   /// settle merge, the final-reply overwrite, the parked-block
-   /// re-render, the tool-row dot recolor.
-   void mbufMarkDirty(const std::shared_ptr<Widget>& w) {
-     const int id = mbufPartOf(w);
-     if (id >= 0) mbuf_.part(id).markDirty();
-   }
+    /// The part for a widget (or -1 when untracked). Compound-child
+    /// resolution: a gutter row's BODY (the child Paragraph that the
+    /// creators return — appendLine hands back addGutterRow().body) maps
+    /// to its PARENT part — the registry keys the row widget. Without
+    /// this, the pending-steer pin on the marker's body resolved to -1
+    /// and silently no-opped (live 2026-10-24: tool rows painted beneath
+    /// the marker — the pin was never set).
+    int mbufPartOf(const std::shared_ptr<Widget>& w) const {
+      auto it = mbufWidgetToPart_.find(w);
+      if (it != mbufWidgetToPart_.end()) return it->second;
+      for (const auto& [rowWidget, id] : mbufWidgetToPart_) {
+        if (auto cont =
+                std::dynamic_pointer_cast<Container>(rowWidget)) {
+          for (const auto& child : cont->get_children())
+            if (child == w) return id;
+        }
+      }
+      return -1;
+    }
+    /// Mark the part owning `w` dirty — THE re-render signal. EVERY widget
+    /// mutation site fires this (or the part paints stale/empty forever):
+    /// the live thinking header, the tick's spinner/token refresh, the
+    /// settle merge, the final-reply overwrite, the parked-block
+    /// re-render, the tool-row dot recolor.
+    void mbufMarkDirty(const std::shared_ptr<Widget>& w) {
+      const int id = mbufPartOf(w);
+      if (id >= 0) mbuf_.part(id).markDirty();
+    }
 
-   /// Render override: the single path — styled window read + blit.
+    /// Steer-delivery reconciliation (see TranscriptBuffer::
+    /// deliverPendingSteers): rebase the widget→part map onto the
+    /// reordered registry so markDirty keeps hitting the right part.
+    void mbufRemapParts(const std::vector<int>& remap) {
+      for (auto& [w, id] : mbufWidgetToPart_) {
+        if (id >= 0 && id < (int)remap.size()) id = remap[(size_t)id];
+      }
+    }
+
+    /// The ACTIVE render lane (the 2026-10-26 plan, Tasks 3-4): the
+    /// main transcript by default, or a child lane's parts while the
+    /// operator has navigated into it. Render, layout, and the mouse
+    /// walk all read the active lane; each lane carries its own scroll
+    /// offset (the main lane's is scroll_offset) so a focus swap
+    /// restores the previous view EXACTLY. The steer pin lives in the
+    /// MAIN buffer only (children never steer).
+    nexus::TranscriptBuffer* activeParts_ = nullptr;
+    /// The active lane's scroll offset. It points at the MAIN lane's own
+    /// `scroll_offset` until a child lane is focused — the pointer is
+    /// NEVER null (the first render reads it).
+    int* activeOffset_ = &scroll_offset;
+    /// Point the render at `parts` (null = back to the main lane). The
+    /// offsets swap through the stores so each view survives round
+    /// trips. UI-thread only.
+    void setActiveLane(nexus::TranscriptBuffer* parts, int* offsetStore) {
+      activeParts_ = parts;
+      activeOffset_ = offsetStore ? offsetStore : &scroll_offset;
+    }
+    /// The active lane's parts (never null — defaults to the main).
+    nexus::TranscriptBuffer& activeBuf() {
+      return activeParts_ ? *activeParts_ : mbuf_;
+    }
+    /// The active lane's scroll offset (the main lane's until a child
+    /// lane is focused).
+    int& activeOffset() {
+      return activeOffset_ ? *activeOffset_ : scroll_offset;
+    }
+
+    /// Render override: the single path — styled window read + blit.
    void render(Buffer& buffer) override {
     if (width > 0) {
-      mbuf_.formatAll(width);
+      activeBuf().formatAll(width);
       // tailOffset() is the SAME formula the pin uses — the +1 window
       // keeps the content's last row one row above the input line.
       buffer.push_clip({x, y, width, height});
       const int maxOff = tailOffset();
-      const int soff = std::max(0, std::min(scroll_offset, maxOff));
-      auto rows = mbuf_.styledWindowRows(soff, height, width);
+      const int soff = std::max(0, std::min(activeOffset(), maxOff));
+      auto rows = activeBuf().styledWindowRows(soff, height, width);
       for (int row = 0; row < height; ++row) {
         const int ly = y + row;
         int col = 0;
@@ -399,19 +457,23 @@ class TailScroll : public ScrollableVertical {
       if (!e.mouse_wheel() && (isPress || isRelease) &&
           e.x >= x && e.x < x + width &&
           e.y >= y && e.y < y + height) {
-        const int cy = scroll_offset + (e.y - y);
+        const int cy = activeOffset() + (e.y - y);
         int walked = 0;
-        for (int id = 0; id < mbuf_.parts(); ++id) {
-          auto& p = mbuf_.part(id);
+        // Paint-order walk (pinned steer markers hoisted last) — the
+        // mouse mapping must agree with the window read, never with the
+        // raw registry order (a click in the pinned rows would hit the
+        // part that PAINTS there).
+        for (int id : activeBuf().paintOrder()) {
+          auto& p = activeBuf().part(id);
           if (!p.effectiveVisible()) continue;
           const int h = p.contentHeight();
           if (cy >= walked && cy < walked + h && p.widget) {
             p.widget->x = x;
-            p.widget->y = y + (walked - scroll_offset);
+            p.widget->y = y + (walked - activeOffset());
             p.widget->width = width;
             p.widget->height = h;
             if (auto cont =
-                    std::dynamic_pointer_cast<nexustui::Container>(p.widget))
+                std::dynamic_pointer_cast<nexustui::Container>(p.widget))
               cont->layout();  // compound rows: children at real geometry
             mbufConsumed = p.widget->on_event(e);
             break;
@@ -433,20 +495,20 @@ class TailScroll : public ScrollableVertical {
           // Unifying keeps the +2 window (the deliberate blank-under-content
           // design) while killing the disagreement.
           int maxScroll = tailOffset();
-          int next = scroll_offset - dy;
+          int next = activeOffset() - dy;
           if (next < 0) next = 0;
           if (next > maxScroll) next = maxScroll;
-          if (next != scroll_offset) {
+          if (next != activeOffset()) {
             // Phase 0: the clamp disagreement is on trial — log BOTH the
             // drag clamp AND the pin target so any +2 window gap shows.
             traceScroll("drag: dy=" + std::to_string(dy) +
-                        " offset " + std::to_string(scroll_offset) +
+                        " offset " + std::to_string(activeOffset()) +
                         " -> " + std::to_string(next) +
                         " (drag clamp maxScroll=" +
                         std::to_string(maxScroll) +
                         ", pin target=" + std::to_string(tailOffset()) +
                         ")");
-            scroll_offset = next;
+            activeOffset() = next;
             on_manual_scroll();  // user drag = manual: break tail-follow
             return true;
           }
@@ -458,7 +520,7 @@ class TailScroll : public ScrollableVertical {
         // PHASE 1 BOTTOM-RELEASE RE-ARM: dragging TO the bottom and
         // releasing is an explicit "take me to the tail" gesture — the one
         // drag-side path allowed to re-arm follow (clears the sticky hold).
-        if (scroll_offset >= tailOffset() - 1) {
+        if (activeOffset() >= tailOffset() - 1) {
           traceScroll("drag-release at bottom: explicit re-arm");
           on_rearm();
         }
@@ -476,7 +538,7 @@ class TailScroll : public ScrollableVertical {
         if (e.mouse_wheel_up()) {
           on_manual_scroll();
         } else if (e.mouse_wheel_down() &&
-                   scroll_offset >= tailOffset() - 1) {
+                   activeOffset() >= tailOffset() - 1) {
           on_rearm();
         }
       }
@@ -499,15 +561,15 @@ class TailScroll : public ScrollableVertical {
   void pinTail() {
     if (follow() && height > 0) {
       const int target = tailOffset();
-      if (scroll_offset != target) {
+      if (activeOffset() != target) {
         // CHANGE-GATED: a pin that MOVES the viewport is the bounce signal;
         // identical re-pins (every layout frame while streaming) stay silent.
-        traceScroll("pin: MOVE offset " + std::to_string(scroll_offset) +
+        traceScroll("pin: MOVE offset " + std::to_string(activeOffset()) +
                     " -> " + std::to_string(target) +
                     " (content_height=" +
                     std::to_string(content_height) + ", height=" +
                     std::to_string(height) + ")");
-        scroll_offset = target;
+        activeOffset() = target;
       }
     } else if (!follow()) {
       // Manual-scroll hold: trace TARGET DRIFT under the user, not the
@@ -516,7 +578,7 @@ class TailScroll : public ScrollableVertical {
       const int target = tailOffset();
       if (target != last_pin_trace_target_) {
         traceScroll("pin: SKIP (manual) offset=" +
-                    std::to_string(scroll_offset) + ", target=" +
+                    std::to_string(activeOffset()) + ", target=" +
                     std::to_string(target) +
                     " (drifted under manual hold)");
         last_pin_trace_target_ = target;
@@ -527,7 +589,7 @@ class TailScroll : public ScrollableVertical {
   int last_pin_trace_target_ = -1000000000;
 
   void layout() override {
-    // THE single path: the PARTS are the layout truth (the child tree's
+    /// THE single path: the PARTS are the layout truth (the child tree's
     // geometry is stale — layout() never assigns it). content_height
     // comes from the part registry (+2 = the permanent blank window
     // under the content, the same contract the pin implements) and the
@@ -537,12 +599,12 @@ class TailScroll : public ScrollableVertical {
     // legacy branches derived content_height from the stale widget
     // tree and the render-time recompute came too late for the pin).
     if (width > 0) {
-      mbuf_.formatAll(width);
+      activeBuf().formatAll(width);
       // NO +2 here: the blank window is tailOffset()'s job (its formula
       // is content_height - height + 2) — adding it here too compounded
       // to 4 blank rows under the content (the operator's "too much
       // padding" report). content_height is the REAL content height.
-      content_height = mbuf_.contentHeight();
+      content_height = activeBuf().contentHeight();
       pinTail();
       return;
     }
@@ -705,6 +767,13 @@ int main(int argc, char** argv) {
   bool followTail = true;
   bool manualHold = false;
 
+  /// Navigation state (the 2026-10-26 plan, Task 4): the focused lane
+  /// ("" = the MAIN transcript) + the ctrl+x LEADER window (the opencode
+  /// contract: ctrl+x arms a 2s window; the arrows navigate the lanes
+  /// inside it).
+  std::string focusedSession;      ///< the focused child's session id ("" = main)
+  long long navLeaderUntilMs = 0;  ///< the leader's deadline (steady clock ms)
+
   /// Explicit-gesture re-arm (End/submit/bottom-release/turn start):
   /// clears the sticky hold AND re-arms follow — the ONLY paths allowed
   /// to re-arm.
@@ -715,16 +784,131 @@ int main(int argc, char** argv) {
   };
   // Transcript: scrolling list of fitted, styled message paragraphs, framed.
   auto transcript = std::make_shared<TailScroll>();
-  transcript->follow = [&followTail]() { return followTail; };
+  /// One child transcript lane (the 2026-10-26 plan, Task 3): its OWN
+  /// part registry + scroll offset + follow flag + lean painter state.
+  /// The MAIN transcript machinery stays byte-identical; a lane renders
+  /// only while focused (TailScroll::setActiveLane). Created lazily on
+  /// the child's first ChildActivity event; UI-thread only.
+  ///
+  /// The map is keyed by the child session id: node-based storage, so a
+  /// lane's ADDRESS (and the buffer/offset pointers the focus holds) stays
+  /// valid when another lane appears.
+  struct ChildLane {
+    std::string session;
+    std::string description;
+    nexus::TranscriptBuffer parts;
+    int scrollOffset = 0;
+    bool follow = true;  ///< the lane follows its OWN tail
+    /// Lean live state: child reasoning and the streaming reply each
+    /// paint into ONE paragraph, re-rendered per event batch (child
+    /// streams are short; the main transcript's closed-block
+    /// amortization exists for 300KB streams).
+    std::string reasonBuf;
+    std::string replyBuf;
+    std::shared_ptr<Paragraph> thinkPara;
+    int thinkPartId = -1;  ///< the registry id (markDirty per mutation)
+    std::shared_ptr<Paragraph> replyPara;
+    /// The lane's most recent TOOL row: the permission tint (the 2026-10-28
+    /// opencode port — the blocked command turns the warning color while
+    /// the parent's approval is pending) rides its body.
+    std::shared_ptr<Paragraph> lastToolBody;
+    int lastToolPartId = -1;
+    std::string lastToolLabel;
+    /// The MAIN transcript's affordance row for a BACKGROUND child
+    /// ("● ↳ subagent(desc) — running"): painted once, flipped on settle.
+    std::shared_ptr<Paragraph> mainRowBody;
+    bool hasMainRow = false;
+    bool settled = false;
+  };
+  std::map<std::string, ChildLane> childLanes;
+  /// The active lane's follow flag: the main lane's followTail, or the
+  /// focused child's own flag (each lane follows its OWN tail — a focus
+  /// swap never moves the other lane's cursor).
+  transcript->follow = [&followTail, &childLanes, &focusedSession]() {
+    if (focusedSession.empty()) return followTail;
+    auto it = childLanes.find(focusedSession);
+    return it != childLanes.end() && it->second.follow;
+  };
   /// Drag sets the sticky hold (Phase 1): breaks follow AND parks it —
   /// the position-based re-derivation checks manualHold and must not
   /// flip follow back on while the user is scrolled away.
-  transcript->on_manual_scroll = [&followTail, &manualHold]() {
-    followTail = false;
-    manualHold = true;
+  transcript->on_manual_scroll = [&followTail, &manualHold, &childLanes,
+                                  &focusedSession]() {
+    if (focusedSession.empty()) {
+      followTail = false;
+      manualHold = true;
+      return;
+    }
+    auto it = childLanes.find(focusedSession);
+    if (it != childLanes.end()) it->second.follow = false;
   };
   /// PHASE 1: bottom-release is the drag's only explicit re-arm path.
-  transcript->on_rearm = [&rearmFollow]() { rearmFollow(); };
+  transcript->on_rearm = [&rearmFollow, &childLanes, &focusedSession]() {
+    if (focusedSession.empty()) {
+      rearmFollow();
+      return;
+    }
+    auto it = childLanes.find(focusedSession);
+    if (it != childLanes.end()) it->second.follow = true;
+  };
+  /// The steady-clock milliseconds (the ctrl+x leader window's clock).
+  auto nowMs = []() -> long long {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  /// The navigation cycle: the lanes in the picker's order (live first,
+  /// settled after — the pure rule lives in tui/lane_nav.h). The MAIN
+  /// transcript is cycle index 0, ahead of every lane.
+  auto navOrder = [&]() {
+    std::vector<nexus::LaneInfo> infos;
+    std::vector<std::string> sessions;
+    for (const auto& [sid, lane] : childLanes) {
+      infos.push_back({sid, lane.description, lane.settled});
+      sessions.push_back(sid);
+    }
+    const auto idx = nexus::laneCycleOrder(infos);
+    std::vector<std::string> out;
+    out.reserve(idx.size());
+    for (auto i : idx) out.push_back(sessions[i]);
+    return out;
+  };
+  /// The focus's cycle index (0 = the main transcript).
+  auto navIndex = [&]() {
+    if (focusedSession.empty()) return 0;
+    const auto order = navOrder();
+    for (std::size_t i = 0; i < order.size(); ++i)
+      if (order[i] == focusedSession) return (int)i + 1;
+    return 0;
+  };
+  /// Point the transcript at the focused lane (the swap keeps every lane's
+  /// own scroll offset — the main view returns EXACTLY as it was).
+  auto applyFocus = [&]() {
+    if (focusedSession.empty()) {
+      transcript->setActiveLane(nullptr, nullptr);
+      return;
+    }
+    auto it = childLanes.find(focusedSession);
+    if (it == childLanes.end()) {
+      focusedSession.clear();
+      transcript->setActiveLane(nullptr, nullptr);
+      return;
+    }
+    transcript->setActiveLane(&it->second.parts, &it->second.scrollOffset);
+  };
+  /// Move the focus one lane (dir +1 = down, -1 = up). Clamped: up at the
+  /// main stays on the main, down at the last lane stays there.
+  auto cycleFocus = [&](int dir) {
+    const auto order = navOrder();
+    const int size = (int)order.size() + 1;  // + the main transcript
+    const int next = nexus::cycleLane(size, navIndex(), dir);
+    focusedSession = (next == 0) ? std::string() : order[(std::size_t)next - 1];
+    applyFocus();
+  };
+  /// The ctrl+x LEADER is armed: the arrows navigate the lanes.
+  auto navLeaderActive = [&]() {
+    return navLeaderUntilMs > 0 && nowMs() < navLeaderUntilMs;
+  };
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
   // THE transcript container must NOT be focusable: ScrollableVertical's
   // constructor opts IN (focusable = true), so with every row widget
@@ -933,14 +1117,57 @@ int main(int argc, char** argv) {
   // alpha "subtle" mode) and reply markdown (full alpha).
   auto miniTheme = []() { return nexus::MiniTheme{}; };
 
+  /// Plan C transcript-event recorder (resume replay): a UI-thread-only
+  /// writer feeding ContextManager::recordTranscriptEvent
+  /// (plans/2026-10-21-plan-c-resume-replay.md). Best-effort by contract:
+  /// a failed write must never break a paint that already succeeded —
+  /// replay fidelity degrades, the live session does not.
+  /// `replayingTranscript` is flipped by the replay path so restoring a
+  /// session never re-records its own rows.
+  std::unique_ptr<nexus::ContextManager> transcriptRec;
+  bool replayingTranscript = false;
+  auto recordTranscript = [&](const std::string& kind,
+                              const Json::Value& payload) {
+    if (replayingTranscript) return;
+    try {
+      if (!transcriptRec)
+        transcriptRec = std::make_unique<nexus::ContextManager>(cfg.dbPath);
+      Json::StreamWriterBuilder wb;
+      wb["indentation"] = "";
+      transcriptRec->recordTranscriptEvent(
+          agent.sessionName(), kind, Json::writeString(wb, payload));
+    } catch (...) {
+      // Best-effort (contract above): swallow, keep painting.
+    }
+  };
+
   // Agent prose row: white dot + body text.
   auto addAgentRow = [&](const std::string& text) {
+    // EMPTY replies paint nothing (operator ruling 2026-10-24: the
+    // "[tool-call turn — no prose reply]" placeholder is DEAD — a
+    // tool-only round's rows carry the turn; an empty final reply
+    // paints no row and records no event).
+    bool blank = true;
+    for (char ch : text)
+      if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+        blank = false;
+        break;
+      }
+    if (blank) return GutterRow{};
     // Assistant prose is markdown — headings/fences/inline code all render
     // through MiniHighlight at full alpha (opencode's message look).
     StyledText body;
     nexus::appendSpans(body, nexus::renderMarkdown(text, miniTheme(),
                                         theme.foreground, nullptr, 1.0));
-    return addGutterRow("● ", theme.foreground, body);
+    auto gr = addGutterRow("● ", theme.foreground, body);
+    /// Plan-C record (see recordTranscript): the reply row is painted —
+    /// persist its twin as a plain "line" {who:"agent"} so replay walks
+    /// the SAME appendLine path.
+    Json::Value payload;
+    payload["who"] = "agent";
+    payload["text"] = text;
+    recordTranscript("line", payload);
+    return gr;
   };
 
   // Styled transcript line (claudex roles, no "role: " labels):
@@ -950,7 +1177,7 @@ int main(int argc, char** argv) {
   //   "·info"  — dim "✻ " gutter system-note row
   //   "·cmd"   — amber "[cmd] " (operator-visible command feedback)
   //   "·help"  — dim operator dump
-  auto appendLine = [&](const std::string& who, const std::string& text) {
+  auto appendLineInner = [&](const std::string& who, const std::string& text) {
     if (who == "you" || who == "·cmd" || who == "·help" || who == "agent")
       gapBeforeBlockRow();
     if (who == "·info")
@@ -961,7 +1188,12 @@ int main(int argc, char** argv) {
                           StyledText().colored(text, theme.error)).body;
     StyledText st;
     if (who == "you") {
-      st.colored(text, theme.foreground);
+      // Operator rows: plain band + leading space. No glyph — the ❯ was
+      // East-Asian-AMBIGUOUS width: nexustui painted it 2-cell (skip cell eats
+      // the following space) while fonts render it narrow, which showed as
+      // "❯w" with color bleeding into the text. The input rail is the
+      // affordance now.
+      st.colored(" " + text, theme.foreground);
     } else if (who == "agent") {
       st.colored(text, theme.foreground);
     } else if (who == "·cmd") {
@@ -993,6 +1225,33 @@ int main(int argc, char** argv) {
     return p;
   };
 
+  /// appendLine — plan-C recording wrapper (resume replay, see
+  /// plans/2026-10-21-plan-c-resume-replay.md). Paints via appendLineInner
+  /// FIRST, then records the "line" event — the paint precedes the write
+  /// so a failed write can never leave a recorded row with no painted
+  /// twin (a ghost on replay). Suppressed while replayingTranscript is
+  /// set: a replay must not re-record itself.
+  auto appendLine = [&](const std::string& who, const std::string& text) {
+    auto p = appendLineInner(who, text);
+    Json::Value payload;
+    payload["who"] = who;
+    payload["text"] = text;
+    recordTranscript("line", payload);
+    return p;
+  };
+
+  /// appendChromeLine — paints WITHOUT recording (plan C). App-boot and
+  /// dialog chrome (the ready banner, the ctrl+p palette help) is live-only
+  /// UI state, never transcript content — the claude-code contract
+  /// ("Progress messages are NOT transcript messages… must not be
+  /// persisted") and opencode's (`session.created` projects NOTHING). A
+  /// resumed boot repaints the chrome fresh at the top, exactly like a
+  /// live session, so the replay never needs it and repeated boots can
+  /// never grow the event stream.
+  auto appendChromeLine = [&](const std::string& who, const std::string& text) {
+    return appendLineInner(who, text);
+  };
+
 
   // Prompt row inside a rounded frame: NO glyph (the ❯ was East-Asian-width
   // ambiguous — nexustui measured "❯ " as 2 cells but painted it wide, which
@@ -1012,7 +1271,11 @@ int main(int argc, char** argv) {
   prompt_rail->selectable = false;  // non-interactive chrome
   prompt_rail->focusable = false;   // MUST NOT grab focus (see gutter note:
                                     // collect_focusables order would steal it)
-  prompt_rail->fixed_width = 1;
+  // 2-cell rail (operator ruling 2026-10-24: the main spinner must align
+  // with the thinking header's glyph): the status spinner paints at the
+  // SAME column 2 as every transcript row lead — the whole app shares
+  // one 2-cell left edge (rails, transcript inset, typed input).
+  prompt_rail->fixed_width = 2;
   auto input = std::make_shared<Input>();
   input->placeholder = " Message the agent…";
   input->cursor_color = theme.foreground;  // white cursor, not the orange accent
@@ -1052,7 +1315,10 @@ int main(int argc, char** argv) {
   auto status_rail = std::make_shared<Label>(StyledText(" "));
   status_rail->selectable = false;
   status_rail->focusable = false;
-  status_rail->fixed_width = 1;
+  // 2-cell rail (matching the input row's): the spinner section lands at
+  // column 2 — aligned with the thinking header's glyph and every
+  // transcript row lead (operator ruling 2026-10-24).
+  status_rail->fixed_width = 2;
   auto reflectFocus = [&]() {
     const Color rail =
         input->has_focus() ? Theme::current().border_focus : Theme::current().border;
@@ -1091,7 +1357,8 @@ int main(int argc, char** argv) {
   status->add_section({}, 0, Alignment::Left);    // [2] FLEX FILLER (pinned)
   status->fillIdx = 2;
   status->add_section({}, 0, Alignment::Center);  // [3] context gauge (right)
-  status->add_section({}, 0, Alignment::Right);   // [4] hint (right edge)
+  status->add_section({}, 0, Alignment::Right);   // [4] subagents / focused lane
+  status->add_section({}, 0, Alignment::Right);   // [5] hint (right edge)
   const char* kBrailleFrames[] = {"⠋", "⠙", "⠹", "⠸", "⠼",
                                   "⠴", "⠦", "⠧", "⠇", "⠏"};
   const int kBrailleN = 10;
@@ -1100,12 +1367,17 @@ int main(int argc, char** argv) {
   std::atomic<bool> pendingAsk{false}; // set when a question is pending user
                                        // input (from AgentEvent::AskQuestion)
 
+  // Full " title " text for the model section (untruncated). beforeRender
+  // re-fits it to the bar width each frame; the title is the only shrinkable
+  // section so the gauge and key hint are never pushed offscreen.
+  std::string liveTitle = " ";
+
   // Render the spinner + counters. Called on state changes (BusyChanged) and
   // from the flush timer (every ~80ms while busy) to advance the spinner.
   // `tickSpinner=true` advances the braille frame; we tick only when the flush
   // timer is refreshing mid-turn, not when BusyChanged transitions the state.
     auto setStatus = [&status, &cfg, &spinPos, &kBrailleFrames, &busyNow,
-                    &agent](bool busy, bool tickSpinner) {
+                    &agent, &liveTitle](bool busy, bool tickSpinner) {
     auto& th = Theme::current();
     busyNow.store(busy);
     std::string icon = busy ? kBrailleFrames[spinPos % kBrailleN]
@@ -1138,11 +1410,12 @@ int main(int argc, char** argv) {
 
     std::string title = modelName;
     if (!effort.empty()) title += " · " + effort;
+    liveTitle = " " + title + " ";
     // Model identity reads in bold foreground — the brightest non-accent
     // element in the bar so the name stands out against the dim grind of
     // counters and hints.
     status->sections[1].styled_content =
-        StyledText().colored_bold(" " + title + " ", th.foreground);
+        StyledText().colored_bold(liveTitle, th.foreground);
 
     // Context gauge = TOTAL prompt tokens of the most recent request / model
     // context window (prompt_tokens = uncached + cache-read). The total is the
@@ -1176,9 +1449,6 @@ int main(int argc, char** argv) {
     // gauge shows the session PEAK and only ever falls at compaction /
     // model change / session switch (which reset the peak).
     const long long used = u.peakWindowTokens;
-    Logger::log("[setStatus] used=" + std::to_string(used) +
-                    " peak=" + std::to_string(u.peakWindowTokens),
-                Logger::INFO, "main");
     long long maxTok = agent.maxContextTokens();
     int pct = maxTok > 0 ? (int)(used * 100 / maxTok) : 0;
     if (pct > 99) pct = 99;
@@ -1201,10 +1471,116 @@ int main(int argc, char** argv) {
                                 (gauge.b + th.foreground.b) / 2);
     status->sections[3].styled_content = StyledText().colored(ctx, gauge);
 
-    // [4] hint: one binding only. Trailing space pads it off the right edge.
-    status->sections[4].styled_content =
-        dimStyled(" ctrl+p commands ");
-    // (The [2] filler width self-syncs at render time — PinnedStatusBar.)
+    // [5] is owned by beforeRender: the hint teaches ctrl+x ONLY while child
+    // lanes exist (the plan's "hint beside the ↓ N subagents segment"), and
+    // is width-fitted there. (The [2] filler width self-syncs at render
+    // time — PinnedStatusBar.)
+  };
+  /// The nav segment (the 2026-10-26 plan, Task 4): the running-children
+  /// count, the focused lane's identity, or — while the ctrl+x LEADER is
+  /// armed — the family tree the arrows walk (live lanes first).
+  status->beforeRender = [&](StatusBar& bar) {
+    int running = 0;
+    for (const auto& [sid, lane] : childLanes)
+      if (!lane.settled) ++running;
+    std::string text;
+    if (navLeaderActive()) {
+      const auto order = navOrder();
+      text = " main";
+      for (std::size_t i = 0; i < order.size(); ++i) {
+        auto it = childLanes.find(order[i]);
+        const std::string label =
+            (it != childLanes.end() && !it->second.description.empty())
+                ? it->second.description
+                : order[i];
+        text += (i + 1 == order.size()) ? " └─ " : " ├─ ";
+        text += label;
+        text += (it != childLanes.end() && it->second.settled) ? " (done)"
+                                                             : " (live)";
+      }
+      text += " · ↓/↑ switch · ctrl+d interrupt ";
+    } else if (!focusedSession.empty()) {
+      auto it = childLanes.find(focusedSession);
+      const std::string label =
+          (it != childLanes.end() && !it->second.description.empty())
+              ? it->second.description
+              : focusedSession;
+      text = " · viewing " + label + " — Esc to return ";
+    } else if (running > 0) {
+      text = " ↓ " + std::to_string(running) + " subagents ";
+    }
+    bar.sections[4].styled_content =
+        text.empty() ? StyledText() : dimStyled(text);
+
+    // Fit the bar to the terminal: the model title is the only shrinkable
+    // section, so it truncates before anything right-pinned (the context
+    // gauge, the lane segment, the key hint) gets clipped offscreen.
+    // Degradation ladder: full hint → bindings-only hint → no hint →
+    // truncated nav → no nav; the gauge is never sacrificed.
+    auto dispText = [](const std::string& s) {
+      int w = 0;
+      for (const auto& ci : TextHelper::prepare_text_for_render(s))
+        w += std::max(1, ci.display_width);
+      return w;
+    };
+    auto truncCells = [&](const std::string& s, int maxW) {
+      if (maxW <= 0) return std::string();
+      if (dispText(s) <= maxW) return s;
+      std::string out;
+      int w = 0;
+      for (const auto& ci : TextHelper::prepare_text_for_render(s)) {
+        const int cw = std::max(1, ci.display_width);
+        if (w + cw > maxW - 1) break;
+        out += ci.content;
+        w += cw;
+      }
+      out += "\u2026";  // …
+      return out;
+    };
+    int sepW = 0;
+    for (const auto& ci : TextHelper::prepare_text_for_render(bar.separator))
+      sepW += ci.display_width;
+    const int sepTotal = (int)(bar.sections.size() - 1) * sepW;
+    const int w0 = dispText(bar.sections[0].styled_content.plain_text());
+    const int w3 = dispText(bar.sections[3].styled_content.plain_text());
+    int w4 = dispText(bar.sections[4].styled_content.plain_text());
+    // The bar teaches ONE binding (the opencode contract: the bar carries
+    // "ctrl+p commands"; the lane navigation hint lives in the TRANSCRIPT,
+    // right under the subagent launch — see the child affordance row).
+    bar.sections[5].styled_content = dimStyled(" ctrl+p commands ");
+    int w5 = dispText(bar.sections[5].styled_content.plain_text());
+    const int titleW = dispText(liveTitle);
+    auto budgetNow = [&]() {
+      return bar.width - (sepTotal + w0 + w3 + w4 + w5);
+    };
+    int budget = budgetNow();
+    if (budget < titleW) {
+      bar.sections[5].styled_content = dimStyled(" ctrl+p ");
+      w5 = dispText(bar.sections[5].styled_content.plain_text());
+      budget = budgetNow();
+    }
+    if (budget < 6) {
+      bar.sections[5].styled_content = StyledText();
+      w5 = 0;
+      budget = budgetNow();
+    }
+    if (budget < 6 && w4 > 0) {
+      const int cap = std::max(0, w4 - (6 - budget));
+      const std::string nav =
+          truncCells(bar.sections[4].styled_content.plain_text(), cap);
+      bar.sections[4].styled_content =
+          nav.empty() ? StyledText() : dimStyled(nav);
+      w4 = dispText(nav);
+      budget = budgetNow();
+    }
+    if (budget < 0 && w4 > 0) {
+      bar.sections[4].styled_content = StyledText();
+      w4 = 0;
+      budget = budgetNow();
+    }
+    bar.sections[1].styled_content =
+        StyledText().colored_bold(truncCells(liveTitle, budget),
+                                  Theme::current().foreground);
   };
   status->tab_stop = false;
   // Status row: rail + bar (bar flexes the remaining width). The rail
@@ -1513,8 +1889,13 @@ int main(int argc, char** argv) {
     std::string out = open ? "∴ - Thought" : "∴ + Thought";
     std::string detail;
     if (!title.empty()) detail = title;
-    std::string dur = opencodeDuration(sec);
-    detail = detail.empty() ? dur : detail + " · " + dur;
+    /// sec < 0 = UNKNOWN duration (a legacy pre-dur event row): the
+    /// header omits the timer rather than painting a fake 0ms — the
+    /// honest gap for rows recorded before the hook persisted it.
+    if (sec >= 0) {
+      std::string dur = opencodeDuration(sec);
+      detail = detail.empty() ? dur : detail + " · " + dur;
+    }
     return detail.empty() ? out : out + ": " + detail;
   };
 
@@ -1591,11 +1972,16 @@ int main(int argc, char** argv) {
     // at settle: the whole block vanished from the transcript.
     thinkingPara->visible = true;
     // Parked para line 0 = the "∴ ± Thought" HEADER: indent resets to
-    // flush (the live header's position) while the body's hard lines
-    // keep the uniform 2-cell indent. The wrap cache keys on the
-    // indent, so this re-wraps rather than shifting paint.
+    // flush (the live header's position). The BODY lines below it
+    // carry the same 2-cell indent as the agent reply beneath
+    // (operator ruling 2026-10-24: reasoning body/tail padded and
+    // wrapped identically to the reply; header stays flush). At the
+    // FULL fit width the indent yields the reply body's exact content
+    // width and right edge — the wrap cache keys on the indent, so
+    // this re-wraps rather than shifting paint.
     thinkingPara->first_line_indent = 0;
-    fitPara(thinkingPara, transcript->width > 2 ? transcript->width - 2 : 1);
+    thinkingPara->hanging_indent = 2;
+    fitPara(thinkingPara);
     // Buffer path: the settled header+body must re-render through the
     // part (without this the ∴ ± Thought row never painted — the
     // live-session "no thinking header" report, 2026-10-16).
@@ -1604,6 +1990,23 @@ int main(int argc, char** argv) {
     if (thinkTailPara) { thinkTailPara->visible = false; thinkTailPara.reset(); }
     collapsedThink.push_back({thinkingPara, rt, summary});
     thinkingPara.reset();
+    /// Plan-C record (see recordTranscript): the settled thought block is
+    /// painted — persist its twin. Body = the FULL raw reasoning, capped
+    /// at kThoughtBodyCap (64 KiB, the subagent-result bound class) with a
+    /// loud truncation marker; replay re-renders it through this same
+    /// parked-block path.
+    {
+      static constexpr size_t kThoughtBodyCap = 64 * 1024;
+      Json::Value payload;
+      payload["title"] = title;
+      payload["dur"] = sec;  // replay rebuilds the same settled header
+      std::string bodyCapped = rt;
+      if (bodyCapped.size() > kThoughtBodyCap)
+        bodyCapped = bodyCapped.substr(0, kThoughtBodyCap) +
+                     "\n… [thought body capped at 64 KiB for replay]";
+      payload["body"] = bodyCapped;
+      recordTranscript("thought_settled", payload);
+    }
     // Segment closed: the live-render cache is for the LIVE block only.
     reasonSpansCache = StyledText();
     reasonRenderedUpTo.clear();
@@ -1756,6 +2159,16 @@ int main(int argc, char** argv) {
         st.colored("(" + marquee + ")", theme.secondary);
       auto gr = addGutterRow("● ", theme.secondary, st);
       liveToolRows.push_back({gr.gutter, ev.toolName, false, gr.row});
+      /// Plan-C record (see recordTranscript): the start row is painted —
+      /// persist its twin. `arg` holds the ENGINE's arg preview (not the
+      /// marquee): replay re-runs toolArgMarquee on it so the painted row
+      /// is rebuilt through the same renderer, not from a frozen string.
+      {
+        Json::Value payload;
+        payload["name"] = ev.toolName;
+        payload["arg"] = ev.toolArg;
+        recordTranscript("tool_start", payload);
+      }
     } else if (ev.type == agent::AgentEvent::ToolCallEnd) {
       // Resolve the matching start row (FIFO by name: the tool loop is
       // strictly sequential on the worker thread).
@@ -1797,12 +2210,396 @@ int main(int argc, char** argv) {
         named.colored(preview, isErr ? theme.error : theme.secondary);
         addGutterRow("● ", isErr ? theme.error : theme.success, named);
       }
+      /// Plan-C record: the end row is painted — persist its twin. The
+      /// payload carries the engine-capped result preview (never the full
+      /// tool output) plus the display fields replay needs to rebuild the
+      /// collapsed/expandable row through this same renderer.
+      {
+        Json::Value payload;
+        payload["name"] = ev.toolName;
+        payload["preview"] = ev.toolResult;
+        payload["bytes"] = static_cast<Json::Int64>(ev.resultBytes);
+        payload["more_lines"] = ev.resultMoreLines;
+        payload["is_error"] = ev.isError;
+        recordTranscript("tool_end", payload);
+      }
     }
   };
 
+  /// Plan C replay (resume / session switch): rebuild the transcript for
+  /// `sid` from its recorded events by streaming them through the SAME
+  /// painters, with `replayingTranscript` set so the record hooks stay
+  /// silent (a replay must not re-record itself). `clearFirst` resets
+  /// rows + part registry + per-turn live state — REQUIRED on a mid-run
+  /// session switch (the buffer holds the previous session's rows);
+  /// SKIPPED at process boot (the buffer is empty and the ready banner
+  /// already painted at the top: the replay APPENDS below it — the
+  /// claude-code shape, live LogoHeader above restored history). Corrupt
+  /// payloads are SKIPPED — a broken row never breaks a resume. Sessions
+  /// with NO events fall back to coarse reconstruction from
+  /// conversation_history (user/assistant rows only) + one honest info
+  /// row; a session with neither paints nothing. UI-thread only (same
+  /// contract as its painters).
+  auto replayTranscriptForSession = [&](const std::string& sid, bool clearFirst) {
+    replayingTranscript = true;
 
-  // === Event-driven painting (nexustui-native) ===============================
-  // The docs' model: worker events arrive via App::post, the loop drains
+    if (clearFirst) {
+      // Clear what the transcript owns: rows, parts, the widget→part map,
+      // and every per-turn live structure (a stale liveReplyPara would make
+      // the next real reply overwrite a replayed row).
+      transcript->clear_children();
+      transcript->mbuf_.clearParts();
+      transcript->mbufWidgetToPart_.clear();
+      transcript->drag_anchor_y_ = -1;
+      liveToolRows.clear();
+      expandableResults.clear();
+      collapsedThink.clear();
+      liveReplyPara.reset();
+      liveReplyRow.reset();
+      liveConsumed = false;
+      replyParkArmed = true;  // re-armed park = normal first-reply behavior
+      thinkingPara.reset();
+      thinkHeaderPara.reset();
+      thinkTailPara.reset();
+      reasonSpansCache = StyledText();
+      reasonRenderedUpTo.clear();
+      reasonClosedDirty = false;
+      {
+        std::lock_guard<std::mutex> lk(feed.m);
+        feed.reasoning.clear();
+        feed.content.clear();
+        feed.dirty = false;
+      }
+      rearmFollow();  // the rebuilt transcript tail-follows by default
+    }
+
+    std::vector<nexus::ContextManager::TranscriptEvent> events;
+    {
+      nexus::ContextManager reader(cfg.dbPath);
+      events = reader.getTranscriptEvents(sid);
+    }
+    // Pathological guard (design): keep the MOST RECENT events only.
+    constexpr size_t kReplayEventCap = 5000;
+    if (events.size() > kReplayEventCap)
+      events.erase(events.begin(),
+                   events.end() - static_cast<std::ptrdiff_t>(kReplayEventCap));
+
+    if (events.empty()) {
+      // Pre-table session: coarse engine rows (never full fidelity — the
+      // honest info row says so). A fresh session has neither and paints
+      // nothing.
+      std::vector<nexus::Message> hist;
+      {
+        nexus::ContextManager reader(cfg.dbPath);
+        hist = reader.getHistory(sid, 200);
+      }
+      if (!hist.empty()) {
+        appendLine("·info",
+                   "[replay: session predates transcript events — showing "
+                   "engine rows only]");
+        for (const auto& m : hist) {
+          if (m.role == "user" && m.content.rfind("Tool results:", 0) != 0)
+            appendLine("you", m.content);
+          else if (m.role == "assistant" && !m.content.empty())
+            addAgentRow(m.content);  // empty tool-round rows paint nothing
+        }
+      }
+      replayingTranscript = false;
+      return;
+    }
+
+    Json::CharReaderBuilder payloadReader;
+    /// The anchored open-thought block (the two-event protocol): live
+    /// opens ONE thinking block at a time, so a single slot suffices —
+    /// thought_open reserves it, the next thought_settled fills it. A
+    /// second open without a settle between drops the orphan (the
+    /// session died before its body was recorded).
+    std::shared_ptr<Paragraph> replayOpenThought;
+    for (const auto& e : events) {
+      Json::Value payload;
+      std::istringstream is(e.payload);
+      std::string perr;
+      if (!Json::parseFromStream(payloadReader, is, &payload, &perr) ||
+          !payload.isObject())
+        continue;  // corrupt row: skip, never break the resume
+      if (e.kind == "line") {
+        const std::string who = payload.get("who", "").asString();
+        const std::string text = payload.get("text", "").asString();
+        if (who == "agent")
+          addAgentRow(text);  // markdown + ● gutter, same as live replies
+        else
+          appendLine(who, text);
+      } else if (e.kind == "tool_start") {
+        agent::AgentEvent ev;
+        ev.type = agent::AgentEvent::ToolCallStart;
+        ev.toolName = payload.get("name", "").asString();
+        ev.toolArg = payload.get("arg", "").asString();
+        renderToolEvent(ev);
+      } else if (e.kind == "tool_end") {
+        agent::AgentEvent ev;
+        ev.type = agent::AgentEvent::ToolCallEnd;
+        ev.toolName = payload.get("name", "").asString();
+        ev.toolResult = payload.get("preview", "").asString();
+        ev.resultBytes =
+            static_cast<std::size_t>(payload.get("bytes", 0).asInt64());
+        ev.resultMoreLines = payload.get("more_lines", 0).asInt();
+        ev.isError = payload.get("is_error", false).asBool();
+        renderToolEvent(ev);
+      } else if (e.kind == "thought_open") {
+        /// Position anchor (the two-event protocol): the block opened
+        /// HERE live — above the tool rows that stream after it. Reserve
+        /// the live position with the same gap + hidden para the live
+        /// open paints; the settle fills it IN PLACE. A block whose
+        /// settle never arrived (crash mid-thought) paints nothing —
+        /// the body was never recorded.
+        gapBeforeBlockRow();
+        auto para = appendPara(StyledText());
+        para->visible = false;  // hidden until the settle fills it
+        replayOpenThought = para;
+      } else if (e.kind == "thought_settled") {
+        // Rebuild the parked block exactly like collapseThinking's settle:
+        // done-header + body markdown in ONE paragraph, forced visible.
+        // dur: absent in rows recorded before the hook persisted it —
+        // pass the UNKNOWN sentinel so the header omits the timer
+        // instead of painting a fake 0ms.
+        const std::string title = payload.get("title", "").asString();
+        const float dur = payload.isMember("dur")
+                              ? payload.get("dur", 0.0).asFloat()
+                              : -1.0f;
+        const std::string body = payload.get("body", "").asString();
+        std::shared_ptr<Paragraph> para;
+        if (replayOpenThought) {
+          // Fill the anchored block at its live position.
+          para = replayOpenThought;
+          replayOpenThought.reset();
+        } else {
+          // Legacy rows (recorded before the two-event protocol): the
+          // block paints at the settle event's position — with the
+          // same single-blank segment gap every live block row gets
+          // ("consistent single space between segments", operator
+          // ruling 2026-10-23; the live open's gapBeforeBlockRow).
+          gapBeforeBlockRow();
+          para = appendPara(StyledText());
+        }
+        const std::string summary =
+            buildThinkHeaderDone(title, dur, showThinking);
+        StyledText st;
+        const std::string doneHdr =
+            (showThinking && !body.empty()) ? summary + "\n" : summary;
+        st.colored(doneHdr, theme.input_placeholder);
+        if (showThinking && !body.empty())
+          nexus::appendSpans(st, nexus::renderMarkdown(body, miniTheme(),
+                                          theme.input_placeholder,
+                                          &theme.background, 0.6));
+        para->set_styled(st);
+        para->visible = true;  // the parked block always paints
+        // Same geometry as the live settle (see collapseThinking):
+        // line 0 = the flush header, body lines indent 2 like the
+        // agent reply beneath (operator ruling 2026-10-24).
+        para->first_line_indent = 0;
+        para->hanging_indent = 2;
+        fitPara(para);
+        transcript->mbufMarkDirty(para);
+        collapsedThink.push_back({para, body, summary});
+      }
+    }
+    // The replayed tool rows are settled history — drop the live per-turn
+    // tracker (expandableResults SURVIVES: click-to-expand handlers index
+    // it; every replayed entry is resolved=true so a stale row can never
+    // match a future ToolCallEnd anyway — this is hygiene, not a fix).
+    liveToolRows.clear();
+
+    replayingTranscript = false;
+  };
+
+  /// Child lanes (the 2026-10-26 plan, Task 3): ChildActivity events
+  /// arrive via the same App::post marshaling as every other agent
+  /// event; each routes to the child's OWN lane — the main transcript
+  /// only gains the background affordance row. Rows record under the
+  /// CHILD session so `--session <child>` replays them through the
+  /// standard machinery.
+  auto laneFor = [&](const std::string& session) -> ChildLane& {
+    auto it = childLanes.find(session);
+    if (it != childLanes.end()) return it->second;
+    ChildLane lane;
+    lane.session = session;
+    lane.description = session;
+    auto ins = childLanes.emplace(session, std::move(lane));
+    return ins.first->second;
+  };
+  auto childGap = [&](ChildLane& lane) {
+    auto blank = std::make_shared<Paragraph>(StyledText());
+    blank->tab_stop = false;
+    blank->focusable = false;
+    blank->selectable = false;
+    blank->fixed_height = 1;
+    lane.parts.part(lane.parts.appendPart()).widget = blank;
+  };
+  /// The lane-local [gutter][body] row: the same compound shape as the
+  /// main transcript's, registered into the LANE's registry. Returns the
+  /// body paragraph (the permission tint re-styles it in place).
+  auto childGutterRow = [&](ChildLane& lane, const std::string& glyph,
+                            Color glyphColor, const StyledText& body) {
+    auto g = std::make_shared<Label>(StyledText(glyph));
+    g->fg_color = glyphColor;
+    g->fixed_width = (int)prepare_text_for_render(glyph).size();
+    g->fixed_height = 1;
+    g->focusable = false;
+    g->selectable = false;
+    auto p = std::make_shared<Paragraph>(body);
+    p->tab_stop = false;
+    p->focusable = false;
+    p->selectable = false;
+    p->preserve_whitespace = true;
+    auto row = std::make_shared<Horizontal>();
+    row->add(g);
+    row->add(p);
+    row->tab_stop = false;
+    row->focusable = false;
+    fitParagraph(p, transcript->width > 0
+                           ? transcript->width - g->fixed_width
+                           : 100);
+    lane.parts.part(lane.parts.appendPart()).widget = row;
+    return p;
+  };
+  auto childRecord = [&](const ChildLane& lane, const std::string& kind,
+                         const Json::Value& payload) {
+    if (transcriptRec) {
+      Json::FastWriter w;
+      transcriptRec->recordTranscriptEvent(lane.session, kind,
+                                           w.write(payload));
+    }
+  };
+  auto childPaint = [&](const agent::AgentEvent& ev) {
+    ChildLane& lane = laneFor(ev.childSession);
+    const auto& th = Theme::current();
+    // The lane's label: the delegated task's description (the events
+    // carry it; the session id is the fallback).
+    if (!ev.childDescription.empty()) lane.description = ev.childDescription;
+    // The MAIN transcript's affordance row for a BACKGROUND child: the
+    // parent's transcript shows "● ↳ subagent(desc) — running" until the
+    // child settles (the plan's Task 3 contract). A FOREGROUND child
+    // keeps today's inline rows (the parent's own ● subagent(desc) tool
+    // row) — no second row.
+    if (ev.childBackground && !lane.hasMainRow) {
+      lane.hasMainRow = true;
+      auto gr = addGutterRow("● ↳ ", th.secondary,
+                             StyledText().colored(lane.description +
+                                                       " — running",
+                                                   th.secondary));
+      lane.mainRowBody = gr.body;
+      // The lane-navigation hint lives HERE, under the launch (the opencode
+      // contract: the transcript teaches "ctrl+x down view subagents"; the
+      // status bar stays one line with "ctrl+p commands" only).
+      addGutterRow("  ↳ ", th.secondary,
+                   StyledText().colored("ctrl+x down view subagents",
+                                        th.input_placeholder));
+    }
+    switch (ev.childKind) {
+      case 0: {  // Reason: the child's thinking block
+        lane.reasonBuf += ev.text;
+        if (!lane.thinkPara) {
+          childGap(lane);
+          lane.thinkPara = std::make_shared<Paragraph>(StyledText());
+          lane.thinkPara->preserve_whitespace = true;
+          lane.thinkPara->first_line_indent = 2;
+          lane.thinkPara->hanging_indent = 2;
+          lane.thinkPara->tab_stop = false;
+          lane.thinkPara->focusable = false;
+          lane.thinkPara->selectable = false;
+          fitParagraph(lane.thinkPara,
+                       transcript->width > 0 ? transcript->width : 100);
+          lane.thinkPartId = lane.parts.appendPart();
+          lane.parts.part(lane.thinkPartId).widget = lane.thinkPara;
+        }
+        StyledText st;
+        st.colored("∴ Thinking\n", th.input_placeholder);
+        nexus::appendSpans(st, nexus::renderMarkdown(lane.reasonBuf,
+                                                     miniTheme(),
+                                                     th.input_placeholder,
+                                                     &th.background, 0.6));
+        lane.thinkPara->set_styled(st);
+        fitParagraph(lane.thinkPara,
+                     transcript->width > 0 ? transcript->width : 100);
+        lane.parts.part(lane.thinkPartId).markDirty();
+        break;
+      }
+      case 1: {  // Text: the streaming reply
+        if (lane.settled) break;
+        lane.replyBuf += ev.text;
+        break;
+      }
+      case 2: {  // ToolStart: the ● row
+        childGap(lane);
+        std::string arg = ev.toolArg;
+        if (arg.size() > 60) arg = arg.substr(0, 60) + "…";
+        const std::string label = ev.toolName + "(" + arg + ")";
+        lane.lastToolBody = childGutterRow(
+            lane, "● ", th.secondary,
+            StyledText().colored_bold(label, th.secondary));
+        lane.lastToolLabel = label;
+        lane.lastToolPartId = lane.parts.parts() - 1;
+        Json::Value payload;
+        payload["name"] = ev.toolName;
+        payload["arg"] = ev.toolArg;
+        childRecord(lane, "tool_start", payload);
+        break;
+      }
+      case 3: {  // ToolEnd: the ↳ preview
+        std::string prev = ev.toolResult;
+        const auto nl = prev.find('\n');
+        if (nl != std::string::npos) prev = prev.substr(0, nl) + " …";
+        if (ev.resultMoreLines > 0)
+          prev += " (+" + std::to_string(ev.resultMoreLines) + " more)";
+        childGutterRow(lane, "  ↳  ", th.input_placeholder,
+                       StyledText().colored(prev, ev.isError
+                                                    ? th.error
+                                                    : th.secondary));
+        Json::Value payload;
+        payload["name"] = ev.toolName;
+        payload["preview"] = ev.toolResult;
+        payload["bytes"] = static_cast<Json::Int64>(ev.resultBytes);
+        payload["more_lines"] = ev.resultMoreLines;
+        payload["is_error"] = ev.isError;
+        childRecord(lane, "tool_end", payload);
+        break;
+      }
+      case 4: {  // Settled: park the reply + the reasoning as settled
+        lane.settled = true;
+        // The main transcript's affordance row flips to the settled state
+        // (the row stays — the operator sees the child finished).
+        if (lane.mainRowBody) {
+          lane.mainRowBody->set_styled(
+              StyledText().colored(lane.description + " — done",
+                                    th.foreground));
+          transcript->mbufMarkDirty(lane.mainRowBody);
+        }
+        childGap(lane);
+        const std::string body =
+            lane.replyBuf.empty() ? ev.text : lane.replyBuf;
+        childGutterRow(lane, "● ", th.foreground,
+                       StyledText().colored(body, th.foreground));
+        if (!lane.reasonBuf.empty()) {
+          Json::Value tp;
+          tp["title"] = "";
+          tp["dur"] = -1.0f;  // legacy honesty: the duration never rode
+                              // the lane; the header omits the timer
+          tp["body"] = lane.reasonBuf;
+          childRecord(lane, "thought_settled", tp);
+        }
+        Json::Value lp;
+        lp["who"] = "agent";
+        lp["text"] = body;
+        childRecord(lane, "line", lp);
+        break;
+      }
+      default:
+        break;
+    }
+  };
+
+  /// Event-driven painting (nexustui-native): worker events arrive via
+  /// App::post, the loop drains
   // ALL queued callbacks and paints ONCE — coalescing is the framework's
   // job. There is NO content flush timer. The ONLY timer left is a 250ms
   // busy-tick that animates the spinner + the thinking-header's elapsed
@@ -1851,7 +2648,10 @@ int main(int argc, char** argv) {
       // is set (phone trace 20:39:39: stale offset re-armed follow at
       // target<=0 and the pin annihilated the user's position 193->0).
       // No hold: legacy tolerance behavior stands (bottom-adjacent = follow).
-      if (!manualHold) {
+      // While a CHILD lane is focused the main lane is untouched: the
+      // re-derivation would move the main lane's follow state under the
+      // operator's back (the main view must return EXACTLY as it was).
+      if (!manualHold && focusedSession.empty()) {
         const bool derived =
             transcript->scroll_offset >= transcript->tailOffset() - 1;
         if (derived != followTail) {
@@ -1880,6 +2680,13 @@ int main(int argc, char** argv) {
     if (haveReasoning) {
       if (!thinkingPara) {
         gapBeforeBlockRow();
+        /// Plan C position anchor: the block's POSITION is where it
+        /// OPENS — ABOVE the tool rows that stream after it. Recording
+        /// the open here lets replay anchor the parked block at its
+        /// live position instead of below the tool rows (where the
+        /// settle event lands). Payload is empty — the anchor IS the
+        /// event.
+        recordTranscript("thought_open", Json::Value(Json::objectValue));
         // The live trio: header (spinner line), closed blocks (amortized),
         // active tail (per delta). Contiguous paragraphs read as ONE
         // block visually.
@@ -1895,17 +2702,21 @@ int main(int argc, char** argv) {
         thinkTailPara->visible = false;
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the
-        // UNIFORM PADDING: all content starts at the SAME left edge
-        // (the root layout's left pad). NO paragraph-level indent —
-        // the thinking body aligns flush with the header, the you-row,
-        // and the gutter glyphs. Right margin via the -2 in fitPara.
+        // vendored char-count span fix. UNIFORM BODY INDENT: every body
+        // line indents 2 — the SAME cell as the agent reply's body
+        // (operator ruling 2026-10-24: reasoning body/tail padded and
+        // wrapped identically to the reply beneath; at the full fit
+        // width the indent yields the reply's exact content width and
+        // right edge). The HEADER is its own para and stays flush.
         for (auto* p : {thinkingPara.get(), thinkTailPara.get()}) {
           p->preserve_whitespace = true;
-          p->first_line_indent = 0;
-           p->hanging_indent = 0;
-         }
-         reasonClosedDirty = false;
-         fitPara(thinkingPara, transcript->width > 2 ? transcript->width - 2 : 1);
+          p->first_line_indent = 2;
+          p->hanging_indent = 2;
+        }
+        reasonClosedDirty = false;
+        // Body geometry from birth; the frame's 2-col pads carry the
+        // edge margin structurally — no per-row subtractions.
+        fitPara(thinkingPara);
       }
       const Color dimColor = theme.input_placeholder;
       size_t rlen = 0;
@@ -2016,7 +2827,7 @@ int main(int argc, char** argv) {
                         " (content_height oscillation suspect)");
           }
           thinkingPara->visible = closedVis;
-          fitPara(thinkingPara, transcript->width > 2 ? transcript->width - 2 : 1);
+          fitPara(thinkingPara);
           // Step 2: the widget IS the engine — both paths feed it above;
           // the part just needs the re-render signal (the render loop's
           // formatAll wraps; the deleted branch re-wrapped per paint AND
@@ -2044,7 +2855,7 @@ int main(int argc, char** argv) {
           }
           thinkTailPara->visible = tailVis;
           // Tail IS active body: identical geometry to the closed blocks.
-          fitPara(thinkTailPara, transcript->width > 2 ? transcript->width - 2 : 1);
+          fitPara(thinkTailPara);
           transcript->mbufMarkDirty(thinkTailPara);
         }
       }
@@ -2084,7 +2895,7 @@ int main(int argc, char** argv) {
       // wrapped lines and the render's `line_idx < height` clipped the
       // reply tail — the "-2" removed by the 2026-10-10 even-margins
       // change was (unknowingly) compensating for exactly this gutter.
-      fitPara(liveReplyPara, transcript->width > 2 ? transcript->width - 2 : 1);
+      fitPara(liveReplyPara, transcript->width - 2);
       if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
       // Step 2: the compound row IS the reply part's engine — the body
       // child carries the content (fed above); the part just needs the
@@ -2176,7 +2987,7 @@ int main(int argc, char** argv) {
       default:
         break;
     }
-    app.post([&app, &appendLine, &setStatus, &feed, &thinkingPara,
+    app.post([&app, &appendLine, &recordTranscript, &setStatus, &feed, &thinkingPara,
               &thinkHeaderPara, &thinkTailPara,
               &liveReplyPara, &liveReplyRow, &liveConsumed, &replyParkArmed, &turnStart, &segmentStart,
               &reasonSpansCache, &reasonRenderedUpTo, &reasonClosedDirty, &rearmFollow,
@@ -2186,6 +2997,7 @@ int main(int argc, char** argv) {
               &queuedPrompts, &renderToolEvent, &addAgentRow, &liveToolRows,
               &collapseThinking, &miniTheme,
               &reflectFocus, &lastFocused,
+              &childPaint, &childLanes,
               ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
@@ -2204,7 +3016,7 @@ int main(int argc, char** argv) {
             // render's `line_idx < height` clipped the reply tail
             // (operator: "we only saw to '+ NAVIGATOR'" — log had the
             // full envelope).
-            fitPara(liveReplyPara, transcript->width > 2 ? transcript->width - 2 : 1);
+            fitPara(liveReplyPara, transcript->width - 2);
             if (liveReplyRow)
               liveReplyRow->fixed_height = liveReplyPara->fixed_height;
             // Buffer path: the settled final text must overwrite the
@@ -2212,6 +3024,16 @@ int main(int argc, char** argv) {
             // last streamed paint, missing the envelope's final text).
             transcript->mbufMarkDirty(liveReplyRow);
             liveConsumed = true;
+            /// Plan-C record: the streamed row settled to its final text.
+            /// This overwrite branch BYPASSES addAgentRow (which records its
+            /// own twin) — record here or native-stream replies never
+            /// persist and replay loses them.
+            {
+              Json::Value payload;
+              payload["who"] = "agent";
+              payload["text"] = ev.text;
+              recordTranscript("line", payload);
+            }
           } else {
             addAgentRow(ev.text);
           }
@@ -2221,6 +3043,18 @@ int main(int argc, char** argv) {
           appendLine("!error", ev.text);
           break;
         case agent::AgentEvent::Info:
+          /// STEER DELIVERY (opencode's inbox.delivered twin): the drain
+          // echo means the model has SEEN the steer. Park the pre-steer
+          // reasoning block (it closes ABOVE the marker), reconcile the
+          // pinned markers to the registry end — storage catches up with
+          // the pinned visual, so post-delivery appends land BELOW the
+          // steer, chronologically true — then paint the echo row.
+          if (ev.text.rfind("steered into the turn: ", 0) == 0 &&
+              transcript->mbuf_.hasPendingSteerPins()) {
+            if (thinkingPara) collapseThinking();
+            transcript->mbufRemapParts(
+                transcript->mbuf_.deliverPendingSteers());
+          }
           // Event-driven order: the thinking header paints on the FIRST
           // reasoning delta (posted), so by the time any tool/Info row
           // arrives the header already sits above — no deferral queue.
@@ -2230,6 +3064,38 @@ int main(int argc, char** argv) {
         case agent::AgentEvent::ToolCallEnd:
           renderToolEvent(ev);
           break;
+        case agent::AgentEvent::ChildActivity:
+          childPaint(ev);
+          break;
+        case agent::AgentEvent::ChildPermissionPending: {
+          // The blocked command turns the WARNING color (the 2026-10-28
+          // opencode port): the child's call is waiting for the
+          // operator's verdict in the PARENT session.
+          auto it = childLanes.find(ev.childSession);
+          if (it != childLanes.end() && it->second.lastToolBody) {
+            auto& lane = it->second;
+            const auto& th = Theme::current();
+            lane.lastToolBody->set_styled(
+                StyledText().colored_bold(lane.lastToolLabel, th.warning));
+            if (lane.lastToolPartId >= 0)
+              lane.parts.part(lane.lastToolPartId).markDirty();
+          }
+          break;
+        }
+        case agent::AgentEvent::ChildPermissionResolved: {
+          // The verdict landed — the tint clears (the tool result row
+          // follows).
+          auto it = childLanes.find(ev.childSession);
+          if (it != childLanes.end() && it->second.lastToolBody) {
+            auto& lane = it->second;
+            const auto& th = Theme::current();
+            lane.lastToolBody->set_styled(
+                StyledText().colored_bold(lane.lastToolLabel, th.secondary));
+            if (lane.lastToolPartId >= 0)
+              lane.parts.part(lane.lastToolPartId).markDirty();
+          }
+          break;
+        }
         case agent::AgentEvent::ModelsFetched: {
           std::istringstream ss(ev.text);
           std::string line;
@@ -2335,6 +3201,13 @@ int main(int argc, char** argv) {
             // Turn complete: collapse the final reasoning segment (same
             // helper the tool-boundary path uses).
             collapseThinking();
+            /// Steer-pin safety: the drain rules keep a steered turn OPEN
+            // until the model answers, so pins reaching turn-end mean a
+            // hard kill (second Esc) — reconcile the markers so storage
+            // never disagrees with the painted order.
+            if (transcript->mbuf_.hasPendingSteerPins())
+              transcript->mbufRemapParts(
+                  transcript->mbuf_.deliverPendingSteers());
             // Turn finished → disarm the busy-tick.
             stopTick();
             // Dispatch the oldest queued prompt (if any): kimi's turn-ended
@@ -2534,6 +3407,7 @@ int main(int argc, char** argv) {
                                                .count());
          }
          agent.setSession(name);
+         replayTranscriptForSession(name, /*clearFirst=*/true);  // plan C: mid-run switch clears the previous session's rows
          appendLine("·cmd", "session → " + name);
          setStatus(busyNow.load(), /*tickSpinner=*/false);
        }},
@@ -2728,15 +3602,29 @@ int main(int argc, char** argv) {
       return;
     }
 
-    appendLine("you", text);
+    const bool busy = busyNow.load();
+    // The steer block (you-row + marker + their segment gaps) paints as
+    // ONE unit below, so the common-path you-row is skipped for the
+    // steer-into-busy case only.
+    if (!(steer && busy)) appendLine("you", text);
     rearmFollow();  // a submitted prompt = "take me to the new turn"
     traceScroll("submit: follow re-armed (explicit gesture)");
-    const bool busy = busyNow.load();
     if (steer) {
       // Ctrl+S — kimi-code steer: while a turn runs, MOVE the queued
-      // prompts + this line into the live turn (model sees them at the next
-      // step boundary); idle, it's a plain prompt.
+      // prompts + this line into the live turn (model sees them at the
+      // next step boundary); idle, it's a plain prompt.
       if (busy) {
+        // PENDING-STEER PIN (operator ruling 2026-10-23: NOTHING paints
+        // beneath an active steer turn). The steer block — lead gap,
+        // you-row, gap, marker — paints and PINS AS ONE UNIT: the paint
+        // projection hoists the whole block to the tail in creation
+        // order, so the segment gaps travel WITH it (a marker pinned
+        // alone stranded its gap in registry order and painted glued to
+        // the row above — the "missing space between tool row and
+        // steer turn" report, 2026-10-24). The block boundary lives at
+        // DELIVERY: the engine's "steered into the turn" echo parks the
+        // pre-steer block and reconciles the pinned block to the
+        // registry end; post-delivery reasoning opens BELOW.
         std::string merged;
         for (const auto& q : queuedPrompts) {
           if (!merged.empty()) merged += "\n";
@@ -2746,8 +3634,12 @@ int main(int argc, char** argv) {
         if (!merged.empty()) merged += "\n";
         merged += text;
         agent.steer(merged);
-        traceScroll("steer: appended below live segment (Issue 2 site)");
+        traceScroll("steer: block pinned at the tail");
+        const int blockFirst = transcript->mbuf_.parts();
+        appendLine("you", text);
         appendLine("·info", "steering the current turn…");
+        for (int id = blockFirst; id < transcript->mbuf_.parts(); ++id)
+          transcript->mbuf_.pinAsPendingSteer(id);
       } else if (!agent.submit(text)) {
         appendLine("!error", "agent is shutting down");
       }
@@ -2789,6 +3681,13 @@ int main(int argc, char** argv) {
     // otherwise swallow the keypress AND interrupt the generation).
     for (auto &d : app.dialog_stack)
       if (d->is_open) return;
+    // Esc in a child lane returns to the PARENT (the opencode contract:
+    // in a child, esc → parent) — the turn interrupt keeps its own path.
+    if (!focusedSession.empty()) {
+      focusedSession.clear();
+      applyFocus();
+      return;
+    }
     agent.interrupt();
     appendLine("·cmd", "interrupting current generation...");
   };
@@ -2822,12 +3721,28 @@ int main(int argc, char** argv) {
       return;
     }
     if (delta == 0) return;
+    // The ctrl+x LEADER (the 2026-10-26 plan, Task 4 — the opencode
+    // contract): inside the 2s window the arrows walk the lanes (the main
+    // transcript + this session's children) instead of scrolling. Each
+    // press re-arms the window, so a run of arrows keeps navigating.
+    if (navLeaderActive()) {
+      cycleFocus(delta < 0 ? -1 : +1);
+      navLeaderUntilMs = nowMs() + 2000;
+      return;
+    }
     int maxScroll =
         std::max(0, transcript->content_height - transcript->height);
-    followTail = false;
-    transcript->scroll_offset += delta;
-    if (transcript->scroll_offset > maxScroll) transcript->scroll_offset = maxScroll;
-    if (transcript->scroll_offset < 0) transcript->scroll_offset = 0;
+    // The ACTIVE lane's follow breaks (each lane follows its own tail).
+    if (focusedSession.empty()) {
+      followTail = false;
+    } else {
+      auto it = childLanes.find(focusedSession);
+      if (it != childLanes.end()) it->second.follow = false;
+    }
+    transcript->activeOffset() += delta;
+    if (transcript->activeOffset() > maxScroll)
+      transcript->activeOffset() = maxScroll;
+    if (transcript->activeOffset() < 0) transcript->activeOffset() = 0;
   };
   app.register_key(1001, [&] { scrollBy(-transcript->height); }, /*ctrl=*/false);
   app.register_key(1002, [&] { scrollBy(+transcript->height); }, /*ctrl=*/false);
@@ -2838,14 +3753,42 @@ int main(int argc, char** argv) {
   app.register_key(1066, [&] { scrollBy(+3); }, /*ctrl=*/false);
   // Home/End: jump to the top / re-pin to the tail (End re-arms followTail).
   app.register_key(1003, [&] {
-    followTail = false;
-    transcript->scroll_offset = 0;
+    if (focusedSession.empty()) {
+      followTail = false;
+    } else {
+      auto it = childLanes.find(focusedSession);
+      if (it != childLanes.end()) it->second.follow = false;
+    }
+    transcript->activeOffset() = 0;
   }, /*ctrl=*/false);
   app.register_key(1004, [&] {
     traceScroll("end-key: follow re-armed (explicit gesture)");
-    rearmFollow();
+    if (focusedSession.empty()) {
+      rearmFollow();
+    } else {
+      auto it = childLanes.find(focusedSession);
+      if (it != childLanes.end()) it->second.follow = true;
+    }
     scrollTail();
   }, /*ctrl=*/false);
+
+  // Ctrl+X: the NAVIGATION LEADER (the opencode contract, the 2026-10-26
+  // plan, Task 4): a 2s window in which the arrows cycle the transcript
+  // lanes. The window re-arms on every arrow press. No child lanes = nothing
+  // to navigate, so the leader stays disarmed (and the hint doesn't teach it).
+  app.register_key('x', [&] {
+    if (childLanes.empty()) return;
+    navLeaderUntilMs = nowMs() + 2000;
+  }, /*ctrl=*/true);
+  // Ctrl+D: interrupt the FOCUSED child (the picker's kill). The request
+  // rides the control channel to the worker (the registry lives there).
+  app.register_key('d', [&] {
+    if (focusedSession.empty()) return;
+    auto it = childLanes.find(focusedSession);
+    if (it == childLanes.end() || it->second.settled) return;
+    agent.cancelBackgroundChild(focusedSession);
+    appendLine("·cmd", "interrupting subagent " + focusedSession + "…");
+  }, /*ctrl=*/true);
 
   // Ctrl+T toggles thinking. nexustui decodes the Ctrl+T byte (20) into
   // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
@@ -2853,16 +3796,16 @@ int main(int argc, char** argv) {
   app.register_key('t', toggleThinking, /*ctrl=*/true);
   // Ctrl+P opens the command palette (/help) — the "ctrl+p commands" hint.
   auto openCommands = [&]() {
-    appendLine("·help",
-               "/init | /compact | /models | /model <name> | /session <name> "
-               "| /sessions | /theme | /quit");
-    appendLine("·help",
-               "tools: shell read_file write_file edit_file glob grep "
-               "web_search todo think remember ask_user");
-    appendLine("·help",
-               "keys: Up/Dn/PgUp/PgDn scroll · Home/End jump · Ctrl+T think · "
-               "Enter send/queue · Ctrl+S steer · Esc/Ctrl+G interrupt · "
-               "Ctrl+P commands");
+    appendChromeLine("·help",
+                "/init | /compact | /models | /model <name> | /session <name> "
+                "| /sessions | /theme | /quit");
+    appendChromeLine("·help",
+                "tools: shell read_file write_file edit_file glob grep "
+                "web_search todo think remember ask_user");
+    appendChromeLine("·help",
+                "keys: Up/Dn/PgUp/PgDn scroll · Home/End jump · Ctrl+T think · "
+                "Enter send/queue · Ctrl+S steer · Esc/Ctrl+G interrupt · "
+                "Ctrl+P commands");
   };
   app.register_key('p', openCommands, /*ctrl=*/true);
 
@@ -2876,9 +3819,18 @@ int main(int argc, char** argv) {
   // tail is folled after each scroll via appendPara — scrolling away with
   // PgUp disables followTail until the user scrolls back to the bottom or
   // presses End.
-  appendLine("·info", "nexus-agent ready — " +
-                          std::to_string(cfg.llama.providers.size()) +
-                          " provider(s) configured.");
+  /// Boot chrome FIRST (live-only, never recorded — it must sit at the
+  /// top of a resumed transcript exactly like a live session, the
+  /// claude-code LogoHeader shape), THEN the plan-C boot replay appends
+  /// the recorded history below it (clearFirst=false: the boot buffer is
+  /// empty; a mid-run /sessions switch is the path that clears). A fresh
+  /// boot (no session arg) skips replay entirely — a new session has no
+  /// events and paints nothing.
+  appendChromeLine("·info", "nexus-agent ready — " +
+                                std::to_string(cfg.llama.providers.size()) +
+                                " provider(s) configured.");
+  if (!sessionArg.empty())
+    replayTranscriptForSession(agent.sessionName(), /*clearFirst=*/false);
   // nexustui's App::run assigns initial focus BEFORE its first layout pass (all
   // widgets still measure 0x0), so collect_focusables finds nothing — the
   // input ends up unfocused and typing would do nothing. Focus it explicitly;

@@ -22,3 +22,6 @@ __pycache__/
 
 # session exports (local transcripts, e.g. session-ses_*.md) — never commit
 session-*.md
+
+# ctest scratch (Temporary/LastTest.log etc.) — build artifacts, never commit
+tests/Testing/

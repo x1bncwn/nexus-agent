@@ -1,25 +1,27 @@
-// MbPart — the widget-engine part model (MessageBuffer fidelity merge
-// step 1, plans/2026-10-15-mbuf-fidelity-merge.md). THE WIDGET IS THE
-// WRAPPER — no parallel wrap implementation survives. Pins:
-//   1. FIDELITY BY CONSTRUCTION: a part's rows() read back EXACTLY what
-//      rendering its Paragraph directly into a Buffer at the same width
-//      produces (content/fg/bg/bold, cell for cell) — plain text,
-//      multi-span colors, '\n' hard breaks, an over-wide token (upstream
-//      CLIPS at width, never hard-splits), a CJK wide char (its skip
-//      cell reads back verbatim), and the nullptr-widget fallback (the
-//      lazily-created internal Paragraph — the SAME engine);
-//   2. clean wrapAt = ZERO work (the wrapWork counter AND the widget's
-//      own wrap_computations_ — the content_version_ cache contract);
-//   3. append marks dirty; the re-render's rows reflect the appended
-//      text and wrapWork grows by the re-render cost. STEP 1: a dirty
-//      re-render re-wraps the widget's WHOLE text — the bounded
-//      per-delta contract (re-render cost < the full-part first-wrap
-//      cost) is deliberately NOT pinned here; it returns in plan step 3
-//      via paragraph-granular segmentation;
-//   4. compound rows: an [A|B] Horizontal renders through the part with
-//      both columns present in row 0 readback;
-//   5. visible=false → contentHeight()==0, wrapAt still allowed;
-//   6. the gap row: an empty part wraps to ONE blank row.
+/**
+ * MbPart — the widget-engine part model (MessageBuffer fidelity merge
+ * step 1, plans/2026-10-15-mbuf-fidelity-merge.md). THE WIDGET IS THE
+ * WRAPPER — no parallel wrap implementation survives. Pins:
+ * 1. FIDELITY BY CONSTRUCTION: a part's rows() read back EXACTLY what
+ * rendering its Paragraph directly into a Buffer at the same width
+ * produces (content/fg/bg/bold, cell for cell) — plain text,
+ * multi-span colors, '\n' hard breaks, an over-wide token (upstream
+ * CLIPS at width, never hard-splits), a CJK wide char (its skip
+ * cell reads back verbatim), and the nullptr-widget fallback (the
+ * lazily-created internal Paragraph — the SAME engine);
+ * 2. clean wrapAt = ZERO work (the wrapWork counter AND the widget's
+ * own wrap_computations_ — the content_version_ cache contract);
+ * 3. append marks dirty; the re-render's rows reflect the appended
+ * text and wrapWork grows by the re-render cost. STEP 1: a dirty
+ * re-render re-wraps the widget's WHOLE text — the bounded
+ * per-delta contract (re-render cost < the full-part first-wrap
+ * cost) is deliberately NOT pinned here; it returns in plan step 3
+ * via paragraph-granular segmentation;
+ * 4. compound rows: an [A|B] Horizontal renders through the part with
+ * both columns present in row 0 readback;
+ * 5. visible=false → contentHeight()==0, wrapAt still allowed;
+ * 6. the gap row: an empty part wraps to ONE blank row.
+ */
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -93,7 +95,7 @@ static void fidelityCase(const char* label, const nexustui::StyledText& st,
 }
 
 int main() {
-  // 1. FIDELITY BY CONSTRUCTION — the golden pin: rows() == a direct
+  /// 1. FIDELITY BY CONSTRUCTION — the golden pin: rows() == a direct
   //    Paragraph render into a Buffer at the same width.
   fidelityCase("plain", nexustui::StyledText(
                              "hello world this is a plain body that wraps"),
@@ -154,7 +156,7 @@ int main() {
     }
   }
 
-  // 2. Clean-read pin: wrapAt twice with no append → the second call
+  /// 2. Clean-read pin: wrapAt twice with no append → the second call
   //    is zero work (the counter AND the widget's own wrap cache).
   {
     MbPart p;
@@ -178,7 +180,7 @@ int main() {
     CHECK((long long)w->wrap_computations_ == wraps);
   }
 
-  // 2b. THE CLOBBER PIN (live 2026-10-16 report: the thinking header,
+  /// 2b. THE CLOBBER PIN (live 2026-10-16 report: the thinking header,
   // tail, closed and parked parts rendered EMPTY on the buffer path):
   // a caller-owned widget updated via set_styled + markDirty must
   // re-render the WIDGET's current text — wrapAt must never re-feed the
@@ -203,7 +205,7 @@ int main() {
     CHECK(painted.find("creation-time") == std::string::npos);
   }
 
-  // 3. Append pin: append marks dirty; wrapAt re-renders; the rows
+  /// 3. Append pin: append marks dirty; wrapAt re-renders; the rows
   //    reflect the appended text and wrapWork grows by the re-render
   //    cost (> 0). The magnitude is NOT pinned in step 1 — the dirty
   //    re-render re-wraps the widget's WHOLE text; the bounded
@@ -227,7 +229,7 @@ int main() {
     CHECK(painted.find("appended") != std::string::npos);
   }
 
-  // 4. Compound row pin: an [A|B] Horizontal (the gutter-row shape:
+  /// 4. Compound row pin: an [A|B] Horizontal (the gutter-row shape:
   //    [glyph Label][body Paragraph]) renders through the part with
   //    BOTH columns present in row 0 readback; continuation rows show
   //    blank gutter cells (the old hangIndent visual, by construction).
@@ -259,7 +261,7 @@ int main() {
     CHECK(r1[2].content == "h");  // "here and wraps"
   }
 
-  // 5. visible=false → contentHeight()==0 and wrapAt still allowed.
+  /// 5. visible=false → contentHeight()==0 and wrapAt still allowed.
   {
     MbPart p;
     p.spans.colored("hidden part body", nexustui::Color());
@@ -273,7 +275,7 @@ int main() {
     CHECK(p.contentHeight() > 0);
   }
 
-  // 6. The gap row: an empty part wraps to ONE blank row (the old
+  /// 6. The gap row: an empty part wraps to ONE blank row (the old
   //    engine left 0 rows + a contentHeight floor of 1; the widget
   //    engine materializes the blank row itself).
   {
@@ -286,6 +288,64 @@ int main() {
     for (const auto& cell : p.rows()[0])
       if (cell.content != " ") allBlank = false;
     CHECK(allBlank);
+  }
+
+  /// 7. STALE-FIT CLIP PIN (live 2026-10-23: replay gaps): rows created
+  //    before the first layout are fitted at fitParagraph's fantasy-
+  //    width fallback (100) — long lines that FIT 100 measure fewer
+  //    rows than the real paint width needs. The part render must
+  //    derive its paint bound from CONTENT AT THE RENDER WIDTH (the
+  //    measure), never from the stale fixed_height: Paragraph::render
+  //    paints at most its assigned height, so a stale SHORTER fit clips
+  //    the body (first rows painted, the rest of the reserved height
+  //    BLANK) — the replay "many gaps" report. The part syncs the
+  //    measured height back into the Paragraph so the compound layout
+  //    and the render agree at ANY width.
+  {
+    auto g = std::make_shared<nexustui::Label>(nexustui::StyledText("  \xe2\x86\xb3  "));
+    g->fixed_width = 5;  // Label ctor pins fixed_height = 1
+    auto body = std::make_shared<nexustui::Paragraph>(nexustui::StyledText(
+        "src/main.cpp:78:   // DO NOT touchSession here (2026-10-20): the"
+        " auto-created session has\n"
+        "src/main.cpp:84:   // ctx_->touchSession(sessionId_);  // REMOVED"
+        " \xe2\x80\x94 see above\n"
+        "\xe2\x80\xa6 +14 more lines (click to expand)"));
+    body->preserve_whitespace = true;
+    // The boot-time fit: fitParagraph measured the body at the width-100
+    // fallback — NO wraps → fixed_height 3; addGutterRow mirrors it onto
+    // the row (the exact replay-boot state).
+    const auto hundred = nexustui::Paragraph::wrap_text_static(
+        body->text, 100, body->first_line_indent, body->hanging_indent,
+        body->preserve_whitespace);
+    CHECK((int)hundred.size() == 3);
+    body->fixed_height = std::max(1, (int)hundred.size());
+    auto row = std::make_shared<nexustui::Horizontal>();
+    row->add(g);
+    row->add(body);
+    row->fixed_height = body->fixed_height;
+    MbPart p;
+    p.widget = row;
+    // The real paint: 61-col terminal → transcript width 57.
+    p.wrapAt(57);
+    // Expected at 57: gutter 5 → body width 52 → line1 wraps to 2 rows,
+    // line2 to 3 rows, trailer 1 row (probe-verified).
+    const auto expected = nexustui::Paragraph::wrap_text_static(
+        body->text, 52, body->first_line_indent, body->hanging_indent,
+        body->preserve_whitespace);
+    CHECK((int)expected.size() == 6);
+    CHECK(p.rowCount() == (int)expected.size());
+    // NO fully-blank row in the part (a clip paints trailing rows blank).
+    for (int r = 0; r < p.rowCount(); ++r) {
+      bool anyContent = false;
+      for (const auto& cell : p.rows()[(size_t)r])
+        if (!cell.content.empty() && cell.content != " ") anyContent = true;
+      CHECK(anyContent);
+    }
+    // The LAST painted row is the trailer — the clip dropped it.
+    std::string lastRow;
+    for (const auto& cell : p.rows()[(size_t)(p.rowCount() - 1)])
+      if (!cell.content.empty()) lastRow += cell.content;
+    CHECK(lastRow.find("expand") != std::string::npos);
   }
 
   if (failures == 0) std::printf("mb_part: ALL PASS\n");

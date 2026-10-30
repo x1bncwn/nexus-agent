@@ -85,3 +85,15 @@ as one long line and the paint clips it at the width; the fork's dropped
 core used to hard-split by cells. Long URLs/paths/base64 in the transcript
 render clipped instead of flowing across rows. Re-add hard-split ONLY with
 an operator ruling (it would be a new patch (8), not a restoration).
+
+8. (2026-10-29) StatusBar::render SKIPS zero-width sections instead of
+   terminating the left-to-right walk (`continue`, not `break`), and draws a
+   separator only when a later section will actually paint. An intentionally
+   empty section (the idle subagent-lane segment) or a zero-width filler
+   (narrow terminal, every non-filler at its minimum) used to stop the walk,
+   so the right-pinned sections after it — the context gauge and the key
+   hint — were never painted and read as "pushed offscreen" (72-column
+   terminal). Measured: with `break`, an empty nav section at index 4 hid
+   the hint at EVERY width; a zero-width filler hit the same path at 60
+   columns. The lookahead keeps a dropped trailing section from leaving a
+   dangling separator.

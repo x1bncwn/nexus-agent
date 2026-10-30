@@ -49,6 +49,20 @@ struct AgentEvent {
     AskQuestion,     // model asked the user a question (ask_user); UI answers
     ToolCallStart,   // toolName/toolArg set; UI paints the "● name(args)" row
     ToolCallEnd,     // toolName/toolResult/resultBytes/resultMoreLines/isError
+    /// Subagent child lane activity (the 2026-10-26 plan): the per-child
+    /// stream (reason/text/tool/settle) routed to the child's OWN
+    /// transcript lane. `text` = the Reason/Text/Settle delta/body;
+    /// toolName/toolResult = the ToolStart/ToolEnd payload; the child
+    /// session rides `childSession`.
+    ChildActivity,
+    /// A CHILD's tool call is waiting on the operator's permission
+    /// verdict (the 2026-10-28 opencode port): the request is owned by
+    /// the child, the ROOT session answers it. The UI tints the blocked
+    /// command in the child's lane while it is pending.
+    ChildPermissionPending,
+    /// The pending child permission resolved (allowed/denied/cancelled) —
+    /// the lane clears the tint.
+    ChildPermissionResolved,
   };
   Type type;
   std::string text;
@@ -60,6 +74,17 @@ struct AgentEvent {
   std::size_t resultBytes = 0;
   int resultMoreLines = 0;
   bool isError = false;       // end: result is an error
+  /// ChildActivity: the lane key + the ChildEvent kind (0 Reason, 1 Text,
+  /// 2 ToolStart, 3 ToolEnd, 4 Settled — mirrors SubagentRunner::
+  /// ChildEvent::Kind) + the payload in text/toolName/toolArg/toolResult.
+  std::string childSession;
+  /// ChildActivity: the delegated task's description (the lane's label).
+  std::string childDescription;
+  /// ChildActivity: true for a DETACHED child (the parent's turn closed;
+  /// it settles later as a notice) — the main transcript paints the
+  /// "↳ subagent(desc) — running" affordance row for those.
+  bool childBackground = false;
+  int childKind = -1;
 };
 
 using EventSink = std::function<void(const AgentEvent&)>;
@@ -116,6 +141,20 @@ class Agent {
   /// "yolo" = never consults.
   nexus::ToolManager::Permission requestToolPermission(const std::string& toolName,
                                                const Json::Value& args);
+  /// A CHILD's permission request (the 2026-10-28 opencode port): the
+  /// request is owned by the child, but the ROOT session answers it — the
+  /// operator is asked in the PARENT (the child's own lane never shows an
+  /// approval prompt; it only TINTS the blocked command). `childSession`
+  /// + `description` name the requester in the question.
+  nexus::ToolManager::Permission requestChildToolPermission(
+      const std::string& toolName, const Json::Value& args,
+      const std::string& childSession, const std::string& description);
+  /// The shared ask body: builds the question, parks the worker on the ask
+  /// promise, parses the verdict. `context` names WHO asked (empty = the
+  /// parent itself) and rides in the question text.
+  nexus::ToolManager::Permission askPermission(const std::string& toolName,
+                                                const Json::Value& args,
+                                                const std::string& context);
   std::string permissionMode_ = "ask";
   std::set<std::string> permissionGranted_;  ///< session grants (mode=session)
 
@@ -195,6 +234,19 @@ class Agent {
   // turn's first boundary.
   void steer(const std::string& text) { llama_->steer(text); }
 
+  /// Interrupt ONE background child (the picker's ctrl+d — the 2026-10-26
+  /// plan, Task 4): the request rides the CONTROL channel to the worker
+  /// (the registry is worker-thread-only). The child finalizes as
+  /// cancelled at the next pump and its settle notice lands as the next
+  /// user turn.
+  void cancelBackgroundChild(const std::string& childSession) {
+    if (!running_.load()) return;
+    concurrency::send(
+        inferenceTid_,
+        nexus::PromptRequest{nexus::PromptRequest::Kind::Control,
+                             "cancelChild:" + childSession});
+  }
+
  private:
   void run();
   // Control-kind mailbox handling (fetchModels / init / compact verbs).
@@ -204,6 +256,9 @@ class Agent {
   // Shared UI lane for structured tool events (engine sink + subagent
   // forwarder). See agent.cpp.
   void forwardToolEvent(const nexus::LlamaClient::ToolEvent& te);
+  /// The child lane forward (Task 3): one ChildActivity event per child
+  /// stream event; the UI routes to the child's own transcript lane.
+  void forwardChildEvent(const nexus::SubagentRunner::ChildEvent& ce);
 
   // ask_user plugin trampoline (tool_abi.h): parks the worker on the
   // promise until answerAsk fires. Static ABI shape, `this` in userData.

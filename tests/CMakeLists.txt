@@ -104,6 +104,23 @@ target_include_directories(test_envelope_text PRIVATE ${CMAKE_SOURCE_DIR}/src/co
 target_link_libraries(test_envelope_text PRIVATE jsoncpp_lib)
 add_test(NAME envelope_text COMMAND test_envelope_text)
 
+# Transcript events (plan C resume replay): record/get round-trip, seq
+# ordering, eraseSession cascade. Pure logic on the real ContextManager
+# (temp-dir scratch DB — never the production db).
+add_executable(test_transcript_events EXCLUDE_FROM_ALL test_transcript_events.cpp
+  ../src/core/context_manager.cpp)
+target_include_directories(test_transcript_events PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_transcript_events PRIVATE SQLite::SQLite3)
+add_test(NAME transcript_events COMMAND test_transcript_events)
+
+# Compactions store: append-only per-session checkpoints, latest read-back,
+# isolation, erase cascade (the memory-system fixes plan, Task 1).
+add_executable(test_compaction_store EXCLUDE_FROM_ALL test_compaction_store.cpp
+  ../src/core/context_manager.cpp)
+target_include_directories(test_compaction_store PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_compaction_store PRIVATE SQLite::SQLite3)
+add_test(NAME compaction_store COMMAND test_compaction_store)
+
 # Header-only compaction planner.
 add_executable(test_context_compaction EXCLUDE_FROM_ALL test_context_compaction.cpp)
 target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
@@ -178,6 +195,12 @@ target_include_directories(test_wrap_spans PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_wrap_spans PRIVATE nexustui::nexustui)
 add_test(NAME wrap_spans COMMAND test_wrap_spans)
 
+# Lane navigation (the 2026-10-26 subagent plan, Task 4): the pure cycle
+# order + focus movement. Header-only, no TUI, no network.
+add_executable(test_lane_nav EXCLUDE_FROM_ALL test_lane_nav.cpp)
+target_include_directories(test_lane_nav PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME lane_nav COMMAND test_lane_nav)
+
 # ClickableParagraph: the transcript tool-result click-to-expand state
 # machine (press/release tolerance, widget-local anchoring, wheel
 # pass-through). Synthetic Mouse events only — no terminal.
@@ -243,7 +266,10 @@ endif()
 add_test(NAME subagent COMMAND test_subagent)
 
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
-  test_tool_call_parse test_envelope_text test_context_compaction test_api_key_rotator test_http_retry
+  test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
+  test_compaction_store
+  test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
-  test_job_registry test_subagent test_mb_part test_transcript_buffer)
+  test_job_registry test_subagent test_mb_part test_transcript_buffer
+  test_lane_nav)

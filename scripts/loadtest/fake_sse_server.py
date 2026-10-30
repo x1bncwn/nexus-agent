@@ -28,6 +28,12 @@ _toolslow_pass = 0
 _thinklong_sent = False
 _native_pass = 0  # nativetool mode: 0 = emit the tool round, 1 = prose final
 _mix_pass = 0     # nativemix mode: 0 = the content+tool_calls mixed round, 1 = prose final
+_collapsed_pass = 0  # collapsed mode: 0 = the bare flattened tool-call leak, 1 = prose final
+_sublane_pass = 0   # sublane mode: the child's request counter (reasoning + tool + final)
+_subbg_pass = 0     # subbg mode: the background child's request counter
+_dialect_pass = 0    # dialect mode: 0 = the .content-dialect envelope leak, 1 = prose final
+_compact_pass = 0   # compact mode: request counter for varied prose replies
+_steerwindow_pass = 0  # steerwindow mode: 0 = the sleep-4 tool round, 1 = prose final
 _ordermix_pass = 0  # ordermix: 0 = message+tools round, 1 = reasoning round
 _jobsnotice_pass = 0
 _pass_lock = threading.Lock()  # M10: counters race under
@@ -68,9 +74,14 @@ def sse_chunk(content=None, finish=None, usage=None, reasoning=None,
     return 'data: ' + json.dumps(chunk) + NL + NL
 
 
-def usage_payload():
-    return {'prompt_tokens': 1200, 'completion_tokens': 300,
-            'total_tokens': 1500,
+def usage_payload(raw_body=b''):
+    # Default: the canned shape (existing mode pins depend on it). With a
+    # raw body: HONEST measurement — prompt_tokens proportional to the
+    # request (bytes/4, the same estimate the client plans with) so
+    # gauge-driven harnesses see real occupancy movement.
+    n = max(1, len(raw_body) // 4) if raw_body else 1200
+    return {'prompt_tokens': n, 'completion_tokens': 300,
+            'total_tokens': n + 300,
             'prompt_tokens_details': {'cached_tokens': 0}}
 
 
@@ -131,6 +142,36 @@ class Handler(BaseHTTPRequestHandler):
             want_stream = bool(json.loads(raw).get('stream'))
         except ValueError:
             want_stream = False
+        mode = self._mode()
+        # compact: EVERY request gets prose — streaming AND the
+        # non-streaming one-shots (the compaction summarizer's generateRaw
+        # sends stream:false; the ok-branch below used to swallow those
+        # and hand the summarizer canned JSON).
+        if mode == 'compact' and not want_stream:
+            global _compact_pass
+            _compact_pass += 1
+            body = ('Compaction harness summary %d: a durable prose '
+                    'checkpoint of the session so the next request can '
+                    'build on this established background — the deploy '
+                    'window is Friday, the merge freeze holds, and every '
+                    'open thread carries forward without restating the '
+                    'context behind it.' % _compact_pass) * 2
+            payload = json.dumps({
+                'id': 'chatcmpl-loadtest',
+                'object': 'chat.completion',
+                'created': int(time.time()),
+                'model': MODEL,
+                'choices': [{'index': 0,
+                             'message': {'role': 'assistant',
+                                         'content': body},
+                             'finish_reason': 'stop'}],
+                'usage': usage_payload()}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if mode == 'ok' or not want_stream:
             payload = json.dumps({
                 'id': 'chatcmpl-loadtest',
@@ -175,7 +216,109 @@ class Handler(BaseHTTPRequestHandler):
                 # NIM terminal shape: last fragment + finish_reason together.
                 self._send(sse_chunk(content=tailfrag,
                                      finish=('length' if first else 'stop'),
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'sublane':
+            # Subagent child-event lane (2026-10-26 plan, Task 1): the
+            # CHILD's requests (manual transport — the harness parent
+            # config has no send_native_tools) stream REASONING deltas
+            # before each envelope: round 0 = a shell tool-call envelope
+            # (fast echo), round 1 = the final reply. Gives the ChildEvent
+            # sink the full Reason -> ToolStart/ToolEnd -> Reason ->
+            # Settled sequence.
+            global _sublane_pass
+            which = _sublane_pass
+            _sublane_pass += 1
+            reason = ('planning the lane work, round %d: decide the '
+                      'tool, then wrap up' % which)
+            if which == 0:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_lane', 'name': 'shell',
+                         'arguments': json.dumps(
+                             {'bin': 'sh',
+                              'args': ['-c', 'echo sublane-tool-ok']})}
+                    ]})
+            else:
+                call = envelope('sublane child reply')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                for i in range(0, len(reason), 24):
+                    self._send(sse_chunk(
+                        reasoning=reason[i:i + 24]).encode())
+                    time.sleep(0.01)
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'subbg':
+            # BACKGROUND subagent (the 2026-10-26 plan, Task 3/4): the
+            # parent's FIRST request calls the subagent tool with
+            # background:true — the call returns immediately and the child
+            # keeps working (the registry drives it). The child's own
+            # requests stream REASONING + a tool round + a final, so the
+            # child's lane has content to navigate into; the parent's
+            # post-settle request answers plainly.
+            global _subbg_pass
+            which = _subbg_pass
+            _subbg_pass += 1
+            reason = ('background child reasoning, round %d: decide the '
+                      'tool, then wrap up' % which)
+            if which == 0:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_subbg', 'name': 'subagent',
+                         'arguments': json.dumps(
+                             {'description': 'bg lane',
+                              'prompt': 'do the background work',
+                              'background': True})}
+                    ]})
+            elif which == 1:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_lane_bg', 'name': 'shell',
+                         'arguments': json.dumps(
+                             {'bin': 'sh',
+                              'args': ['-c', 'echo subbg-tool-ok']})}
+                    ]})
+            elif which == 2:
+                call = envelope('background child reply')
+            else:
+                call = envelope('parent saw the background child settle')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                for i in range(0, len(reason), 24):
+                    self._send(sse_chunk(
+                        reasoning=reason[i:i + 24]).encode())
+                    time.sleep(0.01)
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -211,7 +354,168 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'compact':
+            # Compaction e2e (2026-10-25, the memory-system fixes plan):
+            # every request replies with PROSE (native transport + the
+            # tiny window in config.compact.json) — the auto trigger fires
+            # at request-build and the summarizer call ALSO gets a usable
+            # prose summary (>= 32 non-space chars, letter-first, no
+            # JSON), so the checkpoint records and the next request ships
+            # [checkpoint + tail]. (_compact_pass is declared global at the
+            # non-stream branch above — one declaration per function.)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                _compact_pass += 1
+                body = ('Compaction harness reply %d: the session continues '
+                        'with decisions noted — the deploy window is '
+                        'Friday, the merge freeze holds until then, and '
+                        'the summary must carry who said what plus every '
+                        'open thread so the next request can build on '
+                        'this established background without restating '
+                        'any of it. ' % _compact_pass) * 3
+                self._send(sse_chunk(content='').encode())
+                frag = 40
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i+frag]).encode())
+                    time.sleep(0.01)
+                self._send(sse_chunk(finish='stop',
+                                     usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'steerwindow':
+            # Pending-steer hoist pin (2026-10-24, live ordering report):
+            # pass 0 = a native tool call running `sleep 4` — a 4-second
+            # window to steer mid-tool. The tool END row (painted AFTER
+            # the steer marker) must hoist ABOVE the marker (nothing
+            # beneath an active steer turn) and hug its call row; pass 1
+            # = clean prose so the post-drain round recovers.
+            global _steerwindow_pass
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                if _steerwindow_pass == 0:
+                    _steerwindow_pass = 1
+                    args = json.dumps({
+                        'bin': 'sh',
+                        'args': ['-c', 'sleep 4; echo steer-window-done']})
+                    self._send(sse_chunk(tool_calls=[
+                        {'index': 0, 'id': 'call_sw1', 'type': 'function',
+                         'function': {'name': 'shell',
+                                      'arguments': args}}]).encode())
+                    self._send(sse_chunk(finish='tool_calls',
+                                         usage=usage_payload(self._raw_req)).encode())
+                else:
+                    body = ('Steer window round complete — this prose is '
+                            'the final reply.')
+                    self._send(sse_chunk(content='').encode())
+                    for i in range(0, len(body), 24):
+                        self._send(sse_chunk(content=body[i:i+24]).encode())
+                        time.sleep(0.01)
+                    self._send(sse_chunk(finish='stop',
+                                         usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'dialect':
+            # Empty-msg dialect pin (2026-10-23, live 2026-10-22 13:38):
+            # pass 0 streams a manual-envelope-shaped reply whose
+            # messages use the .content dialect (not .message) plus a
+            # tool call — in a NATIVE session every .message reads empty
+            # so the classifier fires empty_msg. The nudge must teach
+            # the NATIVE mechanism (never the manual envelope shape);
+            # pass 1 is clean prose so the turn recovers. Verify via the
+            # server's LOG_REQ request log: the outbound nudge must say
+            # "Do NOT write tool calls as text", NOT "Your previous
+            # envelope parsed but every messages[].message".
+            global _dialect_pass
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                if _dialect_pass == 0:
+                    _dialect_pass = 1
+                    call = json.dumps({
+                        'messages': [{'content': 'dialect leak round'}],
+                        'tool_calls': [
+                            {'id': 'call_d1', 'name': 'shell',
+                             'arguments': json.dumps(
+                                 {'bin': 'echo', 'args': ['dialect']})}]})
+                    self._send(sse_chunk(content='').encode())
+                    frag = 64
+                    body, tailfrag = call[:-frag], call[-frag:]
+                    for i in range(0, len(body), frag):
+                        self._send(sse_chunk(content=body[i:i+frag]).encode())
+                    self._send(sse_chunk(content=tailfrag, finish='stop',
+                                         usage=usage_payload(self._raw_req)).encode())
+                else:
+                    body = ('Dialect round complete — this prose is the '
+                            'final reply.')
+                    self._send(sse_chunk(content='').encode())
+                    for i in range(0, len(body), 24):
+                        self._send(sse_chunk(content=body[i:i+24]).encode())
+                        time.sleep(0.01)
+                    self._send(sse_chunk(finish='stop',
+                                         usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'collapsed':
+            # Collapsed tool-call leak pin (2026-10-23; the live 2026-10-24
+            # shape): pass 0 streams ONLY the tool's arguments object —
+            # {"bin":...,"args":...,"background":true}, no envelope keys,
+            # no id/type entry keys. The native final gate must reject it
+            # (nudge), never paint it as the reply; pass 1 is clean prose
+            # so the turn recovers.
+            global _collapsed_pass
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                if _collapsed_pass == 0:
+                    _collapsed_pass = 1
+                    leak = json.dumps({
+                        'bin': 'sh',
+                        'args': ['-c', 'cmake --build build --clean-first '
+                                      '--target tests && cmake --build '
+                                      'build && ctest --test-dir build '
+                                      '--output-on-failure'],
+                        'background': True})
+                    self._send(sse_chunk(content='').encode())
+                    frag = 48
+                    for i in range(0, len(leak), frag):
+                        self._send(sse_chunk(content=leak[i:i+frag]).encode())
+                        time.sleep(0.01)
+                    self._send(sse_chunk(finish='stop',
+                                         usage=usage_payload(self._raw_req)).encode())
+                else:
+                    body = ('Collapsed round complete — the leak was '
+                            'nudged and this prose is the final reply.')
+                    self._send(sse_chunk(content='').encode())
+                    for i in range(0, len(body), 24):
+                        self._send(sse_chunk(content=body[i:i+24]).encode())
+                        time.sleep(0.01)
+                    self._send(sse_chunk(finish='stop',
+                                         usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -273,7 +577,7 @@ class Handler(BaseHTTPRequestHandler):
                             ).encode())
                         time.sleep(0.03)
                     self._send(sse_chunk(content=tailfrag, finish='stop',
-                                         usage=usage_payload()).encode())
+                                         usage=usage_payload(self._raw_req)).encode())
                     self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
                     return
                 body, tailfrag = call[:-frag], call[-frag:]
@@ -281,7 +585,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                     time.sleep(0.01)
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -320,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                     time.sleep(0.01)
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -343,7 +647,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -365,7 +669,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -388,7 +692,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -423,7 +727,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -471,7 +775,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -497,7 +801,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -535,7 +839,7 @@ class Handler(BaseHTTPRequestHandler):
                             {'index': 0,
                              'function': {'arguments': args2}}]).encode())
                     self._send(sse_chunk(finish='tool_calls',
-                                         usage=usage_payload()).encode())
+                                         usage=usage_payload(self._raw_req)).encode())
                 else:
                     body = 'Mixed round complete — this prose is the final reply.'
                     self._send(sse_chunk(content='').encode())
@@ -543,7 +847,7 @@ class Handler(BaseHTTPRequestHandler):
                         self._send(sse_chunk(content=body[i:i + 24]).encode())
                         time.sleep(0.01)
                     self._send(sse_chunk(finish='stop',
-                                         usage=usage_payload()).encode())
+                                         usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -574,7 +878,7 @@ class Handler(BaseHTTPRequestHandler):
                          'function': {'name': 'shell',
                                       'arguments': args}}]).encode())
                     self._send(sse_chunk(finish='tool_calls',
-                                         usage=usage_payload()).encode())
+                                         usage=usage_payload(self._raw_req)).encode())
                 elif _native_pass == 1:
                     # The poisoned-history habit shape (live 2026-10-17):
                     # the manual-envelope tool call written as PLAIN TEXT
@@ -592,7 +896,7 @@ class Handler(BaseHTTPRequestHandler):
                         self._send(sse_chunk(content=garbage[i:i + frag]).encode())
                         time.sleep(0.02)
                     self._send(sse_chunk(finish='stop',
-                                         usage=usage_payload()).encode())
+                                         usage=usage_payload(self._raw_req)).encode())
                 else:
                     body = ('Native round complete — the tool result was '
                             'consumed and this prose is the final reply.')
@@ -602,7 +906,7 @@ class Handler(BaseHTTPRequestHandler):
                         self._send(sse_chunk(content=body[i:i+frag]).encode())
                         time.sleep(0.02)
                     self._send(sse_chunk(finish='stop',
-                                         usage=usage_payload()).encode())
+                                         usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -629,7 +933,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -668,7 +972,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -706,7 +1010,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -743,7 +1047,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -783,7 +1087,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -830,7 +1134,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -884,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -921,7 +1225,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -959,7 +1263,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -994,7 +1298,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -1050,7 +1354,7 @@ class Handler(BaseHTTPRequestHandler):
                 for i in range(0, len(body), frag):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -1118,7 +1422,7 @@ class Handler(BaseHTTPRequestHandler):
                 # NIM terminal shape: last fragment + finish_reason together.
                 body, tail = full[:-frag], full[-frag:]
                 self._send(sse_chunk(content=tail, finish='stop',
-                                     usage=usage_payload()).encode())
+                                     usage=usage_payload(self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -1140,7 +1444,7 @@ class Handler(BaseHTTPRequestHandler):
                 if delay:
                     time.sleep(delay)
             self._send(sse_chunk(finish='stop',
-                                 usage=usage_payload()).encode())
+                                 usage=usage_payload(self._raw_req)).encode())
             self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
         except (BrokenPipeError, ConnectionResetError):
             pass
