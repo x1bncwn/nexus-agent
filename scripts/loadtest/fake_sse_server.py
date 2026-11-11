@@ -35,6 +35,9 @@ _subbg_pass = {}    # subbg mode: PER-REQUESTER request counters
                      # counter handed the child's scripted tool call to
                      # the PARENT's follow-up request, so the child never
                      # ran a tool and its lane had no tool rows)
+_subbg2_pass = {}   # subbg2 mode: the PARALLEL background children's
+                     # per-requester counters ({"parent": n, "alpha": n,
+                     # "beta": n}) — two concurrent lanes to navigate
 _dialect_pass = 0    # dialect mode: 0 = the .content-dialect envelope leak, 1 = prose final
 _compact_pass = 0   # compact mode: request counter for varied prose replies
 _steerwindow_pass = 0  # steerwindow mode: 0 = the sleep-4 tool round, 1 = prose final
@@ -329,6 +332,101 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(sse_chunk(
                         reasoning=reason[i:i + 24]).encode())
                     time.sleep(0.01)
+                self._send(sse_chunk(content='').encode())
+                frag = 64
+                body, tailfrag = call[:-frag], call[-frag:]
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                self._send(sse_chunk(content=tailfrag, finish='stop',
+                                     usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'subbg2':
+            # PARALLEL background children (the 2026-10-30 nav verification):
+            # the parent's FIRST request calls the subagent tool TWICE in
+            # one envelope (background:true, two descriptions) — the engine
+            # groups the same-round calls into ONE runBackground (the P3
+            # grouping path), so BOTH children run CONCURRENTLY and the UI
+            # has TWO lanes to navigate (the ctrl+x tree, the per-lane
+            # focus, the per-lane content).
+            #
+            # PER-REQUESTER scripting: each child's request carries ITS OWN
+            # prompt text; the parent's requests carry the launch prompt
+            # (and the echoed tool-call arguments), so the launch prompt is
+            # the discriminator (the same rule as the subbg mode).
+            global _subbg2_pass
+            if b'launch two background children' in raw:
+                key = 'parent'
+            elif b'do the alpha work' in raw:
+                key = 'alpha'
+            elif b'do the beta work' in raw:
+                key = 'beta'
+            else:
+                key = 'unknown'
+            which = _subbg2_pass.get(key, 0)
+            _subbg2_pass[key] = which + 1
+            delay = 0.01
+            if key == 'parent':
+                reason = ('parent reasoning, round %d: launch the children'
+                          % which)
+                if which == 0:
+                    call = json.dumps({
+                        'messages': [],
+                        'tool_calls': [
+                            {'id': 'call_subbg_alpha', 'name': 'subagent',
+                             'arguments': json.dumps(
+                                 {'description': 'alpha',
+                                  'prompt': 'do the alpha work',
+                                  'background': True})},
+                            {'id': 'call_subbg_beta', 'name': 'subagent',
+                             'arguments': json.dumps(
+                                 {'description': 'beta',
+                                  'prompt': 'do the beta work',
+                                  'background': True})}
+                        ]})
+                else:
+                    call = envelope('parent saw the background children settle')
+            elif key in ('alpha', 'beta'):
+                if which == 0:
+                    # The tool round streams FAST: the lane's tool row must
+                    # exist BEFORE the operator navigates into it.
+                    reason = ('%s child reasoning, round 0: decide the tool'
+                              % key)
+                    delay = 0.05
+                    call = json.dumps({
+                        'messages': [],
+                        'tool_calls': [
+                            {'id': 'call_lane_' + key, 'name': 'shell',
+                             'arguments': json.dumps(
+                                 {'bin': 'sh',
+                                  'args': ['-c', 'echo %s-tool-ok' % key]})}
+                        ]})
+                else:
+                    # The final round streams SLOWLY: the child stays LIVE
+                    # (unsettled) through the whole navigation sequence — a
+                    # child that settles mid-navigation REORDERS the nav
+                    # tree (live first, settled after) and the lane order
+                    # flips under the operator's cursor.
+                    reason = ('%s child reasoning, round %d: decide the '
+                              'tool, then wrap up %s' %
+                              (key, which, '- work the steps' * 30))
+                    delay = 0.8
+                    call = envelope('%s child reply' % key)
+            else:
+                reason = 'unknown requester reasoning'
+                call = envelope('unknown requester reply')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                for i in range(0, len(reason), 24):
+                    self._send(sse_chunk(
+                        reasoning=reason[i:i + 24]).encode())
+                    time.sleep(delay)
                 self._send(sse_chunk(content='').encode())
                 frag = 64
                 body, tailfrag = call[:-frag], call[-frag:]
@@ -1360,10 +1458,29 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if not _thinklong_sent:
                     _thinklong_sent = True
+                    # THINKLOG (2026-10-31): per-chunk SEND timestamps.
+                    # The gap between two sends shows whether the SERVER was
+                    # blocked writing (the client is not reading) or whether
+                    # the server delivered at pace and the CLIENT is the slow
+                    # side. The app-span vs server-span comparison is the
+                    # discriminator for the delivery-rate gap.
+                    thinklog = os.environ.get('THINKLOG')
+                    tf = open(thinklog, 'a') if thinklog else None
+                    t_start = time.time()
+                    if tf is not None:
+                        tf.write('# server pid=%d start=%.3f\n'
+                                 % (os.getpid(), t_start))
+                        tf.flush()
                     for i in range(500):
                         self._send(sse_chunk(
                             reasoning=(para if custom else para % i)).encode())
+                        if tf is not None:
+                            tf.write('%d %.3f\n'
+                                     % (i, time.time() - t_start))
+                            tf.flush()
                         time.sleep(0.03)
+                    if tf is not None:
+                        tf.close()
                 call = envelope('long think done')
                 self._send(sse_chunk(content='').encode())
                 frag = 64

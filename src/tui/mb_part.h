@@ -173,10 +173,18 @@ class MbPart {
   bool effectiveVisible() const {
     return visible && (!widget || widget->visible);
   }
-  int contentHeight() const {
+  /// The part's layout contribution with ONE visibility check: 0 when
+  /// hidden, else the row count (at least 1). The engine widget's
+  /// `visible` flag lives in a SEPARATE heap object — the pointer chase
+  /// is the per-part cost of the transcript walk, so the walk must read
+  /// it ONCE per part (contentHeight() used to pay it twice: its own
+  /// effectiveVisible() after the walk's).
+  int visibleHeight() const {
     if (!effectiveVisible()) return 0;
     return (int)wrapped_.size() > 0 ? (int)wrapped_.size() : 1;
   }
+  /// The part's layout contribution (see visibleHeight).
+  int contentHeight() const { return visibleHeight(); }
   /// The styled rows (the renderer paints from THIS — a 1:1 blit of
   /// the widget's render; one row per buffer row, one cell per column).
   const std::vector<std::vector<Cell>>& rows() const { return wrapped_; }

@@ -10,7 +10,9 @@
 //   5. the cell after a width-2 glyph renders (upstream's fix, pinned
 //      so it can never regress);
 //   6. wrap cache: a repaint with unchanged inputs does ZERO wrap work
-//      (the 25%-CPU-burn contract).
+//      (the 25%-CPU-burn contract);
+//   7. the span lookup over a many-span map: every char carries its own
+//      span's color (the binary-search patch's equivalence oracle).
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -135,6 +137,34 @@ int main() {
     p.width = 25;  // layout input change — must re-wrap
     p.render(b);
     CHECK(p.wrap_computations_ == first + 2);
+  }
+
+  // 7. The span lookup over a MANY-span map (the binary-search patch,
+  //    2026-11-01): every painted char must carry ITS OWN span's color.
+  //    Upstream's backwards scan and the binary search must agree
+  //    EXACTLY — an off-by-one boundary paints the neighbor's color, and
+  //    the scan's per-char cost is the reason for the patch.
+  {
+    const int N = 200;
+    StyledText st;
+    std::vector<Color> expected(N);
+    std::string text;
+    for (int i = 0; i < N; ++i) {
+      const Color c(i, (i * 3) % 256, 0);
+      expected[i] = c;
+      const std::string ch(1, (char)('a' + (i % 26)));
+      st.colored(ch, c);
+      text += ch;
+    }
+    Paragraph p;
+    p.set_styled(st);
+    p.x = 0; p.y = 0; p.width = N + 20; p.height = 2;
+    Buffer b(N + 40, 4);
+    p.render(b);
+    for (int i = 0; i < N; ++i) {
+      CHECK(b.get(i, 0).content == text.substr(i, 1));
+      CHECK(b.get(i, 0).fg_color == expected[i]);
+    }
   }
 
   if (failures == 0) std::printf("wrap regression: ALL PASS\n");

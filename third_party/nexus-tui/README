@@ -105,3 +105,17 @@ an operator ruling (it would be a new patch (8), not a restoration).
    bare Escape keypress was swallowed entirely — the app's Esc handlers
    (cancel the turn, return to the parent lane) never fired. Measured: the
    ctrl+x lane navigation could not leave a child lane with Esc.
+
+10. (2026-11-01) Paragraph::render looks the span covering a character up by
+    BINARY SEARCH over the (sorted) span map instead of walking it BACKWARDS
+    from the end for every painted character. The lookup is per character:
+    upstream's O(spans) scan cost ~16M comparisons per paint on a span-heavy
+    reasoning body. The result is identical — the span covering a position is
+    the LAST one with `first <= pos`, which is exactly what the backwards
+    scan returned, and `nullptr` before the first span. Measured on the
+    operator's thinklong stream: render CPU 71.8% -> 60.9% (the only win
+    from the reverted 2026-10-31 incremental-wrap attempt; that attempt's
+    other changes — the incremental wrap, the shared layout/line_count and
+    the App frame budget — produced NO measurable benefit and stay reverted).
+    Pinned by tests/test_wrap_spans.cpp case 7 (200 single-char spans, every
+    painted cell must carry its own span's color).

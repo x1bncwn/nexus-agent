@@ -108,6 +108,10 @@ src/
                               PromptRequest, see messagequeue.hpp)
     prompt_request.h          PromptRequest struct
     logger.hpp, tool_logger.hpp
+    cpu_probe.hpp             Zero-cost-when-off render-path CPU probes
+                              (NEXUS_CPU_PROBE=1): per-scope timings flushed
+                              to the per-run log; disabled = no clock read,
+                              no allocation, no record.
   tools/
     tool_abi.h                Tool plugin ABI (qt-irc-test port): EVERY tool is a
                               dlopen'd module exporting `tool_execute` (required)
@@ -185,8 +189,13 @@ src/
     transcript_buffer.h       The part registry (styledWindowRows = viewport read)
     clickable_paragraph.h     Tap-to-expand result rows (widget-local anchor)
     mini_highlight.h          Syntax/diff/markdown span renderer
+    child_lane_text.h         The child lane's settled-body rule: the DECODED
+                              text wins over the raw streamed envelope
+                              (header-only, pure).
     theme.h                   Theme registry (built-ins + customs)
-tests/                        22 unit-test suites (pure logic only)
+tests/                        29 unit-test binaries (pure logic only; 30 CTest
+                              entries — the cpu_probe suite runs twice, off
+                              and on)
 prompts/                      system.md (system prompt), native-output-format.md
                               (the native contract), init.md (/init), compact.md
 schemas/                      config.schema.json, default.json

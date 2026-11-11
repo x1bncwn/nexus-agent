@@ -19,12 +19,14 @@
 #include "config.h"
 #include "mcp/mcp_server.h"
 #include "core/logger.hpp"
+#include "core/cpu_probe.hpp"
 #include "tui/theme.h"
 #include "tui/mini_highlight.h"
 #include "tui/clickable_paragraph.h"
 #include "tui/mb_part.h"
 #include "tui/transcript_buffer.h"
 #include "tui/lane_nav.h"
+#include "tui/child_lane_text.h"
 #include "tui/status_fit.h"
 
 using namespace nexustui;
@@ -386,18 +388,26 @@ class TailScroll : public ScrollableVertical {
     /// Render override: the single path — styled window read + blit.
    void render(Buffer& buffer) override {
     if (width > 0) {
-      activeBuf().formatAll(width);
+      // NO formatAll HERE: styledWindowRows() formats the buffer itself
+      // (the window read is the only consumer of the formatted rows),
+      // and layout() already formatted it for content_height. The third
+      // format pass per frame was pure repetition.
       // tailOffset() is the SAME formula the pin uses — the +1 window
       // keeps the content's last row one row above the input line.
       buffer.push_clip({x, y, width, height});
       const int maxOff = tailOffset();
       const int soff = std::max(0, std::min(activeOffset(), maxOff));
-      auto rows = activeBuf().styledWindowRows(soff, height, width);
+      auto rows = [&] {
+        cpu_probe::ScopeProbe p("styledWindowRows");
+        return activeBuf().styledWindowRows(soff, height, width);
+      }();
       for (int row = 0; row < height; ++row) {
         const int ly = y + row;
         int col = 0;
         if (row < (int)rows.size()) {
-          for (const auto& cell : rows[(size_t)row]) {
+          // The window read returns VIEWS into the parts' own cached
+          // rows — the paint reads them in place (no per-cell copy).
+          for (const auto& cell : *rows[(size_t)row]) {
             if (col >= width) break;
             Cell c;
             c.content = cell.content;
@@ -463,8 +473,11 @@ class TailScroll : public ScrollableVertical {
         // Paint-order walk (pinned steer markers hoisted last) — the
         // mouse mapping must agree with the window read, never with the
         // raw registry order (a click in the pinned rows would hit the
-        // part that PAINTS there).
-        for (int id : activeBuf().paintOrder()) {
+        // part that PAINTS there). SNAPSHOT the order: the cached vector
+        // is invalidated by a registry mutation, and the widget callback
+        // below runs app code.
+        const std::vector<int> order = activeBuf().paintOrder();
+        for (int id : order) {
           auto& p = activeBuf().part(id);
           if (!p.effectiveVisible()) continue;
           const int h = p.contentHeight();
@@ -600,12 +613,18 @@ class TailScroll : public ScrollableVertical {
     // legacy branches derived content_height from the stale widget
     // tree and the render-time recompute came too late for the pin).
     if (width > 0) {
-      activeBuf().formatAll(width);
+      {
+        cpu_probe::ScopeProbe p("formatAll_layout");
+        activeBuf().formatAll(width);
+      }
       // NO +2 here: the blank window is tailOffset()'s job (its formula
       // is content_height - height + 2) — adding it here too compounded
       // to 4 blank rows under the content (the operator's "too much
       // padding" report). content_height is the REAL content height.
-      content_height = activeBuf().contentHeight();
+      {
+        cpu_probe::ScopeProbe p("contentHeight");
+        content_height = activeBuf().contentHeight();
+      }
       pinTail();
       return;
     }
@@ -628,6 +647,8 @@ static void mcpServeTermHandler(int) {
 
 int main(int argc, char** argv) {
   Logger::log("nexus-agent starting", Logger::INFO, "main");
+  if (cpu_probe::enabled())
+    Logger::log("cpu_probe enabled", Logger::INFO, "cpu_probe");
 
   // --- CLI args -------------------------------------------------------------
   // --config PATH: load an alternate base config (default ./config.json with
@@ -666,10 +687,17 @@ int main(int argc, char** argv) {
   // design.md) ----------------------------------------------------------
   // Speak the Model Context Protocol over stdio instead of booting the
   // TUI/actor: same dlopen tool path, curated surface (mcp.expose), NO
-  // database, NO LLM client, NO API keys on this path. stdout carries only
-  // protocol ndjson; diagnostics go to the per-run log. Serial loop; the
-  // spawning client owns the process group (SIGINT ignored, stdin EOF is
-  // the primary shutdown; SIGTERM is honored at the next line boundary).
+  // LLM client, NO API keys on this path. stdout carries only protocol
+  // ndjson; diagnostics go to the per-run log. Serial loop; the spawning
+  // client owns the process group (SIGINT ignored, stdin EOF is the primary
+  // shutdown; SIGTERM is honored at the next line boundary).
+  //
+  // HISTORY + MEMORY ON THIS PATH (2026-11-01): the serve mode opens the
+  // SAME SQLite store the TUI writes (db_path from config) and hands the
+  // shared ContextManager to the plugins via the ABI setter — the `history`
+  // tool reads conversation rows, `remember` reads/writes the agent_memory
+  // KV. SQLite is the concurrency boundary (2 writers: the TUI and a
+  // spawned serve instance; busy_timeout already set in ContextManager).
   if (serveMode) {
     signal(SIGINT, SIG_IGN);
     agent::Config mcfg;
@@ -677,6 +705,12 @@ int main(int argc, char** argv) {
       Logger::log("config invalid; serve mode refused", Logger::ERROR,
                   "main");
       return 1;
+    }
+    auto serveCtx = std::make_shared<nexus::ContextManager>(mcfg.dbPath);
+    if (!serveCtx->ok()) {
+      Logger::log("mcp serve mode: database '" + mcfg.dbPath +
+                      "' failed to open — history/memory will report unavailable",
+                  Logger::WARN, "mcp");
     }
     auto tm = std::make_shared<nexus::ToolManager>();
     tm->setPluginLibDir(mcfg.toolsLibDir);
@@ -687,6 +721,7 @@ int main(int argc, char** argv) {
                   Logger::ERROR, "main");
       return 1;
     }
+    tm->setContextManager(serveCtx);
     if (!serveReport.failedNames.empty()) {
       // Not fatal — the surface filter already hides unloadable tools —
       // but a half-broken tools/lib must be loud in the log.
@@ -698,6 +733,26 @@ int main(int argc, char** argv) {
                   Logger::WARN, "mcp");
     }
     mcp::McpServer server(tm, mcfg.mcpExpose);
+    // Session default for tools whose schema declares `session` (history):
+    // the NEWEST conversation, so an external client's bare
+    // history{action:"recent"} reads the live transcript instead of the
+    // serve-mode fence label. McpServer's ctor seeds "mcp" above; this is
+    // the deliberate override. An explicit caller-provided session always
+    // wins (ToolManager's auto-inject never overwrites).
+    if (serveCtx->ok()) {
+      std::string newest;
+      long long newestTs = -1;
+      for (const auto& s : serveCtx->listSessions()) {
+        if (s.second > newestTs) {
+          newestTs = s.second;
+          newest = s.first;
+        }
+      }
+      if (!newest.empty()) {
+        tm->setSession(newest);
+        tm->pushStateToPlugins();
+      }
+    }
     g_mcpServe = &server;
     signal(SIGTERM, mcpServeTermHandler);
     Logger::log("mcp serve mode: " +
@@ -2555,8 +2610,14 @@ int main(int argc, char** argv) {
           transcript->mbufMarkDirty(lane.mainRowBody);
         }
         childGap(lane);
+        // The settled body: the engine's DECODED text wins. The lane's
+        // streamed accumulation is the manual-envelope transport's RAW
+        // envelope JSON (one envelope per round), so using it here
+        // painted the envelope pair instead of the child's answer (the
+        // live lane battery, 2026-10-30) and RECORDED that self-seeding
+        // shape into the child's transcript.
         const std::string body =
-            lane.replyBuf.empty() ? ev.text : lane.replyBuf;
+            nexus::childSettledBody(ev.text, lane.replyBuf);
         childGutterRow(lane, "● ", th.foreground,
                        StyledText().colored(body, th.foreground));
         if (!lane.reasonBuf.empty()) {
@@ -2654,7 +2715,10 @@ int main(int argc, char** argv) {
     {
       std::lock_guard<std::mutex> lk(feed.m);
       if (!feed.reasoning.empty()) haveReasoning = true;
-      liveReply = liveReplyText(feed.content);
+      {
+        cpu_probe::ScopeProbe p("liveReplyText_copy");
+        liveReply = liveReplyText(feed.content);
+      }
       feed.dirty = false;
     }
     if (haveReasoning) {
@@ -2753,7 +2817,10 @@ int main(int argc, char** argv) {
       hdr.colored(hdrLabel, dimColor);
       if (thinkHeaderPara) {
         thinkHeaderPara->set_styled(hdr);
-        fitPara(thinkHeaderPara);
+        {
+          cpu_probe::ScopeProbe p("fitPara_header");
+          fitPara(thinkHeaderPara);
+        }
         // Buffer path: same — the live "∴ Thinking · N tok" header is
         // the ONLY visible streaming activity in hide-body mode
         // (default); unmarked it never painted at all.
@@ -2807,7 +2874,10 @@ int main(int argc, char** argv) {
                         " (content_height oscillation suspect)");
           }
           thinkingPara->visible = closedVis;
-          fitPara(thinkingPara);
+          {
+            cpu_probe::ScopeProbe p("fitPara_thinkBody");
+            fitPara(thinkingPara);
+          }
           // Step 2: the widget IS the engine — both paths feed it above;
           // the part just needs the re-render signal (the render loop's
           // formatAll wraps; the deleted branch re-wrapped per paint AND
@@ -2818,11 +2888,13 @@ int main(int argc, char** argv) {
         // Active tail (open block) renders fresh each paint — small.
         if (thinkTailPara) {
           StyledText tailSt;
-          if (liveBody.size() > reasonRenderedUpTo.size())
+          if (liveBody.size() > reasonRenderedUpTo.size()) {
+            cpu_probe::ScopeProbe p("renderMarkdown_tail");
             nexus::appendSpans(tailSt,
                 nexus::renderMarkdown(liveBody.substr(reasonRenderedUpTo.size()),
                                       miniTheme(), theme.input_placeholder,
                                       &theme.background, 0.6));
+          }
           thinkTailPara->set_styled(tailSt);
           // Same rule: empty tail == hidden (the blank-row artifact the
           // creation-time visible=false guards against), content shows.
@@ -2835,7 +2907,10 @@ int main(int argc, char** argv) {
           }
           thinkTailPara->visible = tailVis;
           // Tail IS active body: identical geometry to the closed blocks.
-          fitPara(thinkTailPara);
+          {
+            cpu_probe::ScopeProbe p("fitPara_thinkTail");
+            fitPara(thinkTailPara);
+          }
           transcript->mbufMarkDirty(thinkTailPara);
         }
       }
@@ -2867,22 +2942,45 @@ int main(int argc, char** argv) {
         liveConsumed = false;
       }
       StyledText liveBody;
-      nexus::appendSpans(liveBody, nexus::renderMarkdown(liveReply, miniTheme(),
+      {
+        cpu_probe::ScopeProbe p("renderMarkdown_reply");
+        nexus::appendSpans(liveBody, nexus::renderMarkdown(liveReply, miniTheme(),
                                               theme.foreground, nullptr, 1.0));
+      }
       liveReplyPara->set_styled(liveBody);
       // Measure at the PAINT width: the body lives in a "● " gutter row
       // (layout gives it width-2). The old full-width measure undercounted
       // wrapped lines and the render's `line_idx < height` clipped the
       // reply tail — the "-2" removed by the 2026-10-10 even-margins
       // change was (unknowingly) compensating for exactly this gutter.
-      fitPara(liveReplyPara, transcript->width - 2);
+      {
+        cpu_probe::ScopeProbe p("fitPara_reply");
+        fitPara(liveReplyPara, transcript->width - 2);
+      }
       if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
       // Step 2: the compound row IS the reply part's engine — the body
       // child carries the content (fed above); the part just needs the
       // re-render signal. The deleted branch rebuilt the shadow spans
       // (glyph + full body) per delta — O(n) stores for a dead copy.
-      if (liveReplyRow)
+      if (liveReplyRow) {
+        cpu_probe::ScopeProbe p("mbufMarkDirty_reply");
         transcript->mbufMarkDirty(liveReplyRow);
+      }
+      // Periodic probe flush during a live turn: paintLiveBlocks is the
+      // per-delta render path that actually runs (the uiTick timer may not
+      // fire without user input), so flush here once per second of paint
+      // activity. Zero-cost when probing is off.
+      static cpu_probe::Clock::time_point plbLastFlush = cpu_probe::Clock::now();
+      if (cpu_probe::enabled() &&
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              cpu_probe::Clock::now() - plbLastFlush).count() >= 1000) {
+        // The part count travels with the timings: the window walk's
+        // cost scales with it, so a per-call microsecond number is
+        // meaningless without the denominator.
+        cpu_probe::setGauge("parts", transcript->activeBuf().parts());
+        cpu_probe::flushProbes();
+        plbLastFlush = cpu_probe::Clock::now();
+      }
     }
   };
 
@@ -2961,7 +3059,10 @@ int main(int argc, char** argv) {
           // of earlier rounds' envelopes is possible.
         }
         feed.dirty = true;
-        app.post([&paintLiveBlocks]() { paintLiveBlocks(); });
+        app.post([&paintLiveBlocks]() {
+          cpu_probe::ScopeProbe p("PLB_total");
+          paintLiveBlocks();
+        });
         return;
       }
       default:
@@ -3190,6 +3291,10 @@ int main(int argc, char** argv) {
                   transcript->mbuf_.deliverPendingSteers());
             // Turn finished → disarm the busy-tick.
             stopTick();
+            if (cpu_probe::enabled()) {
+              cpu_probe::setGauge("parts", transcript->activeBuf().parts());
+              cpu_probe::flushProbes();  // final per-turn probe summary
+            }
             // Dispatch the oldest queued prompt (if any): kimi's turn-ended
             // drain. The queue head was already painted as a "you" row when
             // it was queued — don't repaint it now.
@@ -3309,7 +3414,10 @@ int main(int argc, char** argv) {
         reasonRenderedUpTo.clear();
         reasonClosedDirty = false;
       }
-      paintLiveBlocks();
+      {
+        cpu_probe::ScopeProbe p("PLB_total");
+        paintLiveBlocks();
+      }
     }
   };
 

@@ -3659,11 +3659,23 @@ class Paragraph : public Widget {
 
     int plain_visual_len = (int)plain_chars.size();
 
+    // nexus-tui patch (2026-11-01): the span map is sorted by `first`, and
+    // the span covering a position is the LAST one with `first <= pos`.
+    // Upstream walked the map BACKWARDS from the end for EVERY painted
+    // character — O(spans) per char, ~16M comparisons per paint on a
+    // span-heavy reasoning body (measured: 71.8% -> 60.9% render CPU).
     auto get_span_at = [&](int pos) -> const TextSpan * {
-      for (int i = (int)span_map.size() - 1; i >= 0; --i) {
-        if (pos >= span_map[i].first) return span_map[i].second;
+      size_t lo = 0;
+      size_t hi = span_map.size();
+      while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (span_map[mid].first <= pos)
+          lo = mid + 1;
+        else
+          hi = mid;
       }
-      return nullptr;
+      if (lo == 0) return nullptr;
+      return span_map[lo - 1].second;
     };
 
     int char_in_plain_offset = 0;

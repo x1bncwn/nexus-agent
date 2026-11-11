@@ -11,6 +11,7 @@
  * 4. visibleRows walks only the parts overlapping the viewport window.
  */
 #include <cstdio>
+#include <random>
 #include <string>
 
 #include <nexus_tui.hpp>
@@ -28,6 +29,57 @@ static int failures = 0;
   } while (0)
 
 using namespace nexus;
+
+/// The REFERENCE window read — the walk as it was before the
+/// per-part-cost work: format, then walk every part in paint order,
+/// skipping the ones above the window. The optimization may change HOW
+/// the window is found, never WHAT it paints: this is the oracle.
+static std::vector<std::vector<MbPart::Cell>> referenceWindowRows(
+    TranscriptBuffer& tb, int from, int count, int width) {
+  std::vector<std::vector<MbPart::Cell>> out;
+  if (from < 0 || count <= 0) return out;
+  tb.formatAll(width);
+  int skipped = 0;
+  for (int id : tb.paintOrder()) {
+    auto& p = tb.part(id);
+    if (!p.effectiveVisible()) continue;
+    const int h = p.contentHeight();
+    if (skipped + h <= from) {
+      skipped += h;
+      continue;
+    }
+    const auto& rows = p.rows();
+    for (int r = 0; r < h && (int)out.size() < count; ++r) {
+      const int abs = skipped + r;
+      if (abs >= from) {
+        out.push_back(r < (int)rows.size() ? rows[(size_t)r]
+                                           : std::vector<MbPart::Cell>{});
+      }
+    }
+    skipped += h;
+    if ((int)out.size() >= count) break;
+  }
+  return out;
+}
+
+static bool sameCell(const MbPart::Cell& a, const MbPart::Cell& b) {
+  return a.content == b.content && a.fg == b.fg && a.bg == b.bg &&
+         a.bold == b.bold && a.width == b.width;
+}
+
+static bool sameWindow(
+    const std::vector<std::vector<MbPart::Cell>>& expected,
+    const std::vector<TranscriptBuffer::RowView>& got) {
+  if (expected.size() != got.size()) return false;
+  for (size_t r = 0; r < expected.size(); ++r) {
+    const auto& e = expected[r];
+    const auto& g = *got[r];
+    if (e.size() != g.size()) return false;
+    for (size_t c = 0; c < e.size(); ++c)
+      if (!sameCell(e[c], g[c])) return false;
+  }
+  return true;
+}
 
 int main() {
   /// 1. Append grows; order is chronological.
@@ -117,7 +169,7 @@ int main() {
     CHECK(rows.size() == 5);
     std::string painted;
     for (const auto& r : rows)
-      for (const auto& c : r)
+      for (const auto& c : *r)
         if (!c.content.empty()) painted += c.content;
     // Registry order would paint STEER before B0/B1; the pin hoists the
     // marker AFTER them.
@@ -153,7 +205,7 @@ int main() {
     auto rows = tb.styledWindowRows(0, 10, 60);
     std::string painted;
     for (const auto& r : rows)
-      for (const auto& cc : r)
+      for (const auto& cc : *r)
         if (!cc.content.empty()) painted += cc.content;
     CHECK(painted.find("M") < painted.find("C"));
     const std::vector<int> remap2 = tb.deliverPendingSteers();
@@ -177,6 +229,128 @@ int main() {
     // old [A=0, M1=1, M2=2] -> new [A=0, M1=1, M2=2] (already last).
     CHECK(remap[0] == 0 && remap[1] == 1 && remap[2] == 2);
     CHECK(!tb.hasPendingSteerPins());
+  }
+
+  /// 8. MbPart::visibleHeight — the part's layout contribution with ONE
+  ///    visibility check. The engine widget's `visible` flag is a pointer
+  ///    chase into a separate heap object: the transcript walk paid it
+  ///    twice per part (effectiveVisible() + contentHeight()'s own
+  ///    effectiveVisible()). Hidden parts contribute 0 rows; a visible
+  ///    part contributes its row count (at least 1).
+  {
+    MbPart p;
+    p.spans.colored("one row\ntwo rows\n", nexustui::Color());
+    p.wrapAt(40);
+    CHECK(p.visibleHeight() == 2);
+    CHECK(p.contentHeight() == p.visibleHeight());
+    p.visible = false;
+    CHECK(p.visibleHeight() == 0);
+    CHECK(p.contentHeight() == 0);
+    p.visible = true;
+    // The WIDGET's flag gates too (the park/collapse machinery flips it,
+    // and the part follows at read time).
+    auto para = std::make_shared<nexustui::Paragraph>();
+    para->set_text("x");
+    p.widget = para;
+    p.markDirty();
+    p.wrapAt(40);
+    CHECK(p.visibleHeight() == 1);
+    para->visible = false;
+    CHECK(p.visibleHeight() == 0);
+    CHECK(p.contentHeight() == 0);
+  }
+
+  /// 9. THE WINDOW-READ ORACLE: styledWindowRows must return EXACTLY
+  ///    what the reference walk returns — over randomized part sets
+  ///    (mixed heights, hidden parts, hidden widgets, pinned steers,
+  ///    delivered steers, windows at every offset). The per-part-cost
+  ///    work may change HOW the window is found, never WHAT it paints.
+  {
+    std::mt19937 rng(20261101u);
+    for (int trial = 0; trial < 40; ++trial) {
+      TranscriptBuffer tb;
+      const int n = 1 + (int)(rng() % 12);
+      const int width = 20 + (int)(rng() % 40);
+      std::vector<int> ids;
+      for (int i = 0; i < n; ++i) {
+        const int id = tb.appendPart();
+        ids.push_back(id);
+        const int lines = 1 + (int)(rng() % 4);
+        std::string text;
+        for (int l = 0; l < lines; ++l)
+          text += "P" + std::to_string(id) + "-" + std::to_string(l) + "\n";
+        const int roll = (int)(rng() % 4);
+        if (roll == 1) {
+          auto para = std::make_shared<nexustui::Paragraph>();
+          para->set_text(text);
+          tb.part(id).widget = para;
+          if (rng() % 2) para->visible = false;
+        } else {
+          tb.part(id).spans.colored(text, nexustui::Color());
+          if (roll == 0) tb.hide(id);
+        }
+      }
+      if (!ids.empty() && (rng() % 3) == 0)
+        tb.pinAsPendingSteer(ids[rng() % ids.size()]);
+      if ((rng() % 4) == 0) tb.deliverPendingSteers();
+
+      for (int from = 0; from <= 8; ++from) {
+        for (int count = 1; count <= 6; count += 3) {
+          const auto expected = referenceWindowRows(tb, from, count, width);
+          const auto got = tb.styledWindowRows(from, count, width);
+          if (!sameWindow(expected, got)) {
+            std::printf("FAIL trial=%d from=%d count=%d: window mismatch\n",
+                        trial, from, count);
+            ++failures;
+          }
+        }
+      }
+    }
+  }
+
+  /// 10. THE PAINT-ORDER CACHE: the order is built ONCE per invalidation
+  ///     (the walk paid a full-size vector allocation per painted frame)
+  ///     and rebuilt after every mutation that can change it (append,
+  ///     pin, delivery, clear).
+  {
+    TranscriptBuffer tb;
+    tb.appendPart();
+    tb.appendPart();
+    tb.paintOrder();
+    const long long builds = tb.paintOrderBuilds();
+    CHECK(builds >= 1);
+    tb.paintOrder();
+    tb.paintOrder();
+    CHECK(tb.paintOrderBuilds() == builds);  // cached: no rebuild
+    tb.appendPart();
+    tb.paintOrder();
+    CHECK(tb.paintOrderBuilds() == builds + 1);  // append invalidates
+    const int m = tb.appendPart();
+    tb.pinAsPendingSteer(m);
+    tb.paintOrder();
+    CHECK(tb.paintOrderBuilds() == builds + 2);  // pin invalidates
+    tb.deliverPendingSteers();
+    tb.paintOrder();
+    CHECK(tb.paintOrderBuilds() == builds + 3);  // delivery invalidates
+  }
+
+  /// 11. THE WINDOW READ RETURNS VIEWS, NOT COPIES: the window read is
+  ///     the transcript's hottest path and copying every visible cell (a
+  ///     std::string per cell) measured ~640us per frame — more than the
+  ///     part scan itself. The view must ALIAS the part's OWN cached row
+  ///     (no duplication), and a gap row must be the shared empty row.
+  {
+    TranscriptBuffer tb;
+    const int a = tb.appendPart();
+    tb.part(a).spans.colored("hello world\n", nexustui::Color());
+    tb.formatAll(40);
+    const auto rows = tb.styledWindowRows(0, 4, 40);
+    CHECK(rows.size() == 1);
+    if (!rows.empty()) {
+      // ALIASES the part's own row — the same storage, not a copy.
+      CHECK(rows[0] == &tb.part(a).rows()[0]);
+      CHECK(rows[0]->size() == tb.part(a).rows()[0].size());
+    }
   }
 
   if (failures == 0) std::printf("transcript_buffer: ALL PASS\n");
