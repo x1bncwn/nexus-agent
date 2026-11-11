@@ -76,6 +76,35 @@ turn-end auto-dispatches; Ctrl+S steers queue+input into the live turn.
 6. pi-tui kill-ring/undo-stack/paste-burst for the input path.
 7. sessionTitle auto-generation.
 
+## Compaction trigger placement (investigated 2026-11-11)
+
+Found while debugging *"auto-compaction never fires"* in nexus-agent
+(`plans/2026-11-11-compaction-trigger-investigation.md`).
+
+- The check is a **per-request** pre-step hook:
+  `loopService.hooks.onWillBeginStep` →
+  `fullCompactionService.beforeStep()` →
+  `checkAutoCompaction()` (`packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts:186-197, 497-522`).
+  The loop's unit is a step = one LLM request
+  (`packages/agent-core-v2/src/agent/loop/loopService.ts:579-629`), so the
+  check re-runs after every tool round, with the tool results in the context.
+- Token count: **measured anchor + chars/4 delta**
+  (`packages/agent-core-v2/src/session/tokenCounting/tokenCountingAgentModel.ts:86-99`) —
+  the anchor holds the provider-reported usage, the delta covers what was
+  appended since.
+- Budget (`.../fullCompaction/strategy.ts:18-28, 116-135`): `triggerRatio`
+  and `blockRatio` default to **0.85**, `reservedContextSize` **50_000**;
+  `shouldUseReservedContext` fires when `used + reserved >= max`.
+- Firing replaces the context wholesale: assistant messages and tool results
+  are dropped, only user input survives plus one summary message
+  (`.../contextMemory/compactionHandoff.ts:61-124`).
+- A reactive overflow handler compacts and retries
+  (`fullCompactionService.ts:468-477`).
+
+Portable rule for nexus-agent: the trigger must be evaluated **per
+request**, and the model must keep its working memory (the tool results of
+the current turn) across the compaction.
+
 ## Design rules worth copying
 
 - Actor-service turn loop: the loop is a service, not a function —

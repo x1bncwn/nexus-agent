@@ -65,6 +65,34 @@ of src/history.ts, src/context.ts, src/QueryEngine.ts.
   inside gated modules.
 - handleOrphanedPermission — permission prompts whose tool call vanished.
 
+## Auto-compaction trigger placement (investigated 2026-11-11)
+
+Found while debugging *"auto-compaction never fires"* in nexus-agent
+(`plans/2026-11-11-compaction-trigger-investigation.md`).
+
+- The check sits at the **top of the query-loop iteration**, one line above
+  the API call (`src/query.ts:453-468`) — the loop re-enters the same point
+  after appending assistant messages + tool results (`src/query.ts:1714-1727`),
+  so the budget is re-evaluated on every request of the turn.
+- Threshold (`src/services/compact/autoCompact.ts:160-239`): the window is
+  reduced by `min(maxOutputTokensForModel, 20_000)` for the summary output,
+  and `AUTOCOMPACT_BUFFER_TOKENS` (13 000) is subtracted
+  (`autoCompact.ts:28-49, 72-91`).
+- Token count (`src/utils/tokens.ts:201-261`): **measured provider usage**
+  (input + output + cache) plus an estimate for the messages appended since
+  the measurement — the canonical function for any context-size decision.
+- Three guards sit in the same per-iteration position: the proactive
+  autocompact, a blocking "prompt too long" limit when autocompact is off
+  (`src/query.ts:636-648`), and a reactive compact-and-retry on a real 413
+  (`src/query.ts:1120-1166`).
+- Firing keeps the transcript intact for scrollback and only cuts the API
+  request at the compaction boundary (`src/services/compact/compact.ts:330-338`,
+  `src/utils/messages.ts:4631-4656`).
+
+Portable rule for nexus-agent: the budget check belongs **immediately before
+each request is issued**, and the compaction boundary should cut the request
+without destroying the durable transcript.
+
 ## Design rules worth copying
 
 1. Feature-gate via dead-code elimination — feature('X') ? require : null;

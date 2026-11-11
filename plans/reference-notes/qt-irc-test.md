@@ -79,6 +79,39 @@ design, in full:
   distilled state + lastDistilledId (MAX(h.id) distilled this pass) so
   only genuinely new turns re-enter the queue.
 
+## Compaction — LINEAGE ONLY, not an agent design (operator ruling 2026-11-11)
+
+qt-irc-test is the codebase our harness/planner shape was ported from, but
+its **compaction policy is an IRC-bot policy** and must not be treated as the
+behavioral reference for nexus-agent, which is an agent with a real tool
+loop.
+
+- Its planner (`src/bot/context_compaction.h:65-99`) is evaluated **only
+  inside message assembly, first entry only** — the async path at
+  `src/bot/llama_client.cpp:2890-2936` (inside the `if (!req.perRequestRotator)`
+  block) and the sync path at `:1373-1417`. After a tool round the request
+  re-enters `BuildingBody` and *skips setup entirely*
+  (`llama_client.cpp:3448-3449`), appending `priorAssistant` + `resultsMsg`
+  to the existing array (`:3395-3403`).
+- Why: `src/bot/context_compaction.h:12-16` — *"Compaction is gated on TOKEN
+  BUDGET, never message count, and never fires per tool-exchange (aggressive
+  compaction wiped the model's working memory mid-task in pkimi and it
+  re-explored forever)."*
+- Its only mid-turn guard is a hard 2 MB serialized-body **abort**
+  (`llama_client.cpp:3427-3446`), not a compaction.
+- Its token number is chars/4 only (no provider usage).
+
+**Operator ruling:** *"we should only use qt-irc-test as reference of the
+codebase we ported this agent harness and etc from, and future design, its
+compaction and etc are not designed for an agent."* The per-request trigger
+placement to port comes from the agent references (deepseek-harness /
+kimi-code / claude-code) — see their notes. What we keep from qt-irc-test is
+the planner shape and the "never destroy the model's working memory" rule
+(its tool-round failure mode is a real hazard for us too).
+
+This mismatch is the root cause of our own *"auto-compaction never fires"*
+bug — see `plans/2026-11-11-compaction-trigger-investigation.md`.
+
 ## Portable to nexus-agent (recommendation)
 
 1. Distill/condense machinery against agent_memory + conversation_

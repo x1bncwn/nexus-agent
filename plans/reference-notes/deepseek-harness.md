@@ -34,6 +34,7 @@ remains portable but unported.
   per-file coverage gates. Ours lives in `context_compaction.h` +
   `compactedHistorySummary`. Their docs emphasize "KV Cache effect" per
   package — a prefix-stability discipline worth auditing ours against.
+  **Trigger placement is now ported in intent (2026-11-11)** — see below.
 - **`packages/feedback`, `packages/goal`, `packages/plan`, `packages/todo`**:
   human feedback capture, session goals, logged planning, todo_write.
   nexus-agent has the `think` tool but no logged-plan or goal persistence.
@@ -65,6 +66,41 @@ remains portable but unported.
    state what prefix changes it causes. Our system-prompt rebuilds
    (memory block, skills catalog) violate nothing today, but the discipline
    is the right one for the future.
+
+## Compaction trigger placement (investigated 2026-11-11)
+
+Found while debugging *"auto-compaction never fires"* in nexus-agent
+(`plans/2026-11-11-compaction-trigger-investigation.md`). dsh's shape is the
+one we are porting:
+
+- The check is a **pre-request hook**, registered on `agent/pre-step`
+  (`packages/compaction/compaction-basic/src/index.ts:158-176`), which the
+  agent loop fires **once per LLM request** (`packages/core/agent-loop/src/agent.ts:315-367`).
+  After a tool round the loop returns to `preStep` → the check runs again
+  with the tool results already in the context. It is NOT a step inside
+  message assembly.
+- The comparison: `if (measurement.totalTokens < spec.thresholdTokens) return null`
+  (`index.ts:319`), re-measured after pruning (`:327`) and after each
+  summary attempt (`:340`).
+- Token source: **hybrid** — the last successful call's provider-reported
+  usage as the baseline, plus a signed delta for everything appended since
+  (`packages/llm/token-meter/src/index.ts:146-191`); a full chars/4 estimate
+  only when no matching anchor exists.
+- Budget math (`packages/compaction/compaction-basic/src/config.ts:153-217`):
+  `threshold = min(window * 0.8, window - reservedCompletionTokens - 65_536)`
+  — the same 0.8 ratio and 65 536 headroom nexus-agent already uses.
+- Firing is **two-stage**: (1) model-free pruning of over-budget
+  `tool/result` blocks (`packages/compaction/compaction-tool-result-pruner/src/index.ts:136-182`),
+  (2) an LLM summary of the oldest balanced span, committed as one
+  user-role "compact checkpoint" message on the session surface
+  (`packages/compaction/compaction-basic/src/region.ts:471-522`).
+- A **reactive** path also exists: on `CONTEXT_WINDOW_EXCEEDED` the
+  compaction runs regardless of the threshold and the request is retried
+  (`index.ts:190-234`).
+
+Portable rule for nexus-agent: **the budget check belongs on the per-request
+re-entry point of the request loop** — our in-turn tool/length-continue
+re-issues re-enter the loop and must re-evaluate the budget.
 
 ## Harness engineering worth stealing
 
