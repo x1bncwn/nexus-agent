@@ -65,9 +65,12 @@ src/
                               ndjson JSON-RPC over stdio exposing the SAME
                               dlopen plugin path as the TUI (initialize /
                               tools/list / tools/call, serial loop, JobRegistry
-                              pumped at request boundaries). Curated 13-tool
-                              surface; config mcp.expose REPLACES it. No DB, no
-                              LLM client, no keys on the serve path.
+                              pumped at request boundaries). Curated 15-tool
+                              surface; config mcp.expose REPLACES it. The serve
+                              host opens the shared DB (db_path) and hands the
+                              ContextManager to the plugins, so `history` +
+                              `remember` reach the live transcript. No LLM
+                              client, no keys on the serve path.
     mcp_client.{h,cpp}       Stage-2 inbound MCP client (config
                               mcp_servers): eager connectAll at Agent startup
                               (main thread, 5s/server cap), tools register as
@@ -125,7 +128,7 @@ src/
                               rebuild); a bad config leaves the previous set
                               intact. Worker-thread only; mutex_ keeps the
                               loaded-set swap atomic.
-    plugins/                  One TU per tool (18), each building the .so the
+    plugins/                  One TU per tool (19), each building the .so the
                               ToolManager dlopens: shell (background:true ->
                               JobRegistry), read_file, write_file, edit_file,
                               glob, grep (shared fs_walk.h walker), todo, think,
@@ -135,7 +138,8 @@ src/
                               validate-pin via CURLOPT_RESOLVE, same-origin
                               redirects, byte/char caps, non-2xx IS a result),
                               skill, job_output/job_list/job_kill, subagent,
-                              ask_user, remember, self_prompt (queues the
+                              ask_user, remember, history (READ-ONLY over the
+                              shared conversation store), self_prompt (queues the
                               next turn for the agentic self-improvement loop;
                               8-consecutive chain cap, operator prompt resets).
     schema_helpers.h          JSON-Schema builder helpers shared by the plugins
@@ -267,7 +271,7 @@ plans/                        Design/plan documents
 
 - **Never commit API keys.** Real keys go in the gitignored overlay config (`config.local.json`); `config.json` / `config.example.json` must stay key-free. `.gitignore` covers `config.local.json`, `*.db*`, `build/`, `.cache/`, `compile_commands.json`.
 - Tools execute with the user's privileges and no sandbox; the `shell` tool's no-shell-string design (argv-only execvp) is a deliberate security boundary — do not regress it.
-- `--mcp-serve` exposes those same user-privilege tools to whatever process spawned us (stdio trust boundary = the parent client; it is operator-installed, same posture as the TUI). Serve mode opens no DB and constructs no LLM client; `mcp.expose` exists so an operator can ship a read-only surface if they choose.
+- `--mcp-serve` exposes those same user-privilege tools to whatever process spawned us (stdio trust boundary = the parent client; it is operator-installed, same posture as the TUI). The serve host opens the SAME SQLite store the TUI writes and hands the shared ContextManager to the plugins, so `history` (read-only) and `remember` (KV read/write) reach the live transcript — an external client CAN write the agent's durable memory. SQLite is the concurrency boundary (2 writers; WAL + busy_timeout). `mcp.expose` exists so an operator can ship a read-only surface if they choose.
 - Inbound `mcp_servers` (Stage 2) spawn operator-configured processes with the user's privileges — argv-only execvp, never a shell string; child env = parent minus NEXUS_* plus configured entries. `allow` gates which external tools reach the model; `enabled:false` skips a server wholesale. No keys, no DB writes on this path.
 - External MCP tool descriptions/schemas are UNVETTED text from the configured server: they land in the model-facing catalog verbatim (prompt-injection surface — servers are inside the operator trust boundary, same as `tools.json`) and their schemas are validated with regex `pattern` keywords STRIPPED (hostile patterns are a worker-stall/ReDoS surface; type/required/properties checks still apply).
 - Tool-path invariant: dlopen is the ONLY path for compiled tools (.so via tools.json); `ToolManager::registerVirtualTool` is the ONLY host-side path (MCP externals). No third path may appear.

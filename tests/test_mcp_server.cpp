@@ -90,16 +90,16 @@ int main() {
     CHECK(!resp.has_value());
   }
 
-  // --- 5. tools/list: curated 13, sorted, schemas present ------------------
+  // --- 5. tools/list: curated 15, sorted, schemas present ------------------
   {
     Json::Value r = call(server,
         R"({"jsonrpc":"2.0","id":3,"method":"tools/list"})");
     const Json::Value& tools = r["result"]["tools"];
     CHECK(tools.isArray());
-    CHECK(tools.size() == 13);
+    CHECK(tools.size() == 15);
     static const std::vector<std::string> kExpected = {
-        "edit_file", "glob", "grep", "job_kill", "job_list",
-        "job_output", "read_file", "shell", "think", "todo",
+        "edit_file", "glob", "grep", "history", "job_kill", "job_list",
+        "job_output", "read_file", "remember", "shell", "think", "todo",
         "web_fetch", "web_search", "write_file"};
     bool sawShell = false, sawAskUser = false, sawSubagent = false;
     std::string prev;

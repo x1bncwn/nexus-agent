@@ -60,8 +60,8 @@ Json::Value errorResult(Json::Value id, int code, const std::string& msg) {
 
 const std::vector<std::string>& McpServer::defaultExpose() {
   static const std::vector<std::string> kDefault = {
-      "edit_file",  "glob",      "grep",      "job_kill",  "job_list",
-      "job_output", "read_file", "shell",     "think",      "todo",
+      "edit_file",  "glob",      "grep",      "history",   "job_kill",  "job_list",
+      "job_output", "read_file", "remember",  "shell",     "think",      "todo",
       "web_fetch",  "web_search", "write_file"};
   return kDefault;
 }
@@ -74,8 +74,9 @@ McpServer::McpServer(std::shared_ptr<nexus::ToolManager> tm,
   // Serve-mode state seeding: jobs (pumped at request boundaries in
   // run()), the real skill registry (read-only disk discovery — ready
   // if `skill` is ever exposed), and the fixed owner-session fence.
-  // NOT seeded: ContextManager (no DB in serve mode), ask handler,
-  // self-prompt handler, subagent runner — the actor-coupled paths.
+  // NOT seeded HERE: ContextManager — the serve HOST opens the shared DB
+  // and hands it to tm (2026-11-01 history/memory bridge); ask handler,
+  // self-prompt handler, subagent runner stay actor-coupled and unseeded.
   if (tm_) {
     tm_->setJobRegistry(jobs_);
     tm_->setSkillManager(skills_);

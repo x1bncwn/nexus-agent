@@ -133,6 +133,35 @@
       }
     },
     {
+      "name": "history",
+      "description": "Read the shared conversation history (READ-ONLY). Actions: `sessions` lists sessions newest-first (id + last-activity epoch-ms); `recent` returns the last N messages of a session (default: the most recent session), each as `[rowid] role: content` with long bodies head+tail trimmed in-band. Args: {action: sessions|recent, session?, limit?}",
+      "handler": "libtool_history.so",
+      "admin_only": false,
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "sessions|recent (default recent)",
+            "enum": [
+              "sessions",
+              "recent"
+            ],
+            "type": "string"
+          },
+          "session": {
+            "description": "session id (omit = the most recent session)",
+            "type": "string"
+          },
+          "limit": {
+            "description": "max messages for recent (1-200, default 20)",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
       "name": "remember",
       "description": "Store and recall durable facts the TUI re-injects into the system prompt at session start. Scope: WITHOUT a `scope` arg the fact is GLOBAL (the shared \"main\" scope \u2014 visible to every session); pass scope: \"<session-id>\" to write a session-local fact instead. Args: {action: set|get|list|clear, key?, value?, scope?}",
       "handler": "libtool_remember.so",

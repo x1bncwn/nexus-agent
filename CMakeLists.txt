@@ -30,8 +30,9 @@ target_include_directories(nexustui INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_
 # === Tool plugins (the ONLY tool path — qt-irc tool_manager port) ========
 # One MODULE per tool, exporting tool_abi.h's `tool_execute`. Output goes to
 # build/tools/lib; a POST_BUILD copy mirrors them into <repo>/tools/lib (the
-# runtime search dir, gitignored) so the operator's repo-root run finds
-# them. Plugin TUs bundle their own support code (web_policy for the web
+# runtime search dir — TRACKED in git, like the 19 plugin binaries there; the
+# repo-root run finds them without a build step).
+# Plugin TUs bundle their own support code (web_policy for the web
 # tools) — plugins never link app internals.
 set(TOOLS_LIB_DIR ${CMAKE_BINARY_DIR}/tools/lib)
 file(MAKE_DIRECTORY ${TOOLS_LIB_DIR})
@@ -74,6 +75,7 @@ nexus_tool_plugin(todo     src/tools/plugins/tool_todo.cpp)
 nexus_tool_plugin(think    src/tools/plugins/tool_think.cpp)
 nexus_tool_plugin(ask_user    src/tools/plugins/tool_ask_user.cpp)
 nexus_tool_plugin(remember    src/tools/plugins/tool_remember.cpp)
+nexus_tool_plugin(history     src/tools/plugins/tool_history.cpp)
 nexus_tool_plugin(skill     src/tools/plugins/tool_skill.cpp)
 nexus_tool_plugin(job_output src/tools/plugins/tool_job_output.cpp)
 nexus_tool_plugin(job_list   src/tools/plugins/tool_job_list.cpp)
@@ -100,7 +102,6 @@ add_executable(nexus-agent
   src/mcp/mcp_server.cpp
   src/mcp/mcp_client.cpp
   src/agent.cpp
-  src/tui/file_tree_sidebar.cpp
 )
 target_include_directories(nexus-agent PRIVATE src)
 # Plugins (dlopen'd .so modules) resolve host classes (JobRegistry,
