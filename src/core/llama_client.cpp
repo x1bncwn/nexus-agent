@@ -911,6 +911,11 @@ void LlamaClient::setSeed(int seed) {
 
 void LlamaClient::resetWindowPeak() {
   std::lock_guard<std::mutex> lock(mutex_);
+  // THE MEASURED BASELINE DIES WITH THE SHAPE (2026-10-31): a compaction
+  // replaces the covered span with a checkpoint, so the previous prompt
+  // count no longer describes this context. The next request measures a
+  // fresh baseline.
+  promptMeasurement_ = PromptMeasurement();
   /// THE GAUGE IS THE SHAPE THE NEXT REQUEST SHIPS (operator ruling
   /// 2026-10-25: no stored historical peaks, no stacked patch points).
   /// Monotonic WITHIN a shape (noteUsage_ peaks = max on every
@@ -945,6 +950,10 @@ void LlamaClient::setModel(const std::string& model) {
   std::lock_guard<std::mutex> lock(mutex_);
   config_.model = model;
   for (auto& p : config_.providers) p.model = model;
+  // A different model counts the same history differently (a different
+  // tokenizer) — the measured baseline from the previous model says
+  // nothing about this one (2026-10-31).
+  promptMeasurement_ = PromptMeasurement();
   // Context window precedence (same as init, since /model and /sessions can
   // switch models live): (1) an explicit inference.max_context_tokens ALWAYS
   // wins — until we interrogate the provider for a real context length,
@@ -1699,7 +1708,24 @@ std::vector<std::string> LlamaClient::listModels() {
   return out;
 }
 
-void LlamaClient::noteUsage_(const Json::Value& root) {
+long long LlamaClient::measuredOccupancyFloor(
+    const std::vector<nexus::CompactionMsg>& history) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (promptMeasurement_.promptTokens <= 0) return -1;
+  // A measurement belongs to ONE session and ONE model: another session's
+  // or another model's count says nothing about this prompt (and a
+  // different tokenizer counts differently).
+  if (promptMeasurement_.sessionId != currentSessionId_) return -1;
+  if (!promptMeasurement_.model.empty() && !config_.model.empty() &&
+      promptMeasurement_.model != config_.model)
+    return -1;
+  return nexus::measuredOccupancy(promptMeasurement_.promptTokens,
+                                  promptMeasurement_.anchorRowId, history);
+}
+
+void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
+                              const std::string& sessionId,
+                              const std::string& model) {
   if (!root.isMember("usage")) return;
   const Json::Value& usage = root["usage"];
   // The usage payload is BY DEFINITION an object (the typed-parse
@@ -1713,6 +1739,16 @@ void LlamaClient::noteUsage_(const Json::Value& root) {
   // gauge from running away as the model re-reads a growing history.
   const TokenAccounting acct = accountUsage(usage);
   std::lock_guard<std::mutex> lock(mutex_);
+  // THE MEASURED PROMPT BASELINE (2026-10-31): the provider's own prompt
+  // count, anchored to the newest history row this request shipped. The
+  // next turn's compaction floor is this count + the rows appended since
+  // (the chars/4 estimate alone under-counts dense text by ~28%).
+  if (in > 0 && anchorRowId >= 0 && !sessionId.empty()) {
+    promptMeasurement_.promptTokens = in;
+    promptMeasurement_.anchorRowId = anchorRowId;
+    promptMeasurement_.sessionId = sessionId;
+    promptMeasurement_.model = model;
+  }
   usageTotals_.lastInputTokens = acct.uncachedInput;
   usageTotals_.lastOutputTokens = out;
   usageTotals_.lastCacheReadTokens = acct.cacheRead;
@@ -1888,6 +1924,9 @@ std::string LlamaClient::generate(const std::string& prompt) {
   systemMsg["content"] = systemContent;
   messages.append(systemMsg);
 
+  // The newest history row id this request SHIPS — the anchor for the
+  // provider's measured prompt count (2026-10-31). -1 = no history.
+  long long anchorRowId = -1;
   if (cfg.maxContextTokens > 0) {
     // THE DURABLE CHECKPOINT (the memory-system fixes plan, Task 4):
     // the request-shape projection. The latest `compactions` row for the
@@ -1903,9 +1942,17 @@ std::string LlamaClient::generate(const std::string& prompt) {
     bool haveCkpt = ctxManager_->latestCompaction(currentSessionId_, ckpt);
     std::vector<nexus::CompactionMsg> effective =
         haveCkpt ? nexus::trimCovered(cmsgs, ckpt.coversId) : cmsgs;
+    // THE MEASURED BASELINE (2026-10-31): the provider's own count of the
+    // last request's prompt + the rows appended since — the EXACT
+    // occupancy, where the chars/4 estimate alone under-counts dense text
+    // by ~28% (measured: ~165K estimated vs 192385 counted) and fired the
+    // trigger too late — the next request then crossed the window and the
+    // provider answered 400 (context_length).
+    const long long occupancyFloor = measuredOccupancyFloor(effective);
     auto plan = nexus::planCompaction(effective, cfg.maxContextTokens,
                                       cfg.reservedContextTokens,
-                                      nexus::kKeepRecentVerbatim);
+                                      nexus::kKeepRecentVerbatim, false,
+                                      occupancyFloor);
     if (plan.needed) {
       // UI feedback: the summarizer call blocks the turn for several
       // seconds — the operator should SEE that this is compaction, not a
@@ -1992,6 +2039,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
         jsonMsg["role"] = cm.role;
         jsonMsg["content"] = cm.content;
         messages.append(jsonMsg);
+        anchorRowId = cm.id;
       }
     } else if (plan.needed) {
       // COMPACTED-FAIL FALLBACK (final review finding 1): the trigger
@@ -2005,6 +2053,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
         jsonMsg["role"] = cm.role;
         jsonMsg["content"] = cm.content;
         messages.append(jsonMsg);
+        anchorRowId = cm.id;
       }
     } else {
       for (const auto& msg : history) {
@@ -2012,6 +2061,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
         jsonMsg["role"] = msg.role;
         jsonMsg["content"] = msg.content;
         messages.append(jsonMsg);
+        anchorRowId = msg.id;
       }
     }
   } else {
@@ -2025,6 +2075,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
       jsonMsg["role"] = msg.role;
       jsonMsg["content"] = msg.content;
       messages.append(jsonMsg);
+      anchorRowId = msg.id;
     }
   }
 
@@ -2182,7 +2233,9 @@ std::string LlamaClient::generate(const std::string& prompt) {
     }
 
     // Record token usage from this response (rate limiter + status bar).
-    noteUsage_(root);
+    // The anchor + session + model record the MEASURED baseline for the
+    // next turn's compaction floor (2026-10-31).
+    noteUsage_(root, anchorRowId, currentSessionId_, cfg.model);
 
     if (!root.isMember("choices") || root["choices"].empty()) {
       content = makeErrorEnvelope("Error: empty choices in response");
@@ -3983,9 +4036,17 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         bool haveCkpt = ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
         std::vector<nexus::CompactionMsg> effective =
             haveCkpt ? nexus::trimCovered(cmsgs, ckpt.coversId) : cmsgs;
+        // THE MEASURED BASELINE (2026-10-31) — the async twin of
+        // generate()'s floor: the provider's own count of the last
+        // request's prompt + the rows appended since. The chars/4
+        // estimate alone under-counts dense text by ~28% and fired the
+        // trigger too late (the next request crossed the window: 400
+        // context_length).
+        const long long occupancyFloor = measuredOccupancyFloor(effective);
         auto plan = nexus::planCompaction(effective, req.cfgSnap.maxContextTokens,
                                         req.cfgSnap.reservedContextTokens,
-                                        nexus::kKeepRecentVerbatim);
+                                        nexus::kKeepRecentVerbatim, false,
+                                        occupancyFloor);
         if (plan.needed) {
           if (auto info = infoSinkSnapshot())
             info("compacting: context crossed the " +
@@ -4068,6 +4129,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             jsonMsg["role"] = cm.role;
             jsonMsg["content"] = cm.content;
             req.messages.append(jsonMsg);
+            req.promptAnchorRowId = cm.id;
           }
           shipped = true;
         } else if (plan.needed) {
@@ -4079,6 +4141,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             jsonMsg["role"] = cm.role;
             jsonMsg["content"] = cm.content;
             req.messages.append(jsonMsg);
+            req.promptAnchorRowId = cm.id;
           }
           shipped = true;
         }
@@ -4089,6 +4152,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           jsonMsg["role"] = msg.role;
           jsonMsg["content"] = msg.content;
           req.messages.append(jsonMsg);
+          req.promptAnchorRowId = msg.id;
         }
       }
       Json::Value userMsg;
@@ -4445,7 +4509,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     {
       Json::Value root;
       if (parseJsonObject(req.responseBody, root)) {
-        noteUsage_(root);
+        // The anchor + session + model record the MEASURED baseline for
+        // the next turn's compaction floor (2026-10-31).
+        noteUsage_(root, req.promptAnchorRowId, req.sessionIdSnap,
+                   req.cfgSnap.model);
       }
     }
     req.phase = InflightPhase::ParsingReply;

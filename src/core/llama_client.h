@@ -15,6 +15,7 @@
 #include <curl/curl.h>
 #include <poll.h>
 #include "context_manager.h"
+#include "context_compaction.h"
 #include "tools/tool_manager.h"
 #include "llm_rate_limiter.h"
 #include "api_key_rotator.h"
@@ -542,10 +543,47 @@ private:
   // Usage accounting (updated beside every rateLimiter_->recordUsage call).
   UsageTotals usageTotals_;
 
+  // THE MEASURED PROMPT BASELINE (2026-10-31, the measured-baseline
+  // compaction plan): the provider's own count of the last request's
+  // prompt, and the newest history row id that count covered.
+  //
+  // WHY: the chars/4 token heuristic UNDER-estimates dense text by ~28%
+  // (measured on minimax-m3.1-flash: a ~660KB body estimated at ~165K
+  // tokens was counted at 192385), so the compaction trigger fired at
+  // ~78% of the TRUE occupancy and the next request crossed the window
+  // (provider 400: context_length). The provider's count is exact — it is
+  // the occupancy baseline; the estimate only covers what was appended
+  // after the anchor row.
+  //
+  // Invalidated on: compaction (the shape changes), a model switch (a
+  // different tokenizer) and a session switch (the session guard below
+  // rejects a foreign measurement).
+  struct PromptMeasurement {
+    long long promptTokens = -1;   // the provider's reported prompt_tokens
+    long long anchorRowId = -1;    // the newest row id that count covered
+    std::string sessionId;         // the session the count belongs to
+    std::string model;             // the model that counted it
+  };
+  PromptMeasurement promptMeasurement_;
+
   // Feed one `usage` object into the rate limiter and the session counters
   // (used by the UI status bar). Called from every completion that carries
   // the usage field (sync loop, nudge loop, async batch).
-  void noteUsage_(const Json::Value& usage);
+  //
+  // `anchorRowId` / `sessionId` / `model` describe the REQUEST that
+  // produced this usage: they anchor the measured baseline (above).
+  // Defaults keep the old call shape (no measurement recorded).
+  void noteUsage_(const Json::Value& usage, long long anchorRowId = -1,
+                  const std::string& sessionId = std::string(),
+                  const std::string& model = std::string());
+
+  // The compaction trigger's occupancy floor for this session: the
+  // provider's measured prompt count + the rows appended since the
+  // measurement's anchor (see measuredOccupancy()). -1 = no usable
+  // measurement (the caller falls back to the chars/4 estimate alone).
+  // Thread-safe: takes mutex_ internally; call it WITHOUT mutex_ held.
+  long long measuredOccupancyFloor(
+      const std::vector<nexus::CompactionMsg>& history) const;
 
   // Key pool for 429 rotation. Built in init() from config_.apiKey plus any
   // config_.apiKeys; refreshed atomically by add/remove helpers.
@@ -665,6 +703,15 @@ private:
     // `[generate]` log entries belong to one mid-flight request or two
     // concurrent ones. Printed in every InflightHTTP error + retry log.
     uint64_t reqId = 0;
+
+    // The newest history row id this request SHIPPED (the db rowid of the
+    // last message in the assembled history). It is the anchor for the
+    // provider's measured prompt count: when the response's usage arrives,
+    // the count is recorded as "the occupancy of everything up to this
+    // row", so the next turn's compaction floor = that count + the rows
+    // appended since (2026-10-31, the measured-baseline compaction plan).
+    // -1 = no history (the measurement is then unusable).
+    long long promptAnchorRowId = -1;
 
     // Per-attempt header list anchor. setopts live on the easy handle
     // (CURLOPT_HTTPHEADER), but the slist memory is owned by us — curl

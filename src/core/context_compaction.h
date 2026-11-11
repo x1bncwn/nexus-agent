@@ -133,6 +133,36 @@ inline long long checkpointTokensEstimate(const std::string& summary) {
   return estimateTokens(summary);
 }
 
+/// The occupancy floor from the provider's last MEASURED prompt count
+/// (2026-10-31, the measured-baseline compaction plan): the measured
+/// token count plus the chars/4 estimate of the rows appended since the
+/// measurement's anchor row.
+///
+/// WHY (measured, not theory): on minimax-m3.1-flash (NIM, 262144-token
+/// window) a ~660KB request body estimated at ~165K tokens was counted by
+/// the provider at 192385 — the chars/4 heuristic UNDER-estimates dense
+/// text by ~28%. The estimate alone therefore fired the compaction
+/// trigger at ~78% of the TRUE occupancy; the next request crossed the
+/// window and the provider rejected it with a context_length 400 (the
+/// operator's live session, 2026-10-31). The provider's own count is
+/// exact, so it is the baseline and the estimate only covers the delta.
+///
+/// `anchorRowId` is the newest history row the measurement covered
+/// (the db rowid — monotonic, so it survives the checkpoint trim). Rows
+/// with a greater id are the content appended since.
+///
+/// Returns -1 when there is no usable measurement (no anchor or no
+/// measured count): the caller then falls back to the estimate alone.
+inline long long measuredOccupancy(long long measuredTokens,
+                                   long long anchorRowId,
+                                   const std::vector<CompactionMsg>& history) {
+  if (measuredTokens < 0 || anchorRowId < 0) return -1;
+  long long total = measuredTokens;
+  for (const auto& m : history)
+    if (m.id > anchorRowId) total += estimateTokens(m.content);
+  return total;
+}
+
 // Decide how to assemble this turn's history.
 //
 //   history               — full candidate set, OLDEST-FIRST (getHistory order)
@@ -155,6 +185,14 @@ inline long long checkpointTokensEstimate(const std::string& summary) {
 //                           the minimum-overflow economy check do not
 //                           apply. Degenerate shapes still no-op honestly
 //                           (empty history; everything inside the tail).
+//   occupancyFloor         — the provider's MEASURED occupancy for this
+//                           session (measuredOccupancy(): the last reported
+//                           prompt_tokens + the rows appended since). The
+//                           trigger compares max(estimate, floor): the
+//                           estimate under-counts dense text by ~28%, so
+//                           the provider's exact count must win when it is
+//                           higher. < 0 (the default) = no measurement →
+//                           the estimate alone, exactly as before.
 //
 // Trigger mirrors Soul's should_auto_compact: estimated tokens of the whole
 // history crossing 85% of the budget, OR budget minus reserved. Below-budget
@@ -164,15 +202,21 @@ inline long long checkpointTokensEstimate(const std::string& summary) {
 inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
                                      long long maxContextTokens,
                                      long long reservedContextTokens,
-                                     int keepRecent, bool force = false) {
+                                     int keepRecent, bool force = false,
+                                     long long occupancyFloor = -1) {
   CompactionPlan plan;
   plan.recent = history;  // default posture: verbatim, exactly as before
   if (maxContextTokens <= 0 || history.empty()) return plan;
 
-  int total = 0;
+  long long total = 0;
   for (const auto& m : history)
     total += estimateTokens(m.content) +
              static_cast<int>(m.role.size()) / 4 + 1;
+  // THE MEASURED BASELINE (2026-10-31): the provider's own count of the
+  // last request's prompt is exact; the chars/4 estimate above can be ~28%
+  // low on dense text. The floor wins when it is higher — it is the
+  // provider's word, not a guess.
+  if (occupancyFloor > total) total = occupancyFloor;
 
   // delegated via pruning before summarization (tool-result pruner above).
   //   ratioTrigger   — 85% → 80% of budget (harness parity 2026-09-22)

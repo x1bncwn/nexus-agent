@@ -323,10 +323,67 @@ void test_checkpoint_message_framing() {
         4 * (long long)std::string("the session summary").size() + 16);
 }
 
+/// The MEASURED BASELINE (2026-10-31): the provider's own prompt count is
+/// the occupancy floor; the chars/4 estimate only covers what was
+/// appended after the measurement's anchor row.
+void test_measured_occupancy_floor() {
+  std::vector<nexus::CompactionMsg> h;
+  h.push_back({1, "user", std::string(4000, 'a')});    // 1000 est tokens
+  h.push_back({2, "assistant", std::string(4000, 'b')});  // 1000 est tokens
+  h.push_back({3, "user", std::string(4000, 'c')});    // 1000 est tokens
+
+  // No measurement (or no anchor) -> no floor (-1): the caller falls back
+  // to the estimate alone.
+  CHECK(nexus::measuredOccupancy(-1, 2, h) == -1);
+  CHECK(nexus::measuredOccupancy(1000, -1, h) == -1);
+
+  // The floor = the measured count + the rows appended since the anchor.
+  CHECK(nexus::measuredOccupancy(50000, 2, h) == 50000 + 1000);
+  CHECK(nexus::measuredOccupancy(50000, 0, h) == 50000 + 3000);
+  CHECK(nexus::measuredOccupancy(50000, 3, h) == 50000);  // nothing appended
+}
+
+/// The floor WINS over the estimate: the provider's exact count says the
+/// context is at 190K while the chars/4 estimate says 100K. Without the
+/// floor the trigger never fires and the next request 400s
+/// (context_length) — the operator's live session, 2026-10-31.
+void test_measured_floor_beats_the_estimate() {
+  std::vector<nexus::CompactionMsg> h;
+  for (int i = 0; i < 40; ++i)
+    h.push_back({i + 1, i % 2 ? "assistant" : "user", std::string(4000, 'x')});
+
+  const long long window = 262144;
+  // The estimate alone: 40 rows x 1000 tokens = 40K -> under the 80%
+  // trigger (209K) -> verbatim.
+  auto estimateOnly = nexus::planCompaction(h, window, 0, 4);
+  CHECK(!estimateOnly.needed);
+
+  // A floor BELOW the trigger does not fire it (the floor never lowers
+  // the trigger, it only raises the occupancy): 190K < 209K -> verbatim.
+  auto belowTrigger = nexus::planCompaction(h, window, 0, 4, false, 190000);
+  CHECK(!belowTrigger.needed);
+
+  // The same history with the provider's measured count at 220K: the
+  // floor crosses the trigger -> the plan compacts. This is the live
+  // case: the provider counted 192385 while the estimate said ~165K,
+  // and the next request crossed the window (400 context_length).
+  auto withFloor = nexus::planCompaction(h, window, 0, 4, false, 220000);
+  CHECK(withFloor.needed);
+  CHECK(withFloor.toSummarize.size() == 36);
+  CHECK(withFloor.recent.size() == 4);
+
+  // The floor LOSES to a bigger estimate: the estimate is the bigger
+  // number, so it drives the trigger (the floor never lowers it).
+  auto smallFloor = nexus::planCompaction(h, window, 0, 4, false, 10);
+  CHECK(!smallFloor.needed);
+}
+
 int main() {
   test_estimate_tokens();
   test_trim_covered_projection();
   test_checkpoint_message_framing();
+  test_measured_occupancy_floor();
+  test_measured_floor_beats_the_estimate();
   test_disabled_budget_is_verbatim_passthrough();
   test_under_budget_ships_verbatim();
   test_over_budget_splits_oldest_overflow();
