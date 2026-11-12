@@ -3916,7 +3916,23 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
                 Logger::WARN, "llama_client");
     return false;
   }
-  resetWindowPeak();  // the gauge drops to the compacted shape
+  // THE MEASURED BASELINE DIES WITH THE SHAPE (2026-10-31): the compacted
+  // context is a different context — the next request measures a fresh
+  // baseline. The gauge lands on the new shape's occupancy, SCALED by the
+  // session's calibration factor (the provider's count of the shape we just
+  // compacted ÷ our estimate of it): the raw estimate alone read 36% where
+  // the provider counted the very same shipped request at 71% (the raw-text
+  // chars/4 estimate ignores the system prompt, the tool schemas and the
+  // JSON escaping).
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    promptMeasurement_ = PromptMeasurement();
+    long long rawNew = nexus::estimateTokens(summary);
+    for (const auto& cm : plan.recent) rawNew += nexus::estimateTokens(cm.content);
+    usageTotals_.peakWindowTokens = std::max(
+        nexus::calibratedOccupancy(rawNew, plan.rawEstimate, occupancyFloor),
+        1LL);
+  }
 
   // THE REBUILD: [the system message][the summary][the token-priced tail].
   const auto shape =

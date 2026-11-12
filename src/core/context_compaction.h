@@ -116,7 +116,10 @@ inline void pruneToolResults(std::vector<CompactionMsg>& history,
 struct CompactionPlan {
   bool needed = false;                     // true => use toSummarize+recent
   std::vector<CompactionMsg> toSummarize;  // oldest overflow (chronological)
-  std::vector<CompactionMsg> recent;       // kept verbatim (newest keepRecent)
+  std::vector<CompactionMsg> recent;       // kept verbatim (the token tail)
+  // The shape's RAW estimate (no measured floor) — the basis the gauge's
+  // calibration factor is computed against (see calibratedOccupancy).
+  long long rawEstimate = 0;
 };
 
 /// The request-shape projection (the memory-system fixes plan, Task 2):
@@ -233,6 +236,7 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
   // last request's prompt is exact; the chars/4 estimate above can be ~28%
   // low on dense text. The floor wins when it is higher — it is the
   // provider's word, not a guess.
+  plan.rawEstimate = total;
   if (occupancyFloor > total) total = occupancyFloor;
 
   // THE TRIGGER (opencode's ceiling): the context crosses the window minus
@@ -295,6 +299,26 @@ inline std::vector<CompactionMsg> composeCompactedShape(
   shape.push_back({0, "user", summary});
   for (const auto& m : tail) shape.push_back(m);
   return shape;
+}
+
+/// The context gauge after a compaction: the compacted shape's raw estimate
+/// SCALED by the session's calibration factor — the provider's own count of
+/// the pre-compaction shape ÷ our estimate of that shape.
+///
+/// The raw estimate alone is not comparable to the provider's numbers: the
+/// live 2026-11-11 run had the gauge read 36% while the provider counted
+/// the very same shipped request at 71% (the raw-text chars/4 estimate
+/// ignores the system prompt, the tool schemas and the JSON escaping).
+/// The factor carries that difference over to the new shape; the next
+/// response's provider count supersedes it.
+///
+/// Without a measurement (or a degenerate shape) the raw estimate stands.
+inline long long calibratedOccupancy(long long rawNew, long long rawOld,
+                                     long long measured) {
+  if (rawNew <= 0) return 0;
+  if (measured <= 0 || rawOld <= 0) return rawNew;
+  const long long scaled = (rawNew * measured) / rawOld;
+  return scaled > 0 ? scaled : rawNew;
 }
 
 // Build the summarizer payload: chronological transcript + instructions.
