@@ -18,9 +18,12 @@
 //     window. Compaction must NEVER fail a user-facing turn.
 //   - The summary rides as PLAIN TEXT in a user-role message — never JSON —
 //     so the model doesn't learn to mimic envelope shapes from its history.
-//   - `reservedContextTokens` is room held back for the PENDING reply: a
-//     session that crosses (budget - reserved) compacts early so the reply
-//     doesn't get squeezed out. Mirrors kimi-cli's reserved_context_size=50000.
+//   - the COMPACTION BUFFER (`reservedContextTokens`): the tokens kept free
+//     below the model's limit — the compaction fires at (window - buffer).
+//     0 = unset -> 15% of the window, minimum 16000 (opencode's shape,
+//     2026-11-11). The old shape also subtracted the pending reply's room
+//     (kimi-cli's reserved_context_size), which fired the compaction at
+//     68.75% of a 262144 window — no agent does that.
 //
 // This header is pure logic (no curl / sqlite / Qt): the same testability
 // seam as reconnect_logic.h and tool_call_parse.h.
@@ -299,6 +302,19 @@ inline std::vector<CompactionMsg> composeCompactedShape(
   shape.push_back({0, "user", summary});
   for (const auto& m : tail) shape.push_back(m);
   return shape;
+}
+
+/// The verbatim tail's TOKEN budget: the configured keep (opencode's
+/// `keep.tokens`) capped by the window's free space. The tail must fit
+/// INSIDE the buffer, or the compaction frees nothing — with a 4000-token
+/// window and a 15k tail, every message was "recent" and the compaction
+/// could never fire (the live e2e, 2026-11-12). Half the buffer, so the
+/// summary has room beside the tail.
+inline long long compactionKeepTokens(long long window, long long bufferTokens) {
+  if (window <= 0) return 0;
+  const long long free = window - compactionCeiling(window, bufferTokens);
+  if (free <= 0) return 0;
+  return std::min(kCompactionKeepTokens, free / 2);
 }
 
 /// The context gauge after a compaction: the compacted shape's raw estimate

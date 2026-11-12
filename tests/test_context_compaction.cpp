@@ -315,6 +315,17 @@ void test_calibrated_occupancy_scales_the_estimate() {
   CHECK(nexus::calibratedOccupancy(0, 94000, 186000) == 0);
 }
 
+// The tail's budget is capped by the window's free space: with a 4000-token
+// window a 15k tail swallowed EVERY message and the compaction could never
+// fire (the live e2e). The tail must fit inside the buffer.
+void test_keep_budget_is_capped_by_the_window() {
+  CHECK(nexus::compactionKeepTokens(262144, 0) == 15000);  // the big window
+  CHECK(nexus::compactionKeepTokens(8000, 0) == 600);      // half of 1200
+  CHECK(nexus::compactionKeepTokens(4000, 0) == 300);      // half of 600
+  CHECK(nexus::compactionKeepTokens(262144, 16000) == 8000);  // the buffer caps
+  CHECK(nexus::compactionKeepTokens(0, 0) == 0);
+}
+
 }  // namespace
 
 /// trimCovered: the request-shape projection — rows with id STRICTLY
@@ -431,6 +442,7 @@ int main() {
   test_pruner_respects_utf8_boundaries();
   test_composed_shape_keeps_the_tail_verbatim();
   test_calibrated_occupancy_scales_the_estimate();
+  test_keep_budget_is_capped_by_the_window();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) in test_context_compaction\n",

@@ -885,10 +885,11 @@ void Agent::onControlPayload(const std::string& verb) {
       // and the minimum-overflow economy check are bypassed — the
       // operator pays the summarizer round-trip on purpose (flushing
       // polluted/bloated history below the window is the whole point).
-      auto plan = nexus::planCompaction(effective, window,
-                                        llama_->getReservedContextTokens(),
-                                        nexus::kCompactionKeepTokens,
-                                        /*force=*/true);
+      auto plan = nexus::planCompaction(
+          effective, window, llama_->getReservedContextTokens(),
+          nexus::compactionKeepTokens(window,
+                                      llama_->getReservedContextTokens()),
+          /*force=*/true);
       if (!plan.needed) {
         if (sink_)
           sink_({AgentEvent::Info,

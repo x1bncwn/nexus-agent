@@ -39,7 +39,8 @@ _subbg2_pass = {}   # subbg2 mode: the PARALLEL background children's
                      # per-requester counters ({"parent": n, "alpha": n,
                      # "beta": n}) — two concurrent lanes to navigate
 _dialect_pass = 0    # dialect mode: 0 = the .content-dialect envelope leak, 1 = prose final
-_compact_pass = 0   # compact mode: request counter for varied prose replies
+_compact_pass = 0
+_toolgate_pass = 0   # toolgate mode: the tool-round counter
 _steerwindow_pass = 0  # steerwindow mode: 0 = the sleep-4 tool round, 1 = prose final
 _ordermix_pass = 0  # ordermix: 0 = message+tools round, 1 = reasoning round
 _jobsnotice_pass = 0
@@ -178,6 +179,68 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+            return
+        if mode == 'toolgate':
+            # THE MID-TURN COMPACTION GATE (2026-11-11): the main turn
+            # returns a native tool call with a FAT argument (the context
+            # grows by the echo of the call), so the ceiling is crossed
+            # INSIDE one turn — the gate has to fire between two requests
+            # of the SAME turn. The summarizer's request carries no tools
+            # and is not streamed: it gets prose, so the checkpoint
+            # records a sane summary instead of a tool-call envelope.
+            global _toolgate_pass
+            with _pass_lock:
+                which = _toolgate_pass
+                _toolgate_pass += 1
+            if not want_stream:
+                body = ('Compaction harness summary %d: a durable prose '
+                        'checkpoint of the session — the deploy window is '
+                        'Friday, the merge freeze holds, and every open '
+                        'thread carries forward without restating the '
+                        'context behind it.' % which)
+                payload = json.dumps({
+                    'id': 'chatcmpl-loadtest',
+                    'object': 'chat.completion',
+                    'created': int(time.time()),
+                    'model': MODEL,
+                    'choices': [{'index': 0,
+                                 'message': {'role': 'assistant',
+                                             'content': body},
+                                 'finish_reason': 'stop'}],
+                    'usage': usage_payload(self._raw_req)}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                if which < 6:
+                    args = json.dumps({'thought': 'gate %d ' % which +
+                                       'x' * 8000})
+                    self._send(sse_chunk(tool_calls=[
+                        {'index': 0, 'id': 'call_gate', 'type': 'function',
+                         'function': {'name': 'think',
+                                      'arguments': args}}]).encode())
+                    self._send(sse_chunk(finish='tool_calls',
+                                         usage=usage_payload(self._raw_req)).encode())
+                else:
+                    body = ('Gate round complete — the compaction fired '
+                            'inside the turn and the reply is prose.')
+                    self._send(sse_chunk(content='').encode())
+                    for i in range(0, len(body), 24):
+                        self._send(sse_chunk(content=body[i:i+24]).encode())
+                        time.sleep(0.01)
+                    self._send(sse_chunk(finish='stop',
+                                         usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         if mode == 'ok' or not want_stream:
             payload = json.dumps({

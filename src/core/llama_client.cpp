@@ -1949,10 +1949,11 @@ std::string LlamaClient::generate(const std::string& prompt) {
     // trigger too late — the next request then crossed the window and the
     // provider answered 400 (context_length).
     const long long occupancyFloor = measuredOccupancyFloor(effective);
-    auto plan = nexus::planCompaction(effective, cfg.maxContextTokens,
-                                      cfg.reservedContextTokens,
-                                      nexus::kCompactionKeepTokens, false,
-                                      occupancyFloor);
+    auto plan = nexus::planCompaction(
+        effective, cfg.maxContextTokens, cfg.reservedContextTokens,
+        nexus::compactionKeepTokens(cfg.maxContextTokens,
+                                    cfg.reservedContextTokens),
+        false, occupancyFloor);
     if (plan.needed) {
       // UI feedback: the summarizer call blocks the turn for several
       // seconds — the operator should SEE that this is compaction, not a
@@ -3833,10 +3834,10 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   // measured baseline, anchored to the last shipped row) + the rows
   // appended since. The chars/4 estimate alone under-counts dense text.
   const long long occupancyFloor = measuredOccupancyFloor(view);
-  auto plan = nexus::planCompaction(view, window,
-                                    req.cfgSnap.reservedContextTokens,
-                                    nexus::kCompactionKeepTokens, false,
-                                    occupancyFloor);
+  auto plan = nexus::planCompaction(
+      view, window, req.cfgSnap.reservedContextTokens,
+      nexus::compactionKeepTokens(window, req.cfgSnap.reservedContextTokens),
+      false, occupancyFloor);
 
   // The durable checkpoint (the consolidating update's `prev`).
   nexus::ContextManager::CompactionRow ckpt;
