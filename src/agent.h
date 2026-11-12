@@ -26,6 +26,7 @@
 
 #include "config.h"
 #include "core/prompt_request.h"
+#include "core/settle_route.h"
 #include "mcp/mcp_client.h"
 #include "core/context_manager.h"
 #include "core/llama_client.h"
@@ -298,6 +299,12 @@ class Agent {
   concurrency::Tid inferenceTid_;
   std::thread inferenceThread_;
   std::atomic<bool> running_{false};
+  /// Whether a prompt turn is currently admitted — the engine's BusyChanged
+  /// pairing (true at turn admission, false once the inflight list drains).
+  /// Read by the settle routing on the worker: a settle notice that lands
+  /// DURING a live turn steers into it (the model sees the result at the
+  /// next step boundary) instead of queueing behind other prompts.
+  std::atomic<bool> turnLive_{false};
 
   // Current session name. Everything history-related is keyed by this.
   // Set at construction ( `--resume` / `--session` in main.cpp); mutable so

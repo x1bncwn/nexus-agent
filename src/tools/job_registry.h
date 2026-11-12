@@ -37,9 +37,16 @@
 //     merged in). A settle released by the model's own job_output wait
 //     is 'awaited' — no completion notice follows (the wait's read
 //     already carried it).
-//   * settle notice as user message: the Agent wires settleSink to
-//     enqueue a synthetic PromptRequest, so an UN-awaited settle surfaces
-//     as the next user turn (dsh wakeup parity).
+//   * settle notice delivery: the Agent wires settleSink to deliver the
+//     notice to the model — as a STEER into the live turn when a turn is
+//     running (2026-11-11: the model sees the result at the next step
+//     boundary, before any prompt queued behind it), else as a synthetic
+//     PromptRequest so an UN-awaited settle surfaces as the next user turn
+//     (dsh wakeup parity). The routing rule lives in
+//     src/core/settle_route.h. The notice's FINAL type is a
+//     `developer/message` event in the typed log (the environment
+//     speaking, not the operator) — until that port lands it rides as a
+//     user-role message.
 //   * admission: max 10 running+stopping jobs per owner (dsh default).
 //   * NOT ported: remote/browser roster streams, JobEvent fan-out
 //     (our consumers are in-process), controller attach (no remote), the

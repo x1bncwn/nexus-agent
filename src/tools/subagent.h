@@ -185,8 +185,9 @@ class SubagentRunner {
   /// children and return IMMEDIATELY — the parent's turn closes while
   /// the registry drives them to completion. Each settle emits a
   /// Settled ChildEvent AND one settle NOTICE through this sink (the
-  /// Agent wires it to the next-user-message contract — the job-settle
-  /// pattern). Called on the worker thread.
+  /// Agent routes it: a steer into the live turn when one is running,
+  /// else the next user turn — the job-settle pattern, see
+  /// src/core/settle_route.h). Called on the worker thread.
   void setSettleSink(std::function<void(const std::string&)> fn) {
     settleSink_ = std::move(fn);
   }

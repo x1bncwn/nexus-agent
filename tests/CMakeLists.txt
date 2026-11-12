@@ -289,6 +289,12 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME subagent COMMAND test_subagent)
 
+# Settle-notice routing (2026-11-11): a notice that lands during a live turn
+# steers into it; an idle agent gets it as the next prompt. Header-only.
+add_executable(test_settle_route EXCLUDE_FROM_ALL test_settle_route.cpp)
+target_include_directories(test_settle_route PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+add_test(NAME settle_route COMMAND test_settle_route)
+
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
   test_compaction_store
@@ -296,4 +302,5 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_job_registry test_subagent test_mb_part test_transcript_buffer
-  test_lane_nav test_status_fit test_child_lane_text test_cpu_probe)
+  test_lane_nav test_status_fit test_child_lane_text test_cpu_probe
+  test_settle_route)

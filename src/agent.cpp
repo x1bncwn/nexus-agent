@@ -101,22 +101,30 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   });
   llama_->setJobDeadlineProvider(
       [this] { return jobs_->nextKillDeadlineMs(); });
-  // Settle notice as a user message (dsh wakeup parity): an UN-awaited
-  // settle enqueues a synthetic PromptRequest so the next turn carries it
-  // to the model. Mailbox send is thread-safe; the sink fires on the
-  // worker thread.
+  // Settle notice delivery (dsh wakeup parity + the 2026-11-11 steering
+  // rule): an UN-awaited settle reaches the model as a USER message — as a
+  // STEER into the live turn when a turn is running (the model sees it at
+  // the next step boundary, before any prompt queued behind it), else as a
+  // synthetic PromptRequest so the next turn carries it. Mailbox send is
+  // thread-safe; the sink fires on the worker thread.
   jobs_->setSettleSink([this](const std::string& id,
                               const std::string& noticeBody) {
     // Output-surfacing contract (2026-10-08): the registry-formatted
     // body (status + inline tail + spill path) rides whole — the model
     // needs no second read unless it wants full logs.
-    concurrency::send(
-        inferenceTid_,
-        nexus::PromptRequest{
-            nexus::PromptRequest::Kind::Prompt,
-            "[background job " + id + " finished]\n" + noticeBody +
-                "\nFull output (if truncated): the spill path above; "
-                "use job_output to stream more."});
+    const std::string notice =
+        "[background job " + id + " finished]\n" + noticeBody +
+        "\nFull output (if truncated): the spill path above; "
+        "use job_output to stream more.";
+    nexus::routeSettleNotice(
+        turnLive_.load(),
+        [this](const std::string& s) { llama_->steer(s); },
+        [this](const std::string& s) {
+          concurrency::send(
+              inferenceTid_,
+              nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt, s});
+        },
+        notice);
   });
 
   // One-shot subagent fork runtime (dsh packages/subagent port): the child
@@ -162,12 +170,19 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
                                            description);
       });
   /// The settle contract (the job-settle pattern): each finished
-  /// background child arrives as the next user turn carrying its result
-  /// — an un-awaited settle surfaces automatically, never lost.
+  /// background child reaches the model as a user message — steered into
+  /// the live turn when one is running (2026-11-11), else as the next
+  /// user turn. An un-awaited settle is never lost.
   subagents_->setSettleSink([this](const std::string& notice) {
-    concurrency::send(
-        inferenceTid_,
-        nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt, notice});
+    nexus::routeSettleNotice(
+        turnLive_.load(),
+        [this](const std::string& s) { llama_->steer(s); },
+        [this](const std::string& s) {
+          concurrency::send(
+              inferenceTid_,
+              nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt, s});
+        },
+        notice);
   });
   tools_->setSubagentRunner(subagents_);
   // P3: the engine groups same-round subagent calls through the same
@@ -988,6 +1003,10 @@ void Agent::onControlPayload(const std::string& verb) {
 void Agent::run() {
   auto ctrl = [this](const std::string& verb) { onControlPayload(verb); };
   auto turn = [this](bool busy) {
+    // The engine's BusyChanged pairing IS the turn-live flag: true at turn
+    // admission, false once the inflight list drains. The settle routing
+    // reads it to decide steer-into-the-live-turn vs the next prompt.
+    turnLive_.store(busy);
     if (sink_) sink_({AgentEvent::BusyChanged, busy ? "1" : "0"});
   };
   llama_->processAsyncBatch(inferenceTid_, running_, /*kMaxInflight=*/1,
