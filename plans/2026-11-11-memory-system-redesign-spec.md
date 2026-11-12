@@ -64,6 +64,12 @@ than incidental.
    `role=tool` results).
 7. **The capture** = a dedicated distiller thread, joined on shutdown.
 
+The operator's compaction ruling (2026-11-11, after the live run): the
+trigger and the tail follow **opencode** (the agent), not the harness
+shapes — fire at **85%** (a 15% free buffer, 16k minimum; NO reserved
+output subtraction, NO halving), keep the newest **15k tokens** verbatim
+beside the summary, and check before EVERY request.
+
 The reference for the BEHAVIOR is dsh / kimi-code / claude-code / opencode.
 qt-irc-test is the LINEAGE reference only: its compaction policy is a bot's
 (its own header: *"never fires per tool-exchange"*). The operator's ruling:
@@ -101,7 +107,7 @@ The vocabulary (dsh's `SessionEventMap`):
 | family | types | payload shape |
 |---|---|---|
 | the surface | `system/message` | `{role:"system", message:{content:[blocks]}}` |
-| | `developer/message` | `{role:"developer", message:{content:[blocks]}}` |
+| | `developer/message` | `{role:"developer", message:{content:[blocks]}}` — **the settle notice rides here** (see below) |
 | | `user/message` | `{role:"user", message:{content:[blocks]}}` |
 | | `assistant/message` | `{turn, step, message:{content:[blocks]}, usage?, stream?}` — the blocks carry the `tool-call` entries |
 | | `tool/result` | `{turn, step, message:{role:"tool", toolCallId, content:[blocks]}, error?, meta?}` |
@@ -147,10 +153,15 @@ The derived messages = the surface's nodes, projected:
 ### 3. The compaction
 
 **Placement**: before EVERY request that ships a prompt, on the worker, in
-the foreground, between steps (dsh's `agent/pre-step`, kimi's
-`onWillBeginStep`, claude-code's per-iteration check). No main request is in
-flight at that moment; the compaction is a nested request in the same
-curl-multi batch, so any other in-flight request keeps being pumped.
+the foreground, between steps. opencode's `runStep` is the shape: the
+auto-compaction call sits at the TOP of the step loop, before every request
+(`packages/core/src/session/runner/llm.ts:214`) — including the tool-round
+continuations, which is exactly our defect (our trigger only runs in the
+message assembly, once per turn). dsh's `agent/pre-step`, kimi's
+`onWillBeginStep`, and claude-code's per-iteration check agree. No main
+request is in flight at that moment; the compaction is a nested request in
+the same curl-multi batch, so any other in-flight request keeps being
+pumped.
 
 **The order at each request**:
 1. **The prune** (model-free): the oversized tool results are replaced by
@@ -160,17 +171,29 @@ curl-multi batch, so any other in-flight request keeps being pumped.
 2. **The occupancy**: the provider's last measured prompt tokens (the anchor
    is matched by the canonical envelope: `request/header` must be
    byte-equal) + the signed surface delta since the anchor + the pruned
-   rows' estimate.
-3. **The trigger**: `max(estimate, measured)` vs
-   `min(0.8 * budget, budget - reserved - 65536)`, floored at 60 % of the
-   budget (the operator's ruling: keep the current shape).
+   rows' estimate. The delta counts the SYSTEM and the TOOL DEFINITIONS
+   too (they ship in every request) — the 2026-11-11 live run showed the
+   gauge's post-compaction reset landing at 36% while the provider counted
+   the very same request at 71%, because the derived occupancy omitted the
+   system prompt, the tool schemas, and the JSON-escaping overhead.
+3. **The trigger**: opencode's shape (`packages/core/src/session/compaction.ts`):
+   the ceiling = `window - max(floor(window × 0.15), 16000)` — the
+   compaction fires at **85%** of the window (a 15% free buffer, 16k
+   minimum). NO reserved-output subtraction, NO halving of the window
+   (operator ruling 2026-11-11: *"compaction at 60% is retarded. 80-85%…
+   no agent is halving the available context window"*). Our current trigger
+   (0.8 ratio AND `budget - reserved - 65536`, reserved 16384) lands at
+   68.75% — it is a harness shape, not an agent's.
 4. **The summary** (only if the prune was not enough): the span selection
-   starts at the first non-system node and keeps a token-priced recent tail
-   (16 % of the message budget — dsh's `retainRatio`), never splitting a
-   tool-call/result pair. The summarizer is a nested request that replays
-   `[the system node] + [the shadowed region's messages]` with the
+   keeps the newest `keep.tokens` (default **15000**, configurable)
+   VERBATIM beside the summary — a token budget, not a row count and not
+   a percentage (opencode's `keep`; dsh's `retainRatio` is the harness
+   alternative). The summarizer is a nested request that replays
+   `[the system node] + [the whole conversation, tail included]` with the
    instruction LAST and the SAME tools — the provider's warm prefix cache
-   is reused (dsh's `buildSummarizationInput`; opencode does the same).
+   is reused (opencode's `summarize`; dsh's `buildSummarizationInput`).
+   The summary request is capped at the same ceiling, with `summaryRoom =
+   window - 16000` as its floor.
 5. **The commit**: `compaction/start` → `compaction/summary` → a
    `user/message` event carrying the framed checkpoint with
    `surfaceOp: {op:"replace", startSeq, endSeq}` → `compaction/end`. The
@@ -183,9 +206,10 @@ degrades to the previous shape — the compaction must NEVER fail a
 user-facing turn.
 
 **The compaction's own overflow**: the replayed region plus the system plus
-the tools can exceed the window. The oldest replayed rows are shed (≤3
-retries — claude-code's `truncateHeadForPTLRetry`); if it still fails, the
-previous shape ships.
+the tools can exceed the window. The oldest replayed rows are shed; if it
+still fails, the previous shape ships. The REACTIVE path (a provider
+rejection) aims at 70%, then 50%, then 35% of the rejected request's size
+(opencode's `SHRINK_STEPS`).
 
 **The in-progress turn / the queued prompts / the steers**: the compaction
 runs between steps, so the current step's nodes are at the tail (outside
@@ -296,6 +320,25 @@ result is a `tool/result` event; the NEXT request's projection contains the
 assistant message WITH the calls and the `role=tool` results — the native
 pairing ✓.
 
+**A settle notice.** A background job (or a background child) that finishes
+UN-awaited reaches the model as a **`developer/message` event — NOT a user
+message**: it is the environment speaking, not the operator, and the log
+must be able to tell them apart (a `user/message` is operator input; the
+`remember`/capture machinery keys off that distinction). The payload is
+structured: `{kind:"job"|"child", id, body, spillPath?}` plus the
+registry-rendered tail. The projection maps it to the provider's role:
+`developer` where the endpoint accepts it, else the fallback (a marked
+`user` message) — a per-provider data knob, not a code branch
+(`provider.h`'s convention).
+
+**The delivery rule (2026-11-11)**: a notice that arrives while a turn is
+LIVE steers INTO that turn — the model sees it at the next step boundary,
+before any prompt queued behind it (a queued turn may depend on the
+result). An idle agent gets it as the next prompt. Interim transport (until
+the log lands): the notice rides as a user-role message, because the
+request builder has no other channel — the interim form is marked as such
+in `src/core/settle_route.h`.
+
 **The compaction.** As in §3. The bracket is the lock: exactly one
 `compaction/end` per attempt, whatever happens.
 
@@ -343,6 +386,7 @@ length-continue, the sync tool loop); the occupancy is the measured baseline
 + the appended delta; the re-derivation keeps the turn's working memory.
 Small, honest, and it survives Phase 2 (the gate's call site moves onto the
 fold; only the occupancy's source changes).
+→ **Implementation plan: `plans/2026-11-11-phase1-compaction-gate-plan.md`.**
 
 **Phase 2 — the log.** The `session_events` table; the writers (the turn,
 the step, the tool call/result, the assistant, the header); the fold; the
