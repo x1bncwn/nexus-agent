@@ -1910,7 +1910,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
   // message-count knob anymore). History is fetched in one bounded SQLite
   // batch (kHistoryFetchRows); the TOKEN budget then decides what ships:
   // under budget everything goes verbatim; over budget, overflow older than
-  // the verbatim floor (kKeepRecentVerbatim) is LLM-summarized into ONE
+  // the keep-token tail (kCompactionKeepTokens) is LLM-summarized into ONE
   // user-role message prepended before it (Soul.pmod's [system + summary +
   // recent] shape). Any summarizer failure degrades to shipping verbatim —
   // compaction never fails a turn. maxContextTokens == 0 means the window
@@ -1951,7 +1951,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
     const long long occupancyFloor = measuredOccupancyFloor(effective);
     auto plan = nexus::planCompaction(effective, cfg.maxContextTokens,
                                       cfg.reservedContextTokens,
-                                      nexus::kKeepRecentVerbatim, false,
+                                      nexus::kCompactionKeepTokens, false,
                                       occupancyFloor);
     if (plan.needed) {
       // UI feedback: the summarizer call blocks the turn for several
@@ -4045,7 +4045,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         const long long occupancyFloor = measuredOccupancyFloor(effective);
         auto plan = nexus::planCompaction(effective, req.cfgSnap.maxContextTokens,
                                         req.cfgSnap.reservedContextTokens,
-                                        nexus::kKeepRecentVerbatim, false,
+                                        nexus::kCompactionKeepTokens, false,
                                         occupancyFloor);
         if (plan.needed) {
           if (auto info = infoSinkSnapshot())

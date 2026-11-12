@@ -6,12 +6,15 @@
 //  2. Disabled budget (<=0) → never needed, verbatim passthrough (the
 //     historical sliding-window behavior — default-off contract).
 //  3. Under-budget history → not needed, verbatim.
-//  4. Over-budget history → split: oldest overflow summarized, newest
-//     keepRecent verbatim; overflow is in chronological order.
+//  4. Over-budget history → split: oldest overflow summarized, the newest
+//     keepTokens worth of messages verbatim; overflow is chronological.
 //  5. Tiny overflow (< kMinSummarizeTokens) isn't worth an LLM call → ship
 //     verbatim.
-//  6. keepRecent >= size → nothing to give up, verbatim.
-//  7. buildCompactionPrompt carries every row and demands plain prose.
+//  6. The ceiling is opencode's shape: window - max(15% of the window,
+//     16000) — 85% of the window, never a reserved-output subtraction.
+//  7. The tail is a TOKEN budget and starts at a user message, so an
+//     assistant's tool calls stay with their results.
+//  8. buildCompactionPrompt carries every row and demands plain prose.
 #include "context_compaction.h"
 
 #include <cstdio>
@@ -44,7 +47,7 @@ void test_estimate_tokens() {
 void test_disabled_budget_is_verbatim_passthrough() {
   std::vector<nexus::CompactionMsg> h;
   for (int i = 0; i < 50; ++i) h.push_back(row(i, "user", std::string(500, 'a')));
-  auto plan = nexus::planCompaction(h, 0, /*reserved*/0, 10);
+  auto plan = nexus::planCompaction(h, 0, /*buffer*/0, 10);
   CHECK(!plan.needed);
   CHECK(plan.recent.size() == h.size());
   CHECK(plan.toSummarize.empty());
@@ -54,16 +57,17 @@ void test_under_budget_ships_verbatim() {
   // ~40 tokens total, way under an 850-token trigger.
   std::vector<nexus::CompactionMsg> h;
   for (int i = 0; i < 10; ++i) h.push_back(row(i, "user", std::string(160, 'b')));
-  auto plan = nexus::planCompaction(h, 1000, /*reserved*/0, 3);
+  auto plan = nexus::planCompaction(h, 1000, /*buffer*/0, 3);
   CHECK(!plan.needed);
   CHECK(plan.recent.size() == h.size());
 }
 
 void test_over_budget_splits_oldest_overflow() {
-  // 30 messages x ~250 tokens = 7500 est. Budget 4000 → trigger at 3400.
+  // 30 messages x ~252 tokens = ~7560 est. Budget 4000 → the ceiling is
+  // 3400 (15% free). The tail budget (1260) keeps the newest 5 rows.
   std::vector<nexus::CompactionMsg> h;
   for (int i = 0; i < 30; ++i) h.push_back(row(i, "user", std::string(1000, 'c')));
-  auto plan = nexus::planCompaction(h, 4000, /*reserved*/0, 5);
+  auto plan = nexus::planCompaction(h, 4000, /*buffer*/0, /*keepTokens=*/1260);
   CHECK(plan.needed);
   CHECK(plan.toSummarize.size() == 25);   // newest 5 stay verbatim
   CHECK(plan.recent.size() == 5);
@@ -74,19 +78,21 @@ void test_over_budget_splits_oldest_overflow() {
 }
 
 void test_tiny_overflow_not_worth_a_call() {
-  // Over the trigger only because of many tiny rows; overflow itself is a
-  // handful of tokens — summarizing costs more than it saves.
+  // Over the ceiling only because of many tiny rows; the overflow itself is
+  // a handful of tokens — summarizing costs more than it saves.
   std::vector<nexus::CompactionMsg> h;
   for (int i = 0; i < 900; ++i) h.push_back(row(i, "user", "hi"));  // ~1800 tok total
-  auto plan = nexus::planCompaction(h, 2000, /*reserved*/0, 880);
-  CHECK(!plan.needed);  // overflow = 20 rows x ~1 token < kMinSummarizeTokens
+  // The tail budget (1760) keeps the newest 880 rows → the overflow is
+  // 20 rows x ~2 tokens < kMinSummarizeTokens.
+  auto plan = nexus::planCompaction(h, 2000, /*buffer*/0, /*keepTokens=*/1760);
+  CHECK(!plan.needed);
   CHECK(plan.recent.size() == h.size());
 }
 
-void test_keep_recent_covers_everything_no_compaction() {
+void test_keep_budget_covers_everything_no_compaction() {
   std::vector<nexus::CompactionMsg> h;
   for (int i = 0; i < 10; ++i) h.push_back(row(i, "user", std::string(1000, 'd')));
-  auto plan = nexus::planCompaction(h, 1000, /*reserved*/0, 10);
+  auto plan = nexus::planCompaction(h, 1000, /*buffer*/0, /*keepTokens=*/2520);
   CHECK(!plan.needed);
   CHECK(plan.recent.size() == 10);
 }
@@ -101,92 +107,82 @@ void test_forced_pass_compacts_below_the_trigger() {
   // forced pass still summarizes everything outside the keep-recent tail.
   std::vector<nexus::CompactionMsg> h;
   for (int i = 0; i < 10; ++i) h.push_back(row(i, "user", std::string(200, 'e')));
-  auto plan = nexus::planCompaction(h, 100000, /*reserved*/0, 3,
+  auto plan = nexus::planCompaction(h, 100000, /*buffer*/0, /*keepTokens=*/156,
                                      /*force=*/true);
   CHECK(plan.needed);
   CHECK(plan.toSummarize.size() == 7);
   CHECK(plan.recent.size() == 3);
 }
 
-void test_forced_pass_still_honors_keep_recent_floor() {
+void test_forced_pass_still_honors_the_keep_budget() {
   // Everything fits the tail: force cannot produce an empty summarize
   // side — the honest no-op.
   std::vector<nexus::CompactionMsg> h;
   for (int i = 0; i < 10; ++i) h.push_back(row(i, "user", std::string(200, 'f')));
-  auto plan = nexus::planCompaction(h, 100000, /*reserved*/0, 10,
+  auto plan = nexus::planCompaction(h, 100000, /*buffer*/0, /*keepTokens=*/520,
                                      /*force=*/true);
   CHECK(!plan.needed);
   CHECK(plan.recent.size() == 10);
 }
 
-// The reserved-room trigger fires before the 85% ratio trigger: budget 10000
-// and reserved 2000 means crossing 8000 tokens is enough — the pending reply
-// still fits inside the open 2000. (8000 >= the 60% floor, so no flooring.)
-void test_reserved_trigger_fires_before_ratio() {
+// THE CEILING (opencode's calculateCeiling, 2026-11-11): the compaction
+// fires at 85% of the window — a 15% free buffer, 16000 minimum — never at
+// a reserved-output subtraction that halves the usable window.
+void test_ceiling_is_opencode_shape() {
+  CHECK(nexus::compactionCeiling(262144, 0) == 222823);      // floor(W*.15)
+  CHECK(nexus::compactionCeiling(262144, 0) == 222823);      // 85.0% of W
+  CHECK(nexus::compactionCeiling(100000, 0) == 84000);       // 16k reserve wins
+  CHECK(nexus::compactionCeiling(20000, 0) == 17000);        // 16k does not fit
+  CHECK(nexus::compactionCeiling(262144, 16000) == 246144);  // explicit buffer
+  CHECK(nexus::compactionCeiling(0, 0) == 0);               // unknown window
+}
+
+// THE TAIL IS A TOKEN BUDGET (opencode's keep.tokens): the newest messages
+// whose estimated tokens fit the budget — never a row count.
+void test_tail_is_a_token_budget() {
   std::vector<nexus::CompactionMsg> h;
-  // ~8100 tokens total: 3 rows x ~2700 tokens. Sized so the overflow past
-  // keepRecent clears kMinSummarizeTokens, otherwise the plan stays verbatim.
-  for (int i = 0; i < 3; ++i) h.push_back(row(i, "user", std::string(10800, 'r')));
-  auto plan = nexus::planCompaction(h, 10000, /*reserved=*/2000, /*keepRecent=*/1);
-  CHECK(plan.needed);  // total > budget - reserved (8000 < 8500 ratio-only)
+  h.push_back(row(1, "user", "old question"));              // ~4 est tokens
+  h.push_back(row(2, "assistant", "old answer"));            // ~5 est tokens
+  h.push_back(row(3, "user", "recent question"));            // ~4 est tokens
+  h.push_back(row(4, "assistant", "recent answer"));         // ~5 est tokens
+  // A 14-token budget keeps the two newest rows (~9 tokens); the two
+  // oldest rows fall into the summarized span.
+  auto plan = nexus::planCompaction(h, 1000, /*buffer*/0, /*keepTokens=*/14,
+                                     /*force=*/true);
   CHECK(plan.toSummarize.size() == 2);
+  CHECK(plan.recent.size() == 2);
+  CHECK(plan.recent.front().id == 3);
+  CHECK(plan.recent.back().id == 4);
+}
+
+// The tail starts at a USER message (opencode's recentStart): an
+// assistant's tool calls stay with their results.
+void test_tail_starts_at_a_user_message() {
+  std::vector<nexus::CompactionMsg> h;
+  h.push_back(row(1, "user", "old question"));
+  h.push_back(row(2, "assistant", "tool call and its reply"));
+  h.push_back(row(3, "user", "recent question"));
+  h.push_back(row(4, "assistant", "recent answer"));
+  // A budget that fits only the newest row would start the tail on an
+  // assistant message — it moves back to the preceding user row instead.
+  auto plan = nexus::planCompaction(h, 1000, /*buffer*/0, /*keepTokens=*/6,
+                                     /*force=*/true);
+  CHECK(plan.recent.size() == 2);
+  CHECK(plan.recent.front().role == "user");
+  CHECK(plan.recent.front().id == 3);
+}
+
+// The newest message is ALWAYS kept, even when it alone exceeds the
+// budget (opencode's "always keep the newest one").
+void test_tail_keeps_the_newest_message() {
+  std::vector<nexus::CompactionMsg> h;
+  h.push_back(row(1, "user", std::string(4000, 'x')));  // ~1000 tokens
+  h.push_back(row(2, "user", std::string(4000, 'y')));  // ~1000 tokens
+  auto plan = nexus::planCompaction(h, 1000, /*buffer*/0, /*keepTokens=*/10,
+                                     /*force=*/true);
   CHECK(plan.recent.size() == 1);
-  CHECK(plan.recent.front().id == 2);  // newest survives verbatim
-
-  // Same budget, NO reserved padding, lighter total (~5400 tokens: under the
-  // 80% trigger of 8000) → ratio-only path stays quiet.
-  std::vector<nexus::CompactionMsg> h2;
-  for (int i = 0; i < 2; ++i) h2.push_back(row(i, "user", std::string(10800, 'r')));
-  auto planRatioOnly = nexus::planCompaction(h2, 10000, /*reserved=*/0, /*keepRecent=*/1);
-  CHECK(!planRatioOnly.needed);
-  CHECK(planRatioOnly.recent.size() == 2);
-}
-
-// An oversized reserve (like the legacy 50000-on-128000 default) must NOT
-// fire the reserve trigger while most of the context is still empty: the
-// effective trigger floors at 60% of the budget, so history persists until
-// real occupancy approaches capacity.
-void test_oversized_reserve_floored_at_sixty_percent() {
-  // Budget 1000, reserve 600: raw reserve trigger 400, floored to 600.
-  // 10 rows x 200 chars = ~550 tokens: above 400 (would have fired before
-  // the fix) but below the 600 floor -> verbatim.
-  std::vector<nexus::CompactionMsg> h;
-  for (int i = 0; i < 10; ++i) h.push_back(row(i, "user", std::string(200, 'f')));
-  auto plan = nexus::planCompaction(h, 1000, /*reserved=*/600, /*keepRecent=*/2);
-  CHECK(!plan.needed);
-  CHECK(plan.recent.size() == h.size());
-
-  // Push past the floor: 22 rows = ~1144 tokens, above the 600 floor. The
-  // overflow past keepRecent=2 is 20 rows x ~50 tokens = 1000, exactly at
-  // kMinSummarizeTokens, so the plan engages.
-  for (int i = 10; i < 22; ++i) h.push_back(row(i, "user", std::string(200, 'f')));
-  auto plan2 = nexus::planCompaction(h, 1000, /*reserved=*/600, /*keepRecent=*/2);
-  CHECK(plan2.needed);
-  CHECK(plan2.recent.size() == 2);
-  CHECK(plan2.toSummarize.size() == 20);
-}
-
-// The trigger formula: harness parity (min(80%W, W−reserved−65536)).
-// Budget 100000, reserved 20000: ratio alone = 80000, headroom = 14464 —
-// it fires EARLY on the headroom, not the ratio. This is the regression we
-// care about: a big output budget must NOT postpone compaction until the
-// history is ~80% full.
-void test_headroom_trigger_fires_early() {
-  std::vector<nexus::CompactionMsg> h;
-  // Budget 131072 (kimi-class), reserved 52428 (40%): ratio = 104857,
-  // headroom trigger = 13108, floor = 78643. trigger = min(104857,
-  // max(13108, 78643)) = 78643. ~80000 tokens crosses it; a 50k slice
-  // doesn't. Fires via the 60%-floor with a huge reserve — the reserve
-  // must not push compaction PAST 60% empty ("context must persist").
-  for (int i = 0; i < 20; ++i) h.push_back(row(i, "user", std::string(16384, 'h')));
-  auto plan = nexus::planCompaction(h, 131072, /*reserved=*/52428, /*keepRecent=*/1);
-  CHECK(plan.needed);  // ~80000+ > 78643 the floor trigger
-
-  std::vector<nexus::CompactionMsg> small;
-  for (int i = 0; i < 12; ++i) small.push_back(row(i, "user", std::string(16384, 'h')));
-  auto quiet = nexus::planCompaction(small, 131072, /*reserved=*/52428,
-                                     /*keepRecent=*/1);
-  CHECK(!quiet.needed);  // ~48k fresh history stays verbatim
+  CHECK(plan.recent.back().id == 2);
+  CHECK(plan.toSummarize.size() == 1);
 }
 
 // The tool-result PRUNER (deepseek-harness): oversized tool payloads shrink
@@ -353,28 +349,29 @@ void test_measured_floor_beats_the_estimate() {
     h.push_back({i + 1, i % 2 ? "assistant" : "user", std::string(4000, 'x')});
 
   const long long window = 262144;
-  // The estimate alone: 40 rows x 1000 tokens = 40K -> under the 80%
-  // trigger (209K) -> verbatim.
-  auto estimateOnly = nexus::planCompaction(h, window, 0, 4);
+  // The estimate alone: 40 rows x 1000 tokens = 40K -> under the 85%
+  // ceiling (222823) -> verbatim.
+  auto estimateOnly = nexus::planCompaction(h, window, 0, 4020);
   CHECK(!estimateOnly.needed);
 
-  // A floor BELOW the trigger does not fire it (the floor never lowers
-  // the trigger, it only raises the occupancy): 190K < 209K -> verbatim.
-  auto belowTrigger = nexus::planCompaction(h, window, 0, 4, false, 190000);
+  // A floor BELOW the ceiling does not fire it (the floor never lowers
+  // the ceiling, it only raises the occupancy): 190K < 222823 -> verbatim.
+  auto belowTrigger = nexus::planCompaction(h, window, 0, 4020, false, 190000);
   CHECK(!belowTrigger.needed);
 
-  // The same history with the provider's measured count at 220K: the
-  // floor crosses the trigger -> the plan compacts. This is the live
-  // case: the provider counted 192385 while the estimate said ~165K,
-  // and the next request crossed the window (400 context_length).
-  auto withFloor = nexus::planCompaction(h, window, 0, 4, false, 220000);
+  // The same history with the provider's measured count at 230K: the
+  // floor crosses the ceiling (85% of 262144 = 222823) -> the plan
+  // compacts. This is the live case: the provider counted 192385 while
+  // the estimate said ~165K, and the next request crossed the window
+  // (400 context_length).
+  auto withFloor = nexus::planCompaction(h, window, 0, 4020, false, 230000);
   CHECK(withFloor.needed);
   CHECK(withFloor.toSummarize.size() == 36);
   CHECK(withFloor.recent.size() == 4);
 
   // The floor LOSES to a bigger estimate: the estimate is the bigger
   // number, so it drives the trigger (the floor never lowers it).
-  auto smallFloor = nexus::planCompaction(h, window, 0, 4, false, 10);
+  auto smallFloor = nexus::planCompaction(h, window, 0, 4020, false, 10);
   CHECK(!smallFloor.needed);
 }
 
@@ -388,16 +385,17 @@ int main() {
   test_under_budget_ships_verbatim();
   test_over_budget_splits_oldest_overflow();
   test_tiny_overflow_not_worth_a_call();
-  test_keep_recent_covers_everything_no_compaction();
+  test_keep_budget_covers_everything_no_compaction();
   test_forced_pass_compacts_below_the_trigger();
-  test_forced_pass_still_honors_keep_recent_floor();
-  test_reserved_trigger_fires_before_ratio();  // was defined but never run
-  test_oversized_reserve_floored_at_sixty_percent();
+  test_forced_pass_still_honors_the_keep_budget();
+  test_ceiling_is_opencode_shape();
+  test_tail_is_a_token_budget();
+  test_tail_starts_at_a_user_message();
+  test_tail_keeps_the_newest_message();
   test_prompt_carries_rows_and_prose_contract();
   test_consolidating_update_prompt();
   test_summary_is_smaller_guard();
   test_summary_is_smaller_consolidation_baseline();
-  test_headroom_trigger_fires_early();
   test_pruner_shrinks_tool_rows_and_preserves_prose();
   test_pruner_respects_utf8_boundaries();
 

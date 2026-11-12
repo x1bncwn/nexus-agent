@@ -887,12 +887,12 @@ void Agent::onControlPayload(const std::string& verb) {
       // polluted/bloated history below the window is the whole point).
       auto plan = nexus::planCompaction(effective, window,
                                         llama_->getReservedContextTokens(),
-                                        nexus::kKeepRecentVerbatim,
+                                        nexus::kCompactionKeepTokens,
                                         /*force=*/true);
       if (!plan.needed) {
         if (sink_)
           sink_({AgentEvent::Info,
-                 "the whole history is inside the keep-recent tail — "
+                 "the whole history is inside the keep-token tail — "
                  "nothing older to summarize"});
         return;
       }

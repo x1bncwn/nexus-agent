@@ -65,12 +65,16 @@ struct LlamaConfig {
   // catalog resolution still wins for a known model, but this flags that an
   // override exists to fall back on for unknown models (no silent defaults).
   bool maxContextTokensSet = false;
-  // Room to hold for the pending response before we bother compacting.
-  // Reserve for the PENDING reply (see context_compaction.h): enough for a
-  // full max_tokens reply on the default 128k window. The planner floors the
-  // effective trigger at 60% of the budget, so an oversized value can never
-  // compact away a mostly-empty context.
-  long long reservedContextTokens = 16384;
+  // The free buffer below the model's limit: the compaction fires when the
+  // context crosses (window - buffer) — opencode's shape (2026-11-11).
+  // 0 (the default) means "unset": the buffer is 15% of the window, or
+  // 16000 tokens when the window is at least twice that (see
+  // context_compaction.h's compactionCeiling). The operator overrides it
+  // with `inference.compaction_buffer_tokens`; there is deliberately NO
+  // reserved-output subtraction any more — it fired at 68.75% of a 262144
+  // window and, with a large output budget, would have halved the usable
+  // window.
+  long long reservedContextTokens = 0;
   // Stream the main tool-loop requests over SSE (deltas → the UI's live
   // thinking/reply blocks). Requests carry stream:true ONLY when this is set
   // — operators opt in per config (`inference.stream`), so providers without

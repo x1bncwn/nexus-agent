@@ -36,11 +36,12 @@ namespace nexus {
 //   - kHistoryFetchRows: how far back SQLite is asked to read per turn. A
 //     batched fetch bound, not a context policy — the token budget decides
 //     what actually ships.
-//   - kKeepRecentVerbatim: floor on how many of the NEWEST rows stay
-//     verbatim when compaction fires (so the tail of the live task is never
-//     shredded), see planCompaction().
+//   - kCompactionKeepTokens: how many tokens of the NEWEST conversation stay
+//     verbatim beside the summary (opencode's `compaction.keep.tokens`) — a
+//     TOKEN budget, never a row count: a row-count tail kept ~84% of a
+//     tool-heavy session and made the compaction shrink nothing.
 inline constexpr int kHistoryFetchRows = 4096;
-inline constexpr int kKeepRecentVerbatim = 32;
+inline constexpr long long kCompactionKeepTokens = 15000;
 
 // Lightweight row shape the planner works on; converted from
 // ContextManager::Message at the call sites (id must be the db rowid so the
@@ -58,13 +59,27 @@ inline int estimateTokens(const std::string& s) {
   return static_cast<int>(s.size() / 4);
 }
 
-// Trigger + Pruner (ported from deepseek-harness's compaction-basic +
-// compaction-tool-result-pruner, 2026-09-22):
-//   trigger = min(80% of budget, budget - reserved - headroom(65536)),
-//   floored at 60% of the budget — a huge reserved output budget means
-//   compacting EARLIER; a degenerate/tiny window compacts at the floor
-//   rather than overflowing.
-inline constexpr long long kCompactionHeadroom = 65536;
+// THE CEILING (opencode's calculateCeiling, 2026-11-11): the compaction
+// fires when the context crosses the window minus the free buffer. The
+// buffer is 15% of the window (16000 minimum) unless the operator sets one
+// explicitly. NO reserved-output subtraction: the old shape
+// (window - reserved - 65536) fired at 68.75% of a 262144 window and, with
+// a large output budget, would have halved the usable window — no agent
+// does that.
+inline constexpr long long kCompactionReserveMin = 16000;
+inline constexpr int kCompactionReserveSharePct = 15;
+
+/// The compaction ceiling: the largest context that still ships verbatim.
+/// `bufferTokens` <= 0 means "unset" — the free buffer is 15% of the
+/// window, or RESERVE_MIN when the window is at least twice it.
+inline long long compactionCeiling(long long window, long long bufferTokens) {
+  if (window <= 0) return 0;
+  if (bufferTokens > 0) return window - bufferTokens;
+  const long long share = (window * kCompactionReserveSharePct) / 100;
+  const long long reserve =
+      window >= 2 * kCompactionReserveMin ? kCompactionReserveMin : 0;
+  return window - std::max(share, reserve);
+}
 
 // Tool-result PRUNER: before any summarization is considered, oversized
 // tool payloads are replaced by head+marker+tail at codepoint boundaries.
@@ -169,22 +184,24 @@ inline long long measuredOccupancy(long long measuredTokens,
 //   maxContextTokens      — token budget. <= 0 disables compaction entirely
 //                           (plan.needed == false, recent == history): callers
 //                           then behave exactly as before this feature existed.
-//   reservedContextTokens — space held for the NEXT response. Fires when the
-//                           current history crosses it (i.e. tokens + reserved
-//                           >= budget), but never earlier than 60% of the
-//                           budget: an oversized reserve must not shred the
-//                           verbatim window while most of the context is
-//                           still empty.
-//   keepRecent            — how many NEWEST messages stay verbatim (the
-//                           context_window backstop count). Treat as a floor:
-//                           these stay even if the token trigger fires early.
+//   bufferTokens          — the free buffer below the window. <= 0 means
+//                           "unset": the buffer is 15% of the window, or
+//                           kCompactionReserveMin when the window is at least
+//                           twice it. The compaction fires when the context
+//                           crosses window - buffer (85% of a 262144 window).
+//   keepTokens            — how many tokens of the NEWEST conversation stay
+//                           VERBATIM beside the summary (opencode's
+//                           `compaction.keep.tokens`). A token budget, not a
+//                           row count: the tail starts at a user message so
+//                           an assistant's tool calls stay with their
+//                           results, and the newest message is always kept.
 //   force                  — the /compact contract ("forces one pass"):
-//                           summarize everything outside the keep-recent
-//                           tail regardless of the token estimate — the
-//                           operator asked explicitly, so the trigger and
-//                           the minimum-overflow economy check do not
-//                           apply. Degenerate shapes still no-op honestly
-//                           (empty history; everything inside the tail).
+//                           summarize everything outside the keep-token tail
+//                           regardless of the token estimate — the operator
+//                           asked explicitly, so the trigger and the
+//                           minimum-overflow economy check do not apply.
+//                           Degenerate shapes still no-op honestly (empty
+//                           history; everything inside the tail).
 //   occupancyFloor         — the provider's MEASURED occupancy for this
 //                           session (measuredOccupancy(): the last reported
 //                           prompt_tokens + the rows appended since). The
@@ -194,15 +211,15 @@ inline long long measuredOccupancy(long long measuredTokens,
 //                           higher. < 0 (the default) = no measurement →
 //                           the estimate alone, exactly as before.
 //
-// Trigger mirrors Soul's should_auto_compact: estimated tokens of the whole
-// history crossing 85% of the budget, OR budget minus reserved. Below-budget
-// histories ship verbatim; a toSummarize side smaller than kMinSummarizeTokens
-// is not worth an LLM call and also ships verbatim (compacting 3 short lines
-// costs more latency than the context is worth) — UNLESS forced.
+// The trigger is opencode's shape (2026-11-11): the context crosses the
+// window minus the free buffer. Below the ceiling, histories ship verbatim;
+// a toSummarize side smaller than kMinSummarizeTokens is not worth an LLM
+// call and also ships verbatim (compacting 3 short lines costs more latency
+// than the context is worth) — UNLESS forced.
 inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
                                      long long maxContextTokens,
-                                     long long reservedContextTokens,
-                                     int keepRecent, bool force = false,
+                                     long long bufferTokens,
+                                     long long keepTokens, bool force = false,
                                      long long occupancyFloor = -1) {
   CompactionPlan plan;
   plan.recent = history;  // default posture: verbatim, exactly as before
@@ -218,32 +235,38 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
   // provider's word, not a guess.
   if (occupancyFloor > total) total = occupancyFloor;
 
-  // delegated via pruning before summarization (tool-result pruner above).
-  //   ratioTrigger   — 85% → 80% of budget (harness parity 2026-09-22)
-  //   headroomTrigger— budget − reserved − 65536 (explicit "fit the next
-  //                    response" accounting)
-  // trigger = max(min(ratio, headroom-floor), floor60): a huge reserved
-  // shift pulls the fire earlier; a tiny/degenerate one can't shred the
-  // window while the context is still mostly empty.
-  const long long ratioTrigger = (maxContextTokens * 80) / 100;
-  long long trigger = ratioTrigger;
-  if (reservedContextTokens > 0) {
-    const long long headroomTrigger = maxContextTokens -
-                                      reservedContextTokens -
-                                      kCompactionHeadroom;
-    if (headroomTrigger > 0) trigger = std::min(ratioTrigger, headroomTrigger);
-    const long long floor = (maxContextTokens * 60) / 100;
-    trigger = std::max(trigger, floor);
-  }
-  const bool triggered = force || total >= trigger;
+  // THE TRIGGER (opencode's ceiling): the context crosses the window minus
+  // the free buffer (15% of the window, 16000 minimum). No reserved-output
+  // subtraction — the old shape fired at 68.75% of a 262144 window.
+  const long long ceiling = compactionCeiling(maxContextTokens, bufferTokens);
+  const bool triggered = force || total >= ceiling;
   if (!triggered) return plan;
 
-  if (keepRecent < 0) keepRecent = 0;
-  const std::size_t cut =
-      history.size() > static_cast<std::size_t>(keepRecent)
-          ? history.size() - static_cast<std::size_t>(keepRecent)
-          : 0;
-  if (cut == 0) return plan;  // everything is "recent" — nothing to give up
+  // THE TAIL (opencode's keep.tokens): a TOKEN budget, never a row count.
+  // Walk back from the newest message while the cumulative estimate fits;
+  // the newest message is ALWAYS kept, even when it alone exceeds the
+  // budget (opencode's "always keep the newest one").
+  std::size_t tailStart = history.size();
+  long long tailTokens = 0;
+  while (tailStart > 0) {
+    const CompactionMsg& m = history[tailStart - 1];
+    const long long cost = estimateTokens(m.content) +
+                           static_cast<int>(m.role.size()) / 4 + 1;
+    if (tailStart < history.size() && tailTokens + cost > keepTokens) break;
+    tailTokens += cost;
+    --tailStart;
+  }
+  // The tail starts at a USER message: if it would begin on an assistant
+  // row (the model's own reply, or its tool call), move back to the
+  // nearest preceding user row so the tail reads as a whole exchange
+  // instead of starting mid-conversation.
+  if (tailStart < history.size() && history[tailStart].role != "user") {
+    std::size_t back = tailStart;
+    while (back > 0 && history[back - 1].role != "user") --back;
+    if (back > 0) tailStart = back - 1;
+  }
+  if (tailStart == 0) return plan;  // everything is "recent" — nothing to give up
+  const std::size_t cut = tailStart;
 
   int overflowTokens = 0;
   for (std::size_t i = 0; i < cut; ++i)
