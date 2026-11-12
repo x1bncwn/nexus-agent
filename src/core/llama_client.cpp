@@ -933,13 +933,24 @@ void LlamaClient::resetWindowPeak() {
   if (ctxManager_ && !currentSessionId_.empty()) {
     ContextManager::CompactionRow ckpt;
     if (ctxManager_->latestCompaction(currentSessionId_, ckpt)) {
-      long long est = nexus::checkpointTokensEstimate(ckpt.summary);
+      long long derived = nexus::checkpointTokensEstimate(ckpt.summary);
       const auto hist =
           ctxManager_->getHistory(currentSessionId_, nexus::kHistoryFetchRows);
-      for (const auto& m : hist)
-        if (m.id > ckpt.coversId)
-          est += nexus::estimateTokens(m.content);
-      usageTotals_.peakWindowTokens = std::max(est, 1LL);
+      long long whole = 0;  // the PRE-compaction shape (the calibration base)
+      for (const auto& m : hist) {
+        const long long t = nexus::estimateTokens(m.content);
+        whole += t;
+        if (m.id > ckpt.coversId) derived += t;
+      }
+      // THE CALIBRATION (2026-11-12): the derived occupancy is a chars/4
+      // estimate — it is not comparable to the provider's numbers (the
+      // live run read 36% where the provider counted 71%). The stored
+      // peak IS the provider's own count of the pre-compaction shape, so
+      // it calibrates the estimate: derived x (peak / whole). Without it
+      // the gauge is wrong again on every restart (the review's finding).
+      const long long peak = usageTotals_.peakWindowTokens;
+      usageTotals_.peakWindowTokens = std::max(
+          nexus::calibratedOccupancy(derived, whole, peak), 1LL);
       return;
     }
   }
@@ -3859,6 +3870,19 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
     return false;
   }
 
+  // THE ATTEMPT CAP (the review's finding): a refused or failed
+  // compaction used to cost a blocking summarizer round-trip on EVERY
+  // request of the turn. The request object lives for the whole turn, so
+  // this is a per-turn budget: it resets after a successful compaction.
+  if (req.compactionAttempts >= 2) {
+    Logger::log("[compaction] skipped: the turn already spent its "
+                "compaction attempts (" +
+                std::to_string(req.compactionAttempts) + ")",
+                Logger::INFO, "llama_client");
+    return false;
+  }
+  ++req.compactionAttempts;
+
   if (auto info = infoSinkSnapshot())
     info("compacting: context crossed the " +
          std::to_string(window / 1000) + "K token budget — summarizing " +
@@ -3898,14 +3922,32 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   // covers_id: the last REAL row the summary replaces. A row id of 0 (the
   // system message, the summary itself, an unpersisted in-turn message)
   // is never claimed — the checkpoint only ever names a database row.
-  long long coversId = -1;
-  for (const auto& cm : plan.toSummarize)
-    if (cm.id > coversId) coversId = cm.id;
+  const long long coversId = nexus::lastDurableRowId(plan.toSummarize);
   if (coversId < 0) {
     Logger::log("[compaction] refused: the shadowed span holds no durable "
                 "row; shipping the previous shape",
                 Logger::WARN, "llama_client");
     return false;
+  }
+
+  // THE COMPACTED SHAPE MUST FIT (the review's finding): the summary +
+  // the verbatim tail ≤ the ceiling. A summary that does not fit leaves
+  // the shape over the ceiling: the next request's gate fires again (a
+  // blocking summarizer round-trip per request) and the provider can 400
+  // in between.
+  {
+    long long tailTokens = 0;
+    for (const auto& cm : plan.recent)
+      tailTokens += nexus::estimateTokens(cm.content);
+    const long long ceiling =
+        nexus::compactionCeiling(window, req.cfgSnap.reservedContextTokens);
+    if (!nexus::compactedShapeFits(nexus::estimateTokens(summary),
+                                   tailTokens, ceiling)) {
+      Logger::log("[compaction] refused: the summary plus the tail would "
+                  "not fit under the ceiling; shipping the previous shape",
+                  Logger::WARN, "llama_client");
+      return false;
+    }
   }
 
   // THE COMMIT: the durable checkpoint row. If it lands, the shape
@@ -3954,6 +3996,7 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   }
   req.messages = std::move(rebuilt);
   req.msgRowIds = std::move(rebuiltIds);
+  req.compactionAttempts = 0;  // a landed compaction refreshes the budget
   req.checkpointMsgIndex = 1;  // the summary sits at index 1
   req.promptAnchorRowId = anchor;
 
@@ -4008,15 +4051,24 @@ bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
   rebuiltMessages.append(req.messages[0]);  // the system entry, verbatim
   // Prune the middle band: anything between the system row and the most
   // recent assistant echo. Convert in-place with the pruner's breadth order
-  // (largest blob first), then re-append.
+  // (largest blob first), then re-append. The row ids ride along: a
+  // dropped message must drop its id too, or the ids shift and the
+  // checkpoint covers the wrong rows (the review's finding, 2026-11-12).
   std::vector<Json::Value> middle;
-  for (Json::ArrayIndex i = 1; i + 1 < req.messages.size(); ++i)
+  std::vector<long long> middleIds;
+  for (Json::ArrayIndex i = 1; i + 1 < req.messages.size(); ++i) {
     middle.emplace_back(req.messages[i]);
-  for (auto& m : middle) {
+    middleIds.push_back(i < req.msgRowIds.size() ? req.msgRowIds[i] : 0);
+  }
+  std::vector<long long> rebuiltIds;
+  rebuiltIds.push_back(req.msgRowIds.empty() ? 0 : req.msgRowIds[0]);
+  for (std::size_t k = 0; k < middle.size(); ++k) {
+    auto& m = middle[k];
+    const long long id = middleIds[k];
     std::string content;
     if (m.isObject() && m.isMember("content"))
       content = m.get("content", "").asString();
-    if (content.empty()) continue;
+    if (content.empty()) continue;  // dropped -> its id is dropped too
     // the pruner works on CompactionMsg rows: shrink the ones that look
     // like tool payloads (envelope with tool_calls, or "Tool result ..."),
     // char=token budget (kCompactionHeadroom covers the rest).
@@ -4029,9 +4081,13 @@ bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
       m["content"] = one[0].content;
     }
     rebuiltMessages.append(std::move(m));
+    rebuiltIds.push_back(id);
   }
   rebuiltMessages.append(req.messages.back());  // the user prompt, verbatim
+  if (!req.msgRowIds.empty())
+    rebuiltIds.push_back(req.msgRowIds.back());
   req.messages = std::move(rebuiltMessages);
+  req.msgRowIds = std::move(rebuiltIds);
   // Next attempt rebuilds the body off this trimmed array (the BuildingBody
   // branch is the one that serializes). The request stays alive.
   return true;
@@ -4069,7 +4125,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // given) rides along so the request's row-id mapping stays aligned with
   // the messages array — a steered row IS a durable row.
   auto drainSteers = [&](Json::Value& msgs,
-                         std::vector<long long>* ids = nullptr) -> int {
+                         std::vector<long long>* ids = nullptr,
+                         long long* anchor = nullptr) -> int {
     std::deque<std::string> batch;
     {
       std::lock_guard<std::mutex> lk(steerMutex_);
@@ -4091,6 +4148,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                                    ? ctxManager_->addMessage(req.sessionIdSnap, stm)
                                    : 0;
       if (ids) ids->push_back(rowId);
+      if (rowId > 0 && anchor) *anchor = rowId;
       Logger::log("steer injected: " + s, Logger::INFO, "llama_client");
       if (auto info = infoSinkSnapshot()) info("steered into the turn: " + s);
     }
@@ -4265,6 +4323,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         const long long promptRowId =
             ctxManager_->addMessage(req.sessionIdSnap, pm);
         if (!req.msgRowIds.empty()) req.msgRowIds.back() = promptRowId;
+        // THE ANCHOR (the measurement's base): the newest durable row this
+        // request ships. A stale anchor made the next gate's delta count the
+        // current turn's rows AGAIN (the measured count already includes
+        // them) — the occupancy inflated per tool round and the compaction
+        // fired on every exchange (the review's finding, 2026-11-12).
+        if (promptRowId > 0) req.promptAnchorRowId = promptRowId;
       }
 
       // Reset per-request tool-call + nudge state (on a fresh request these
@@ -4395,7 +4459,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         // messages and re-arm — the model answers the steer next round. A
         // SECOND Esc (no pending steers) closes the turn as before.
         if (steerPending() > 0) {
-          const int n = drainSteers(req.messages, &req.msgRowIds);
+          const int n = drainSteers(req.messages, &req.msgRowIds, &req.promptAnchorRowId);
           if (n > 0) {
             Logger::log("[async-cancel] req=" + std::to_string(req.reqId) +
                             " kept open: drained " + std::to_string(n) +
@@ -4875,7 +4939,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           echo["content"] = req.content;
           req.messages.append(echo);
           req.msgRowIds.push_back(0);  // the echo is not a durable row
-          const int n = drainSteers(req.messages, &req.msgRowIds);
+          const int n = drainSteers(req.messages, &req.msgRowIds, &req.promptAnchorRowId);
           if (n > 0) {
             req.phase = InflightPhase::BuildingBody;
             return false;
@@ -4910,7 +4974,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           echo["content"] = req.content;  // the envelope the model just sent
           req.messages.append(echo);
           req.msgRowIds.push_back(0);  // the echo is not a durable row
-          const int n = drainSteers(req.messages, &req.msgRowIds);
+          const int n = drainSteers(req.messages, &req.msgRowIds, &req.promptAnchorRowId);
           if (n > 0) {
             req.phase = InflightPhase::BuildingBody;
             return false;  // BuildingBody kick re-arms a fresh attempt
@@ -5281,6 +5345,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         req.msgRowIds[n - 2] = assistantRowId;
         req.msgRowIds[n - 1] = resultsRowId;
       }
+      // The anchor follows the newest durable row (see the first build).
+      if (assistantRowId > 0) req.promptAnchorRowId = assistantRowId;
+      if (resultsRowId > 0) req.promptAnchorRowId = resultsRowId;
     }
 
     // THE COMPACTION GATE — before EVERY request that ships a prompt
@@ -5293,7 +5360,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // Steer step-boundary: Ctrl+S that arrived during tool execution lands
     // HERE — after the tool-batch results are in `messages`, before the next
     // HTTP attempt is built. (kimi-code's drain-at-step boundary.)
-    drainSteers(req.messages, &req.msgRowIds);
+    drainSteers(req.messages, &req.msgRowIds, &req.promptAnchorRowId);
 
     // Estimate serialized size cheaply via Json::writeString on a throwaway
     // writer. NB: this is O(body-size) per iteration but the loop is bounded
@@ -5400,7 +5467,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             echo["role"] = "assistant";
             echo["content"] = req.content;  // what the model just sent
             req.messages.append(echo);
-            const int n = drainSteers(req.messages, &req.msgRowIds);
+            req.msgRowIds.push_back(0);  // the echo is not a durable row
+            const int n = drainSteers(req.messages, &req.msgRowIds, &req.promptAnchorRowId);
             if (n > 0) {
               Logger::log("[async-abort] req=" + std::to_string(req.reqId) +
                               " kept open: drained " + std::to_string(n) +
@@ -5540,13 +5608,20 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     priorAssistant["role"] = "assistant";
     priorAssistant["content"] = req.content;
     req.messages.append(priorAssistant);
+    req.msgRowIds.push_back(0);  // the echo is not a durable row
     Json::Value nudgeTurn;
     nudgeTurn["role"] = "user";
     nudgeTurn["content"] = nudgeMsg;
     req.messages.append(nudgeTurn);
+    req.msgRowIds.push_back(0);  // the nudge is not a durable row
 
     req.nudgeCount++;
     req.nudged = true;
+
+    // THE COMPACTION GATE: the nudge is a request like any other — it
+    // ships the conversation, so the check runs before it (this path
+    // re-arms inline and does not pass through the BuildingBody seam).
+    compactIfNeeded(req);
 
     // Re-arm for the nudge HTTP. Same provider (nudge doesn't rotate).
     Provider p = req.perRequestRotator->currentProvider();

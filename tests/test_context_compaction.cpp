@@ -326,6 +326,48 @@ void test_keep_budget_is_capped_by_the_window() {
   CHECK(nexus::compactionKeepTokens(0, 0) == 0);
 }
 
+// The tail-start adjustment must never EAT the span: when the cut lands on
+// an assistant row and the nearest preceding user row is the FIRST message,
+// moving the cut back would leave nothing to summarize — the compaction
+// silently stopped happening (the review's Critical finding, 2026-11-12).
+void test_tail_adjustment_never_eats_the_span() {
+  std::vector<nexus::CompactionMsg> h;
+  h.push_back({1, "user", std::string(4000, 'x')});      // ~1000 tokens
+  h.push_back({2, "assistant", std::string(4000, 'y')});  // ~1000 tokens
+  auto plan = nexus::planCompaction(h, 8000, /*buffer*/0, /*keepTokens=*/300,
+                                     /*force=*/true);
+  CHECK(plan.needed);            // the compaction still happens
+  CHECK(plan.toSummarize.size() == 1);
+  CHECK(plan.recent.size() == 1);
+  CHECK(plan.recent.back().id == 2);
+}
+
+// The checkpoint's covers_id: the last DURABLE row the summary replaces.
+// Row id 0 means "not a database row" — it is never claimed. A span with
+// no durable row at all yields -1 (the checkpoint would cover nothing).
+void test_last_durable_row_id() {
+  std::vector<nexus::CompactionMsg> span;
+  span.push_back({7, "user", "a"});
+  span.push_back({0, "assistant", "not a row"});
+  span.push_back({9, "user", "b"});
+  CHECK(nexus::lastDurableRowId(span) == 9);
+  std::vector<nexus::CompactionMsg> none;
+  none.push_back({0, "user", "x"});
+  CHECK(nexus::lastDurableRowId(none) == -1);
+  CHECK(nexus::lastDurableRowId({}) == -1);
+}
+
+// The compacted shape must fit under the ceiling — the summary + the
+// verbatim tail. A summary that does not fit is refused: the shape would
+// still be over the ceiling, the next request's gate would fire again (a
+// blocking summarizer round-trip per request) and the provider could 400.
+void test_compacted_shape_fits_under_the_ceiling() {
+  CHECK(nexus::compactedShapeFits(1000, 2000, 6800));
+  CHECK(!nexus::compactedShapeFits(5000, 2000, 6800));
+  CHECK(!nexus::compactedShapeFits(6800, 1, 6800));   // the tail alone fills it
+  CHECK(nexus::compactedShapeFits(0, 0, 0));         // no ceiling → no check
+}
+
 }  // namespace
 
 /// trimCovered: the request-shape projection — rows with id STRICTLY
@@ -443,6 +485,9 @@ int main() {
   test_composed_shape_keeps_the_tail_verbatim();
   test_calibrated_occupancy_scales_the_estimate();
   test_keep_budget_is_capped_by_the_window();
+  test_tail_adjustment_never_eats_the_span();
+  test_last_durable_row_id();
+  test_compacted_shape_fits_under_the_ceiling();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) in test_context_compaction\n",

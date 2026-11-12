@@ -41,6 +41,7 @@ _subbg2_pass = {}   # subbg2 mode: the PARALLEL background children's
 _dialect_pass = 0    # dialect mode: 0 = the .content-dialect envelope leak, 1 = prose final
 _compact_pass = 0
 _toolgate_pass = 0   # toolgate mode: the tool-round counter
+_toolgate_summary = 0  # toolgate mode: the summarizer's counter
 _steerwindow_pass = 0  # steerwindow mode: 0 = the sleep-4 tool round, 1 = prose final
 _ordermix_pass = 0  # ordermix: 0 = message+tools round, 1 = reasoning round
 _jobsnotice_pass = 0
@@ -188,16 +189,16 @@ class Handler(BaseHTTPRequestHandler):
             # of the SAME turn. The summarizer's request carries no tools
             # and is not streamed: it gets prose, so the checkpoint
             # records a sane summary instead of a tool-call envelope.
-            global _toolgate_pass
-            with _pass_lock:
-                which = _toolgate_pass
-                _toolgate_pass += 1
             if not want_stream:
+                global _toolgate_summary
+                with _pass_lock:
+                    _toolgate_summary += 1
+                    which_summary = _toolgate_summary
                 body = ('Compaction harness summary %d: a durable prose '
                         'checkpoint of the session — the deploy window is '
                         'Friday, the merge freeze holds, and every open '
                         'thread carries forward without restating the '
-                        'context behind it.' % which)
+                        'context behind it.' % which_summary)
                 payload = json.dumps({
                     'id': 'chatcmpl-loadtest',
                     'object': 'chat.completion',
@@ -214,6 +215,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(payload)
                 return
+            global _toolgate_pass
+            with _pass_lock:
+                which = _toolgate_pass
+                _toolgate_pass += 1
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')

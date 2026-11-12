@@ -55,35 +55,40 @@ echo "===== the log: $LOG ====="
 grep -n "request-build\|compaction\|checkpoint recorded" "$LOG" | tail -20
 
 echo "===== ASSERT 1: the compaction fired MID-TURN ====="
-python3 - "$LOG" <<'PY'
-import re, sys
-lines = open(sys.argv[1], errors="replace").read().splitlines()
-seq = []
-for l in lines:
-    if "[request-build]" in l or "[generate] endpoint=" in l:
-        seq.append(("req", l))
-    elif "[compaction] checkpoint recorded" in l:
-        seq.append(("compact", l))
-# The compaction must sit between two REQUESTS of the SAME turn: a request,
-# then a compaction, then another request. ([request-build] marks the turn's
-# first request; every request logs a [generate] line.)
-idx = [i for i, (k, _) in enumerate(seq) if k == "compact"]
-ok = False
-for i in idx:
-    before = [j for j in range(i) if seq[j][0] == "req"]
-    after = [j for j in range(i + 1, len(seq)) if seq[j][0] == "req"]
-    if before and after:
-        ok = True
-        print("PASS: the compaction sits between two requests of the same turn")
-        print("   ", seq[before[-1]][1][-110:])
-        print("   ", seq[i][1][-110:])
-        print("   ", seq[after[0]][1][-110:])
-        break
-if not ok:
-    print("FAIL: no compaction between two request-builds")
-    for k, l in seq[-12:]:
-        print("   ", l[-120:])
-PY
+python3 - "$DUMP" <<'PYEOF2'
+import glob, json, os, sys
+dump = sys.argv[1]
+# The MAIN requests carry the tools array; the summarizer's nested call
+# does not. Counting the log's [generate] lines would count the
+# summarizer too, so the assertion works from the dumped bodies: the
+# checkpoint must appear in a MAIN request LATER than the first one of the
+# same turn — a checkpoint in the first main request would mean the
+# compaction fired at the turn's first request (the old placement).
+bodies = []
+for f in sorted(glob.glob(os.path.join(dump, "req-*.json")),
+                key=lambda p: int(p.rsplit("-", 1)[1].split(".")[0])):
+    try:
+        b = json.load(open(f))
+    except Exception:
+        continue
+    if not b.get("tools"):
+        continue
+    bodies.append((os.path.basename(f), b))
+print("main requests:", [n for n, _ in bodies])
+found = []
+for i, (name, b) in enumerate(bodies):
+    ck = [m for m in b.get("messages", [])
+          if "<conversation-checkpoint>" in (m.get("content") or "")]
+    if ck:
+        found.append((i, name, len(ck)))
+if found and found[0][0] >= 1:
+    print("PASS: the checkpoint appeared in main request #%d (a later "
+          "request of the same turn) - the gate fired MID-TURN"
+          % found[0][0])
+    print("   ", found[0][1], "checkpoints:", found[0][2])
+else:
+    print("FAIL: no checkpoint in a later main request (found: %s)" % found)
+PYEOF2
 
 echo "===== ASSERT 2: the request AFTER the compaction ships the checkpoint ====="
 python3 - "$DUMP" <<'PY'

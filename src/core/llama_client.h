@@ -772,6 +772,11 @@ private:
     // summary is NOT part of the conversation the gate summarizes: it
     // reaches the summarizer as the consolidating update's `prev`.
     int checkpointMsgIndex = -1;
+    // The compaction attempts this turn has spent (the request object
+    // lives for the whole turn): a refused or failed compaction must not
+    // cost a blocking summarizer round-trip on EVERY request of the turn.
+    // Reset when a compaction lands.
+    int compactionAttempts = 0;
     Json::Value responseFormatSnap;   // snapshot taken at request entry
     // build_request_body.h keeps `tools` + `sendToolChoice` on its
     // signature for caller API stability but ignores both under the

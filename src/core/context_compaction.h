@@ -266,11 +266,14 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
   // The tail starts at a USER message: if it would begin on an assistant
   // row (the model's own reply, or its tool call), move back to the
   // nearest preceding user row so the tail reads as a whole exchange
-  // instead of starting mid-conversation.
+  // instead of starting mid-conversation. The move NEVER empties the
+  // span: with the user row as the FIRST message there would be nothing
+  // left to summarize and the compaction would silently stop happening
+  // (the review's finding, 2026-11-12).
   if (tailStart < history.size() && history[tailStart].role != "user") {
     std::size_t back = tailStart;
     while (back > 0 && history[back - 1].role != "user") --back;
-    if (back > 0) tailStart = back - 1;
+    if (back > 1) tailStart = back - 1;
   }
   if (tailStart == 0) return plan;  // everything is "recent" — nothing to give up
   const std::size_t cut = tailStart;
@@ -315,6 +318,30 @@ inline long long compactionKeepTokens(long long window, long long bufferTokens) 
   const long long free = window - compactionCeiling(window, bufferTokens);
   if (free <= 0) return 0;
   return std::min(kCompactionKeepTokens, free / 2);
+}
+
+/// The checkpoint's covers_id: the last DURABLE row the summary replaces.
+/// A row id of 0 means "not a database row" (the system message, the
+/// summary itself, an unpersisted in-turn message) — it is never claimed.
+/// -1 when the span holds no durable row at all: a checkpoint that would
+/// cover nothing is refused (it would ship the summary AND the whole
+/// history, and the context would grow).
+inline long long lastDurableRowId(const std::vector<CompactionMsg>& span) {
+  long long last = -1;
+  for (const auto& m : span)
+    if (m.id > last) last = m.id;
+  return last > 0 ? last : -1;
+}
+
+/// The compacted shape must fit UNDER the ceiling: the summary + the
+/// verbatim tail. A summary that does not fit is refused — the shape would
+/// still be over the ceiling, so the next request's gate would fire again
+/// (a blocking summarizer round-trip per request) and the provider could
+/// 400 in between. A ceiling of 0 means "unknown" → no check.
+inline bool compactedShapeFits(long long summaryTokens, long long tailTokens,
+                               long long ceiling) {
+  if (ceiling <= 0) return true;
+  return summaryTokens + tailTokens <= ceiling;
 }
 
 /// The context gauge after a compaction: the compacted shape's raw estimate
