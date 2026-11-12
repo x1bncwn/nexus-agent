@@ -148,7 +148,20 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
                 "context window is the model's context length "
                 "(model catalog / max_context_tokens); key ignored",
                 Logger::WARN, "config");
-  if (inf.isMember("reserved_context_tokens")) cfg.reservedContextTokens = inf["reserved_context_tokens"].asInt64();
+  // THE COMPACTION BUFFER (2026-11-11): the tokens kept FREE below the
+  // model's limit — the compaction fires at (window - buffer). 0 (the
+  // default) means "unset": 15% of the window, or 16000 tokens when the
+  // window is at least twice that (opencode's shape). The old
+  // `reserved_context_tokens` knob subtracted the pending reply's room
+  // from the window as well, which fired the compaction at 68.75% of a
+  // 262144 window — no agent does that.
+  if (inf.isMember("reserved_context_tokens"))
+    Logger::log("config: 'inference.reserved_context_tokens' was replaced "
+                "by 'inference.compaction_buffer_tokens' (the tokens kept "
+                "free below the model's limit); key ignored",
+                Logger::WARN, "config");
+  if (inf.isMember("compaction_buffer_tokens"))
+    cfg.reservedContextTokens = inf["compaction_buffer_tokens"].asInt64();
   // Requests ship stream:true ONLY when streaming is explicitly enabled.
   if (inf.isMember("stream")) cfg.stream = inf["stream"].asBool();
   // Carrier for provider-block inheritance (see applyProviderBlock): the

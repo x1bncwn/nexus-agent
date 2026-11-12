@@ -115,9 +115,15 @@
           "type": "integer",
           "minimum": 0
         },
+        "compaction_buffer_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Tokens kept free below the model's context limit; the compaction fires at (window - buffer). 0 (default) = 15% of the window, minimum 16000."
+        },
         "reserved_context_tokens": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "DEPRECATED (2026-11-11): replaced by compaction_buffer_tokens. Accepted but ignored — it warned on load."
         },
         "stream": {
           "type": "boolean"
