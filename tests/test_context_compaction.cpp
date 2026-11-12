@@ -284,6 +284,21 @@ void test_summary_is_smaller_consolidation_baseline() {
         nexus::summaryIsSmaller("short", few, ""));
 }
 
+// The rebuild after a compaction: the summary replaces the shadowed span,
+// the tail survives verbatim, and the summary carries no row id.
+void test_composed_shape_keeps_the_tail_verbatim() {
+  std::vector<nexus::CompactionMsg> tail;
+  tail.push_back({3, "user", "keep me"});
+  tail.push_back({4, "assistant", "and my reply"});
+  auto shape = nexus::composeCompactedShape(tail, "SUMMARY");
+  CHECK(shape.size() == 3);
+  CHECK(shape[0].role == "user");
+  CHECK(shape[0].content == "SUMMARY");
+  CHECK(shape[0].id == 0);            // the summary is not a database row
+  CHECK(shape[1].id == 3 && shape[1].content == "keep me");
+  CHECK(shape[2].id == 4 && shape[2].content == "and my reply");
+}
+
 }  // namespace
 
 /// trimCovered: the request-shape projection — rows with id STRICTLY
@@ -398,6 +413,7 @@ int main() {
   test_summary_is_smaller_consolidation_baseline();
   test_pruner_shrinks_tool_rows_and_preserves_prose();
   test_pruner_respects_utf8_boundaries();
+  test_composed_shape_keeps_the_tail_verbatim();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) in test_context_compaction\n",

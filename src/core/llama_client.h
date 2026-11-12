@@ -761,6 +761,17 @@ private:
     // as tool results are appended (spec §3.1). One request may drive
     // multiple curl_multi_add_handle/easy cycles through these phases.
     Json::Value messages;             // system + conversation + user (and tool) messages
+    // The durable row id of each message, index-aligned with `messages`:
+    // 0 = "not a database row" (the system message, the checkpoint
+    // summary, the length-continue's echo + nudge). The compaction
+    // checkpoint's covers_id is the last NON-ZERO id of the span it
+    // shadows — a real row, never a guess.
+    std::vector<long long> msgRowIds;
+    // The index of the checkpoint's summary message inside `messages`
+    // (1 when a checkpoint is in the shape, -1 when there is none). The
+    // summary is NOT part of the conversation the gate summarizes: it
+    // reaches the summarizer as the consolidating update's `prev`.
+    int checkpointMsgIndex = -1;
     Json::Value responseFormatSnap;   // snapshot taken at request entry
     // build_request_body.h keeps `tools` + `sendToolChoice` on its
     // signature for caller API stability but ignores both under the
@@ -905,6 +916,24 @@ private:
   // the sync + async HTTP-error branches share it. Returns false when the
   // request has already had its one salvage attempt.
   bool salvageFromContextOverflow(InflightRequest& req);
+
+  /// THE COMPACTION GATE (opencode's shape, 2026-11-11): the compaction
+  /// runs BEFORE every request that ships a prompt — the first request of a
+  /// turn, every tool round, every length-continue — not once per turn.
+  /// The old placement (inside the first-entry message assembly) is why a
+  /// long tool round could run the context past the window: the live run
+  /// shipped eight in-turn requests with the estimate at 226K tokens while
+  /// the provider's own count was 321K.
+  ///
+  /// The conversation is the request's own `messages` array (what the model
+  /// sees), with `msgRowIds` mapping each message back to its durable row.
+  /// When the gate fires it summarizes the oldest span, records the
+  /// checkpoint (covers_id = the last REAL row of that span) and rebuilds
+  /// the shape as [system][the summary][the token-priced tail].
+  ///
+  /// Worker-thread only (it runs on the dispatch loop's thread). Returns
+  /// true when the request's shape changed.
+  bool compactIfNeeded(InflightRequest& req);
 
   bool stepInflight(InflightRequest& req);
 

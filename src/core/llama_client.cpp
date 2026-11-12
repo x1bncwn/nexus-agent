@@ -3799,6 +3799,164 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
               Logger::INFO, "llama_client");
 }
 
+bool LlamaClient::compactIfNeeded(InflightRequest& req) {
+  if (req.messages.size() < 2) return false;
+  const long long window = req.cfgSnap.maxContextTokens;
+  if (window <= 0) return false;  // the window never resolved — ship as is
+
+  // The row ids ride in parallel with the messages; pad defensively so a
+  // missed append site can never shift the mapping (a shifted id would
+  // make the checkpoint cover the wrong rows).
+  while (req.msgRowIds.size() < req.messages.size())
+    req.msgRowIds.push_back(0);
+  if (req.msgRowIds.size() > req.messages.size())
+    req.msgRowIds.resize(req.messages.size());
+
+  // THE CONVERSATION (what the model sees), minus the system message and
+  // the checkpoint's summary: the summary reaches the summarizer as the
+  // consolidating update's `prev` — never twice.
+  std::vector<nexus::CompactionMsg> view;
+  view.reserve(req.messages.size());
+  for (std::size_t i = 1; i < req.messages.size(); ++i) {
+    if (static_cast<int>(i) == req.checkpointMsgIndex) continue;
+    const Json::Value& m = req.messages[Json::Value::ArrayIndex(i)];
+    if (!m.isObject()) continue;
+    nexus::CompactionMsg cm;
+    cm.id = req.msgRowIds[i];
+    cm.role = m.get("role", "user").asString();
+    cm.content = m.get("content", "").asString();
+    view.push_back(std::move(cm));
+  }
+  if (view.empty()) return false;
+
+  // THE OCCUPANCY: the provider's own count for the last request (the
+  // measured baseline, anchored to the last shipped row) + the rows
+  // appended since. The chars/4 estimate alone under-counts dense text.
+  const long long occupancyFloor = measuredOccupancyFloor(view);
+  auto plan = nexus::planCompaction(view, window,
+                                    req.cfgSnap.reservedContextTokens,
+                                    nexus::kCompactionKeepTokens, false,
+                                    occupancyFloor);
+
+  // The durable checkpoint (the consolidating update's `prev`).
+  nexus::ContextManager::CompactionRow ckpt;
+  const bool haveCkpt =
+      ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
+
+  if (!plan.needed) {
+    // No compaction: the durable checkpoint's summary still ships (the
+    // shape survives a restart). It goes in at index 1 — before the rows
+    // it replaces. On a re-entry it is already there.
+    if (haveCkpt && req.checkpointMsgIndex < 0) {
+      Json::Value sumMsg;
+      sumMsg["role"] = "user";
+      sumMsg["content"] = nexus::checkpointMessage(ckpt.summary);
+      req.messages.insert(1, sumMsg);
+      req.msgRowIds.insert(req.msgRowIds.begin() + 1, 0);
+      req.checkpointMsgIndex = 1;
+    }
+    return false;
+  }
+
+  if (auto info = infoSinkSnapshot())
+    info("compacting: context crossed the " +
+         std::to_string(window / 1000) + "K token budget — summarizing " +
+         std::to_string(plan.toSummarize.size()) + " older message(s)…");
+
+  // THE SUMMARY (an LLM call, nested in the same curl-multi batch).
+  std::vector<Message> overflowMsgs;
+  overflowMsgs.reserve(plan.toSummarize.size());
+  for (const auto& cm : plan.toSummarize) {
+    Message m;
+    m.id = cm.id;
+    m.role = cm.role;
+    m.content = cm.content;
+    overflowMsgs.push_back(std::move(m));
+  }
+  const std::string prev = haveCkpt ? ckpt.summary : std::string();
+  std::string summary =
+      compactedHistorySummary(req.sessionIdSnap, overflowMsgs, prev);
+  long long before = nexus::checkpointTokensEstimate(prev);
+  for (const auto& cm : plan.toSummarize)
+    before += nexus::estimateTokens(cm.content);
+  const long long after = nexus::checkpointTokensEstimate(summary);
+
+  // THE SMALLER-THAN-SHADOW GUARD: a summary that would GROW the context
+  // is refused; the previous shape still applies.
+  if (summary.empty() ||
+      !nexus::summaryIsSmaller(summary, plan.toSummarize, prev)) {
+    Logger::log("[compaction] refused: the summary is not smaller than "
+                "the span it shadows; shipping the previous shape",
+                Logger::WARN, "llama_client");
+    if (auto info = infoSinkSnapshot())
+      info("compaction skipped: the summary was not smaller than the "
+           "conversation it replaces (keeping the previous context)");
+    return false;
+  }
+
+  // covers_id: the last REAL row the summary replaces. A row id of 0 (the
+  // system message, the summary itself, an unpersisted in-turn message)
+  // is never claimed — the checkpoint only ever names a database row.
+  long long coversId = -1;
+  for (const auto& cm : plan.toSummarize)
+    if (cm.id > coversId) coversId = cm.id;
+  if (coversId < 0) {
+    Logger::log("[compaction] refused: the shadowed span holds no durable "
+                "row; shipping the previous shape",
+                Logger::WARN, "llama_client");
+    return false;
+  }
+
+  // THE COMMIT: the durable checkpoint row. If it lands, the shape
+  // advances; if it does not, the previous shape ships.
+  if (!ctxManager_->recordCompaction(req.sessionIdSnap, summary, coversId,
+                                     before, after)) {
+    Logger::log("[compaction] checkpoint persist FAILED; shipping previous "
+                "shape",
+                Logger::WARN, "llama_client");
+    return false;
+  }
+  resetWindowPeak();  // the gauge drops to the compacted shape
+
+  // THE REBUILD: [the system message][the summary][the token-priced tail].
+  const auto shape =
+      nexus::composeCompactedShape(plan.recent,
+                                    nexus::checkpointMessage(summary));
+  Json::Value rebuilt(Json::arrayValue);
+  std::vector<long long> rebuiltIds;
+  rebuilt.append(req.messages[0]);  // the system message, verbatim
+  rebuiltIds.push_back(0);
+  long long anchor = -1;
+  for (const auto& cm : shape) {
+    Json::Value m;
+    m["role"] = cm.role;
+    m["content"] = cm.content;
+    rebuilt.append(m);
+    rebuiltIds.push_back(cm.id);
+    if (cm.id > anchor) anchor = cm.id;
+  }
+  req.messages = std::move(rebuilt);
+  req.msgRowIds = std::move(rebuiltIds);
+  req.checkpointMsgIndex = 1;  // the summary sits at index 1
+  req.promptAnchorRowId = anchor;
+
+  Logger::log("[compaction] checkpoint recorded: covers_id=" +
+                  std::to_string(coversId) + " tokens " +
+                  std::to_string(before) + "->" + std::to_string(after) +
+                  "; shipping " + std::to_string(plan.recent.size()) +
+                  " verbatim",
+              Logger::INFO, "llama_client");
+  // THE SUMMARY IS VISIBLE (the reference contract — the operator SEES
+  // what the context became): both Info rows paint in the transcript AND
+  // record for resume replay.
+  if (auto info = infoSinkSnapshot()) {
+    info("compacted " + std::to_string(plan.toSummarize.size()) + " row(s) (~" +
+         std::to_string(before) + " tokens) — the context is now this summary:");
+    info(summary);
+  }
+  return true;
+}
+
 // stepInflight — drive one InflightRequest's state machine by one transition.
 // This is the Step 5 coroutine body. Returns true iff the loop should re-add
 // the request's easy handle to `multi` (i.e. a new HTTP attempt needs to fly —
@@ -3890,8 +4048,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
 
   // Steer drain (kimi-code semantics, sync-path parity): each steered line
   // becomes a user-role message on req.messages AND is persisted to the
-  // conversation db; the InfoSink echo tells the UI it landed.
-  auto drainSteers = [&](Json::Value& msgs) -> int {
+  // conversation db; the InfoSink echo tells the UI it landed. `ids` (when
+  // given) rides along so the request's row-id mapping stays aligned with
+  // the messages array — a steered row IS a durable row.
+  auto drainSteers = [&](Json::Value& msgs,
+                         std::vector<long long>* ids = nullptr) -> int {
     std::deque<std::string> batch;
     {
       std::lock_guard<std::mutex> lk(steerMutex_);
@@ -3909,7 +4070,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::system_clock::now().time_since_epoch())
               .count();
-      if (ctxManager_) ctxManager_->addMessage(req.sessionIdSnap, stm);
+      const long long rowId = ctxManager_
+                                   ? ctxManager_->addMessage(req.sessionIdSnap, stm)
+                                   : 0;
+      if (ids) ids->push_back(rowId);
       Logger::log("steer injected: " + s, Logger::INFO, "llama_client");
       if (auto info = infoSinkSnapshot()) info("steered into the turn: " + s);
     }
@@ -4016,10 +4180,13 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                       " history_msgs=" + std::to_string(history.size()),
                   Logger::INFO, "llama_client");
       req.messages = Json::Value(Json::arrayValue);
+      req.msgRowIds.clear();
+      req.checkpointMsgIndex = -1;
       Json::Value systemMsg;
       systemMsg["role"] = "system";
       systemMsg["content"] = systemContent;
       req.messages.append(systemMsg);
+      req.msgRowIds.push_back(0);  // the system message is not a db row
 
       bool shipped = false;
       if (req.cfgSnap.maxContextTokens > 0) {
@@ -4027,7 +4194,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         // the async twin of generate()'s block; identical semantics: the
         // latest `compactions` row defines the shipped shape, covered
         // rows excluded by id, ONE framed message replaces them, the
-        // shape survives restart (the table is the source).
+        // shape survives restart (the table is the source). The summary
+        // itself is inserted by the GATE below (it is not part of the
+        // conversation the gate summarizes — it rides as the
+        // consolidating update's `prev`).
         std::vector<nexus::CompactionMsg> cmsgs;
         cmsgs.reserve(history.size());
         for (const auto& msg : history)
@@ -4036,115 +4206,15 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         bool haveCkpt = ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
         std::vector<nexus::CompactionMsg> effective =
             haveCkpt ? nexus::trimCovered(cmsgs, ckpt.coversId) : cmsgs;
-        // THE MEASURED BASELINE (2026-10-31) — the async twin of
-        // generate()'s floor: the provider's own count of the last
-        // request's prompt + the rows appended since. The chars/4
-        // estimate alone under-counts dense text by ~28% and fired the
-        // trigger too late (the next request crossed the window: 400
-        // context_length).
-        const long long occupancyFloor = measuredOccupancyFloor(effective);
-        auto plan = nexus::planCompaction(effective, req.cfgSnap.maxContextTokens,
-                                        req.cfgSnap.reservedContextTokens,
-                                        nexus::kCompactionKeepTokens, false,
-                                        occupancyFloor);
-        if (plan.needed) {
-          if (auto info = infoSinkSnapshot())
-            info("compacting: context crossed the " +
-                 std::to_string(req.cfgSnap.maxContextTokens / 1000) +
-                 "K token budget — summarizing " +
-                 std::to_string(plan.toSummarize.size()) +
-                 " older message(s)…");
-          std::vector<Message> overflowMsgs;
-          overflowMsgs.reserve(plan.toSummarize.size());
-          for (const auto& cm : plan.toSummarize) {
-            Message m;
-            m.id = cm.id;
-            m.role = cm.role;
-            m.content = cm.content;
-            overflowMsgs.push_back(std::move(m));
-          }
-          // CONSOLIDATING UPDATE (Task 3): the previous checkpoint is
-          // embedded in the summarizer prompt.
-          const std::string prev = haveCkpt ? ckpt.summary : std::string();
-          std::string summary =
-              compactedHistorySummary(req.sessionIdSnap, overflowMsgs, prev);
-          long long before = nexus::checkpointTokensEstimate(prev);
-          for (const auto& cm : plan.toSummarize)
-            before += nexus::estimateTokens(cm.content);
-          const long long after = nexus::checkpointTokensEstimate(summary);
-          // THE SMALLER-THAN-SHADOW GUARD (Task 3 + final review finding
-          // 2): baseline = prev + the new rows. THE PERSIST GATE
-          // (finding 4): the ship shape advances only when the row
-          // landed; resetWindowPeak only on a REAL compaction
-          // (finding 5).
-          if (!summary.empty() &&
-              nexus::summaryIsSmaller(summary, plan.toSummarize, prev)) {
-            const long long newCovers = plan.toSummarize.back().id;
-            if (ctxManager_->recordCompaction(req.sessionIdSnap, summary,
-                                              newCovers, before, after)) {
-              resetWindowPeak();  // the gauge drops to the compacted shape
-              ckpt.summary = summary;
-              ckpt.coversId = newCovers;
-              haveCkpt = true;
-              effective = nexus::trimCovered(cmsgs, newCovers);
-              Logger::log("[compaction] checkpoint recorded: covers_id=" +
-                              std::to_string(newCovers) + " tokens " +
-                              std::to_string(before) + "->" +
-                              std::to_string(after) + "; shipping " +
-                              std::to_string(effective.size()) + " verbatim",
-                          Logger::INFO, "llama_client");
-              // THE SUMMARY IS VISIBLE (the reference contract — the
-              // operator SEES what the context became): both Info rows
-              // paint in the transcript AND record for resume replay.
-              if (auto info = infoSinkSnapshot()) {
-                info("compacted " + std::to_string(plan.toSummarize.size()) +
-                     " row(s) (~" + std::to_string(before) +
-                     " tokens) — the context is now this summary:");
-                info(summary);
-              }
-            } else {
-              Logger::log("[compaction] checkpoint persist FAILED; shipping "
-                          "previous shape",
-                          Logger::WARN, "llama_client");
-            }
-          } else if (!summary.empty()) {
-            Logger::log("[compaction] checkpoint REFUSED: summary not "
-                        "smaller than the shadowed span; shipping previous "
-                        "shape",
-                        Logger::WARN, "llama_client");
-          } else if (auto info = infoSinkSnapshot()) {
-            // Twin parity with generate() (final review finding 6): the
-            // skipped-compaction Info reaches the live TUI path too.
-            info("compaction skipped: summarizer returned nothing (keeping "
-                 "the most-recent window verbatim)");
-          }
+        for (const auto& cm : effective) {
+          Json::Value jsonMsg;
+          jsonMsg["role"] = cm.role;
+          jsonMsg["content"] = cm.content;
+          req.messages.append(jsonMsg);
+          req.msgRowIds.push_back(cm.id);
+          req.promptAnchorRowId = cm.id;
         }
-        if (haveCkpt) {
-          Json::Value sumMsg;
-          sumMsg["role"] = "user";
-          sumMsg["content"] = nexus::checkpointMessage(ckpt.summary);
-          req.messages.append(sumMsg);
-          for (const auto& cm : effective) {
-            Json::Value jsonMsg;
-            jsonMsg["role"] = cm.role;
-            jsonMsg["content"] = cm.content;
-            req.messages.append(jsonMsg);
-            req.promptAnchorRowId = cm.id;
-          }
-          shipped = true;
-        } else if (plan.needed) {
-          // COMPACTED-FAIL FALLBACK (final review finding 1): the
-          // trigger fired but no checkpoint resulted — ship the
-          // in-budget sliding window; compaction never fails the turn.
-          for (const auto& cm : plan.recent) {
-            Json::Value jsonMsg;
-            jsonMsg["role"] = cm.role;
-            jsonMsg["content"] = cm.content;
-            req.messages.append(jsonMsg);
-            req.promptAnchorRowId = cm.id;
-          }
-          shipped = true;
-        }
+        shipped = true;
       }
       if (!shipped) {
         for (const auto& msg : history) {
@@ -4152,6 +4222,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           jsonMsg["role"] = msg.role;
           jsonMsg["content"] = msg.content;
           req.messages.append(jsonMsg);
+          req.msgRowIds.push_back(msg.id);
           req.promptAnchorRowId = msg.id;
         }
       }
@@ -4159,6 +4230,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       userMsg["role"] = "user";
       userMsg["content"] = req.fullPrompt;
       req.messages.append(userMsg);
+      req.msgRowIds.push_back(0);  // the durable id lands after the persist
       // REAL-TIME history (2026-10-13, the interrupt memory hole): the
       // prompt persists at TURN START — this first-entry block runs once
       // per request. Combined with the per-round writes in
@@ -4173,7 +4245,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count();
-        ctxManager_->addMessage(req.sessionIdSnap, pm);
+        const long long promptRowId =
+            ctxManager_->addMessage(req.sessionIdSnap, pm);
+        if (!req.msgRowIds.empty()) req.msgRowIds.back() = promptRowId;
       }
 
       // Reset per-request tool-call + nudge state (on a fresh request these
@@ -4198,6 +4272,15 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         req.streamRequest = true;
       }
     }  // end first-entry setup
+
+    // THE COMPACTION GATE (opencode's shape, 2026-11-11): the check runs
+    // BEFORE every request that ships a prompt — here it covers the turn's
+    // first request AND every re-arm that comes back through this phase
+    // (the nudge, the cancel drain, the steer re-arm). The tool round and
+    // the length-continue call it at their own seams. A summarizer failure
+    // degrades to shipping the previous shape — compaction never fails a
+    // turn.
+    compactIfNeeded(req);
 
     // Arm the next HTTP attempt on the CURRENTLY-selected provider.
     // (on a 429 retry the rotator already advanced in AwaitingRetryBackoff.)
@@ -4295,7 +4378,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         // messages and re-arm — the model answers the steer next round. A
         // SECOND Esc (no pending steers) closes the turn as before.
         if (steerPending() > 0) {
-          const int n = drainSteers(req.messages);
+          const int n = drainSteers(req.messages, &req.msgRowIds);
           if (n > 0) {
             Logger::log("[async-cancel] req=" + std::to_string(req.reqId) +
                             " kept open: drained " + std::to_string(n) +
@@ -4581,6 +4664,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         echo["role"] = "assistant";
         echo["content"] = contentStr;  // raw partial, cut and all
         req.messages.append(echo);
+        req.msgRowIds.push_back(0);  // the echo is not a durable row
         Json::Value nudge;
         nudge["role"] = "user";
         nudge["content"] =
@@ -4589,6 +4673,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             "same output format, no preamble, no repetition of text you "
             "already wrote. Complete the response.";
         req.messages.append(nudge);
+        req.msgRowIds.push_back(0);  // the nudge is not a durable row
+        // THE COMPACTION GATE: the continuation is a request like any
+        // other — the check runs before it (this path re-arms inline, so
+        // it does not pass through the BuildingBody seam).
+        compactIfNeeded(req);
         // INLINE re-arm (the parking fix, 2026-09-28 live incident 17:37:
         // `BuildingBody + return false` strands the request — the kick
         // only runs at the top of the next dispatch iteration and block 6
@@ -4768,7 +4857,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           echo["role"] = "assistant";
           echo["content"] = req.content;
           req.messages.append(echo);
-          const int n = drainSteers(req.messages);
+          req.msgRowIds.push_back(0);  // the echo is not a durable row
+          const int n = drainSteers(req.messages, &req.msgRowIds);
           if (n > 0) {
             req.phase = InflightPhase::BuildingBody;
             return false;
@@ -4802,7 +4892,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           echo["role"] = "assistant";
           echo["content"] = req.content;  // the envelope the model just sent
           req.messages.append(echo);
-          const int n = drainSteers(req.messages);
+          req.msgRowIds.push_back(0);  // the echo is not a durable row
+          const int n = drainSteers(req.messages, &req.msgRowIds);
           if (n > 0) {
             req.phase = InflightPhase::BuildingBody;
             return false;  // BuildingBody kick re-arms a fresh attempt
@@ -5135,11 +5226,13 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     priorAssistant["role"] = "assistant";
     priorAssistant["content"] = req.content;
     req.messages.append(priorAssistant);
+    req.msgRowIds.push_back(0);  // the durable id lands after the persist
 
     resultsMsg["content"] =
         "Tool results:\n" + resultsBody +
         "\nPlease use these results to answer the user.";
     req.messages.append(resultsMsg);
+    req.msgRowIds.push_back(0);
 
     // REAL-TIME history (2026-10-13, the interrupt memory hole): persist
     // the completed tool round the moment it lands — the rows mirror the
@@ -5156,18 +5249,34 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       roundAssistant.role = "assistant";
       roundAssistant.content = extractReadableAssistantText(req.content);
       roundAssistant.timestamp = roundNow;
-      ctxManager_->addMessage(req.sessionIdSnap, roundAssistant);
+      const long long assistantRowId =
+          ctxManager_->addMessage(req.sessionIdSnap, roundAssistant);
       Message roundResults;
       roundResults.role = "user";
       roundResults.content = resultsMsg["content"].asString();
       roundResults.timestamp = roundNow;
-      ctxManager_->addMessage(req.sessionIdSnap, roundResults);
+      const long long resultsRowId =
+          ctxManager_->addMessage(req.sessionIdSnap, roundResults);
+      // The in-memory messages now name their durable rows: the
+      // compaction's covers_id can cover them.
+      const std::size_t n = req.msgRowIds.size();
+      if (n >= 2) {
+        req.msgRowIds[n - 2] = assistantRowId;
+        req.msgRowIds[n - 1] = resultsRowId;
+      }
     }
+
+    // THE COMPACTION GATE — before EVERY request that ships a prompt
+    // (opencode's shape): the tool round is a request like any other, and
+    // a long tool round used to run the context past the window with the
+    // trigger still unevaluated (the gate only ran in the turn's first
+    // message assembly).
+    compactIfNeeded(req);
 
     // Steer step-boundary: Ctrl+S that arrived during tool execution lands
     // HERE — after the tool-batch results are in `messages`, before the next
     // HTTP attempt is built. (kimi-code's drain-at-step boundary.)
-    drainSteers(req.messages);
+    drainSteers(req.messages, &req.msgRowIds);
 
     // Estimate serialized size cheaply via Json::writeString on a throwaway
     // writer. NB: this is O(body-size) per iteration but the loop is bounded
@@ -5274,7 +5383,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             echo["role"] = "assistant";
             echo["content"] = req.content;  // what the model just sent
             req.messages.append(echo);
-            const int n = drainSteers(req.messages);
+            const int n = drainSteers(req.messages, &req.msgRowIds);
             if (n > 0) {
               Logger::log("[async-abort] req=" + std::to_string(req.reqId) +
                               " kept open: drained " + std::to_string(n) +

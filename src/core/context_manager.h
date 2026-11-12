@@ -48,7 +48,10 @@ public:
   bool ok() const { return db_ != nullptr; }
 
   // Insert one turn. Sets msg.timestamp to now (ms) when it is 0.
-  void addMessage(const std::string& sessionId, Message msg);
+  // Returns the new row's id, or 0 when the insert failed. The id lets the
+  // caller map the in-memory conversation onto the durable rows — the
+  // compaction checkpoint's covers_id must name a REAL row.
+  long long addMessage(const std::string& sessionId, Message msg);
 
   // Most-recent N rows for this session, CHRONOLOGICAL (oldest-first).
   // Selection is `ORDER BY id DESC LIMIT ?` reversed in C++ — do NOT

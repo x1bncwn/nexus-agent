@@ -284,6 +284,19 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
   return plan;
 }
 
+/// The shape to ship after a compaction: the summary (ONE user-role
+/// message, no row id — it is not a database row) followed by the tail,
+/// unchanged. The caller prepends the system message and appends the
+/// conversation's own tail (the in-turn exchanges) around it.
+inline std::vector<CompactionMsg> composeCompactedShape(
+    const std::vector<CompactionMsg>& tail, const std::string& summary) {
+  std::vector<CompactionMsg> shape;
+  shape.reserve(tail.size() + 1);
+  shape.push_back({0, "user", summary});
+  for (const auto& m : tail) shape.push_back(m);
+  return shape;
+}
+
 // Build the summarizer payload: chronological transcript + instructions.
 // Plain-prose output contract (NOT the strict JSON envelope — this call goes
 // through generateRaw without response_format, and the summary is injected as

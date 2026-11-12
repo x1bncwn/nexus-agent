@@ -115,9 +115,9 @@ ContextManager::~ContextManager() {
   if (db_) sqlite3_close(db_);
 }
 
-void ContextManager::addMessage(const std::string& sessionId, Message msg) {
+long long ContextManager::addMessage(const std::string& sessionId, Message msg) {
   std::lock_guard<std::mutex> lock(dbMutex_);
-  if (!db_) return;
+  if (!db_) return 0;
   if (msg.timestamp == 0) {
     msg.timestamp = static_cast<long long>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -129,7 +129,7 @@ void ContextManager::addMessage(const std::string& sessionId, Message msg) {
       " (session_id, role, content, tool_call_id, timestamp)"
       " VALUES (?, ?, ?, ?, ?);";
   sqlite3_stmt* stmt = nullptr;
-  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return 0;
   sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 2, msg.role.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 3, msg.content.c_str(), -1, SQLITE_TRANSIENT);
@@ -137,6 +137,9 @@ void ContextManager::addMessage(const std::string& sessionId, Message msg) {
   sqlite3_bind_int64(stmt, 5, msg.timestamp);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
+  // The row id (the compaction's covers_id must name a REAL row): the
+  // caller maps the in-memory conversation onto it.
+  const long long rowId = sqlite3_last_insert_rowid(db_);
 
   /// Session-registry stamp (plan C, 2026-10-22): a session becomes
   /// listable/resumable when it gains REAL content — its first history
@@ -158,6 +161,7 @@ void ContextManager::addMessage(const std::string& sessionId, Message msg) {
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
   }
+  return rowId;
 }
 
 namespace {
