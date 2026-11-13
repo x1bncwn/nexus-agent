@@ -14,7 +14,7 @@
 #      (the token-priced keep: the request body shrinks);
 #   3. the compaction is VISIBLE (the operator sees the summary).
 set -u
-cd /home/x1bncwn/claude/nexus-agent
+cd "$(dirname "$0")/../.."   # the repo root (no hardcoded path)
 OUT=/tmp/opencode/gatetest
 DUMP="$OUT/reqs"
 rm -rf "$OUT"; mkdir -p "$DUMP"
@@ -35,7 +35,7 @@ $T kill-server 2>/dev/null
 # A FRESH session (the loadtest DB only — never the production DB).
 rm -f scripts/loadtest/loadtest.db-wal scripts/loadtest/loadtest.db-shm
 $T new-session -d -s gt -x 100 -y 34 \
-  "LLAMA_DUMP_REQUEST_DIR=$DUMP ./build/nexus-agent --config scripts/loadtest/config.gate.json --session gate-test-1"
+  "NEXUS_CPU_PROBE=1 LLAMA_DUMP_REQUEST_DIR=$DUMP ./build/nexus-agent --config scripts/loadtest/config.gate.json --session gate-test-1"
 sleep 5
 $T send-keys -t gt "grow the context until it compacts" Enter
 
@@ -53,6 +53,9 @@ $T capture-pane -p -t gt -S -200 > "$OUT/pane.txt"
 LOG=$(ls -t nexus-agent-*.log | head -1)
 echo "===== the log: $LOG ====="
 grep -n "request-build\|compaction\|checkpoint recorded" "$LOG" | tail -20
+
+echo "===== the CPU probe totals (the gate's cost on the real path) ====="
+grep -h "CPU_PROBE" "$LOG" | tail -5
 
 echo "===== ASSERT 1: the compaction fired MID-TURN ====="
 python3 - "$DUMP" <<'PYEOF2'
@@ -125,6 +128,40 @@ print("PASS: the summary row is visible" if vis
       else "FAIL: the compaction summary is not visible in the pane")
 print("pane tail:", flat[-300:])
 PY
+
+echo "===== ASSERT 4: the checkpoint really COVERS the shadowed span ====="
+# A second turn: its request must ship [the checkpoint][the rows after
+# covers_id] — NOT the rows the summary already replaced. If the in-turn
+# rows' durable ids were lost, covers_id would name a row short of the
+# span and the covered rows would come back (the audit's finding 2.1).
+$T send-keys -t gt "second turn" Enter
+sleep 6
+python3 - "$DUMP" <<'PYEOF2'
+import glob, json, os, sys
+dump = sys.argv[1]
+bodies = []
+for f in sorted(glob.glob(os.path.join(dump, "req-*.json")),
+                key=lambda p: int(p.rsplit("-", 1)[1].split(".")[0])):
+    try:
+        b = json.load(open(f))
+    except Exception:
+        continue
+    if not b.get("tools"):
+        continue
+    bodies.append((os.path.basename(f), b))
+if not bodies:
+    print("FAIL: no main requests captured")
+    raise SystemExit
+name, b = bodies[-1]
+msgs = b.get("messages", [])
+ck = [m for m in msgs if "<conversation-checkpoint>" in (m.get("content") or "")]
+old_rows = [m for m in msgs
+            if "gate 0 " in str(m.get("content") or "")]
+print("the last main request:", name, "messages:", len(msgs),
+      "checkpoints:", len(ck))
+print("PASS: one checkpoint, no shadowed row came back" if len(ck) == 1 and not old_rows
+      else "FAIL: checkpoints=%d shadowed-rows-returned=%d" % (len(ck), len(old_rows)))
+PYEOF2
 
 $T send-keys -t gt q
 sleep 1

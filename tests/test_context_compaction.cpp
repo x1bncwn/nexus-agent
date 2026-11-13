@@ -368,6 +368,37 @@ void test_compacted_shape_fits_under_the_ceiling() {
   CHECK(nexus::compactedShapeFits(0, 0, 0));         // no ceiling → no check
 }
 
+// The measurement anchor must be a REAL row: an anchor of 0 is "unknown"
+// (row ids start at 1), and treating it as a valid anchor made the floor
+// count the WHOLE history on top of the provider's count (the audit's
+// finding 2.2).
+void test_anchor_zero_is_not_a_measurement_anchor() {
+  std::vector<nexus::CompactionMsg> h;
+  h.push_back({1, "user", std::string(4000, 'a')});  // 1000 est tokens
+  h.push_back({2, "assistant", std::string(4000, 'b')});
+  CHECK(nexus::measuredOccupancy(50000, 0, h) == -1);   // no usable anchor
+  CHECK(nexus::measuredOccupancy(50000, -1, h) == -1);
+  CHECK(nexus::measuredOccupancy(50000, 2, h) == 50000);  // nothing appended
+}
+
+// The tail budget must never be ZERO: a zero budget means "keep the newest
+// row, summarize everything else" — a posture change driven by a config
+// value alone (the audit's finding 2.3).
+void test_keep_budget_is_never_zero() {
+  CHECK(nexus::compactionKeepTokens(8000, 8000) >= 1);   // the buffer = the window
+  CHECK(nexus::compactionKeepTokens(1000, 999) >= 1);
+  CHECK(nexus::compactionKeepTokens(0, 0) == 0);          // no window → no plan
+}
+
+// The gate's per-turn attempt budget: a refused or failed compaction must
+// not cost a blocking summarizer round-trip on EVERY request of the turn.
+void test_compaction_attempt_budget() {
+  CHECK(nexus::compactionAttemptAllowed(0, 2));
+  CHECK(nexus::compactionAttemptAllowed(1, 2));
+  CHECK(!nexus::compactionAttemptAllowed(2, 2));
+  CHECK(!nexus::compactionAttemptAllowed(5, 2));
+}
+
 }  // namespace
 
 /// trimCovered: the request-shape projection — rows with id STRICTLY
@@ -419,7 +450,10 @@ void test_measured_occupancy_floor() {
 
   // The floor = the measured count + the rows appended since the anchor.
   CHECK(nexus::measuredOccupancy(50000, 2, h) == 50000 + 1000);
-  CHECK(nexus::measuredOccupancy(50000, 0, h) == 50000 + 3000);
+  // An anchor of 0 is NOT a usable anchor (row ids start at 1): it used to
+  // mean "every row is newer", so the floor became the provider's count
+  // PLUS the whole history (the audit's finding, 2026-11-12).
+  CHECK(nexus::measuredOccupancy(50000, 0, h) == -1);
   CHECK(nexus::measuredOccupancy(50000, 3, h) == 50000);  // nothing appended
 }
 
@@ -488,12 +522,15 @@ int main() {
   test_tail_adjustment_never_eats_the_span();
   test_last_durable_row_id();
   test_compacted_shape_fits_under_the_ceiling();
+  test_anchor_zero_is_not_a_measurement_anchor();
+  test_keep_budget_is_never_zero();
+  test_compaction_attempt_budget();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) in test_context_compaction\n",
                  g_failures);
     return 1;
   }
-  std::printf("PASS: test_context_compaction (9+3 cases) — the count comment is cosmetic; test the suite is green\n");
+  std::printf("PASS: test_context_compaction — the planner\u2019s arithmetic and rules\n");
   return 0;
 }

@@ -18,7 +18,9 @@
 //     window. Compaction must NEVER fail a user-facing turn.
 //   - The summary rides as PLAIN TEXT in a user-role message — never JSON —
 //     so the model doesn't learn to mimic envelope shapes from its history.
-//   - the COMPACTION BUFFER (`reservedContextTokens`): the tokens kept free
+//   - the COMPACTION BUFFER (the config key is
+//     `inference.compaction_buffer_tokens`; the FIELD kept its old name,
+//     `reservedContextTokens`): the tokens kept free
 //     below the model's limit — the compaction fires at (window - buffer).
 //     0 = unset -> 15% of the window, minimum 16000 (opencode's shape,
 //     2026-11-11). The old shape also subtracted the pending reply's room
@@ -177,7 +179,10 @@ inline long long checkpointTokensEstimate(const std::string& summary) {
 inline long long measuredOccupancy(long long measuredTokens,
                                    long long anchorRowId,
                                    const std::vector<CompactionMsg>& history) {
-  if (measuredTokens < 0 || anchorRowId < 0) return -1;
+  // The anchor must be a REAL row: row ids start at 1, so 0 (and -1) mean
+  // "no usable anchor". Treating 0 as valid made the floor the provider's
+  // count PLUS the whole history (the audit's finding, 2026-11-12).
+  if (measuredTokens < 0 || anchorRowId <= 0) return -1;
   long long total = measuredTokens;
   for (const auto& m : history)
     if (m.id > anchorRowId) total += estimateTokens(m.content);
@@ -307,17 +312,30 @@ inline std::vector<CompactionMsg> composeCompactedShape(
   return shape;
 }
 
+/// The gate's per-turn attempt budget: a refused or failed compaction must
+/// not cost a blocking summarizer round-trip on EVERY request of the turn
+/// (the request object lives for the whole turn, so this is per turn).
+inline constexpr int kCompactionAttemptBudget = 2;
+
+inline bool compactionAttemptAllowed(int attempts, int budget) {
+  return attempts < budget;
+}
+
 /// The verbatim tail's TOKEN budget: the configured keep (opencode's
 /// `keep.tokens`) capped by the window's free space. The tail must fit
-/// INSIDE the buffer, or the compaction frees nothing — with a 4000-token
-/// window and a 15k tail, every message was "recent" and the compaction
-/// could never fire (the live e2e, 2026-11-12). Half the buffer, so the
-/// summary has room beside the tail.
+/// INSIDE the buffer, or the compaction frees nothing — with an 8K window
+/// and a 15k tail, every message was "recent" and the compaction could
+/// never fire (the live e2e, 2026-11-12). Half the buffer, so the summary
+/// has room beside the tail.
 inline long long compactionKeepTokens(long long window, long long bufferTokens) {
   if (window <= 0) return 0;
   const long long free = window - compactionCeiling(window, bufferTokens);
   if (free <= 0) return 0;
-  return std::min(kCompactionKeepTokens, free / 2);
+  // Never zero: a zero budget means "keep the newest row and summarize
+  // everything else" — a posture change driven by a config value alone
+  // (the audit's finding, 2026-11-12). One token still keeps the newest
+  // message (the walk always keeps it) without inverting the shape.
+  return std::max<long long>(1, std::min(kCompactionKeepTokens, free / 2));
 }
 
 /// The checkpoint's covers_id: the last DURABLE row the summary replaces.

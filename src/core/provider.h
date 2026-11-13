@@ -65,9 +65,6 @@ struct Provider {
   // endpoint in the providers pool advertise its own size (deepseek: 128k,
   // glm: 200k, etc.) instead of one global.
   long long maxContextTokens = 0;
-  // The compaction buffer (the tokens kept free below the limit).
-  // 0 = unset -> 15% of the window, minimum 16000 (opencode's shape).
-  long long reservedContextTokens = 0;
 
   // Thinking-mode control (NVIDIA NIM): when true, the request carries
   // "chat_template_kwargs": {"enable_thinking": false} so think-capable

@@ -15,6 +15,7 @@
 #include "model_catalog.h"
 #include "token_accounting.h"
 #include "tools/job_registry.h"
+#include "core/cpu_probe.hpp"
 #include "core/logger.hpp"
 #include <algorithm>
 #include <atomic>
@@ -1754,7 +1755,10 @@ void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
   // count, anchored to the newest history row this request shipped. The
   // next turn's compaction floor is this count + the rows appended since
   // (the chars/4 estimate alone under-counts dense text by ~28%).
-  if (in > 0 && anchorRowId >= 0 && !sessionId.empty()) {
+  // The anchor must be a REAL row (row ids start at 1): an anchor of 0
+  // stored a measurement whose floor counted the whole history on top of
+  // the provider's count (the audit's finding, 2026-11-12).
+  if (in > 0 && anchorRowId > 0 && !sessionId.empty()) {
     promptMeasurement_.promptTokens = in;
     promptMeasurement_.anchorRowId = anchorRowId;
     promptMeasurement_.sessionId = sessionId;
@@ -1960,6 +1964,13 @@ std::string LlamaClient::generate(const std::string& prompt) {
     // trigger too late — the next request then crossed the window and the
     // provider answered 400 (context_length).
     const long long occupancyFloor = measuredOccupancyFloor(effective);
+    // THE SYNC PATH (generate() — the SUBAGENT CHILD's turn) keeps its own
+    // inline compaction: once per turn (the async gate checks before every
+    // request), the old compacted-fail fallback (it ships plan.recent
+    // without a summary) and the uncalibrated gauge reset. The divergence
+    // is deliberate for now (the audit's finding 2.6) — unifying the two
+    // paths belongs to Phase 2, where the conversation comes from the
+    // event log instead of the table.
     auto plan = nexus::planCompaction(
         effective, cfg.maxContextTokens, cfg.reservedContextTokens,
         nexus::compactionKeepTokens(cfg.maxContextTokens,
@@ -3824,36 +3835,63 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   if (req.msgRowIds.size() > req.messages.size())
     req.msgRowIds.resize(req.messages.size());
 
-  // THE CONVERSATION (what the model sees), minus the system message and
-  // the checkpoint's summary: the summary reaches the summarizer as the
-  // consolidating update's `prev` — never twice.
-  std::vector<nexus::CompactionMsg> view;
-  view.reserve(req.messages.size());
-  for (std::size_t i = 1; i < req.messages.size(); ++i) {
-    if (static_cast<int>(i) == req.checkpointMsgIndex) continue;
-    const Json::Value& m = req.messages[Json::Value::ArrayIndex(i)];
-    if (!m.isObject()) continue;
-    nexus::CompactionMsg cm;
-    cm.id = req.msgRowIds[i];
-    cm.role = m.get("role", "user").asString();
-    cm.content = m.get("content", "").asString();
-    view.push_back(std::move(cm));
+  // THE INSTRUMENT (2026-11-12): the gate runs before EVERY request, on
+  // the dispatch loop's thread — its cost has to be MEASURED, not
+  // guessed. The probe covers the conversation view + the plan (the cheap
+  // part); the checkpoint read and the summarizer's round-trip have their
+  // own probes below.
+  nexus::CompactionPlan plan;
+  long long occupancyFloor = -1;  // the provider's measured baseline
+  {
+    cpu_probe::ScopeProbe probePlan("compaction_gate_plan");
+
+    // THE CONVERSATION (what the model sees), minus the system message and
+    // the checkpoint's summary: the summary reaches the summarizer as the
+    // consolidating update's `prev` — never twice.
+    std::vector<nexus::CompactionMsg> view;
+    view.reserve(req.messages.size());
+    for (std::size_t i = 1; i < req.messages.size(); ++i) {
+      if (static_cast<int>(i) == req.checkpointMsgIndex) continue;
+      const Json::Value& m = req.messages[Json::Value::ArrayIndex(i)];
+      if (!m.isObject()) continue;
+      nexus::CompactionMsg cm;
+      cm.id = req.msgRowIds[i];
+      cm.role = m.get("role", "user").asString();
+      cm.content = m.get("content", "").asString();
+      view.push_back(std::move(cm));
+    }
+    if (view.empty()) return false;
+
+    // THE OCCUPANCY: the provider's own count for the last request (the
+    // measured baseline, anchored to the last shipped row) + the rows
+    // appended since. The chars/4 estimate alone under-counts dense text.
+    occupancyFloor = measuredOccupancyFloor(view);
+    plan = nexus::planCompaction(
+        view, window, req.cfgSnap.reservedContextTokens,
+        nexus::compactionKeepTokens(window, req.cfgSnap.reservedContextTokens),
+        false, occupancyFloor);
   }
-  if (view.empty()) return false;
 
-  // THE OCCUPANCY: the provider's own count for the last request (the
-  // measured baseline, anchored to the last shipped row) + the rows
-  // appended since. The chars/4 estimate alone under-counts dense text.
-  const long long occupancyFloor = measuredOccupancyFloor(view);
-  auto plan = nexus::planCompaction(
-      view, window, req.cfgSnap.reservedContextTokens,
-      nexus::compactionKeepTokens(window, req.cfgSnap.reservedContextTokens),
-      false, occupancyFloor);
-
-  // The durable checkpoint (the consolidating update's `prev`).
+  // THE DURABLE CHECKPOINT (the consolidating update's `prev`). It is a
+  // SQLite query on the dispatch loop's thread — the probe measures it
+  // (compaction_gate_ckpt_read).
+  //
+  // MEASURED (2026-11-12, the audit's finding 2.7 — "two SQLite reads per
+  // request on the hot path"): the live probe reads 7 calls per turn
+  // (one per request — the history read is once per turn, in the first
+  // build) at 2.5-9.1 ms total, but the read's OWN cost is ~50-100 us:
+  // the outliers are WAL auto-checkpoints (fsyncs) that the tool round's
+  // WRITES pay anyway. A lazy read (only where the shape needs the
+  // checkpoint) drops the count to 5 per turn, and the wall-clock does
+  // not separate from the noise (2.1-6.7 ms). Not worth the extra
+  // branch — the read stays.
   nexus::ContextManager::CompactionRow ckpt;
-  const bool haveCkpt =
-      ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
+  bool haveCkpt = false;
+  {
+    cpu_probe::ScopeProbe probeCkpt("compaction_gate_ckpt_read");
+    haveCkpt =
+        ctxManager_ && ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
+  }
 
   if (!plan.needed) {
     // No compaction: the durable checkpoint's summary still ships (the
@@ -3874,7 +3912,8 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   // compaction used to cost a blocking summarizer round-trip on EVERY
   // request of the turn. The request object lives for the whole turn, so
   // this is a per-turn budget: it resets after a successful compaction.
-  if (req.compactionAttempts >= 2) {
+  if (!nexus::compactionAttemptAllowed(req.compactionAttempts,
+                                       kCompactionAttemptBudget)) {
     Logger::log("[compaction] skipped: the turn already spent its "
                 "compaction attempts (" +
                 std::to_string(req.compactionAttempts) + ")",
@@ -3899,8 +3938,13 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
     overflowMsgs.push_back(std::move(m));
   }
   const std::string prev = haveCkpt ? ckpt.summary : std::string();
-  std::string summary =
-      compactedHistorySummary(req.sessionIdSnap, overflowMsgs, prev);
+  std::string summary;
+  {
+    // The summarizer's round-trip BLOCKS the dispatch loop (the review's
+    // finding I6) — measure it: it is the operator-visible pause.
+    cpu_probe::ScopeProbe probeSumm("compaction_gate_summarize");
+    summary = compactedHistorySummary(req.sessionIdSnap, overflowMsgs, prev);
+  }
   long long before = nexus::checkpointTokensEstimate(prev);
   for (const auto& cm : plan.toSummarize)
     before += nexus::estimateTokens(cm.content);
@@ -3985,7 +4029,7 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   std::vector<long long> rebuiltIds;
   rebuilt.append(req.messages[0]);  // the system message, verbatim
   rebuiltIds.push_back(0);
-  long long anchor = -1;
+  long long anchor = -1;  // -1 = no durable row in the new shape
   for (const auto& cm : shape) {
     Json::Value m;
     m["role"] = cm.role;
@@ -3994,6 +4038,7 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
     rebuiltIds.push_back(cm.id);
     if (cm.id > anchor) anchor = cm.id;
   }
+  if (anchor < 0) anchor = -1;
   req.messages = std::move(rebuilt);
   req.msgRowIds = std::move(rebuiltIds);
   req.compactionAttempts = 0;  // a landed compaction refreshes the budget
