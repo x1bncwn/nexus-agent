@@ -3822,6 +3822,32 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
               Logger::INFO, "llama_client");
 }
 
+// The typed session log's writer (Phase 2, 2026-11-12). The payload's
+// surfaceOp goes FIRST for the surface events (the fold reads it with a
+// scanner that takes the first match).
+// The event payload's JSON (compact, no indentation — the log's rows are
+// read back and folded, not displayed).
+static std::string writeEventJson(const Json::Value& v) {
+  Json::StreamWriterBuilder w;
+  w["indentation"] = "";
+  return Json::writeString(w, v);
+}
+
+std::string LlamaClient::surfacePayload(const Json::Value& body) {
+  Json::StreamWriterBuilder w;
+  w["indentation"] = "";
+  return nexus::surfacePayload(Json::writeString(w, body));
+}
+
+void LlamaClient::appendEvent(const std::string& type,
+                              const std::string& dataJson) {
+  if (!ctxManager_ || currentSessionId_.empty()) return;
+  // The write is on the dispatch loop's thread (a WAL write ✓) — the probe
+  // measures it (the log's cost is the engine's cost).
+  cpu_probe::ScopeProbe probe("session_log_append");
+  ctxManager_->appendEvent(currentSessionId_, type, dataJson);
+}
+
 bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   if (req.messages.size() < 2) return false;
   const long long window = req.cfgSnap.maxContextTokens;
@@ -4308,6 +4334,25 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       req.messages.append(systemMsg);
       req.msgRowIds.push_back(0);  // the system message is not a db row
 
+      // THE TURN'S FIRST EVENT (Phase 2): turn/start, then the system
+      // message (the surface's node 0 — once per session: a system change
+      // is a REPLACEMENT, which lands with Phase 3's compaction on the
+      // fold), then the operator's prompt.
+      {
+        const long long turnId = nextTurnId();
+        req.turnId = turnId;
+        Json::Value t;
+        t["turn"] = Json::Int64(turnId);
+        appendEvent("turn/start", writeEventJson(t));
+        if (!ctxManager_ ||
+            !ctxManager_->hasEventType(req.sessionIdSnap, "system/message")) {
+          Json::Value s;
+          s["role"] = "system";
+          s["message"]["content"] = systemContent;
+          appendEvent("system/message", surfacePayload(s));
+        }
+      }
+
       bool shipped = false;
       if (req.cfgSnap.maxContextTokens > 0) {
         // THE DURABLE CHECKPOINT (the memory-system fixes plan, Task 4) —
@@ -4374,6 +4419,13 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         // them) — the occupancy inflated per tool round and the compaction
         // fired on every exchange (the review's finding, 2026-11-12).
         if (promptRowId > 0) req.promptAnchorRowId = promptRowId;
+        // THE PROMPT'S EVENT (Phase 2): the surface's user/message.
+        {
+          Json::Value u;
+          u["role"] = "user";
+          u["message"]["content"] = req.fullPrompt;
+          appendEvent("user/message", surfacePayload(u));
+        }
       }
 
       // Reset per-request tool-call + nudge state (on a fresh request these
@@ -4407,6 +4459,36 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // degrades to shipping the previous shape — compaction never fails a
     // turn.
     compactIfNeeded(req);
+
+    // THE REQUEST'S EVENTS (Phase 2): the step, the canonical envelope
+    // (request/header — the occupancy's anchor is matched by it) and the
+    // route (request/context). Log-only: the surface does not change.
+    {
+      const long long step = req.iteration + 1;
+      Json::Value s;
+      s["turn"] = Json::Int64(req.turnId);
+      s["step"] = Json::Int64(step);
+      appendEvent("step/start", writeEventJson(s));
+
+      Json::Value h;
+      h["config"] = req.cfgSnap.model + "|" +
+                    std::to_string(req.cfgSnap.maxContextTokens) + "|" +
+                    std::to_string(req.cfgSnap.temperature);
+      Json::Value names(Json::arrayValue);
+      if (req.tools.isArray())
+        for (const auto& t : req.tools)
+          names.append(
+              t.get("function", Json::Value()).get("name", "").asString());
+      h["tools"] = names;
+      appendEvent("request/header", writeEventJson(h));
+
+      Json::Value c;
+      c["provider"] = req.perRequestRotator
+                          ? req.perRequestRotator->currentProvider().name
+                          : "";
+      c["model"] = req.cfgSnap.model;
+      appendEvent("request/context", writeEventJson(c));
+    }
 
     // Arm the next HTTP attempt on the CURRENTLY-selected provider.
     // (on a 429 retry the rotator already advanced in AwaitingRetryBackoff.)
@@ -5183,6 +5265,45 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     resultsMsg["role"] = "user";
     std::string resultsBody;
 
+    // THE ROUND'S EVENTS (Phase 2): the assistant's reply (the surface's
+    // assistant/message) and one tool/call per requested call (log-only —
+    // the model's raw request).
+    {
+      Json::Value a;
+      a["turn"] = Json::Int64(req.turnId);
+      a["step"] = Json::Int64(req.iteration + 1);
+      a["role"] = "assistant";
+      a["message"]["content"] = extractReadableAssistantText(req.content);
+      appendEvent("assistant/message", surfacePayload(a));
+      for (const auto& e : entries) {
+        Json::Value c;
+        c["turn"] = Json::Int64(req.turnId);
+        c["step"] = Json::Int64(req.iteration + 1);
+        c["callId"] = e.call.id;
+        c["name"] = e.call.name;
+        Json::StreamWriterBuilder aw;
+        aw["indentation"] = "";
+        c["arguments"] =
+            e.call.args.isObject() ? Json::writeString(aw, e.call.args) : "";
+        appendEvent("tool/call", writeEventJson(c));
+      }
+    }
+
+    // The tool/result event for one call (the surface's tool/result — the
+    // native pairing lands with Phase 3).
+    auto appendToolResult = [&](const std::string& callId,
+                                const std::string& name,
+                                const std::string& result) {
+      Json::Value r;
+      r["turn"] = Json::Int64(req.turnId);
+      r["step"] = Json::Int64(req.iteration + 1);
+      r["message"]["role"] = "tool";
+      r["message"]["toolCallId"] = callId;
+      r["message"]["name"] = name;
+      r["message"]["content"] = result;
+      appendEvent("tool/result", surfacePayload(r));
+    };
+
     // Pass 2a: sequential (non-subagent) calls, envelope order.
     std::vector<ParsedEntry*> subagentEntries;
     for (auto& e : entries) {
@@ -5213,6 +5334,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       } else {
         std::tie(label, tool_result) = runOneCall(e.call, std::string(), e.idx);
       }
+      appendToolResult(e.call.id, e.call.name, tool_result);
       if (!resultsBody.empty()) resultsBody += "\n";
       resultsBody += "Tool result for " + label + ": " + tool_result;
     }
@@ -5296,6 +5418,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           const std::string body = byId.count(e->call.id)
                                        ? byId[e->call.id]
                                        : "Error: missing subagent result";
+          appendToolResult(e->call.id, "subagent", body);
           const std::string label =
               "subagent" + (e->call.id.empty() ? "" : " (id=" +
                                                        e->call.id + ")");
@@ -5312,6 +5435,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           std::string label, tool_result;
           std::tie(label, tool_result) =
               runOneCall(e->call, e->ok ? std::string() : e->err, e->idx);
+          appendToolResult(e->call.id, "subagent", tool_result);
           if (!resultsBody.empty()) resultsBody += "\n";
           resultsBody += "Tool result for " + label + ": " + tool_result;
         }
@@ -5766,6 +5890,21 @@ void LlamaClient::emitReplyAndLog(
     ctxManager_->addMessage(req.sessionIdSnap, assistantMessage);
     // No prune: let the db grow. The context bound is model-driven (token
     // budget at fetch time). See the rationale in generate().
+
+    // THE TURN'S LAST EVENTS (Phase 2): the assistant's final message
+    // (the surface's assistant/message) and the turn/end.
+    {
+      Json::Value a;
+      a["turn"] = Json::Int64(req.turnId);
+      a["step"] = Json::Int64(req.iteration + 1);
+      a["role"] = "assistant";
+      a["message"]["content"] = assistantMessage.content;
+      appendEvent("assistant/message", surfacePayload(a));
+      Json::Value e;
+      e["turn"] = Json::Int64(req.turnId);
+      e["reason"] = "complete";
+      appendEvent("turn/end", writeEventJson(e));
+    }
   }
 }
 

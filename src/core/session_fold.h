@@ -34,6 +34,15 @@ struct SessionEvent {
   long long ts = 0;
 };
 
+/// The surface event's payload: the `surfaceOp` FIRST, then the
+/// serialized body. jsoncpp sorts an object's own keys, so the op cannot
+/// be the body's first member — and the fold reads the FIRST match (a
+/// match inside the content must never shadow the real one).
+inline std::string surfacePayload(const std::string& bodyJson) {
+  if (bodyJson.size() < 2) return "{\"surfaceOp\":\"append\"}";
+  return "{\"surfaceOp\":\"append\"," + bodyJson.substr(1);
+}
+
 /// The surface's node: one event that survived the fold.
 struct SurfaceNode {
   long long seq = 0;

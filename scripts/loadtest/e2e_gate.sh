@@ -32,10 +32,12 @@ i=0; while [ "$i" -lt 10 ]; do
 done
 $T kill-server 2>/dev/null
 
-# A FRESH session (the loadtest DB only — never the production DB).
-rm -f scripts/loadtest/loadtest.db-wal scripts/loadtest/loadtest.db-shm
+# A FRESH session per run (the log accumulates — the assertion reads only
+# this run's session). The loadtest DB's rows are NOT deleted (its WAL
+# belongs to the live file).
+SESSION="gate-test-$(date +%s)"
 $T new-session -d -s gt -x 100 -y 34 \
-  "NEXUS_CPU_PROBE=1 LLAMA_DUMP_REQUEST_DIR=$DUMP ./build/nexus-agent --config scripts/loadtest/config.gate.json --session gate-test-1"
+  "NEXUS_CPU_PROBE=1 LLAMA_DUMP_REQUEST_DIR=$DUMP ./build/nexus-agent --config scripts/loadtest/config.gate.json --session $SESSION"
 sleep 5
 $T send-keys -t gt "grow the context until it compacts" Enter
 
@@ -161,6 +163,28 @@ print("the last main request:", name, "messages:", len(msgs),
       "checkpoints:", len(ck))
 print("PASS: one checkpoint, no shadowed row came back" if len(ck) == 1 and not old_rows
       else "FAIL: checkpoints=%d shadowed-rows-returned=%d" % (len(ck), len(old_rows)))
+PYEOF2
+
+echo "===== ASSERT 5: the typed log holds the turn's events ====="
+python3 - "$SESSION" <<'PYEOF2'
+import sqlite3, sys
+session = sys.argv[1]
+db = sqlite3.connect('file:scripts/loadtest/loadtest.db?mode=ro', uri=True)
+rows = db.execute(
+    "SELECT seq, type FROM session_events WHERE session_id = ? ORDER BY seq",
+    (session,)).fetchall()
+types = [t for _, t in rows]
+print("the log holds %d events" % len(rows))
+print("   ", types[:14], "..." if len(types) > 14 else "")
+want = ["turn/start", "system/message", "user/message", "step/start",
+        "request/header", "request/context", "assistant/message",
+        "tool/call", "tool/result", "turn/end"]
+missing = [w for w in want if w not in types]
+seqs = [s for s, _ in rows]
+print("PASS: the log holds the turn's events" if not missing
+      else "FAIL: missing %s" % missing)
+print("PASS: the seqs are contiguous from 0"
+      if seqs == list(range(len(seqs))) else "FAIL: the seqs are %s" % seqs[:8])
 PYEOF2
 
 $T send-keys -t gt q

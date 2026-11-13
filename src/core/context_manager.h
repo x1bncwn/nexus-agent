@@ -10,6 +10,7 @@
 // TIMESTAMP UNIT CONTRACT:
 // `timestamp` is unix epoch MILLISECONDS. Call sites rely on millis.
 
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -186,7 +187,6 @@ public:
   /// ✓ — two writers on one session cannot get the same seq ✓).
   long long appendEvent(const std::string& sessionId, const std::string& type,
                          const std::string& dataJson);
-
   /// The session's events in seq order. `fromSeq` skips the earlier ones
   /// (the fold streams the log ✓); `limit` 0 = all of them.
   std::vector<SessionEvent> getEvents(const std::string& sessionId,
@@ -194,6 +194,11 @@ public:
 
   /// Delete a session's events (the eraseSession cascade ✓).
   void eraseSessionEvents(const std::string& sessionId);
+
+  /// Does the session have an event of this type? (The system message is
+  /// logged ONCE per session ✓ — a system change is a replacement, which
+  /// lands with Phase 3's compaction on the fold.)
+  bool hasEventType(const std::string& sessionId, const std::string& type);
 
 
   // Delete the memory row AND all conversation rows for a session. The CLI
@@ -206,10 +211,18 @@ public:
   void touchSession(const std::string& sessionId);
 
  private:
+  /// The session's next seq (the allocation is once per session, not once
+  /// per event ✓ — the probe measured the MAX(seq) query at 633 us/event).
+  bool readNextSeq(const std::string& sessionId, long long& seq);
+  bool insertEvent(const std::string& sessionId, long long seq,
+                   const std::string& type, const std::string& dataJson,
+                   long long ts);
+
   std::string dbPath_;
   std::string protectedSessionId_;
   sqlite3* db_ = nullptr;
   std::mutex dbMutex_;
+  std::map<std::string, long long> nextSeq_;
 };
 
 }  // namespace nexus

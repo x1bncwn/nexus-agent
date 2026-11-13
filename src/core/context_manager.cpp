@@ -4,6 +4,8 @@
 #include <ctime>
 #include <iostream>
 
+#include "core/cpu_probe.hpp"
+
 namespace nexus {
 
 namespace {
@@ -519,22 +521,61 @@ long long ContextManager::appendEvent(const std::string& sessionId,
   std::lock_guard<std::mutex> lock(dbMutex_);
   if (!db_ || sessionId.empty()) return 0;
   const long long ts = nowMs();
-  // The next seq: the session's max seq + 1 (0 when the session has none).
-  sqlite3_stmt* stmt = nullptr;
-  long long seq = 0;
-  const char* seqSql =
-      "SELECT COALESCE(MAX(seq), -1) + 1 FROM session_events WHERE session_id = ?;";
-  if (sqlite3_prepare_v2(db_, seqSql, -1, &stmt, nullptr) == SQLITE_OK) {
-    sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-      seq = sqlite3_column_int64(stmt, 0);
-    sqlite3_finalize(stmt);
+  // THE NEXT SEQ: cached per session — the allocation happens ONCE per
+  // session, not once per event (the probe: the MAX(seq) query cost 633 us
+  // per event ✗ — it is a WAL read on the dispatch loop's thread).
+  //
+  // Another writer on the same session (the documented 2-writer posture)
+  // can still take a seq: the INSERT's PRIMARY KEY conflict is the
+  // backstop — the conflict path re-reads the max and retries once ✓.
+  long long seq = -1;
+  const auto cached = nextSeq_.find(sessionId);
+  if (cached != nextSeq_.end()) {
+    seq = cached->second;
+  } else if (!readNextSeq(sessionId, seq)) {
+    return 0;
   }
-  const char* insSql =
+  {
+    cpu_probe::ScopeProbe probe("log_append_insert");
+    if (!insertEvent(sessionId, seq, type, dataJson, ts)) {
+      // The conflict (another writer took the seq) or a failure: re-read
+      // the max and try once more.
+      if (!readNextSeq(sessionId, seq)) return 0;
+      if (!insertEvent(sessionId, seq, type, dataJson, ts)) return 0;
+    }
+  }
+  nextSeq_[sessionId] = seq + 1;
+  // NO session touch here: the history's own writes already move the
+  // session's recency (addMessage's inline upsert ✓), and a second write
+  // per event cost another fsync (the probe: 2.0 ms ✗).
+  return seq;
+}
+
+bool ContextManager::readNextSeq(const std::string& sessionId, long long& seq) {
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT COALESCE(MAX(seq), -1) + 1 FROM session_events WHERE session_id = ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  bool ok = false;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    seq = sqlite3_column_int64(stmt, 0);
+    ok = true;
+  }
+  sqlite3_finalize(stmt);
+  return ok;
+}
+
+bool ContextManager::insertEvent(const std::string& sessionId, long long seq,
+                                 const std::string& type,
+                                 const std::string& dataJson, long long ts) {
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
       "INSERT INTO session_events (session_id, seq, type, data, ts)"
       " VALUES (?, ?, ?, ?, ?);";
-  if (sqlite3_prepare_v2(db_, insSql, -1, &stmt, nullptr) != SQLITE_OK)
-    return 0;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return false;
   sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_int64(stmt, 2, seq);
   sqlite3_bind_text(stmt, 3, type.c_str(), -1, SQLITE_TRANSIENT);
@@ -542,21 +583,7 @@ long long ContextManager::appendEvent(const std::string& sessionId,
   sqlite3_bind_int64(stmt, 5, ts);
   const int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
-  if (rc != SQLITE_DONE) return 0;
-  // The session's recency moves with its log (the /sessions list reads it).
-  // INLINE (the lock is held — touchSession() would deadlock on it).
-  const char* touchSql =
-      "INSERT INTO sessions (session_id, created_at, last_used)"
-      " VALUES (?, ?, ?)"
-      " ON CONFLICT(session_id) DO UPDATE SET last_used = excluded.last_used;";
-  if (sqlite3_prepare_v2(db_, touchSql, -1, &stmt, nullptr) == SQLITE_OK) {
-    sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, ts);
-    sqlite3_bind_int64(stmt, 3, ts);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-  }
-  return seq;
+  return rc == SQLITE_DONE;
 }
 
 std::vector<SessionEvent> ContextManager::getEvents(const std::string& sessionId,
@@ -587,8 +614,23 @@ std::vector<SessionEvent> ContextManager::getEvents(const std::string& sessionId
   return out;
 }
 
-void ContextManager::eraseSessionEvents(const std::string& sessionId) {
+bool ContextManager::hasEventType(const std::string& sessionId,
+                                  const std::string& type) {
   std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_) return false;
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT 1 FROM session_events WHERE session_id = ? AND type = ? LIMIT 1;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, type.c_str(), -1, SQLITE_TRANSIENT);
+  const bool found = sqlite3_step(stmt) == SQLITE_ROW;
+  sqlite3_finalize(stmt);
+  return found;
+}
+
+void ContextManager::eraseSessionEvents(const std::string& sessionId) {  std::lock_guard<std::mutex> lock(dbMutex_);
   if (!db_) return;
   sqlite3_stmt* stmt = nullptr;
   const char* sql = "DELETE FROM session_events WHERE session_id = ?;";

@@ -777,6 +777,8 @@ private:
     // cost a blocking summarizer round-trip on EVERY request of the turn.
     // Reset when a compaction lands.
     int compactionAttempts = 0;
+    // The turn's ordinal in the log (the turn id every event carries ✓).
+    long long turnId = 0;
     Json::Value responseFormatSnap;   // snapshot taken at request entry
     // build_request_body.h keeps `tools` + `sendToolChoice` on its
     // signature for caller API stability but ignores both under the
@@ -939,6 +941,28 @@ private:
   /// Worker-thread only (it runs on the dispatch loop's thread). Returns
   /// true when the request's shape changed.
   bool compactIfNeeded(InflightRequest& req);
+
+  /**
+   * Append one typed event to the current session's log (Phase 2).
+   *
+   * The payload's `surfaceOp` goes FIRST for the surface events — the
+   * fold reads it with a scanner that takes the first match (so a match
+   * inside the content can never shadow the real one).
+   *
+   * No-op without a context manager or without a session ✓.
+   */
+  void appendEvent(const std::string& type, const std::string& dataJson);
+
+  /// The surface event's payload: the surfaceOp first, then the body. The
+  /// op goes FIRST because the fold reads it with a scanner that takes the
+  /// first match (jsoncpp sorts the keys, so it cannot be the body's own
+  /// first member).
+  static std::string surfacePayload(const Json::Value& body);
+
+  /// The turn's ordinal in the log (the turn id every event carries).
+  long long nextTurnId() { return ++turnCounter_; }
+
+  std::atomic<long long> turnCounter_{0};
 
   bool stepInflight(InflightRequest& req);
 
