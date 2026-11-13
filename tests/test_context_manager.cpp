@@ -137,6 +137,32 @@ int main() {
     CHECK(ctx.getHistory("memtest", 10).empty());
   }
 
+  // The TYPED LOG (Phase 2): append-only, contiguous seqs per session, the
+  // payload round-trips, and the events read back in seq order.
+  {
+    nexus::ContextManager ctx(dir + "/log.db");
+    const long long s1 = ctx.appendEvent("s1", "user/message", "{\"role\":\"user\"}");
+    const long long s2 =
+        ctx.appendEvent("s1", "assistant/message", "{\"role\":\"assistant\"}");
+    const long long other = ctx.appendEvent("s2", "user/message", "{}");
+    CHECK(s1 == 0);     // the seqs start at 0
+    CHECK(s2 == 1);     // contiguous per session
+    CHECK(other == 0);  // a different session numbers from 0
+    auto evs = ctx.getEvents("s1");
+    CHECK(evs.size() == 2);
+    CHECK(evs[0].type == "user/message");
+    CHECK(evs[1].type == "assistant/message");
+    CHECK(evs[1].data.find("assistant") != std::string::npos);
+    CHECK(evs[0].ts > 0);
+    // The read is incremental (the fold streams the log).
+    auto tail = ctx.getEvents("s1", /*fromSeq=*/1);
+    CHECK(tail.size() == 1 && tail[0].seq == 1);
+    // The cascade: the session's events die with the session.
+    ctx.eraseSessionEvents("s1");
+    CHECK(ctx.getEvents("s1").empty());
+    CHECK(ctx.getEvents("s2").size() == 1);  // another session is untouched
+  }
+
   std::filesystem::remove_all(dir);
   if (failures == 0) std::printf("context_manager tests PASSED\n");
   return failures == 0 ? 0 : 1;

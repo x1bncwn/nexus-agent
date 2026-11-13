@@ -90,6 +90,21 @@ ContextManager::ContextManager(const std::string& dbPath,
       "  ts INTEGER NOT NULL,"         // epoch ms (ordering audit only)
       "  PRIMARY KEY (session_id, seq)"
       ");"
+      // session_events: THE TYPED SESSION LOG (Phase 2, 2026-11-12). The
+      // session's durable record: one row per event, append-only, the seqs
+      // contiguous per session (dsh's SessionSeq). The model's context is a
+      // FOLD over this log (the surface); conversation_history stays the
+      // legacy table (the backfill's source) until the readers move over.
+      "CREATE TABLE IF NOT EXISTS session_events ("
+      "  session_id TEXT NOT NULL,"
+      "  seq INTEGER NOT NULL,"          // 0,1,2,... contiguous per session
+      "  type TEXT NOT NULL,"             // the vocabulary (user/message, ...)
+      "  data TEXT NOT NULL,"             // JSON: the kind-specific payload
+      "  ts INTEGER NOT NULL,"            // epoch ms (ordering audit only)
+      "  PRIMARY KEY (session_id, seq)"
+      ");"
+      "CREATE INDEX IF NOT EXISTS idx_session_events_type"
+      " ON session_events(session_id, type);"
       // compactions: the durable context checkpoint (design:
       // plans/2026-10-25-memory-system-fixes.md). One row per COMPLETED
       // compaction, append-only; latest rowid wins. `covers_id` is the
@@ -492,6 +507,95 @@ bool ContextManager::recordCompaction(const std::string& sessionId,
   const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
   sqlite3_finalize(stmt);
   return ok;
+}
+
+// The typed session log's append (Phase 2, 2026-11-12). The seq is the
+// next contiguous number for the session, allocated under the DB lock —
+// two writers on one session (the documented 2-writer posture: this agent
+// + the MCP serve host) therefore never get the same seq.
+long long ContextManager::appendEvent(const std::string& sessionId,
+                                      const std::string& type,
+                                      const std::string& dataJson) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_ || sessionId.empty()) return 0;
+  const long long ts = nowMs();
+  // The next seq: the session's max seq + 1 (0 when the session has none).
+  sqlite3_stmt* stmt = nullptr;
+  long long seq = 0;
+  const char* seqSql =
+      "SELECT COALESCE(MAX(seq), -1) + 1 FROM session_events WHERE session_id = ?;";
+  if (sqlite3_prepare_v2(db_, seqSql, -1, &stmt, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) == SQLITE_ROW)
+      seq = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+  }
+  const char* insSql =
+      "INSERT INTO session_events (session_id, seq, type, data, ts)"
+      " VALUES (?, ?, ?, ?, ?);";
+  if (sqlite3_prepare_v2(db_, insSql, -1, &stmt, nullptr) != SQLITE_OK)
+    return 0;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 2, seq);
+  sqlite3_bind_text(stmt, 3, type.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 4, dataJson.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 5, ts);
+  const int rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) return 0;
+  // The session's recency moves with its log (the /sessions list reads it).
+  // INLINE (the lock is held — touchSession() would deadlock on it).
+  const char* touchSql =
+      "INSERT INTO sessions (session_id, created_at, last_used)"
+      " VALUES (?, ?, ?)"
+      " ON CONFLICT(session_id) DO UPDATE SET last_used = excluded.last_used;";
+  if (sqlite3_prepare_v2(db_, touchSql, -1, &stmt, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, ts);
+    sqlite3_bind_int64(stmt, 3, ts);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+  }
+  return seq;
+}
+
+std::vector<SessionEvent> ContextManager::getEvents(const std::string& sessionId,
+                                                     long long fromSeq,
+                                                     int limit) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  std::vector<SessionEvent> out;
+  if (!db_) return out;
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT seq, type, data, ts FROM session_events"
+      " WHERE session_id = ? AND seq >= ? ORDER BY seq ASC";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int64(stmt, 2, fromSeq);
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    if (limit > 0 && static_cast<int>(out.size()) >= limit) break;
+    SessionEvent ev;
+    ev.seq = sqlite3_column_int64(stmt, 0);
+    const unsigned char* t = sqlite3_column_text(stmt, 1);
+    ev.type = t ? reinterpret_cast<const char*>(t) : "";
+    const unsigned char* d = sqlite3_column_text(stmt, 2);
+    ev.data = d ? reinterpret_cast<const char*>(d) : "";
+    ev.ts = sqlite3_column_int64(stmt, 3);
+    out.push_back(std::move(ev));
+  }
+  sqlite3_finalize(stmt);
+  return out;
+}
+
+void ContextManager::eraseSessionEvents(const std::string& sessionId) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_) return;
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = "DELETE FROM session_events WHERE session_id = ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return;
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
 }
 
 bool ContextManager::latestCompaction(const std::string& sessionId,

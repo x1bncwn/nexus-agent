@@ -16,6 +16,8 @@
 
 #include <sqlite3.h>
 
+#include "core/session_fold.h"  // the typed event shape (dependency-free)
+
 namespace nexus {
 
 struct Message {
@@ -165,6 +167,33 @@ public:
   /// The newest checkpoint for the session (by rowid — insertion order).
   /// False when the session has none.
   bool latestCompaction(const std::string& sessionId, CompactionRow& out);
+
+  /**
+   * The typed session log (Phase 2, 2026-11-12).
+   *
+   * The session's durable record becomes a TYPED EVENT LOG: one row per
+   * event, append-only, with the seqs contiguous per session (dsh's
+   * SessionSeq). The model's context is a FOLD over this log (the
+   * surface) — the legacy conversation_history table is the backfill's
+   * source, not the model's view.
+   *
+   * The event shape lives in core/session_fold.h (dependency-free ✓ — the
+   * fold is pure logic and must not pull SQLite).
+   */
+
+  /// Append one event; returns its seq (0 on failure). The seq is the
+  /// next contiguous number for the session (allocated under the DB lock
+  /// ✓ — two writers on one session cannot get the same seq ✓).
+  long long appendEvent(const std::string& sessionId, const std::string& type,
+                         const std::string& dataJson);
+
+  /// The session's events in seq order. `fromSeq` skips the earlier ones
+  /// (the fold streams the log ✓); `limit` 0 = all of them.
+  std::vector<SessionEvent> getEvents(const std::string& sessionId,
+                                      long long fromSeq = 0, int limit = 0);
+
+  /// Delete a session's events (the eraseSession cascade ✓).
+  void eraseSessionEvents(const std::string& sessionId);
 
 
   // Delete the memory row AND all conversation rows for a session. The CLI
