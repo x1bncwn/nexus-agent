@@ -16,6 +16,7 @@
 //     assistant's tool calls stay with their results.
 //  8. buildCompactionPrompt carries every row and demands plain prose.
 #include "context_compaction.h"
+#include "session_fold.h"
 
 #include <cstdio>
 #include <string>
@@ -397,6 +398,57 @@ void test_compaction_attempt_budget() {
   CHECK(nexus::compactionAttemptAllowed(1, 2));
   CHECK(!nexus::compactionAttemptAllowed(2, 2));
   CHECK(!nexus::compactionAttemptAllowed(5, 2));
+}
+
+// The compaction's span: the OLDEST surface nodes, leaving the newest
+// keepTokens worth of conversation verbatim. The system node is NEVER in
+// the span (it is the stable prefix — the replacement must not shadow it).
+void test_span_comes_from_the_surface() {
+  std::vector<nexus::SurfaceNode> surface;
+  surface.push_back(
+      {0, "system/message", "{\"message\":{\"content\":\"SYS\"}}"});
+  surface.push_back(
+      {1, "user/message", "{\"message\":{\"content\":\"old question\"}}"});
+  surface.push_back(
+      {2, "assistant/message", "{\"message\":{\"content\":\"old answer\"}}"});
+  surface.push_back(
+      {3, "user/message", "{\"message\":{\"content\":\"recent question\"}}"});
+  // The content's estimated size, index-aligned with the surface ✓ (the
+  // caller reads it out of the payload ✓): "old question" is 3 tokens,
+  // "old answer" 2, "recent question" 3.
+  const std::vector<long long> tokens = {0, 3, 2, 3};
+  auto span = nexus::selectCompactionSpan(surface, tokens, /*keepTokens=*/3);
+  CHECK(span.size() == 2);   // the tail is the newest message (3 tokens ✓)
+  CHECK(span[0].seq == 1);
+  CHECK(span[1].seq == 2);
+  CHECK(span[0].seq != 0);  // the system node is never in the span ✓
+}
+
+// A surface that is all tail -> no span (nothing to summarize ✓).
+void test_span_is_empty_when_everything_fits() {
+  std::vector<nexus::SurfaceNode> surface;
+  surface.push_back(
+      {0, "system/message", "{\"message\":{\"content\":\"SYS\"}}"});
+  surface.push_back(
+      {1, "user/message", "{\"message\":{\"content\":\"hi\"}}"});
+  const std::vector<long long> tokens = {0, 0};
+  CHECK(nexus::selectCompactionSpan(surface, tokens, /*keepTokens=*/1000)
+            .empty());
+}
+
+// The span's boundaries are the replacement's range: the FIRST shadowed
+// seq and the LAST one (the fold's replace needs both ✓).
+void test_span_reports_its_range() {
+  std::vector<nexus::SurfaceNode> surface;
+  surface.push_back({0, "system/message", "{}"});
+  surface.push_back({1, "user/message", "{\"message\":{\"content\":\"one\"}}"});
+  surface.push_back({2, "assistant/message", "{\"message\":{\"content\":\"two\"}}"});
+  surface.push_back({3, "user/message", "{\"message\":{\"content\":\"three\"}}"});
+  const std::vector<long long> tokens = {0, 1, 1, 2};
+  auto span = nexus::selectCompactionSpan(surface, tokens, /*keepTokens=*/1);
+  CHECK(span.size() == 2);
+  CHECK(!span.empty() && span.front().seq == 1);
+  CHECK(!span.empty() && span.back().seq == 2);
 }
 
 }  // namespace

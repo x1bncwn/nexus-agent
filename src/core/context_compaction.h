@@ -34,6 +34,8 @@
 #include <string>
 #include <vector>
 
+#include "session_fold.h"  // the surface's node (the span selector)
+
 namespace nexus {
 
 // Internal engine constants (NOT operator knobs — the operator sets only the
@@ -360,6 +362,36 @@ inline bool compactedShapeFits(long long summaryTokens, long long tailTokens,
                                long long ceiling) {
   if (ceiling <= 0) return true;
   return summaryTokens + tailTokens <= ceiling;
+}
+
+/// The compaction's span over the SURFACE (Phase 3): the oldest
+/// conversation nodes, leaving the newest `keepTokens` worth verbatim.
+///
+/// `nodeTokens` holds each node's estimated size (index-aligned with
+/// `surface` ✓ — the caller reads the content out of the payload ✓, so the
+/// estimate is the CONTENT's, not the JSON's ✓).
+///
+/// The system node (the surface's first) is NEVER in the span: the
+/// replacement must not shadow the stable prefix ✓.
+inline std::vector<SurfaceNode> selectCompactionSpan(
+    const std::vector<SurfaceNode>& surface,
+    const std::vector<long long>& nodeTokens, long long keepTokens) {
+  std::vector<SurfaceNode> span;
+  if (surface.size() < 2) return span;  // the system node alone
+  // The tail: the newest nodes within the budget (the newest node is
+  // always kept ✓ — the same rule the planner's tail follows ✓).
+  std::size_t tailStart = surface.size();
+  long long tailTokens = 0;
+  while (tailStart > 1) {  // never past the system node ✓
+    const long long cost =
+        tailStart < nodeTokens.size() ? nodeTokens[tailStart - 1] : 0;
+    if (tailStart < surface.size() && tailTokens + cost > keepTokens) break;
+    tailTokens += cost;
+    --tailStart;
+  }
+  // The span: everything between the system node and the tail.
+  for (std::size_t i = 1; i < tailStart; ++i) span.push_back(surface[i]);
+  return span;
 }
 
 /// The context gauge after a compaction: the compacted shape's raw estimate
