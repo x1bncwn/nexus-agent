@@ -5289,17 +5289,15 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
     }
 
-    // The tool/result event for one call (the surface's tool/result — the
-    // native pairing lands with Phase 3).
-    auto appendToolResult = [&](const std::string& callId,
-                                const std::string& name,
-                                const std::string& result) {
+    // The tool/result events for the round: the SAME folded text the
+    // legacy history row carries ("Tool results:\n...\nPlease use these
+    // results..." ✓) so the migrated shape is identical to the legacy one
+    // (Phase 3's native pairing replaces it with role=tool messages ✓).
+    auto appendToolResult = [&](const std::string& result) {
       Json::Value r;
       r["turn"] = Json::Int64(req.turnId);
       r["step"] = Json::Int64(req.iteration + 1);
       r["message"]["role"] = "tool";
-      r["message"]["toolCallId"] = callId;
-      r["message"]["name"] = name;
       r["message"]["content"] = result;
       appendEvent("tool/result", surfacePayload(r));
     };
@@ -5334,7 +5332,6 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       } else {
         std::tie(label, tool_result) = runOneCall(e.call, std::string(), e.idx);
       }
-      appendToolResult(e.call.id, e.call.name, tool_result);
       if (!resultsBody.empty()) resultsBody += "\n";
       resultsBody += "Tool result for " + label + ": " + tool_result;
     }
@@ -5418,7 +5415,6 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           const std::string body = byId.count(e->call.id)
                                        ? byId[e->call.id]
                                        : "Error: missing subagent result";
-          appendToolResult(e->call.id, "subagent", body);
           const std::string label =
               "subagent" + (e->call.id.empty() ? "" : " (id=" +
                                                        e->call.id + ")");
@@ -5435,7 +5431,6 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           std::string label, tool_result;
           std::tie(label, tool_result) =
               runOneCall(e->call, e->ok ? std::string() : e->err, e->idx);
-          appendToolResult(e->call.id, "subagent", tool_result);
           if (!resultsBody.empty()) resultsBody += "\n";
           resultsBody += "Tool result for " + label + ": " + tool_result;
         }
@@ -5483,6 +5478,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         "\nPlease use these results to answer the user.";
     req.messages.append(resultsMsg);
     req.msgRowIds.push_back(0);
+    // The round's tool/result event (the folded text ✓ — the shape the
+    // legacy row had ✓; Phase 3's native pairing replaces it ✓).
+    appendToolResult(resultsMsg["content"].asString());
 
     // REAL-TIME history (2026-10-13, the interrupt memory hole): persist
     // the completed tool round the moment it lands — the rows mirror the

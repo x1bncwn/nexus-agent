@@ -1,0 +1,76 @@
+// The typed session log's PROJECTION (Phase 2, 2026-11-12): the surface ->
+// the provider's messages.
+//
+// The surface's nodes become the messages the request ships, in order: the
+// system node first (the stable prefix), then the operator's messages, the
+// assistant's replies and the tool results.
+#include "core/session_projection.h"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(cond)                                                    \
+  do {                                                                 \
+    if (!(cond)) {                                                     \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+      ++failures;                                                      \
+    }                                                                  \
+  } while (0)
+
+int main() {
+  nexus::FoldResult f;
+  f.nodes.push_back({0, "system/message",
+                     "{\"role\":\"system\",\"message\":{\"content\":\"SYS\"}}"});
+  f.nodes.push_back({1, "user/message",
+                     "{\"role\":\"user\",\"message\":{\"content\":\"U\"}}"});
+  f.nodes.push_back({2, "assistant/message",
+                     "{\"role\":\"assistant\",\"message\":{\"content\":\"A\"}}"});
+  f.nodes.push_back({3, "tool/result",
+                     "{\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\","
+                     "\"content\":\"R\"}}"});
+  auto msgs = nexus::projectSurface(f);
+  CHECK(msgs.size() == 4);
+  if (msgs.size() == 4) {
+    CHECK(msgs[0].role == "system" && msgs[0].content == "SYS");
+    CHECK(msgs[1].role == "user" && msgs[1].content == "U");
+    CHECK(msgs[2].role == "assistant" && msgs[2].content == "A");
+    // INTERIM: the tool result rides as the folded user row (Phase 3's
+    // native pairing makes it role=tool).
+    CHECK(msgs[3].role == "user");
+    CHECK(msgs[3].content == "R");
+    CHECK(msgs[3].toolCallId == "c1");
+  }
+
+  // The assistant's tool-call blocks (the native transport's entries).
+  {
+    nexus::FoldResult g;
+    g.nodes.push_back({0, "assistant/message",
+                       "{\"role\":\"assistant\",\"message\":{\"content\":["
+                       "{\"type\":\"text\",\"text\":\"calling\"},"
+                       "{\"toolCall\":{\"id\":\"c1\",\"name\":\"shell\"}}]}}"});
+    auto m = nexus::projectSurface(g);
+    CHECK(m.size() == 1);
+    if (m.size() == 1) {
+      CHECK(m[0].content == "calling");
+      CHECK(m[0].toolCalls.find("c1") != std::string::npos);
+    }
+  }
+
+  // A developer message (the settle notice's type) keeps its role.
+  {
+    nexus::FoldResult h;
+    h.nodes.push_back({0, "developer/message",
+                       "{\"role\":\"developer\",\"message\":{\"content\":\"NOTICE\"}}"});
+    auto m = nexus::projectSurface(h);
+    CHECK(m.size() == 1);
+    if (m.size() == 1) {
+      CHECK(m[0].role == "developer");
+      CHECK(m[0].content == "NOTICE");
+    }
+  }
+
+  if (failures == 0) std::printf("PASS: test_session_projection\n");
+  return failures == 0 ? 0 : 1;
+}
