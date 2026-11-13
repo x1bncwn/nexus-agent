@@ -36,11 +36,50 @@ int main() {
     CHECK(msgs[0].role == "system" && msgs[0].content == "SYS");
     CHECK(msgs[1].role == "user" && msgs[1].content == "U");
     CHECK(msgs[2].role == "assistant" && msgs[2].content == "A");
-    // The tool result is a role=tool message with its call id (the
-    // pairing ✓ — Phase 3 replaced the interim folded user row).
-    CHECK(msgs[3].role == "tool");
+    // The tool result is UNPAIRED (the assistant above carries no tool
+    // calls ✓) — so it rides as the folded user row ✓ (the legacy shape
+    // ✓). A role=tool message without its assistant's tool_calls is
+    // INVALID for the provider (HTTP 400 ✓ — the live defect ✓).
+    CHECK(msgs[3].role == "user");
     CHECK(msgs[3].content == "R");
-    CHECK(msgs[3].toolCallId == "c1");
+    CHECK(msgs[3].toolCallId.empty());
+  }
+
+  // THE PAIRING GUARD: a tool result whose call id is NOT in the
+  // preceding assistant's tool_calls rides as the folded user row ✓
+  // (the provider rejects an orphan tool message ✓).
+  {
+    nexus::FoldResult g;
+    g.nodes.push_back({0, "assistant/message",
+                       "{\"role\":\"assistant\",\"message\":{\"content\":["
+                       "{\"type\":\"text\",\"text\":\"calling\"},"
+                       "{\"toolCall\":{\"id\":\"c9\",\"name\":\"shell\"}}]}}"});
+    g.nodes.push_back({1, "tool/result",
+                       "{\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\","
+                       "\"content\":\"R\"}}"});
+    auto m = nexus::projectSurface(g);
+    CHECK(m.size() == 2);
+    if (m.size() == 2) {
+      CHECK(m[0].role == "assistant");
+      CHECK(m[1].role == "user");   // the ids do not match ✓
+      CHECK(m[1].content == "R");
+      CHECK(m[1].toolCallId.empty());
+    }
+  }
+
+  // THE BACKFILLED tool result (the legacy rows carry no call id ✓): the
+  // folded user row ✓ (the legacy shape ✓).
+  {
+    nexus::FoldResult h;
+    h.nodes.push_back({0, "tool/result",
+                       "{\"message\":{\"role\":\"tool\",\"toolCallId\":\"\","
+                       "\"content\":\"Tool results:\\n...\"}}"});
+    auto m = nexus::projectSurface(h);
+    CHECK(m.size() == 1);
+    if (m.size() == 1) {
+      CHECK(m[0].role == "user");
+      CHECK(m[0].toolCallId.empty());
+    }
   }
 
   // The assistant's tool-call blocks (the native transport's entries).

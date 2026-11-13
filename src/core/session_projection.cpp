@@ -50,6 +50,38 @@ std::string toolCallsOf(const Json::Value& payload) {
   return Json::writeString(w, calls);
 }
 
+/// Does the assistant's tool-call array carry a call with this id? The
+/// PAIRING GUARD: a `role=tool` message is only valid when the assistant
+/// message that precedes it declares the matching tool call (the
+/// provider's rule ✓ — an orphan tool message is an HTTP 400 ✓).
+bool assistantCallsId(const std::string& toolCallsJson,
+                      const std::string& callId) {
+  if (toolCallsJson.empty() || callId.empty()) return false;
+  Json::CharReaderBuilder reader;
+  Json::Value calls;
+  std::string errs;
+  std::istringstream stream(toolCallsJson);
+  if (!Json::parseFromStream(reader, stream, &calls, &errs)) return false;
+  if (!calls.isArray()) return false;
+  for (const auto& call : calls) {
+    if (call.isObject() && call.isMember("id") &&
+        call["id"].asString() == callId)
+      return true;
+  }
+  return false;
+}
+
+/// The nearest preceding ASSISTANT message (the tool messages between it
+/// and this result are skipped ✓ — parallel calls share one assistant ✓).
+const ProjectedMessage* pairingAssistant(
+    const std::vector<ProjectedMessage>& out) {
+  for (auto it = out.rbegin(); it != out.rend(); ++it) {
+    if (it->role == "assistant") return &(*it);
+    if (it->role != "tool") return nullptr;  // a user/system row ends the pairing
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 std::vector<ProjectedMessage> projectSurface(const FoldResult& fold) {
@@ -70,12 +102,27 @@ std::vector<ProjectedMessage> projectSurface(const FoldResult& fold) {
       // THE PAIRING (Phase 3): the result is a role=tool message with its
       // tool_call_id — the model sees its own call and the answer (the
       // legacy folded rows could not express that ✓).
-      m.role = "tool";
+      //
+      // THE GUARD: only when the preceding assistant DECLARES that call ✓
+      // — the provider rejects an orphan tool message (HTTP 400 ✓ — the
+      // live defect ✓). An unpaired result (a backfilled legacy row ✓, an
+      // event written before the native pairing ✓) rides as the folded
+      // user row instead ✓ — the legacy shape ✓ — so the request stays
+      // VALID ✓.
       const Json::Value& msg = payload.isMember("message") ? payload["message"]
                                                             : payload;
+      const std::string callId =
+          msg.isMember("toolCallId") ? msg["toolCallId"].asString() : "";
+      const ProjectedMessage* assistant = pairingAssistant(out);
+      const bool paired =
+          assistant && assistantCallsId(assistant->toolCalls, callId);
+      if (paired) {
+        m.role = "tool";
+        m.toolCallId = callId;
+      } else {
+        m.role = "user";
+      }
       m.content = contentOf(payload);
-      if (msg.isMember("toolCallId"))
-        m.toolCallId = msg["toolCallId"].asString();
       if (msg.isMember("name")) m.name = msg["name"].asString();
     } else if (node.type == "system/message") {
       m.role = "system";
