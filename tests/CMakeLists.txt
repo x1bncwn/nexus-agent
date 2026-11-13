@@ -104,6 +104,12 @@ target_include_directories(test_envelope_text PRIVATE ${CMAKE_SOURCE_DIR}/src/co
 target_link_libraries(test_envelope_text PRIVATE jsoncpp_lib)
 add_test(NAME envelope_text COMMAND test_envelope_text)
 
+# The typed session log's fold (Phase 2): the log -> the model-visible
+# surface; a replacement splices its range out, an invalid one is rejected.
+add_executable(test_session_fold EXCLUDE_FROM_ALL test_session_fold.cpp)
+target_include_directories(test_session_fold PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+add_test(NAME session_fold COMMAND test_session_fold)
+
 # Transcript events (plan C resume replay): record/get round-trip, seq
 # ordering, eraseSession cascade. Pure logic on the real ContextManager
 # (temp-dir scratch DB — never the production db).
@@ -303,4 +309,4 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_job_registry test_subagent test_mb_part test_transcript_buffer
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe
-  test_settle_route)
+  test_settle_route test_session_fold)
