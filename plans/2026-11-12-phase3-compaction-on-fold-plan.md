@@ -88,6 +88,62 @@ git commit -m "compaction: the span comes from the surface, not the table"
 
 ---
 
+### Task 1b: The native pairing (the assistant's tool calls + the results)
+
+**Files:**
+- Modify: `src/core/llama_client.cpp` (the writer's assistant/message + tool/result events), `src/core/session_projection.{h,cpp}` (the projection)
+
+**Interfaces:**
+- Produces: the assistant/message's content is a BLOCK array (the text + the tool-call entries ✓) and the tool/result projects to a `role=tool` message with its `tool_call_id` ✓.
+
+- [ ] **Step 1: Write the failing test** in `tests/test_session_projection.cpp`:
+
+```cpp
+// The native pairing: the assistant's message carries its tool calls and
+// the result is a role=tool message with the call id — the model sees its
+// own calls (the shape the legacy folded rows could not express ✓).
+{
+  nexus::FoldResult f;
+  f.nodes.push_back({0, "assistant/message",
+    "{\"role\":\"assistant\",\"message\":{\"content\":["
+    "{\"type\":\"text\",\"text\":\"calling\"},"
+    "{\"toolCall\":{\"id\":\"c1\",\"name\":\"shell\",\"arguments\":\"{}\"}}]}}"});
+  f.nodes.push_back({1, "tool/result",
+    "{\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\",\"content\":\"42\"}}"});
+  auto m = nexus::projectSurface(f);
+  CHECK(m.size() == 2);
+  if (m.size() == 2) {
+    CHECK(m[0].role == "assistant");
+    CHECK(m[0].content == "calling");
+    CHECK(m[0].toolCalls.find("c1") != std::string::npos);
+    CHECK(m[1].role == "tool");            // the pairing ✓
+    CHECK(m[1].toolCallId == "c1");
+    CHECK(m[1].content == "42");
+  }
+}
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `cmake --build build --target test_session_projection && ctest --test-dir build -R session_projection --output-on-failure`
+Expected: FAIL — the tool result still projects to a user row.
+
+- [ ] **Step 3: Implement the pairing** — the projection: a `tool/result` node → `role=tool` with its `tool_call_id` ✓. The writer: the assistant/message's content is the block array (the text + one tool-call block per call ✓) and the tool/result events are PER CALL (the call id + the name + the result ✓).
+
+- [ ] **Step 4: Run the test**
+
+Run: `cmake --build build --target test_session_projection && ctest --test-dir build -R session_projection --output-on-failure`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/core/llama_client.cpp src/core/session_projection.h src/core/session_projection.cpp tests/test_session_projection.cpp
+git commit -m "session log: the native pairing (the assistant's tool calls + the results)"
+```
+
+---
+
 ### Task 2: The compaction emits the bracket + the replacement
 
 **Files:**

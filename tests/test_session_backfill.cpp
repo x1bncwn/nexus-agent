@@ -14,6 +14,8 @@
 #include <string>
 
 #include "core/context_manager.h"
+#include "core/session_fold.h"
+#include "core/session_projection.h"
 
 static int failures = 0;
 #define CHECK(cond)                                                    \
@@ -110,6 +112,27 @@ int main() {
       CHECK(evs[0].data.find("the summary") != std::string::npos);
       CHECK(evs[1].type == "user/message");
       CHECK(evs[1].data.find("recent question") != std::string::npos);
+    }
+  }
+
+  {
+    // THE WHOLE SHAPE (Phase 3): the legacy rows -> the backfill -> the
+    // fold -> the projection -> the messages the request ships. The legacy
+    // path and the log path must AGREE (the operator's live session must
+    // not change shape across the migration).
+    nexus::ContextManager ctx(dir + "/shape.db");
+    ctx.addMessage("s", msg("user", "hello"));
+    ctx.addMessage("s", msg("assistant", "hi there"));
+    nexus::backfillSession(ctx, "s");
+    auto fold = nexus::foldSession(ctx.getEvents("s"));
+    CHECK(fold.ok);
+    auto msgs = nexus::projectSurface(fold);
+    CHECK(msgs.size() == 2);
+    if (msgs.size() == 2) {
+      CHECK(msgs[0].role == "user" && msgs[0].content == "hello");
+      CHECK(msgs[1].role == "assistant" && msgs[1].content == "hi there");
+      // The seqs ride along (the anchor's id space ✓).
+      CHECK(msgs[0].seq < msgs[1].seq);
     }
   }
 

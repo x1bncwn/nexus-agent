@@ -65,14 +65,18 @@ std::vector<ProjectedMessage> projectSurface(const FoldResult& fold) {
     }
     if (!payload.isObject()) continue;
     ProjectedMessage m;
+    m.seq = node.seq;
     if (node.type == "tool/result") {
-      // INTERIM (Phase 2): the folded user row the legacy rows carried
-      // (Phase 3's native pairing makes it role=tool ✓).
-      m.role = "user";
+      // THE PAIRING (Phase 3): the result is a role=tool message with its
+      // tool_call_id — the model sees its own call and the answer (the
+      // legacy folded rows could not express that ✓).
+      m.role = "tool";
       const Json::Value& msg = payload.isMember("message") ? payload["message"]
                                                             : payload;
       m.content = contentOf(payload);
-      if (msg.isMember("toolCallId")) m.toolCallId = msg["toolCallId"].asString();
+      if (msg.isMember("toolCallId"))
+        m.toolCallId = msg["toolCallId"].asString();
+      if (msg.isMember("name")) m.name = msg["name"].asString();
     } else if (node.type == "system/message") {
       m.role = "system";
       m.content = contentOf(payload);

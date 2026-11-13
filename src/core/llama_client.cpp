@@ -10,6 +10,7 @@
 #include "envelope_text.h"
 #include "length_cut.h"
 #include "context_compaction.h"
+#include "session_projection.h"
 #include "http_retry.h"
 #include "sse_adapter.h"
 #include "model_catalog.h"
@@ -592,10 +593,18 @@ void LlamaClient::setInfoSink(InfoSink sink) {
 }
 
 void LlamaClient::steer(const std::string& text) {
+  steer(text, /*notice=*/false);
+}
+
+void LlamaClient::steerNotice(const std::string& text) {
+  steer(text, /*notice=*/true);
+}
+
+void LlamaClient::steer(const std::string& text, bool notice) {
   if (text.empty()) return;
   {
     std::lock_guard<std::mutex> lk(steerMutex_);
-    steerQueue_.push_back(text);
+    steerQueue_.push_back(SteerEntry{text, notice});
   }
   // QUEUE ONLY — never abort the in-flight request (2026-09-22, per the
   // opencode/ZCode port spec): both references admit steers and inject at
@@ -2189,7 +2198,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
     // arriving after the final answer stays queued for the NEXT turn's
     // first boundary.
     {
-      std::deque<std::string> batch;
+      std::deque<SteerEntry> batch;
       {
         std::lock_guard<std::mutex> lk(steerMutex_);
         if (!steerQueue_.empty()) batch.swap(steerQueue_);
@@ -2197,17 +2206,18 @@ std::string LlamaClient::generate(const std::string& prompt) {
       for (const auto& s : batch) {
         Json::Value steerMsg;
         steerMsg["role"] = "user";
-        steerMsg["content"] = s;
+        steerMsg["content"] = s.text;
         messages.append(steerMsg);
         Message m;
         m.role = "user";
-        m.content = s;
+        m.content = s.text;
         m.timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::system_clock::now().time_since_epoch())
                           .count();
         ctxManager_->addMessage(currentSessionId_, m);
-        Logger::log("steer injected: " + s, Logger::INFO, "llama_client");
-        if (auto info = infoSinkSnapshot()) info("steered into the turn: " + s);
+        Logger::log("steer injected: " + s.text, Logger::INFO, "llama_client");
+        if (auto info = infoSinkSnapshot())
+          info("steered into the turn: " + s.text);
       }
     }
 
@@ -2705,7 +2715,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // just got is echoed into messages[] followed by the steered user
       // text, and we take another loop iteration instead of returning.
       {
-        std::deque<std::string> pending;
+        std::deque<SteerEntry> pending;
         {
           std::lock_guard<std::mutex> lk(steerMutex_);
           if (!steerQueue_.empty()) pending.swap(steerQueue_);
@@ -2718,20 +2728,20 @@ std::string LlamaClient::generate(const std::string& prompt) {
           for (const auto& s : pending) {
             Json::Value steerMsg;
             steerMsg["role"] = "user";
-            steerMsg["content"] = s;
+            steerMsg["content"] = s.text;
             messages.append(steerMsg);
             Message m;
             m.role = "user";
-            m.content = s;
+            m.content = s.text;
             m.timestamp =
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::system_clock::now().time_since_epoch())
                     .count();
             ctxManager_->addMessage(currentSessionId_, m);
-            Logger::log("steer injected at turn-close: " + s, Logger::INFO,
-                        "llama_client");
+            Logger::log("steer injected at turn-close: " + s.text,
+                        Logger::INFO, "llama_client");
             if (auto info = infoSinkSnapshot())
-              info("steered into the turn: " + s);
+              info("steered into the turn: " + s.text);
           }
           continue;  // the model now answers the steer; turn stays open
         }
@@ -3839,105 +3849,85 @@ std::string LlamaClient::surfacePayload(const Json::Value& body) {
   return nexus::surfacePayload(Json::writeString(w, body));
 }
 
-void LlamaClient::appendEvent(const std::string& type,
-                              const std::string& dataJson) {
-  if (!ctxManager_ || currentSessionId_.empty()) return;
+long long LlamaClient::appendEvent(const std::string& sessionId,
+                                   const std::string& type,
+                                   const std::string& dataJson) {
+  if (!ctxManager_ || sessionId.empty()) return 0;
   // The write is on the dispatch loop's thread (a WAL write ✓) — the probe
   // measures it (the log's cost is the engine's cost).
   cpu_probe::ScopeProbe probe("session_log_append");
-  ctxManager_->appendEvent(currentSessionId_, type, dataJson);
+  return ctxManager_->appendEvent(sessionId, type, dataJson);
+}
+
+// The message's text for the estimator AND the summarizer: the content
+// plus the tool calls — the assistant's calls ARE part of what the model
+// said ✓ (the native pairing ✓; without them the estimate missed 8 KB per
+// round and the span came out empty ✓).
+static std::string messageText(const nexus::ProjectedMessage& m) {
+  std::string text = m.content;
+  if (!m.toolCalls.empty()) text += "\n" + m.toolCalls;
+  return text;
 }
 
 bool LlamaClient::compactIfNeeded(InflightRequest& req) {
-  if (req.messages.size() < 2) return false;
+  if (!ctxManager_) return false;
   const long long window = req.cfgSnap.maxContextTokens;
   if (window <= 0) return false;  // the window never resolved — ship as is
 
-  // The row ids ride in parallel with the messages; pad defensively so a
-  // missed append site can never shift the mapping (a shifted id would
-  // make the checkpoint cover the wrong rows).
-  while (req.msgRowIds.size() < req.messages.size())
-    req.msgRowIds.push_back(0);
-  if (req.msgRowIds.size() > req.messages.size())
-    req.msgRowIds.resize(req.messages.size());
-
-  // THE INSTRUMENT (2026-11-12): the gate runs before EVERY request, on
-  // the dispatch loop's thread — its cost has to be MEASURED, not
-  // guessed. The probe covers the conversation view + the plan (the cheap
-  // part); the checkpoint read and the summarizer's round-trip have their
-  // own probes below.
-  nexus::CompactionPlan plan;
-  long long occupancyFloor = -1;  // the provider's measured baseline
-  {
-    cpu_probe::ScopeProbe probePlan("compaction_gate_plan");
-
-    // THE CONVERSATION (what the model sees), minus the system message and
-    // the checkpoint's summary: the summary reaches the summarizer as the
-    // consolidating update's `prev` — never twice.
-    std::vector<nexus::CompactionMsg> view;
-    view.reserve(req.messages.size());
-    for (std::size_t i = 1; i < req.messages.size(); ++i) {
-      if (static_cast<int>(i) == req.checkpointMsgIndex) continue;
-      const Json::Value& m = req.messages[Json::Value::ArrayIndex(i)];
-      if (!m.isObject()) continue;
-      nexus::CompactionMsg cm;
-      cm.id = req.msgRowIds[i];
-      cm.role = m.get("role", "user").asString();
-      cm.content = m.get("content", "").asString();
-      view.push_back(std::move(cm));
-    }
-    if (view.empty()) return false;
-
-    // THE OCCUPANCY: the provider's own count for the last request (the
-    // measured baseline, anchored to the last shipped row) + the rows
-    // appended since. The chars/4 estimate alone under-counts dense text.
-    occupancyFloor = measuredOccupancyFloor(view);
-    plan = nexus::planCompaction(
-        view, window, req.cfgSnap.reservedContextTokens,
-        nexus::compactionKeepTokens(window, req.cfgSnap.reservedContextTokens),
-        false, occupancyFloor);
-  }
-
-  // THE DURABLE CHECKPOINT (the consolidating update's `prev`). It is a
-  // SQLite query on the dispatch loop's thread — the probe measures it
-  // (compaction_gate_ckpt_read).
-  //
-  // MEASURED (2026-11-12, the audit's finding 2.7 — "two SQLite reads per
-  // request on the hot path"): the live probe reads 7 calls per turn
-  // (one per request — the history read is once per turn, in the first
-  // build) at 2.5-9.1 ms total, but the read's OWN cost is ~50-100 us:
-  // the outliers are WAL auto-checkpoints (fsyncs) that the tool round's
-  // WRITES pay anyway. A lazy read (only where the shape needs the
-  // checkpoint) drops the count to 5 per turn, and the wall-clock does
-  // not separate from the noise (2.1-6.7 ms). Not worth the extra
-  // branch — the read stays.
-  nexus::ContextManager::CompactionRow ckpt;
-  bool haveCkpt = false;
-  {
-    cpu_probe::ScopeProbe probeCkpt("compaction_gate_ckpt_read");
-    haveCkpt =
-        ctxManager_ && ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
-  }
-
-  if (!plan.needed) {
-    // No compaction: the durable checkpoint's summary still ships (the
-    // shape survives a restart). It goes in at index 1 — before the rows
-    // it replaces. On a re-entry it is already there.
-    if (haveCkpt && req.checkpointMsgIndex < 0) {
-      Json::Value sumMsg;
-      sumMsg["role"] = "user";
-      sumMsg["content"] = nexus::checkpointMessage(ckpt.summary);
-      req.messages.insert(1, sumMsg);
-      req.msgRowIds.insert(req.msgRowIds.begin() + 1, 0);
-      req.checkpointMsgIndex = 1;
-    }
+  // THE SURFACE (Phase 3): the log's fold — the model's view IS the log
+  // now ✓. A session with no events yet (the first turn) has nothing to
+  // compact ✓.
+  const auto events = ctxManager_->getEvents(req.sessionIdSnap);
+  if (events.empty()) return false;
+  const auto fold = nexus::foldSession(events);
+  if (!fold.ok) {
+    Logger::log("[compaction] the fold rejected the log (" + fold.error +
+                    ") — shipping the previous shape",
+                Logger::WARN, "llama_client");
     return false;
   }
+  const auto projected = nexus::projectSurface(fold);
+  if (projected.size() < 2) return false;
+
+  // THE VIEW: the conversation without the system node (the stable prefix
+  // — it is never in a replaced range ✓).
+  std::vector<nexus::CompactionMsg> view;
+  std::vector<long long> nodeTokens(fold.nodes.size(), 0);
+  for (std::size_t i = 0; i < projected.size() && i < fold.nodes.size(); ++i) {
+    const auto& m = projected[i];
+    if (m.role == "system") continue;
+    view.push_back(nexus::CompactionMsg{m.seq, m.role, messageText(m)});
+    nodeTokens[i] = nexus::estimateTokens(messageText(m));
+  }
+  if (view.empty()) return false;
+
+  // THE OCCUPANCY: the provider's own count for the last request (the
+  // measured baseline, anchored to the last shipped event's seq ✓) + the
+  // growth since. The chars/4 estimate alone under-counts dense text ✓.
+  long long occupancyFloor = -1;
+  {
+    cpu_probe::ScopeProbe probePlan("compaction_gate_plan");
+    occupancyFloor = measuredOccupancyFloor(view);
+  }
+  long long total = 0;
+  for (const auto& cm : view)
+    total += nexus::estimateTokens(cm.content) +
+             static_cast<int>(cm.role.size()) / 4 + 1;
+  if (occupancyFloor > total) total = occupancyFloor;
+  const long long ceiling =
+      nexus::compactionCeiling(window, req.cfgSnap.reservedContextTokens);
+  if (total < ceiling) return false;  // under the ceiling — ship as is
+
+  // THE SPAN: the oldest conversation nodes, leaving the newest
+  // keepTokens worth verbatim ✓.
+  const auto span = nexus::selectCompactionSpan(
+      fold.nodes, nodeTokens,
+      nexus::compactionKeepTokens(window, req.cfgSnap.reservedContextTokens));
+  if (span.empty()) return false;
 
   // THE ATTEMPT CAP (the review's finding): a refused or failed
-  // compaction used to cost a blocking summarizer round-trip on EVERY
-  // request of the turn. The request object lives for the whole turn, so
-  // this is a per-turn budget: it resets after a successful compaction.
+  // compaction must not cost a blocking summarizer round-trip on EVERY
+  // request of the turn ✓.
   if (!nexus::compactionAttemptAllowed(req.compactionAttempts,
                                        kCompactionAttemptBudget)) {
     Logger::log("[compaction] skipped: the turn already spent its "
@@ -3949,37 +3939,54 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   ++req.compactionAttempts;
 
   if (auto info = infoSinkSnapshot())
-    info("compacting: context crossed the " +
-         std::to_string(window / 1000) + "K token budget — summarizing " +
-         std::to_string(plan.toSummarize.size()) + " older message(s)…");
+    info("compacting: context crossed the " + std::to_string(window / 1000) +
+         "K token budget — summarizing " + std::to_string(span.size()) +
+         " older message(s)…");
 
-  // THE SUMMARY (an LLM call, nested in the same curl-multi batch).
+  // THE SUMMARY (an LLM call, nested in the same curl-multi batch). The
+  // span's CONTENT is summarized ✓; the consolidating update embeds the
+  // previous checkpoint ✓ (the durable table still holds it ✓).
+  // The span's CONTENT (the projected messages carry the text ✓ — the
+  // nodes carry the JSON payload ✗).
+  std::vector<nexus::CompactionMsg> spanMsgs;
   std::vector<Message> overflowMsgs;
-  overflowMsgs.reserve(plan.toSummarize.size());
-  for (const auto& cm : plan.toSummarize) {
+  spanMsgs.reserve(span.size());
+  overflowMsgs.reserve(span.size());
+  for (const auto& node : span) {
+    nexus::CompactionMsg cm;
+    cm.id = node.seq;   // the event's seq (the id field carries it ✓)
+    cm.role = "user";
+    for (const auto& pm : projected) {
+      if (pm.seq == node.seq) {
+        cm.role = pm.role;
+        cm.content = messageText(pm);  // the text + the tool calls ✓
+        break;
+      }
+    }
+    spanMsgs.push_back(cm);
     Message m;
     m.id = cm.id;
     m.role = cm.role;
     m.content = cm.content;
     overflowMsgs.push_back(std::move(m));
   }
+  nexus::ContextManager::CompactionRow ckpt;
+  const bool haveCkpt =
+      ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
   const std::string prev = haveCkpt ? ckpt.summary : std::string();
   std::string summary;
   {
-    // The summarizer's round-trip BLOCKS the dispatch loop (the review's
-    // finding I6) — measure it: it is the operator-visible pause.
     cpu_probe::ScopeProbe probeSumm("compaction_gate_summarize");
     summary = compactedHistorySummary(req.sessionIdSnap, overflowMsgs, prev);
   }
   long long before = nexus::checkpointTokensEstimate(prev);
-  for (const auto& cm : plan.toSummarize)
-    before += nexus::estimateTokens(cm.content);
+  for (const auto& cm : spanMsgs) before += nexus::estimateTokens(cm.content);
   const long long after = nexus::checkpointTokensEstimate(summary);
 
   // THE SMALLER-THAN-SHADOW GUARD: a summary that would GROW the context
-  // is refused; the previous shape still applies.
+  // is refused ✓ (the previous shape ships ✓).
   if (summary.empty() ||
-      !nexus::summaryIsSmaller(summary, plan.toSummarize, prev)) {
+      !nexus::summaryIsSmaller(summary, spanMsgs, prev)) {
     Logger::log("[compaction] refused: the summary is not smaller than "
                 "the span it shadows; shipping the previous shape",
                 Logger::WARN, "llama_client");
@@ -3989,127 +3996,106 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
     return false;
   }
 
-  // covers_id: the last REAL row the summary replaces. A row id of 0 (the
-  // system message, the summary itself, an unpersisted in-turn message)
-  // is never claimed — the checkpoint only ever names a database row.
-  const long long coversId = nexus::lastDurableRowId(plan.toSummarize);
-  if (coversId < 0) {
-    Logger::log("[compaction] refused: the shadowed span holds no durable "
-                "row; shipping the previous shape",
-                Logger::WARN, "llama_client");
-    return false;
-  }
-
-  // THE COMPACTED SHAPE MUST FIT (the review's finding): the summary +
-  // the verbatim tail ≤ the ceiling. A summary that does not fit leaves
-  // the shape over the ceiling: the next request's gate fires again (a
-  // blocking summarizer round-trip per request) and the provider can 400
-  // in between.
+  // THE COMMIT (Phase 3): the bracket + the REPLACEMENT. The replacement
+  // is a user/message carrying the framed checkpoint and the range it
+  // shadows ✓ — the fold splices that range out of the surface and the
+  // log keeps the shadowed rows forever ✓.
+  const long long startSeq = span.front().seq;
+  const long long endSeq = span.back().seq;
   {
-    long long tailTokens = 0;
-    for (const auto& cm : plan.recent)
-      tailTokens += nexus::estimateTokens(cm.content);
-    const long long ceiling =
-        nexus::compactionCeiling(window, req.cfgSnap.reservedContextTokens);
-    if (!nexus::compactedShapeFits(nexus::estimateTokens(summary),
-                                   tailTokens, ceiling)) {
-      Logger::log("[compaction] refused: the summary plus the tail would "
-                  "not fit under the ceiling; shipping the previous shape",
-                  Logger::WARN, "llama_client");
-      return false;
-    }
+    Json::Value start;
+    start["compactionId"] = Json::Int64(req.turnId);
+    appendEvent(req.sessionIdSnap, "compaction/start", writeEventJson(start));
+
+    Json::Value sum;
+    sum["compactionId"] = Json::Int64(req.turnId);
+    sum["summary"] = summary;
+    sum["shadowedRange"]["start"] = Json::Int64(startSeq);
+    sum["shadowedRange"]["end"] = Json::Int64(endSeq);
+    Json::Value shadowed(Json::arrayValue);
+    for (const auto& node : span) shadowed.append(Json::Int64(node.seq));
+    sum["shadowedSeqs"] = shadowed;
+    sum["shadowedTokenCount"] = Json::Int64(before);
+    appendEvent(req.sessionIdSnap, "compaction/summary", writeEventJson(sum));
+
+    // The replacement's payload: the surfaceOp FIRST ✓ (the fold's scanner
+    // takes the first match ✓) and in the REPLACE form ✓ — the generic
+    // surfacePayload helper writes an append ✓, so the op is spliced in here.
+    Json::Value cited(Json::arrayValue);
+    for (const auto& node : span) cited.append(Json::Int64(node.seq));
+    Json::Value replBody;
+    replBody["sourceEventSeqs"] = cited;
+    replBody["role"] = "user";
+    replBody["message"]["content"] = nexus::checkpointMessage(summary);
+    const std::string replPayload =
+        "{\"surfaceOp\":{\"op\":\"replace\",\"startSeq\":" +
+        std::to_string(startSeq) + ",\"endSeq\":" + std::to_string(endSeq) +
+        "}," + writeEventJson(replBody).substr(1);
+    appendEvent(req.sessionIdSnap, "user/message", replPayload);
+
+    Json::Value end;
+    end["compactionId"] = Json::Int64(req.turnId);
+    end["ok"] = true;
+    appendEvent(req.sessionIdSnap, "compaction/end", writeEventJson(end));
   }
 
-  // THE COMMIT: the durable checkpoint row. If it lands, the shape
-  // advances; if it does not, the previous shape ships.
-  if (!ctxManager_->recordCompaction(req.sessionIdSnap, summary, coversId,
-                                     before, after)) {
-    Logger::log("[compaction] checkpoint persist FAILED; shipping previous "
-                "shape",
-                Logger::WARN, "llama_client");
-    return false;
-  }
-  // THE MEASURED BASELINE DIES WITH THE SHAPE (2026-10-31): the compacted
-  // context is a different context — the next request measures a fresh
-  // baseline. The gauge lands on the new shape's occupancy, SCALED by the
-  // session's calibration factor (the provider's count of the shape we just
-  // compacted ÷ our estimate of it): the raw estimate alone read 36% where
-  // the provider counted the very same shipped request at 71% (the raw-text
-  // chars/4 estimate ignores the system prompt, the tool schemas and the
-  // JSON escaping).
+  // THE GAUGE: the new shape's occupancy, scaled by the session's
+  // calibration factor ✓ (the provider's count ÷ our estimate ✓).
   {
     std::lock_guard<std::mutex> lock(mutex_);
     promptMeasurement_ = PromptMeasurement();
     long long rawNew = nexus::estimateTokens(summary);
-    for (const auto& cm : plan.recent) rawNew += nexus::estimateTokens(cm.content);
+    for (const auto& m : view)
+      if (m.id > endSeq) rawNew += nexus::estimateTokens(m.content);
     usageTotals_.peakWindowTokens = std::max(
-        nexus::calibratedOccupancy(rawNew, plan.rawEstimate, occupancyFloor),
-        1LL);
+        nexus::calibratedOccupancy(rawNew, before, occupancyFloor), 1LL);
   }
 
-  // THE REBUILD: [the system message][the summary][the token-priced tail].
-  const auto shape =
-      nexus::composeCompactedShape(plan.recent,
-                                    nexus::checkpointMessage(summary));
-  Json::Value rebuilt(Json::arrayValue);
-  std::vector<long long> rebuiltIds;
-  rebuilt.append(req.messages[0]);  // the system message, verbatim
-  rebuiltIds.push_back(0);
-  long long anchor = -1;  // -1 = no durable row in the new shape
-  for (const auto& cm : shape) {
-    Json::Value m;
-    m["role"] = cm.role;
-    m["content"] = cm.content;
-    rebuilt.append(m);
-    rebuiltIds.push_back(cm.id);
-    if (cm.id > anchor) anchor = cm.id;
+  // THE REBUILD: the request's messages = the projection of the NEW
+  // surface ✓ (the fold applied the replacement ✓).
+  const auto newEvents = ctxManager_->getEvents(req.sessionIdSnap);
+  const auto newFold = nexus::foldSession(newEvents);
+  if (!newFold.ok) return true;  // the log advanced; the request keeps its shape
+  const auto newProjected = nexus::projectSurface(newFold);
+  // The system message is the request's FIRST entry ✓ — the CURRENT
+  // composed prompt ✓ (the logged one is the session's record ✓).
+  const Json::Value systemMsg = req.messages[Json::Value::ArrayIndex(0)];
+  req.messages = Json::Value(Json::arrayValue);
+  req.msgRowIds.clear();
+  req.checkpointMsgIndex = -1;
+  req.messages.append(systemMsg);
+  req.msgRowIds.push_back(0);
+  for (const auto& m : newProjected) {
+    if (m.role == "system") continue;
+    Json::Value jsonMsg;
+    jsonMsg["role"] = m.role;
+    jsonMsg["content"] = m.content;
+    if (!m.toolCalls.empty()) {
+      Json::CharReaderBuilder rb;
+      Json::Value calls;
+      std::string errs;
+      std::istringstream is(m.toolCalls);
+      Json::parseFromStream(rb, is, &calls, &errs);
+      if (calls.isArray() && !calls.empty()) jsonMsg["tool_calls"] = calls;
+    }
+    if (m.role == "tool") jsonMsg["tool_call_id"] = m.toolCallId;
+    req.messages.append(jsonMsg);
+    req.msgRowIds.push_back(m.seq);
+    req.promptAnchorRowId = m.seq;
   }
-  if (anchor < 0) anchor = -1;
-  req.messages = std::move(rebuilt);
-  req.msgRowIds = std::move(rebuiltIds);
-  req.compactionAttempts = 0;  // a landed compaction refreshes the budget
-  req.checkpointMsgIndex = 1;  // the summary sits at index 1
-  req.promptAnchorRowId = anchor;
-
-  Logger::log("[compaction] checkpoint recorded: covers_id=" +
-                  std::to_string(coversId) + " tokens " +
-                  std::to_string(before) + "->" + std::to_string(after) +
-                  "; shipping " + std::to_string(plan.recent.size()) +
-                  " verbatim",
+  Logger::log("[compaction] checkpoint recorded: seqs " +
+                  std::to_string(startSeq) + ".." + std::to_string(endSeq) +
+                  " tokens " + std::to_string(before) + "->" +
+                  std::to_string(after),
               Logger::INFO, "llama_client");
-  // THE SUMMARY IS VISIBLE (the reference contract — the operator SEES
-  // what the context became): both Info rows paint in the transcript AND
-  // record for resume replay.
   if (auto info = infoSinkSnapshot()) {
-    info("compacted " + std::to_string(plan.toSummarize.size()) + " row(s) (~" +
+    info("compacted " + std::to_string(span.size()) + " message(s) (~" +
          std::to_string(before) + " tokens) — the context is now this summary:");
     info(summary);
   }
   return true;
 }
 
-// stepInflight — drive one InflightRequest's state machine by one transition.
-// This is the Step 5 coroutine body. Returns true iff the loop should re-add
-// the request's easy handle to `multi` (i.e. a new HTTP attempt needs to fly —
-// InflightHTTP phase). Returns false when the request is Done (and the loop
-// should cleanup) or when the transition set a phase that doesn't need an HTTP
-// flight (AwaitingRetryBackoff).
-//
-// Design (spec §2.2): the synchronous generate()'s nested while-loop body is
-// sliced into phase transitions. Every `continue`/`break` in the old loop becomes
-// a phase + return — the processAsyncBatch dispatch loop re-enters stepInflight
-// on the next HTTP completion (or, for AwaitingRetryBackoff, when the timer
-// elapses). All state that persisted across loop iterations in generate() (the
-// messages array, content, firstTurnRaw, iteration, nudgeCount) lives on
-// InflightRequest instead and survives across strides.
-//
-// Reading LlamaClient globals is forbidden here — every read comes off
-// `req.*Snap` (set at drain-time under mutex_). The LlamaClient globals
-// (config_, systemPrompt_, responseFormat_, currentSessionId_,
-// session setters) are mutated ONLY by command handlers, and the next
-// drain cycle picks them up; a mid-flight request is immune.
-// One-shot ContextExceeded salvage (deepseek-harness contract): rebuild
-// `req.messages` with pruning — the ONLY attempt before a real hard-fail.
 bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
   if (req.recoveredFromContextOverflow) return false;  // one try per request
   req.recoveredFromContextOverflow = true;
@@ -4198,19 +4184,23 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   auto drainSteers = [&](Json::Value& msgs,
                          std::vector<long long>* ids = nullptr,
                          long long* anchor = nullptr) -> int {
-    std::deque<std::string> batch;
+    std::deque<SteerEntry> batch;
     {
       std::lock_guard<std::mutex> lk(steerMutex_);
       if (!steerQueue_.empty()) batch.swap(steerQueue_);
     }
     for (const auto& s : batch) {
+      // The NOTICE (a settle notice ✓) rides as a developer message in
+      // the typed log — the environment speaking, not the operator (the
+      // operator's steers are user messages ✓).
+      const char* role = s.notice ? "developer" : "user";
       Json::Value um;
-      um["role"] = "user";
-      um["content"] = s;
+      um["role"] = role;
+      um["content"] = s.text;
       msgs.append(um);
       Message stm;
-      stm.role = "user";
-      stm.content = s;
+      stm.role = role;
+      stm.content = s.text;
       stm.timestamp =
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::system_clock::now().time_since_epoch())
@@ -4220,8 +4210,16 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                                    : 0;
       if (ids) ids->push_back(rowId);
       if (rowId > 0 && anchor) *anchor = rowId;
-      Logger::log("steer injected: " + s, Logger::INFO, "llama_client");
-      if (auto info = infoSinkSnapshot()) info("steered into the turn: " + s);
+      // The event ✓ (the log's record of the injection ✓).
+      Json::Value ev;
+      ev["role"] = role;
+      ev["message"]["content"] = s.text;
+      appendEvent(req.sessionIdSnap,
+                  s.notice ? "developer/message" : "user/message",
+                  surfacePayload(ev));
+      Logger::log("steer injected: " + s.text, Logger::INFO, "llama_client");
+      if (auto info = infoSinkSnapshot())
+        info("steered into the turn: " + s.text);
     }
     return (int)batch.size();
   };
@@ -4343,45 +4341,62 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         req.turnId = turnId;
         Json::Value t;
         t["turn"] = Json::Int64(turnId);
-        appendEvent("turn/start", writeEventJson(t));
+        appendEvent(req.sessionIdSnap, "turn/start", writeEventJson(t));
         if (!ctxManager_ ||
             !ctxManager_->hasEventType(req.sessionIdSnap, "system/message")) {
           Json::Value s;
           s["role"] = "system";
           s["message"]["content"] = systemContent;
-          appendEvent("system/message", surfacePayload(s));
+          appendEvent(req.sessionIdSnap, "system/message", surfacePayload(s));
         }
       }
 
+      // THE CONVERSATION (Phase 3): the FOLDED SURFACE — the log is the
+      // record ✓. The legacy history path is the FALLBACK (a session with
+      // no events yet ✓ — the first turn of a fresh session ✓).
       bool shipped = false;
-      if (req.cfgSnap.maxContextTokens > 0) {
-        // THE DURABLE CHECKPOINT (the memory-system fixes plan, Task 4) —
-        // the async twin of generate()'s block; identical semantics: the
-        // latest `compactions` row defines the shipped shape, covered
-        // rows excluded by id, ONE framed message replaces them, the
-        // shape survives restart (the table is the source). The summary
-        // itself is inserted by the GATE below (it is not part of the
-        // conversation the gate summarizes — it rides as the
-        // consolidating update's `prev`).
-        std::vector<nexus::CompactionMsg> cmsgs;
-        cmsgs.reserve(history.size());
-        for (const auto& msg : history)
-          cmsgs.push_back({msg.id, msg.role, msg.content});
-        nexus::ContextManager::CompactionRow ckpt;
-        bool haveCkpt = ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
-        std::vector<nexus::CompactionMsg> effective =
-            haveCkpt ? nexus::trimCovered(cmsgs, ckpt.coversId) : cmsgs;
-        for (const auto& cm : effective) {
-          Json::Value jsonMsg;
-          jsonMsg["role"] = cm.role;
-          jsonMsg["content"] = cm.content;
-          req.messages.append(jsonMsg);
-          req.msgRowIds.push_back(cm.id);
-          req.promptAnchorRowId = cm.id;
+      {
+        std::vector<nexus::ProjectedMessage> projected;
+        const auto events = ctxManager_->getEvents(req.sessionIdSnap);
+        if (!events.empty()) {
+          const auto fold = nexus::foldSession(events);
+          if (fold.ok) {
+            projected = nexus::projectSurface(fold);
+          } else {
+            Logger::log("[request-build] the fold rejected the log (" +
+                            fold.error + ") — the legacy path",
+                        Logger::WARN, "llama_client");
+          }
         }
-        shipped = true;
+        for (const auto& m : projected) {
+          // The system node is the surface's node 0 — the request ships
+          // the CURRENT composed system prompt ✓ (the logged one is the
+          // session's record ✓; a system change is a replacement ✓).
+          if (m.role == "system") continue;
+          Json::Value jsonMsg;
+          jsonMsg["role"] = m.role;
+          jsonMsg["content"] = m.content;
+          if (!m.toolCalls.empty()) {
+            // THE NATIVE PAIRING: the assistant's tool calls ride with the
+            // message ✓ (the model sees its own calls ✓).
+            Json::CharReaderBuilder rb;
+            Json::Value calls;
+            std::string errs;
+            std::istringstream is(m.toolCalls);
+            Json::parseFromStream(rb, is, &calls, &errs);
+            if (calls.isArray() && !calls.empty())
+              jsonMsg["tool_calls"] = calls;
+          }
+          if (m.role == "tool") jsonMsg["tool_call_id"] = m.toolCallId;
+          req.messages.append(jsonMsg);
+          req.msgRowIds.push_back(m.seq);  // the event's seq ✓
+          req.promptAnchorRowId = m.seq;   // the anchor is the surface's ✓
+        }
+        shipped = !projected.empty();
       }
       if (!shipped) {
+        // THE LEGACY FALLBACK (a session with no events yet ✓): the
+        // conversation_history rows, as before ✓.
         for (const auto& msg : history) {
           Json::Value jsonMsg;
           jsonMsg["role"] = msg.role;
@@ -4424,7 +4439,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           Json::Value u;
           u["role"] = "user";
           u["message"]["content"] = req.fullPrompt;
-          appendEvent("user/message", surfacePayload(u));
+          appendEvent(req.sessionIdSnap, "user/message", surfacePayload(u));
         }
       }
 
@@ -4468,7 +4483,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       Json::Value s;
       s["turn"] = Json::Int64(req.turnId);
       s["step"] = Json::Int64(step);
-      appendEvent("step/start", writeEventJson(s));
+      appendEvent(req.sessionIdSnap, "step/start", writeEventJson(s));
 
       Json::Value h;
       h["config"] = req.cfgSnap.model + "|" +
@@ -4480,14 +4495,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           names.append(
               t.get("function", Json::Value()).get("name", "").asString());
       h["tools"] = names;
-      appendEvent("request/header", writeEventJson(h));
+      appendEvent(req.sessionIdSnap, "request/header", writeEventJson(h));
 
       Json::Value c;
       c["provider"] = req.perRequestRotator
                           ? req.perRequestRotator->currentProvider().name
                           : "";
       c["model"] = req.cfgSnap.model;
-      appendEvent("request/context", writeEventJson(c));
+      appendEvent(req.sessionIdSnap, "request/context", writeEventJson(c));
     }
 
     // Arm the next HTTP attempt on the CURRENTLY-selected provider.
@@ -4882,6 +4897,21 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             "already wrote. Complete the response.";
         req.messages.append(nudge);
         req.msgRowIds.push_back(0);  // the nudge is not a durable row
+        // THE CONTINUATION'S EVENTS (Phase 3): the clipped reply and the
+        // nudge that continues it — the in-turn exchanges live in the log
+        // too (the migrated request reads the surface ✓).
+        {
+          Json::Value a;
+          a["turn"] = Json::Int64(req.turnId);
+          a["step"] = Json::Int64(req.iteration + 1);
+          a["role"] = "assistant";
+          a["message"]["content"] = contentStr;
+          appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
+          Json::Value u;
+          u["role"] = "user";
+          u["message"]["content"] = nudge["content"];
+          appendEvent(req.sessionIdSnap, "user/message", surfacePayload(u));
+        }
         // THE COMPACTION GATE: the continuation is a request like any
         // other — the check runs before it (this path re-arms inline, so
         // it does not pass through the BuildingBody seam).
@@ -5265,16 +5295,37 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     resultsMsg["role"] = "user";
     std::string resultsBody;
 
-    // THE ROUND'S EVENTS (Phase 2): the assistant's reply (the surface's
-    // assistant/message) and one tool/call per requested call (log-only —
-    // the model's raw request).
+    // THE ROUND'S EVENTS (Phase 2/3): the assistant's reply — its content
+    // is a BLOCK ARRAY (the text + one tool-call block per call ✓, the
+    // native pairing ✓) — and one tool/call per requested call (log-only
+    // — the model's raw request).
     {
       Json::Value a;
       a["turn"] = Json::Int64(req.turnId);
       a["step"] = Json::Int64(req.iteration + 1);
       a["role"] = "assistant";
-      a["message"]["content"] = extractReadableAssistantText(req.content);
-      appendEvent("assistant/message", surfacePayload(a));
+      Json::Value blocks(Json::arrayValue);
+      Json::Value textBlock;
+      textBlock["type"] = "text";
+      textBlock["text"] = extractReadableAssistantText(req.content);
+      blocks.append(textBlock);
+      for (const auto& e : entries) {
+        // The NATIVE tool-call shape (the provider's ✓): the projection
+        // passes it through to the request unchanged ✓.
+        Json::Value call;
+        call["id"] = e.call.id;
+        call["type"] = "function";
+        Json::StreamWriterBuilder aw;
+        aw["indentation"] = "";
+        call["function"]["name"] = e.call.name;
+        call["function"]["arguments"] =
+            e.call.args.isObject() ? Json::writeString(aw, e.call.args) : "";
+        Json::Value block;
+        block["toolCall"] = call;
+        blocks.append(block);
+      }
+      a["message"]["content"] = blocks;
+      appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
       for (const auto& e : entries) {
         Json::Value c;
         c["turn"] = Json::Int64(req.turnId);
@@ -5285,21 +5336,23 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         aw["indentation"] = "";
         c["arguments"] =
             e.call.args.isObject() ? Json::writeString(aw, e.call.args) : "";
-        appendEvent("tool/call", writeEventJson(c));
+        appendEvent(req.sessionIdSnap, "tool/call", writeEventJson(c));
       }
     }
 
-    // The tool/result events for the round: the SAME folded text the
-    // legacy history row carries ("Tool results:\n...\nPlease use these
-    // results..." ✓) so the migrated shape is identical to the legacy one
-    // (Phase 3's native pairing replaces it with role=tool messages ✓).
-    auto appendToolResult = [&](const std::string& result) {
+    // The tool/result event for ONE call (the pairing ✓): the result
+    // rides with the call id the assistant used ✓.
+    auto appendToolResult = [&](const std::string& callId,
+                                const std::string& name,
+                                const std::string& result) {
       Json::Value r;
       r["turn"] = Json::Int64(req.turnId);
       r["step"] = Json::Int64(req.iteration + 1);
       r["message"]["role"] = "tool";
+      r["message"]["toolCallId"] = callId;
+      r["message"]["name"] = name;
       r["message"]["content"] = result;
-      appendEvent("tool/result", surfacePayload(r));
+      appendEvent(req.sessionIdSnap, "tool/result", surfacePayload(r));
     };
 
     // Pass 2a: sequential (non-subagent) calls, envelope order.
@@ -5332,6 +5385,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       } else {
         std::tie(label, tool_result) = runOneCall(e.call, std::string(), e.idx);
       }
+      appendToolResult(e.call.id, e.call.name, tool_result);
       if (!resultsBody.empty()) resultsBody += "\n";
       resultsBody += "Tool result for " + label + ": " + tool_result;
     }
@@ -5431,6 +5485,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           std::string label, tool_result;
           std::tie(label, tool_result) =
               runOneCall(e->call, e->ok ? std::string() : e->err, e->idx);
+          appendToolResult(e->call.id, "subagent", tool_result);
           if (!resultsBody.empty()) resultsBody += "\n";
           resultsBody += "Tool result for " + label + ": " + tool_result;
         }
@@ -5478,9 +5533,6 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         "\nPlease use these results to answer the user.";
     req.messages.append(resultsMsg);
     req.msgRowIds.push_back(0);
-    // The round's tool/result event (the folded text ✓ — the shape the
-    // legacy row had ✓; Phase 3's native pairing replaces it ✓).
-    appendToolResult(resultsMsg["content"].asString());
 
     // REAL-TIME history (2026-10-13, the interrupt memory hole): persist
     // the completed tool round the moment it lands — the rows mirror the
@@ -5781,6 +5833,20 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     nudgeTurn["content"] = nudgeMsg;
     req.messages.append(nudgeTurn);
     req.msgRowIds.push_back(0);  // the nudge is not a durable row
+    // THE NUDGE'S EVENTS (Phase 3): the malformed reply and the nudge that
+    // asks for a proper one — the in-turn exchanges live in the log too ✓.
+    {
+      Json::Value a;
+      a["turn"] = Json::Int64(req.turnId);
+      a["step"] = Json::Int64(req.iteration + 1);
+      a["role"] = "assistant";
+      a["message"]["content"] = req.content;
+      appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
+      Json::Value u;
+      u["role"] = "user";
+      u["message"]["content"] = nudgeMsg;
+      appendEvent(req.sessionIdSnap, "user/message", surfacePayload(u));
+    }
 
     req.nudgeCount++;
     req.nudged = true;
@@ -5897,11 +5963,11 @@ void LlamaClient::emitReplyAndLog(
       a["step"] = Json::Int64(req.iteration + 1);
       a["role"] = "assistant";
       a["message"]["content"] = assistantMessage.content;
-      appendEvent("assistant/message", surfacePayload(a));
+      appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
       Json::Value e;
       e["turn"] = Json::Int64(req.turnId);
       e["reason"] = "complete";
-      appendEvent("turn/end", writeEventJson(e));
+      appendEvent(req.sessionIdSnap, "turn/end", writeEventJson(e));
     }
   }
 }

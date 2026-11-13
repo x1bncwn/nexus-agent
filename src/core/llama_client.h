@@ -192,6 +192,12 @@ public:
   // and at turn close (ParsingReply keeps the turn open while steers
   // are pending).
   void steer(const std::string& text);
+  /// Steer an ENVIRONMENT notice (a settle notice ✓): it rides as a
+  /// developer message in the typed log (the environment speaking, not the
+  /// operator ✓) and as a user message in the request (the providers'
+  /// role mapping is a per-provider knob ✓).
+  void steerNotice(const std::string& text);
+  void steer(const std::string& text, bool notice);
   size_t steerPending() const;
   // Appdata watchdog (2026-09-27, the 08:20 kimi-k3 stall): keepalive
   // bytes defeat the LOW_SPEED guard; the implementation lives in
@@ -537,7 +543,14 @@ private:
   // Steer queue (see steer() above) — own mutex; the generate() loop drains
   // it without touching mutex_, so no interaction with config locks.
   mutable std::mutex steerMutex_;
-  std::deque<std::string> steerQueue_;
+  // A queued steer. `notice` marks the ENVIRONMENT's messages (a settle
+  // notice ✓) — they ride as developer/message events in the typed log
+  // (the operator's steers are user messages ✓).
+  struct SteerEntry {
+    std::string text;
+    bool notice = false;
+  };
+  std::deque<SteerEntry> steerQueue_;
 
   // Cancel flag is in the public block above.
 
@@ -943,15 +956,23 @@ private:
   bool compactIfNeeded(InflightRequest& req);
 
   /**
-   * Append one typed event to the current session's log (Phase 2).
+   * Append one typed event to a session's log (Phase 2).
+   *
+   * The session is the REQUEST's snapshot, not the client's current one:
+   * the operator can switch sessions while a turn is in flight, and the
+   * in-flight turn's events belong to the session that started it ✓.
    *
    * The payload's `surfaceOp` goes FIRST for the surface events — the
    * fold reads it with a scanner that takes the first match (so a match
    * inside the content can never shadow the real one).
    *
+   * Returns the event's seq (0 = the write failed ✓) — the seq is the
+   * log's id space (the anchor's anchor ✓).
+   *
    * No-op without a context manager or without a session ✓.
    */
-  void appendEvent(const std::string& type, const std::string& dataJson);
+  long long appendEvent(const std::string& sessionId, const std::string& type,
+                        const std::string& dataJson);
 
   /// The surface event's payload: the surfaceOp first, then the body. The
   /// op goes FIRST because the fold reads it with a scanner that takes the

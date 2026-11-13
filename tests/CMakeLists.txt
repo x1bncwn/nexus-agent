@@ -21,6 +21,7 @@ add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
   ../src/tools/tool_manager.cpp
   ../src/tools/subagent.cpp
   ../src/core/llama_client.cpp
+  ../src/core/session_projection.cpp
   ../src/core/http_retry.cpp
   ../src/core/api_key_rotator.cpp
   ../src/core/llm_rate_limiter.cpp
@@ -116,7 +117,8 @@ add_test(NAME session_projection COMMAND test_session_projection)
 # events; idempotent; the checkpoint's covered rows are not re-emitted.
 add_executable(test_session_backfill EXCLUDE_FROM_ALL test_session_backfill.cpp
   ../src/core/context_manager.cpp
-  ../src/core/session_backfill.cpp)
+  ../src/core/session_backfill.cpp
+  ../src/core/session_projection.cpp)
 target_include_directories(test_session_backfill PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_session_backfill PRIVATE jsoncpp_lib SQLite::SQLite3)
 add_test(NAME session_backfill COMMAND test_session_backfill)
@@ -296,7 +298,8 @@ add_executable(test_subagent EXCLUDE_FROM_ALL test_subagent.cpp
   ../src/core/llm_rate_limiter.cpp
   ../src/core/build_request_body.cpp
   ../src/core/sse_adapter.cpp
-  ../src/core/model_catalog.cpp)
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
 add_dependencies(test_subagent tool_shell tool_read_file tool_write_file
   tool_edit_file tool_glob tool_grep tool_web_search tool_web_fetch
   tool_todo tool_think tool_ask_user tool_remember tool_skill

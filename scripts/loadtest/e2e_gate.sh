@@ -187,6 +187,70 @@ print("PASS: the seqs are contiguous from 0"
       if seqs == list(range(len(seqs))) else "FAIL: the seqs are %s" % seqs[:8])
 PYEOF2
 
+echo "===== ASSERT 6: the compaction's BRACKET + the replacement ====="
+# Phase 3: the compaction commits a bracket into the typed log —
+# compaction/start -> compaction/summary -> the user/message REPLACEMENT
+# (the replace-form surfaceOp) -> compaction/end. The shadowed rows stay
+# in the log forever (the fold only decides what the model sees).
+python3 - "$SESSION" <<'PYEOF2'
+import json, sqlite3, sys
+session = sys.argv[1]
+db = sqlite3.connect('file:scripts/loadtest/loadtest.db?mode=ro', uri=True)
+rows = db.execute(
+    "SELECT seq, type, data FROM session_events WHERE session_id = ? ORDER BY seq",
+    (session,)).fetchall()
+types = [t for _, t, _ in rows]
+bracket = ["compaction/start", "compaction/summary", "compaction/end"]
+missing = [b for b in bracket if b not in types]
+# The replacement: the user/message right after the compaction/summary
+# that carries the replace-form surfaceOp.
+repl = None
+summary = None
+for i, (_, t, d) in enumerate(rows):
+    if t == "compaction/summary":
+        summary = json.loads(d)
+    if summary is not None and t == "user/message":
+        payload = json.loads(d)
+        op = payload.get("surfaceOp")
+        if isinstance(op, dict) and op.get("op") == "replace":
+            repl = (i, payload)
+            break
+ok = True
+if missing:
+    print("FAIL: the bracket is incomplete (missing %s)" % missing)
+    ok = False
+if repl is None:
+    print("FAIL: no replace-form replacement event after the summary")
+    ok = False
+else:
+    idx, payload = repl
+    op = payload["surfaceOp"]
+    cited = payload.get("sourceEventSeqs") or []
+    print("the replacement at seq %d: op=%s range=%s..%s cited=%d"
+          % (rows[idx][0], op.get("op"), op.get("startSeq"), op.get("endSeq"),
+             len(cited)))
+    if op.get("startSeq") is None or op.get("endSeq") is None:
+        print("FAIL: the replacement has no range")
+        ok = False
+    if op.get("endSeq", 0) < op.get("startSeq", 0):
+        print("FAIL: the replacement's range is inverted")
+        ok = False
+    if not cited:
+        print("FAIL: the replacement cites no source events")
+        ok = False
+    if summary and summary.get("shadowedRange"):
+        r = summary["shadowedRange"]
+        if r.get("start") != op.get("startSeq") or r.get("end") != op.get("endSeq"):
+            print("FAIL: the summary's shadowed range %s does not match the "
+                  "replacement's %s" % (r, op))
+            ok = False
+    if types.index("compaction/end") < idx:
+        print("FAIL: the replacement sits after the bracket's end")
+        ok = False
+if ok:
+    print("PASS: the log holds the compaction's bracket and the replacement")
+PYEOF2
+
 $T send-keys -t gt q
 sleep 1
 $T kill-server 2>/dev/null

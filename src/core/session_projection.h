@@ -27,9 +27,11 @@ namespace nexus {
 
 /// One message the request ships.
 struct ProjectedMessage {
-  std::string role;       ///< "system" | "developer" | "user" | "assistant"
+  long long seq = 0;      ///< the log event it came from ✓
+  std::string role;       ///< "system" | "developer" | "user" | "assistant" | "tool"
   std::string content;    ///< the message's text
-  std::string toolCallId; ///< the call this result answers (Phase 3)
+  std::string toolCallId; ///< the call this result answers (the pairing ✓)
+  std::string name;       ///< the tool's name (the pairing ✓)
   std::string toolCalls;  ///< the assistant's tool-call entries (JSON)
 };
 

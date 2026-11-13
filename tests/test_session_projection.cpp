@@ -36,9 +36,9 @@ int main() {
     CHECK(msgs[0].role == "system" && msgs[0].content == "SYS");
     CHECK(msgs[1].role == "user" && msgs[1].content == "U");
     CHECK(msgs[2].role == "assistant" && msgs[2].content == "A");
-    // INTERIM: the tool result rides as the folded user row (Phase 3's
-    // native pairing makes it role=tool).
-    CHECK(msgs[3].role == "user");
+    // The tool result is a role=tool message with its call id (the
+    // pairing ✓ — Phase 3 replaced the interim folded user row).
+    CHECK(msgs[3].role == "tool");
     CHECK(msgs[3].content == "R");
     CHECK(msgs[3].toolCallId == "c1");
   }
@@ -68,6 +68,31 @@ int main() {
     if (m.size() == 1) {
       CHECK(m[0].role == "developer");
       CHECK(m[0].content == "NOTICE");
+    }
+  }
+
+  // The native pairing: the assistant's message carries its tool calls and
+  // the result is a role=tool message with the call id — the model sees its
+  // own calls (the shape the legacy folded rows could not express ✓).
+  {
+    nexus::FoldResult f;
+    f.nodes.push_back({0, "assistant/message",
+                       "{\"role\":\"assistant\",\"message\":{\"content\":["
+                       "{\"type\":\"text\",\"text\":\"calling\"},"
+                       "{\"toolCall\":{\"id\":\"c1\",\"name\":\"shell\","
+                       "\"arguments\":\"{}\"}}]}}"});
+    f.nodes.push_back({1, "tool/result",
+                       "{\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\","
+                       "\"content\":\"42\"}}"});
+    auto m = nexus::projectSurface(f);
+    CHECK(m.size() == 2);
+    if (m.size() == 2) {
+      CHECK(m[0].role == "assistant");
+      CHECK(m[0].content == "calling");
+      CHECK(m[0].toolCalls.find("c1") != std::string::npos);
+      CHECK(m[1].role == "tool");  // the pairing ✓
+      CHECK(m[1].toolCallId == "c1");
+      CHECK(m[1].content == "42");
     }
   }
 
