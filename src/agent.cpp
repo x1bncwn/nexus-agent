@@ -5,7 +5,6 @@
 #include "core/context_compaction.h"
 #include "core/logger.hpp"
 #include "core/model_catalog.h"
-#include "core/session_backfill.h"
 #include "tools/skill_manager.h"
 #include "tools/job_registry.h"
 
@@ -516,16 +515,11 @@ void Agent::setSession(const std::string& name) {
   if (sessionId_ == finalName) return;
   sessionId_ = finalName;
   ctx_->touchSession(sessionId_);
-  // THE BACKFILL (Phase 3): a session that predates the typed log gets its
-  // legacy rows turned into events ✓ — once per session ✓ (idempotent ✓).
-  // After this the log is the record ✓.
-  {
-    const auto r = nexus::backfillSession(*ctx_, sessionId_);
-    if (r.events > 0)
-      Logger::log("[backfill] session=" + sessionId_ + " -> " +
-                      std::to_string(r.events) + " event(s)",
-                  Logger::INFO, "agent");
-  }
+  // NO BACKFILL (the operator's ruling, 2026-11-13): the legacy
+  // conversation_history is NOT migrated into the typed log ✓ — the log is
+  // the record ✓, and the legacy rows are not needed ✓. A session that
+  // predates the log keeps its rows as the request build's fallback ✓
+  // (the graceful path ✓) until the operator says otherwise.
   llama_->setSessionId(sessionId_);
   // Seed the status-bar usage counters from this session's persisted
   // snapshot (written by LlamaClient::noteUsage_) so a resumed session
@@ -548,15 +542,7 @@ void Agent::startWithSession(const std::string& name) {
   // scope while the worker ISN'T running yet.
   sessionId_ = name.empty() ? newSessionId() : name;
   ctx_->touchSession(sessionId_);
-  // THE BACKFILL (Phase 3): the legacy rows become the typed events ✓ —
-  // before the first request ✓ (the resume path ✓).
-  {
-    const auto r = nexus::backfillSession(*ctx_, sessionId_);
-    if (r.events > 0)
-      Logger::log("[backfill] session=" + sessionId_ + " -> " +
-                      std::to_string(r.events) + " event(s)",
-                  Logger::INFO, "agent");
-  }
+  // NO BACKFILL (the operator's ruling, 2026-11-13): see setSession ✓.
   llama_->setSessionId(sessionId_);
   tools_->setSession(sessionId_);  // remember + job fencing read this
   tools_->pushStateToPlugins();

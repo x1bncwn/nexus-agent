@@ -92,7 +92,6 @@ add_executable(nexus-agent
   src/core/model_catalog.cpp
   src/core/context_manager.cpp
   src/core/session_projection.cpp
-  src/core/session_backfill.cpp
   src/core/tool_validator.cpp
   src/tools/tool_manager.cpp
   src/core/sse_adapter.cpp

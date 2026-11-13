@@ -113,16 +113,6 @@ target_include_directories(test_session_projection PRIVATE ${CMAKE_SOURCE_DIR}/s
 target_link_libraries(test_session_projection PRIVATE jsoncpp_lib)
 add_test(NAME session_projection COMMAND test_session_projection)
 
-# The typed session log's backfill (Phase 2): the legacy rows -> the typed
-# events; idempotent; the checkpoint's covered rows are not re-emitted.
-add_executable(test_session_backfill EXCLUDE_FROM_ALL test_session_backfill.cpp
-  ../src/core/context_manager.cpp
-  ../src/core/session_backfill.cpp
-  ../src/core/session_projection.cpp)
-target_include_directories(test_session_backfill PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_session_backfill PRIVATE jsoncpp_lib SQLite::SQLite3)
-add_test(NAME session_backfill COMMAND test_session_backfill)
-
 # The typed session log's fold (Phase 2): the log -> the model-visible
 # surface; a replacement splices its range out, an invalid one is rejected.
 add_executable(test_session_fold EXCLUDE_FROM_ALL test_session_fold.cpp)
@@ -329,5 +319,5 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_job_registry test_subagent test_mb_part test_transcript_buffer
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe
-  test_settle_route test_session_fold test_session_backfill
+  test_settle_route test_session_fold
   test_session_projection)
