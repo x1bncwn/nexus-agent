@@ -3970,10 +3970,13 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
     m.content = cm.content;
     overflowMsgs.push_back(std::move(m));
   }
-  nexus::ContextManager::CompactionRow ckpt;
-  const bool haveCkpt =
-      ctxManager_->latestCompaction(req.sessionIdSnap, ckpt);
-  const std::string prev = haveCkpt ? ckpt.summary : std::string();
+  // THE PREVIOUS CHECKPOINT: the SURFACE carries it ✓ — the prior
+  // compaction's replacement is a surface node ✓, so the span's content
+  // already holds its text ✓ and the summarizer consolidates it ✓. The
+  // `compactions` table is a Phase-1 artifact (its covers_id names legacy
+  // row ids ✗) — reading it here would double-count the checkpoint in the
+  // baseline (the span holds it too ✓).
+  const std::string prev;
   std::string summary;
   {
     cpu_probe::ScopeProbe probeSumm("compaction_gate_summarize");
@@ -4198,25 +4201,17 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       um["role"] = role;
       um["content"] = s.text;
       msgs.append(um);
-      Message stm;
-      stm.role = role;
-      stm.content = s.text;
-      stm.timestamp =
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::system_clock::now().time_since_epoch())
-              .count();
-      const long long rowId = ctxManager_
-                                   ? ctxManager_->addMessage(req.sessionIdSnap, stm)
-                                   : 0;
-      if (ids) ids->push_back(rowId);
-      if (rowId > 0 && anchor) *anchor = rowId;
-      // The event ✓ (the log's record of the injection ✓).
+      // The event ✓ (the log's record of the injection ✓ — the legacy
+      // conversation_history row is no longer written ✓).
       Json::Value ev;
       ev["role"] = role;
       ev["message"]["content"] = s.text;
-      appendEvent(req.sessionIdSnap,
-                  s.notice ? "developer/message" : "user/message",
-                  surfacePayload(ev));
+      const long long seq =
+          appendEvent(req.sessionIdSnap,
+                      s.notice ? "developer/message" : "user/message",
+                      surfacePayload(ev));
+      if (ids) ids->push_back(seq);
+      if (seq > 0 && anchor) *anchor = seq;
       Logger::log("steer injected: " + s.text, Logger::INFO, "llama_client");
       if (auto info = infoSinkSnapshot())
         info("steered into the turn: " + s.text);
@@ -4310,19 +4305,16 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             "then reply normally in messages[0].message.";
       }
 
-      // ----- Build messages[] = system + history + user -------------------
-      // Mirrors generate()'s history assembly: one bounded fetch
-      // (kHistoryFetchRows), then the MODEL's token window
-      // (req.cfgSnap.maxContextTokens) decides verbatim vs summarized.
+      // ----- Build messages[] = system + surface + user -------------------
+      // The log is the record (Phase 3): the messages come from the FOLDED
+      // SURFACE ✓. The legacy conversation_history fetch is LAZY now ✓ —
+      // the fallback path is its only consumer ✓ (a session with no events
+      // yet ✓) — so a normal request does no legacy read at all ✓.
+      //
       // Summarizer failure degrades to shipping verbatim — this runs on
       // the batch loop's thread, so the extra call only fires on
       // plan.needed (rare, cache-covered).
       const int fetchN = nexus::kHistoryFetchRows;
-      auto history = ctxManager_->getHistory(req.sessionIdSnap, fetchN);
-      Logger::log("[request-build] req=" + std::to_string(req.reqId) +
-                      " session=" + req.sessionIdSnap +
-                      " history_msgs=" + std::to_string(history.size()),
-                  Logger::INFO, "llama_client");
       req.messages = Json::Value(Json::arrayValue);
       req.msgRowIds.clear();
       req.checkpointMsgIndex = -1;
@@ -4357,6 +4349,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       bool shipped = false;
       {
         std::vector<nexus::ProjectedMessage> projected;
+        cpu_probe::ScopeProbe probeSurface("surface_build");
         const auto events = ctxManager_->getEvents(req.sessionIdSnap);
         if (!events.empty()) {
           const auto fold = nexus::foldSession(events);
@@ -4368,6 +4361,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                         Logger::WARN, "llama_client");
           }
         }
+        Logger::log("[request-build] req=" + std::to_string(req.reqId) +
+                        " session=" + req.sessionIdSnap +
+                        " surface_msgs=" + std::to_string(projected.size()) +
+                        " events=" + std::to_string(events.size()),
+                    Logger::INFO, "llama_client");
         for (const auto& m : projected) {
           // The system node is the surface's node 0 — the request ships
           // the CURRENT composed system prompt ✓ (the logged one is the
@@ -4396,7 +4394,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
       if (!shipped) {
         // THE LEGACY FALLBACK (a session with no events yet ✓): the
-        // conversation_history rows, as before ✓.
+        // conversation_history rows, as before ✓ — fetched HERE ✓ (the
+        // log is the record; this path is the exception ✓).
+        const auto history = ctxManager_->getHistory(req.sessionIdSnap, fetchN);
         for (const auto& msg : history) {
           Json::Value jsonMsg;
           jsonMsg["role"] = msg.role;
@@ -4411,35 +4411,28 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       userMsg["content"] = req.fullPrompt;
       req.messages.append(userMsg);
       req.msgRowIds.push_back(0);  // the durable id lands after the persist
-      // REAL-TIME history (2026-10-13, the interrupt memory hole): the
-      // prompt persists at TURN START — this first-entry block runs once
-      // per request. Combined with the per-round writes in
-      // ToolCallPending, an operator cancel (Esc) can drop nothing:
-      // every executed call/result is already durable before the turn
-      // ends, and the next turn sees its own actions.
+      // THE PROMPT'S EVENT (Phase 3): the log is the record ✓ — the
+      // legacy conversation_history row is no longer written ✓ (the table
+      // stays the backfill's source and a read-only archive ✓).
+      //
+      // REAL-TIME durability (2026-10-13's interrupt memory hole) is now
+      // the EVENT: it lands before the first request goes out ✓, so an
+      // operator cancel mid-turn keeps everything the turn did ✓.
       if (ctxManager_ && !req.sessionIdSnap.empty()) {
-        Message pm;
-        pm.role = "user";
-        pm.content = req.fullPrompt;
-        pm.timestamp =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch())
-                .count();
-        const long long promptRowId =
-            ctxManager_->addMessage(req.sessionIdSnap, pm);
-        if (!req.msgRowIds.empty()) req.msgRowIds.back() = promptRowId;
-        // THE ANCHOR (the measurement's base): the newest durable row this
-        // request ships. A stale anchor made the next gate's delta count the
-        // current turn's rows AGAIN (the measured count already includes
-        // them) — the occupancy inflated per tool round and the compaction
-        // fired on every exchange (the review's finding, 2026-11-12).
-        if (promptRowId > 0) req.promptAnchorRowId = promptRowId;
-        // THE PROMPT'S EVENT (Phase 2): the surface's user/message.
-        {
-          Json::Value u;
-          u["role"] = "user";
-          u["message"]["content"] = req.fullPrompt;
-          appendEvent(req.sessionIdSnap, "user/message", surfacePayload(u));
+        Json::Value u;
+        u["role"] = "user";
+        u["message"]["content"] = req.fullPrompt;
+        const long long promptSeq =
+            appendEvent(req.sessionIdSnap, "user/message", surfacePayload(u));
+        if (promptSeq > 0) {
+          if (!req.msgRowIds.empty()) req.msgRowIds.back() = promptSeq;
+          // THE ANCHOR (the measurement's base): the newest durable thing
+          // this request ships — in the LOG's id space now ✓ (the seqs ✓).
+          // A stale anchor made the next gate's delta count the current
+          // turn's rows AGAIN (the measured count already includes them) —
+          // the occupancy inflated per tool round and the compaction fired
+          // on every exchange (the review's finding, 2026-11-12).
+          req.promptAnchorRowId = promptSeq;
         }
       }
 
@@ -5325,7 +5318,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         blocks.append(block);
       }
       a["message"]["content"] = blocks;
-      appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
+      req.roundAssistantSeq =
+          appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
       for (const auto& e : entries) {
         Json::Value c;
         c["turn"] = Json::Int64(req.turnId);
@@ -5352,7 +5346,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       r["message"]["toolCallId"] = callId;
       r["message"]["name"] = name;
       r["message"]["content"] = result;
-      appendEvent(req.sessionIdSnap, "tool/result", surfacePayload(r));
+      req.roundResultsSeq =
+          appendEvent(req.sessionIdSnap, "tool/result", surfacePayload(r));
     };
 
     // Pass 2a: sequential (non-subagent) calls, envelope order.
@@ -5534,39 +5529,23 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     req.messages.append(resultsMsg);
     req.msgRowIds.push_back(0);
 
-    // REAL-TIME history (2026-10-13, the interrupt memory hole): persist
-    // the completed tool round the moment it lands — the rows mirror the
-    // in-turn appends above (the steer path's addMessage is the
-    // precedent), so getHistory replays coherently on the next request.
-    // An operator cancel mid-later-round loses nothing: every executed
-    // call/result is already durable.
-    if (ctxManager_ && !req.sessionIdSnap.empty()) {
-      long long roundNow =
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::system_clock::now().time_since_epoch())
-              .count();
-      Message roundAssistant;
-      roundAssistant.role = "assistant";
-      roundAssistant.content = extractReadableAssistantText(req.content);
-      roundAssistant.timestamp = roundNow;
-      const long long assistantRowId =
-          ctxManager_->addMessage(req.sessionIdSnap, roundAssistant);
-      Message roundResults;
-      roundResults.role = "user";
-      roundResults.content = resultsMsg["content"].asString();
-      roundResults.timestamp = roundNow;
-      const long long resultsRowId =
-          ctxManager_->addMessage(req.sessionIdSnap, roundResults);
-      // The in-memory messages now name their durable rows: the
-      // compaction's covers_id can cover them.
+    // REAL-TIME durability (2026-10-13's interrupt memory hole): the
+    // completed tool round is durable the moment it lands — the LOG's
+    // events carry it ✓ (the assistant/message + one tool/result per call
+    // ✓ — the native pairing ✓). The legacy conversation_history rows are
+    // no longer written ✓ (the table stays the backfill's source ✓).
+    //
+    // The in-memory messages name the round's events: the id mapping stays
+    // index-aligned with `messages` ✓.
+    {
       const std::size_t n = req.msgRowIds.size();
       if (n >= 2) {
-        req.msgRowIds[n - 2] = assistantRowId;
-        req.msgRowIds[n - 1] = resultsRowId;
+        req.msgRowIds[n - 2] = req.roundAssistantSeq;
+        req.msgRowIds[n - 1] = req.roundResultsSeq;
       }
-      // The anchor follows the newest durable row (see the first build).
-      if (assistantRowId > 0) req.promptAnchorRowId = assistantRowId;
-      if (resultsRowId > 0) req.promptAnchorRowId = resultsRowId;
+      // The anchor follows the newest durable event (see the first build).
+      if (req.roundAssistantSeq > 0) req.promptAnchorRowId = req.roundAssistantSeq;
+      if (req.roundResultsSeq > 0) req.promptAnchorRowId = req.roundResultsSeq;
     }
 
     // THE COMPACTION GATE — before EVERY request that ships a prompt
@@ -5939,36 +5918,23 @@ void LlamaClient::emitReplyAndLog(
   // complete: the rounds are durable, finalContent carries the
   // "(turn interrupted)" marker as the closing note.
   if (!req.skipLLMInternalLog && ctxManager_ && !req.sessionIdSnap.empty()) {
-    long long now =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count();
-    // Assistant row. Use extractReadableAssistantText so the db stores what
-    // the agent actually said (joined message[] strings), not the raw envelope
-    // JSON `{"messages":[...],"tool_calls":[]}` that getHistory would replay
-    // as noise.
-    Message assistantMessage;
-    assistantMessage.role = "assistant";
-    assistantMessage.content = extractReadableAssistantText(req.finalContent);
-    assistantMessage.timestamp = now;
-    ctxManager_->addMessage(req.sessionIdSnap, assistantMessage);
-    // No prune: let the db grow. The context bound is model-driven (token
-    // budget at fetch time). See the rationale in generate().
-
-    // THE TURN'S LAST EVENTS (Phase 2): the assistant's final message
-    // (the surface's assistant/message) and the turn/end.
-    {
-      Json::Value a;
-      a["turn"] = Json::Int64(req.turnId);
-      a["step"] = Json::Int64(req.iteration + 1);
-      a["role"] = "assistant";
-      a["message"]["content"] = assistantMessage.content;
-      appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
-      Json::Value e;
-      e["turn"] = Json::Int64(req.turnId);
-      e["reason"] = "complete";
-      appendEvent(req.sessionIdSnap, "turn/end", writeEventJson(e));
-    }
+    // THE TURN'S LAST EVENTS (Phase 3): the assistant's final message (the
+    // surface's assistant/message) and the turn/end. The log is the record
+    // ✓ — the legacy conversation_history row is no longer written ✓.
+    //
+    // The content is the readable text (what the agent actually said ✓),
+    // not the raw envelope JSON ✓.
+    const std::string finalText = extractReadableAssistantText(req.finalContent);
+    Json::Value a;
+    a["turn"] = Json::Int64(req.turnId);
+    a["step"] = Json::Int64(req.iteration + 1);
+    a["role"] = "assistant";
+    a["message"]["content"] = finalText;
+    appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
+    Json::Value e;
+    e["turn"] = Json::Int64(req.turnId);
+    e["reason"] = "complete";
+    appendEvent(req.sessionIdSnap, "turn/end", writeEventJson(e));
   }
 }
 

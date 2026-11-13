@@ -251,6 +251,30 @@ if ok:
     print("PASS: the log holds the compaction's bracket and the replacement")
 PYEOF2
 
+echo "===== ASSERT 7: the legacy table stopped being written ====="
+# Phase 3, Task 4: conversation_history is no longer written by the engine
+# (the log is the record). The turn's rows must NOT be there — while the
+# log holds the whole turn.
+python3 - "$SESSION" <<'PYEOF2'
+import sqlite3, sys
+session = sys.argv[1]
+db = sqlite3.connect('file:scripts/loadtest/loadtest.db?mode=ro', uri=True)
+legacy = db.execute(
+    "SELECT COUNT(*) FROM conversation_history WHERE session_id = ?",
+    (session,)).fetchone()[0]
+events = db.execute(
+    "SELECT COUNT(*) FROM session_events WHERE session_id = ?",
+    (session,)).fetchone()[0]
+print("the legacy table holds %d row(s); the log holds %d event(s)"
+      % (legacy, events))
+if legacy == 0 and events > 0:
+    print("PASS: the legacy table did not grow; the log holds the turn")
+elif legacy > 0:
+    print("FAIL: the legacy table still holds %d row(s) for the session" % legacy)
+else:
+    print("FAIL: the log holds no events")
+PYEOF2
+
 $T send-keys -t gt q
 sleep 1
 $T kill-server 2>/dev/null

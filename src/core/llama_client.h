@@ -728,7 +728,16 @@ private:
     // row", so the next turn's compaction floor = that count + the rows
     // appended since (2026-10-31, the measured-baseline compaction plan).
     // -1 = no history (the measurement is then unusable).
+    //
+    // Phase 3: the id space is the LOG's (the event seqs ✓) — the log is
+    // the record, so the anchor names an event seq ✓ (0 = nothing usable).
     long long promptAnchorRowId = -1;
+
+    // The current tool round's event seqs (Phase 3): the assistant's reply
+    // and the last tool result. The in-memory messages of the round name
+    // them, so the id mapping stays index-aligned with `messages` ✓.
+    long long roundAssistantSeq = 0;
+    long long roundResultsSeq = 0;
 
     // Per-attempt header list anchor. setopts live on the easy handle
     // (CURLOPT_HTTPHEADER), but the slist memory is owned by us — curl
