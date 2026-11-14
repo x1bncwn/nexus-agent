@@ -79,6 +79,26 @@ enum class JobStatus {
 
 std::string jobStatusName(JobStatus s);  // "running" | ... (stable strings)
 
+/// A settled job's RESULT — the STRUCTURED form ✓ (the status, the exit
+/// code, the spill path, the output tails). The settle sink receives this
+/// struct, NOT a rendered string ✓: every consumer formats what it needs
+/// (the model's notice body ✓, the transcript's row flip ✓) and nobody
+/// parses a status back out of prose ✓.
+struct JobSettle {
+  JobId id;
+  JobKind kind;                            // "shell" | "subagent"
+  JobStatus status = JobStatus::Completed;
+  std::string detail;                      // "exit code: 0" ✓ — the reason
+  std::string spillPath;                   // the complete-stream file ("" = none)
+  std::string outTail;                     // the last 2048 bytes of stdout
+  std::string errTail;                     // the last 1024 bytes of stderr
+};
+
+/// The MODEL's notice body for a settled job — the registry's format ✓
+/// (status + the inline tails + the spill path ✓). The output-surfacing
+/// contract (2026-10-08): the notice CARRIES the result inline ✓.
+std::string formatJobSettleBody(const JobSettle& settle);
+
 // ---- ring -----------------------------------------------------------------
 
 enum class JobChannel { Stdout, Stderr, Log };
@@ -121,9 +141,10 @@ struct JobRead {
 class JobRegistry {
  public:
   // Settle sink: invoked ON THE WORKER THREAD when a job settles UNAWAITED
-  // (no model wait was released by it). Receives (jobId, rendered status
-  // line) — the Agent enqueues the notice PromptRequest.
-  using SettleSink = std::function<void(const JobId&, const std::string&)>;
+  // (no model wait was released by it). Receives the STRUCTURED settle ✓
+  // (the status, the exit code, the tails ✓) — the Agent enqueues the
+  // notice PromptRequest and the transcript flips the launch row ✓.
+  using SettleSink = std::function<void(const JobSettle&)>;
 
   static constexpr std::size_t kLiveRetainBytes = 256 * 1024;
   static constexpr std::size_t kSettledRetainBytes = 16 * 1024;

@@ -20,6 +20,8 @@
 #include "mcp/mcp_server.h"
 #include "core/logger.hpp"
 #include "core/cpu_probe.hpp"
+#include "core/job_notice.h"
+#include "core/session_export.h"
 #include "tui/theme.h"
 #include "tui/mini_highlight.h"
 #include "tui/clickable_paragraph.h"
@@ -50,6 +52,11 @@ class PickerDialog : public Dialog {
   std::shared_ptr<ScrollableVertical> list;
   std::vector<std::shared_ptr<Button>> rows;
   std::vector<std::function<void()>> actions;
+  /// The per-row KEY handler (the picker's own event path ✓ — the dialog
+  /// NEVER registers keys on the app ✓ — the collision-erase class ✓).
+  /// The app routes its row keys here ("r" rename, "d" delete, "x" export
+  /// ✓) with the SELECTED row's index ✓.
+  std::function<void(char, int)> on_row_key;
   std::function<void()> on_close;  // fired once when the picker closes
   int selected = 0;
   // When a picker is opened synchronously from inside the Enter-key handler
@@ -119,6 +126,14 @@ class PickerDialog : public Dialog {
       if (e.is_nav_down()) { select(selected + 1); return true; }
       if (e.is_enter() && selected < (int)actions.size()) {
         actions[selected]();
+        return true;
+      }
+      // THE ROW KEYS ✓: a plain character (no modifiers ✓) goes to the
+      // app's handler with the SELECTED row's index ✓ (the nav/enter/escape
+      // keys are handled above ✓ — they never reach here ✓).
+      if (on_row_key && e.key > 0 && e.key < 128 && !e.ctrl && !e.alt &&
+          !e.shift) {
+        on_row_key(static_cast<char>(e.key), selected);
         return true;
       }
     }
@@ -743,9 +758,9 @@ int main(int argc, char** argv) {
       std::string newest;
       long long newestTs = -1;
       for (const auto& s : serveCtx->listSessions()) {
-        if (s.second > newestTs) {
-          newestTs = s.second;
-          newest = s.first;
+        if (s.lastUsed > newestTs) {
+          newestTs = s.lastUsed;
+          newest = s.id;
         }
       }
       if (!newest.empty()) {
@@ -779,7 +794,7 @@ int main(int argc, char** argv) {
     } else if (resumeLast) {
       auto sessions = ctx.listSessions();
       if (!sessions.empty()) {
-        sessionArg = sessions.front().first;
+        sessionArg = sessions.front().id;
       }
     }
   }
@@ -864,10 +879,16 @@ int main(int argc, char** argv) {
     std::shared_ptr<Paragraph> thinkPara;
     int thinkPartId = -1;  ///< the registry id (markDirty per mutation)
     std::shared_ptr<Paragraph> replyPara;
+    int replyPartId = -1;  ///< the registry id (markDirty per mutation)
     /// The lane's most recent TOOL row: the permission tint (the 2026-10-28
     /// opencode port — the blocked command turns the warning color while
     /// the parent's approval is pending) rides its body.
     std::shared_ptr<Paragraph> lastToolBody;
+    /// The lane's most recent tool DOT ✓ — the pending dot turns green /
+    /// red when the call finishes ✓ (the main transcript's contract ✓ —
+    /// the lane's dots were stuck dim ✓ — the operator's report, 2026-11-14
+    /// ✓).
+    std::shared_ptr<Label> lastToolDot;
     int lastToolPartId = -1;
     std::string lastToolLabel;
     /// The MAIN transcript's affordance row for a BACKGROUND child
@@ -1698,8 +1719,18 @@ int main(int argc, char** argv) {
     agent::AgentEvent ev;
     bool expanded = false;
     int gutterWidth = 2;  // row's gutter cells (toggle refits body against it)
+    /// The BACKGROUND JOB's id when this row launched one ✓ (the tool
+    /// event's structured job_id ✓) — the row's key ✓ (the settle event
+    /// carries the same id ✓ — no text matching anywhere ✓).
+    std::string jobId;
+    /// The settled line ("background job shell-1 — completed (exit code:
+    /// 0)" ✓) — set when the job settles ✓ (the row flips ✓).
+    std::string settledLine;
   };
   std::vector<ExpandableResult> expandableResults;
+  /// The live job id → the expandableResults index ✓ (the row flip's
+  /// lookup ✓ — by ID, never by matching the row's text ✓).
+  std::map<std::string, size_t> jobRows;
 
   // ---- tool marquee + result formatting (claudex per-tool style) ---------
   // Args arrive as compact JSON; reduce to the ONE identifying field per
@@ -1796,6 +1827,13 @@ int main(int argc, char** argv) {
       Json::CharReaderBuilder rb;
       std::istringstream is(ev.toolResult);
       if (Json::parseFromStream(rb, is, &r, nullptr)) parsed = r.isObject();
+    }
+    if (parsed && r.get("background", false).asBool() &&
+        r.isMember("message") && r["message"].isString()) {
+      // THE BACKGROUND LAUNCH ENVELOPE ✓: the human message rides in the
+      // envelope's "message" field ✓ (the pane shows it ✓ — the raw JSON
+      // would be noise ✓).
+      body = r["message"].asString();
     }
     if (parsed && r.isMember("stdout")) {
       // shell shape: {exit_code, stdout, stderr, ...}
@@ -2054,7 +2092,16 @@ int main(int argc, char** argv) {
 // click lambda captures it by reference and fires long after
 // renderToolEvent returned (the pre-fix local capture dangled).
   auto buildResultBody =
-      [&](const agent::AgentEvent& e, bool expanded) -> StyledText {
+      [&](const agent::AgentEvent& e, bool expanded,
+          const std::string& settledLine) -> StyledText {
+    // THE SETTLED ROW (the operator's pick, 2026-11-13): a background job
+    // that finished flips its launch row to "background job <id> —
+    // <status>" ✓ — the completion stays attached to its own job ✓.
+    if (!settledLine.empty()) {
+      StyledText st;
+      st.colored(settledLine, theme.secondary);
+      return st;
+    }
     const auto [pv, hid, nt, err] = toolResultPreview(e);
     StyledText st;
     std::string expandedText = e.toolResult;
@@ -2114,7 +2161,7 @@ int main(int argc, char** argv) {
     if (idx >= expandableResults.size()) return;
     auto& r = expandableResults[idx];
     r.expanded = !r.expanded;
-    r.body->set_styled(buildResultBody(r.ev, r.expanded));
+    r.body->set_styled(buildResultBody(r.ev, r.expanded, r.settledLine));
     fitPara(r.body, transcript->width - r.gutterWidth);
     if (r.row) r.row->fixed_height = r.body->fixed_height;
     // MBUF: the compound row IS the result part's engine — the toggled
@@ -2230,11 +2277,16 @@ int main(int argc, char** argv) {
         // Normal case: hang under its call row via the ↳ gutter, with a
         // CLICKABLE body that toggles collapsed/expanded.
         auto gr = addGutterRow("  ↳  ", theme.input_placeholder,
-                               buildResultBody(ev, false),
+                               buildResultBody(ev, false, std::string()),
                                /*clickableBody=*/true, /*blockGap=*/false);
         expandableResults.push_back({gr.row, gr.body, ev, false,
-                                     gr.gutter->fixed_width});
+                                     gr.gutter->fixed_width, ev.jobId,
+                                     std::string()});
         const size_t idx = expandableResults.size() - 1;
+        // THE JOB KEY (structured ✓): the launch row is keyed by the job
+        // id the tool event carried ✓ — the settle event flips THAT row
+        // ✓ (no text matching ✓).
+        if (!ev.jobId.empty()) jobRows[ev.jobId] = idx;
         std::static_pointer_cast<ClickableParagraph>(gr.body)->on_activate =
             [&, idx]() { toggleResult(idx); };
       } else {
@@ -2256,6 +2308,10 @@ int main(int argc, char** argv) {
         payload["bytes"] = static_cast<Json::Int64>(ev.resultBytes);
         payload["more_lines"] = ev.resultMoreLines;
         payload["is_error"] = ev.isError;
+        // THE JOB KEY (structured ✓): the launch row's job id rides in the
+        // record ✓ — the replay keys the row by it ✓ (the settle twin
+        // flips it ✓).
+        if (!ev.jobId.empty()) payload["job_id"] = ev.jobId;
         recordTranscript("tool_end", payload);
       }
     }
@@ -2288,6 +2344,7 @@ int main(int argc, char** argv) {
       transcript->drag_anchor_y_ = -1;
       liveToolRows.clear();
       expandableResults.clear();
+      jobRows.clear();  // the job-id keys belong to the OLD session's rows ✓
       collapsedThink.clear();
       liveReplyPara.reset();
       liveReplyRow.reset();
@@ -2379,7 +2436,26 @@ int main(int argc, char** argv) {
             static_cast<std::size_t>(payload.get("bytes", 0).asInt64());
         ev.resultMoreLines = payload.get("more_lines", 0).asInt();
         ev.isError = payload.get("is_error", false).asBool();
+        ev.jobId = payload.get("job_id", "").asString();
         renderToolEvent(ev);
+      } else if (e.kind == "job_settled") {
+        // THE FLIP TWIN (replay ✓): the row that launched the job flips to
+        // its settled line ✓ — the replay shows "completed", not "started"
+        // ✓. The lookup is BY ID ✓ (the recorded job_id ✓).
+        const std::string jobId = payload.get("id", "").asString();
+        auto it = jobRows.find(jobId);
+        if (it != jobRows.end()) {
+          auto& r = expandableResults[it->second];
+          const std::string status = payload.get("status", "").asString();
+          const std::string detail = payload.get("detail", "").asString();
+          r.settledLine =
+              nexus::jobSettledLine(jobId, status, detail);
+          r.body->set_styled(
+              buildResultBody(r.ev, r.expanded, r.settledLine));
+          fitPara(r.body, transcript->width - r.gutterWidth);
+          if (r.row) r.row->fixed_height = r.body->fixed_height;
+          transcript->mbufMarkDirty(r.row);
+        }
       } else if (e.kind == "thought_open") {
         /// Position anchor (the two-event protocol): the block opened
         /// HERE live — above the tool rows that stream after it. Reserve
@@ -2472,7 +2548,12 @@ int main(int argc, char** argv) {
   };
   /// The lane-local [gutter][body] row: the same compound shape as the
   /// main transcript's, registered into the LANE's registry. Returns the
-  /// body paragraph (the permission tint re-styles it in place).
+  /// body paragraph (the permission tint re-styles it in place) AND the
+  /// dot (the lane's tool rows recolor it when the call finishes ✓).
+  struct ChildRow {
+    std::shared_ptr<Paragraph> body;
+    std::shared_ptr<Label> dot;
+  };
   auto childGutterRow = [&](ChildLane& lane, const std::string& glyph,
                             Color glyphColor, const StyledText& body) {
     auto g = std::make_shared<Label>(StyledText(glyph));
@@ -2495,7 +2576,7 @@ int main(int argc, char** argv) {
                            ? transcript->width - g->fixed_width
                            : 100);
     lane.parts.part(lane.parts.appendPart()).widget = row;
-    return p;
+    return ChildRow{p, g};
   };
   auto childRecord = [&](const ChildLane& lane, const std::string& kind,
                          const Json::Value& payload) {
@@ -2562,6 +2643,37 @@ int main(int argc, char** argv) {
       case 1: {  // Text: the streaming reply
         if (lane.settled) break;
         lane.replyBuf += ev.text;
+        // THE LIVE REPLY PAINTS (2026-11-14): the lane's reply paragraph
+        // is created on the FIRST delta and re-rendered per delta (the
+        // child's streams are short — the main transcript's amortized
+        // closed-block model exists for the 300KB streams).
+        //
+        // Before this the lane accumulated the reply and NEVER painted it:
+        // the child's output appeared only when it settled (the operator's
+        // "subagent output not being rendered in its own display").
+        if (!lane.replyPara) {
+          childGap(lane);
+          lane.replyPara = std::make_shared<Paragraph>(StyledText());
+          lane.replyPara->preserve_whitespace = true;
+          lane.replyPara->focusable = false;
+          lane.replyPara->selectable = false;
+          lane.replyPartId = lane.parts.appendPart();
+          lane.parts.part(lane.replyPartId).widget = lane.replyPara;
+        }
+        // THE DECODED TEXT WINS (child_lane_text.h): the manual-envelope
+        // transport's RAW envelope never reaches the pane.
+        const std::string body =
+            nexus::childSettledBody(std::string(), lane.replyBuf);
+        if (!body.empty()) {
+          StyledText st;
+          nexus::appendSpans(
+              st, nexus::renderMarkdown(body, miniTheme(), th.foreground,
+                                        &th.background, 1.0));
+          lane.replyPara->set_styled(st);
+          fitParagraph(lane.replyPara,
+                       transcript->width > 0 ? transcript->width : 100);
+          lane.parts.part(lane.replyPartId).markDirty();
+        }
         break;
       }
       case 2: {  // ToolStart: the ● row
@@ -2569,9 +2681,11 @@ int main(int argc, char** argv) {
         std::string arg = ev.toolArg;
         if (arg.size() > 60) arg = arg.substr(0, 60) + "…";
         const std::string label = ev.toolName + "(" + arg + ")";
-        lane.lastToolBody = childGutterRow(
+        auto row = childGutterRow(
             lane, "● ", th.secondary,
             StyledText().colored_bold(label, th.secondary));
+        lane.lastToolBody = row.body;
+        lane.lastToolDot = row.dot;
         lane.lastToolLabel = label;
         lane.lastToolPartId = lane.parts.parts() - 1;
         Json::Value payload;
@@ -2590,6 +2704,16 @@ int main(int argc, char** argv) {
                        StyledText().colored(prev, ev.isError
                                                     ? th.error
                                                     : th.secondary));
+        // THE DOT TURNS (2026-11-14): the pending dot goes green/red when
+        // the call finishes ✓ — the main transcript's contract ✓ (the
+        // lane's dots were stuck dim ✓ — the operator's report ✓).
+        if (lane.lastToolDot) {
+          lane.lastToolDot->fg_color = ev.isError ? th.error : th.success;
+          // The ROW's part re-renders ✓ (the dot is inside the row widget ✓
+          // — the same contract as the main transcript's dot recolor ✓).
+          if (lane.lastToolPartId >= 0)
+            lane.parts.part(lane.lastToolPartId).markDirty();
+        }
         Json::Value payload;
         payload["name"] = ev.toolName;
         payload["preview"] = ev.toolResult;
@@ -2618,8 +2742,22 @@ int main(int argc, char** argv) {
         // shape into the child's transcript.
         const std::string body =
             nexus::childSettledBody(ev.text, lane.replyBuf);
-        childGutterRow(lane, "● ", th.foreground,
-                       StyledText().colored(body, th.foreground));
+        // THE LIVE PARAGRAPH CARRIES THE FINAL TEXT ✓ (2026-11-14): the
+        // lane painted the reply live ✓ — so the settle REPLACES that
+        // paragraph's text ✓ (no second row with the same words ✓).
+        if (lane.replyPara) {
+          StyledText st;
+          nexus::appendSpans(
+              st, nexus::renderMarkdown(body, miniTheme(), th.foreground,
+                                        &th.background, 1.0));
+          lane.replyPara->set_styled(st);
+          fitParagraph(lane.replyPara,
+                       transcript->width > 0 ? transcript->width : 100);
+          lane.parts.part(lane.replyPartId).markDirty();
+        } else {
+          childGutterRow(lane, "● ", th.foreground,
+                         StyledText().colored(body, th.foreground));
+        }
         if (!lane.reasonBuf.empty()) {
           Json::Value tp;
           tp["title"] = "";
@@ -3079,6 +3217,7 @@ int main(int argc, char** argv) {
               &collapseThinking, &miniTheme,
               &reflectFocus, &lastFocused,
               &childPaint, &childLanes,
+              &jobRows, &expandableResults, &buildResultBody,
               ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
@@ -3145,6 +3284,34 @@ int main(int argc, char** argv) {
         case agent::AgentEvent::ToolCallEnd:
           renderToolEvent(ev);
           break;
+        case agent::AgentEvent::JobSettled: {
+          // THE ROW FLIP (the operator's pick, 2026-11-13): the launch row
+          // becomes "background job <id> — <status>" ✓ — the completion
+          // stays attached to its OWN job ✓ (the live report: the notice
+          // read as an operator steer, detached from its row ✓).
+          // THE LOOKUP IS BY ID ✓ (the job id the tool event carried ✓ —
+          // never by matching the row's text ✓).
+          auto it = jobRows.find(ev.jobId);
+          if (it == jobRows.end()) break;  // the row is not on screen (a
+                                           // session switch dropped it ✓)
+          auto& r = expandableResults[it->second];
+          r.settledLine = nexus::jobSettledLine(ev.jobId, ev.jobStatus,
+                                                ev.jobDetail);
+          r.body->set_styled(buildResultBody(r.ev, r.expanded, r.settledLine));
+          fitPara(r.body, transcript->width - r.gutterWidth);
+          if (r.row) r.row->fixed_height = r.body->fixed_height;
+          transcript->mbufMarkDirty(r.row);
+          // THE REPLAY TWIN: the flip is recorded so a resumed session
+          // shows the completed row ✓ (not "started" ✓).
+          {
+            Json::Value payload;
+            payload["id"] = ev.jobId;
+            payload["status"] = ev.jobStatus;
+            payload["detail"] = ev.jobDetail;
+            recordTranscript("job_settled", payload);
+          }
+          break;
+        }
         case agent::AgentEvent::ChildActivity:
           childPaint(ev);
           break;
@@ -3422,6 +3589,107 @@ int main(int argc, char** argv) {
   };
 
 
+  // ==== The session actions (2026-11-13) ===================================
+  //
+  // rename / delete / export / backup — shared by the /sessions picker's
+  // ROW KEYS and the slash commands ✓ (one implementation ✓ — the picker
+  // and the command can never drift ✓).
+  //
+  // opencode parity: the title is a COLUMN (the id never changes ✓), the
+  // delete is a TWO-PRESS confirm ✓ (no undo ✓), the export is markdown or
+  // JSON ✓.
+
+  /// The export: the session's markdown + JSON, written to the cwd ✓
+  /// (opencode's `session-<uuid>.md|.json` naming ✓). Returns the two
+  /// paths (empty = a write failed ✓).
+  auto exportSessionTo = [&](const std::string& sid, std::string* mdPath,
+                             std::string* jsonPath) {
+    nexus::ContextManager reader(cfg.dbPath);
+    const auto events = reader.getEvents(sid);
+    const std::string title = reader.sessionTitle(sid);
+    const std::string md = nexus::exportSessionMarkdown(events, title, sid);
+    const std::string js = nexus::exportSessionJson(events, title, sid);
+    const std::string mdName = "session-" + sid + ".md";
+    const std::string jsName = "session-" + sid + ".json";
+    bool ok = true;
+    {
+      std::ofstream f(mdName);
+      if (!f) ok = false;
+      else {
+        f << md;
+        ok = f.good();
+      }
+    }
+    if (ok) {
+      std::ofstream f(jsName);
+      if (!f) ok = false;
+      else {
+        f << js;
+        ok = f.good();
+      }
+    }
+    if (!ok) {
+      appendLine("!error", "the export failed to write " + mdName + " / " +
+                                jsName);
+      if (mdPath) mdPath->clear();
+      if (jsonPath) jsonPath->clear();
+      return;
+    }
+    if (mdPath) *mdPath = mdName;
+    if (jsonPath) *jsonPath = jsName;
+    appendLine("·cmd", "exported " + sid + " → " + mdName + " + " + jsName);
+  };
+
+  /// The rename prompt: the app's INPUT LINE is the field ✓ (2026-11-14).
+  ///
+  /// Why not a dialog: the app has ONE global picker slot ✓ (the
+  /// collision-erase class ✓ — `g_activePicker` ✓) — a rename dialog
+  /// opened from the picker's row key would STEAL that slot ✓ and the
+  /// picker's keys would die with it ✓ (the live e2e ✓). The input line
+  /// is the app's own text field ✓ — no nesting ✓.
+  ///
+  /// The flow: the picker closes ✓, the input takes the focus ✓ with a
+  /// placeholder that says what is expected ✓, the next Enter commits ✓,
+  /// Esc cancels ✓.
+  std::string pendingRenameSession;  // the session awaiting its title ✓
+  auto armRename = [&](const std::string& sid) {
+    pendingRenameSession = sid;
+    input->placeholder = "new title for " + sid +
+                         " — Enter saves, Esc cancels";
+    appendLine("·info",
+               "renaming " + sid + " — type the new title and press Enter");
+  };
+  /// The commit (the input's Enter ✓) and the cancel (Esc ✓).
+  auto commitPendingRename = [&](const std::string& title) -> bool {
+    if (pendingRenameSession.empty()) return false;
+    const std::string sid = pendingRenameSession;
+    pendingRenameSession.clear();
+    input->placeholder = " Message the agent…";
+    nexus::ContextManager w(cfg.dbPath);
+    const bool ok = w.renameSession(sid, title);
+    appendLine(ok ? "·cmd" : "!error",
+               ok ? "session renamed: " + sid : "session not found: " + sid);
+    return true;
+  };
+
+  /// The rename prompt: the app's input line is the field ✓ (see
+  /// armRename ✓).
+  auto promptForSessionTitle = [&](const std::string& sid,
+                                   const std::string& current) {
+    (void)current;
+    armRename(sid);
+  };
+
+  /// The delete: erase the session's rows ✓ (the typed log included ✓).
+  /// The LIVE session is protected ✓ (eraseSession's own fence ✓).
+  auto deleteSessionBy = [&](const std::string& sid) {
+    nexus::ContextManager reader(cfg.dbPath, agent.sessionName());
+    const bool ok = reader.eraseSession(sid);
+    appendLine(ok ? "·cmd" : "!error",
+               ok ? "session deleted: " + sid : "session not deleted: " + sid);
+    return ok;
+  };
+
   const std::vector<SlashCommand> kSlashCommands = {
       {"/init", "", "/init",
        [&](const std::string&) {
@@ -3499,6 +3767,77 @@ int main(int argc, char** argv) {
          appendLine("·cmd", "session → " + name);
          setStatus(busyNow.load(), /*tickSpinner=*/false);
        }},
+      {"/new", "", "/new",
+       [&](const std::string&) {
+         // A FRESH session (opencode's `session.new` ✓): the id is minted
+         // here ✓ — the transcript clears ✓ and the model's context starts
+         // empty ✓ (the log's surface for a new session ✓).
+         const std::string name =
+             "ses-" + std::to_string(std::chrono::duration_cast<
+                                          std::chrono::milliseconds>(
+                                          std::chrono::system_clock::now()
+                                              .time_since_epoch())
+                                          .count());
+         agent.setSession(name);
+         replayTranscriptForSession(name, /*clearFirst=*/true);
+         appendLine("·cmd", "new session → " + name);
+         setStatus(busyNow.load(), /*tickSpinner=*/false);
+       }},
+      {"/rename", "", "/rename [title]",
+       [&](const std::string& arg) {
+         // THE RENAME (2026-11-13): the title is a column ✓ — the id never
+         // changes ✓. With no argument the prompt dialog opens ✓
+         // (opencode's `/rename` ✓).
+         const std::string sid = agent.sessionName();
+         nexus::ContextManager reader(cfg.dbPath);
+         const std::string current = reader.sessionTitle(sid);
+         if (arg.empty()) {
+           promptForSessionTitle(sid, current);
+           return;
+         }
+         const bool ok = reader.renameSession(sid, arg);
+         appendLine(ok ? "·cmd" : "!error",
+                    ok ? "session renamed: " + sid : "session not found: " + sid);
+       }},
+      {"/delete", "", "/delete [session]",
+       [&](const std::string& arg) {
+         // THE DELETE (2026-11-13): the typed log goes with the session ✓
+         // (no ghost context ✓). The LIVE session is protected ✓.
+         const std::string sid = arg.empty() ? agent.sessionName() : arg;
+         if (sid == agent.sessionName()) {
+           appendLine("!error",
+                      "refusing to delete the live session — switch away first");
+           return;
+         }
+         deleteSessionBy(sid);
+       }},
+      {"/export", "", "/export [session]",
+       [&](const std::string& arg) {
+         const std::string sid = arg.empty() ? agent.sessionName() : arg;
+         std::string mdPath, jsonPath;
+         exportSessionTo(sid, &mdPath, &jsonPath);
+       }},
+      {"/backup", "", "/backup [path]",
+       [&](const std::string& arg) {
+         // THE BACKUP (2026-11-13): a consistent SQLite snapshot ✓ (the
+         // backup API — WAL-safe ✓). opencode has no backup ✓ (export
+         // only ✓); ours is a superset ✓.
+         const std::string path =
+             arg.empty()
+                 ? "nexus-agent-backup-" +
+                       std::to_string(std::chrono::duration_cast<
+                                          std::chrono::milliseconds>(
+                                          std::chrono::system_clock::now()
+                                              .time_since_epoch())
+                                          .count()) +
+                       ".db"
+                 : arg;
+         nexus::ContextManager reader(cfg.dbPath);
+         const bool ok = reader.backupDatabase(path);
+         appendLine(ok ? "·cmd" : "!error",
+                    ok ? "backup written: " + path
+                       : "the backup failed: " + path);
+       }},
       {"/sessions", "", "/sessions",
        [&](const std::string&) {
          // Open a picker with all sessions of this DB, newest first. Uses a
@@ -3511,18 +3850,41 @@ int main(int argc, char** argv) {
            return;
          }
          auto dlg = std::make_shared<PickerDialog>(&app);
-         dlg->set_title(" current: " + sessions + " — Enter switches ");
+         std::weak_ptr<PickerDialog> dlg_weak = dlg;
+         dlg->set_title(" current: " + sessions +
+                        " — Enter switches · r rename · d delete · x export ");
 
          auto list = std::make_shared<ScrollableVertical>();
+         // THE ROW STATE IS OWNED (2026-11-14): the picker's row keys run
+         // LONG AFTER this command returned ✓ — a captured reference to a
+         // local would dangle ✓ (the live segfault ✓). The state lives in
+         // a shared struct ✓, captured BY VALUE ✓.
+         struct SessionRows {
+           std::vector<std::string> ids;
+           std::vector<std::shared_ptr<Button>> buttons;
+           std::vector<bool> deleteArmed;
+         };
+         auto rows = std::make_shared<SessionRows>();
          for (const auto& entry : all) {
-           const std::string& id = entry.first;
-           auto btn = std::make_shared<Button>(id);
+           const std::string& id = entry.id;
+           std::string label = entry.title.empty() ? id : entry.title;
+           rows->ids.push_back(id);
+           auto btn = std::make_shared<Button>(label);
            btn->fixed_height = 1;
+           rows->buttons.push_back(btn);
            // One pick action shared by click, Enter (dlg->actions), and the
            // Up/Down row highlight (dlg->rows) so the picker works by keyboard.
            auto pick = [id, dlg_weak = std::weak_ptr<PickerDialog>(dlg),
-                        &agent, &app, &appendLine, &setStatus, &busyNow]() {
+                        &agent, &app, &appendLine, &setStatus, &busyNow,
+                        &replayTranscriptForSession]() {
              agent.setSession(id);
+             // THE FLUSH + REPLAY (the live defect, 2026-11-13): the
+             // picker did NOT replay the session it switched to ✓ — the
+             // previous session's rows stayed on screen ("all sessions
+             // appear to be displaying in the same display buffer" ✓).
+             // The /session NAME path has always done this ✓ — same path
+             // now ✓.
+             replayTranscriptForSession(id, /*clearFirst=*/true);
              appendLine("·cmd", "session → " + id);
              // The seeded usage snapshot (peak window tokens) reads through
              // the status bar — repaint it NOW or the gauge stays frozen
@@ -3536,6 +3898,51 @@ int main(int argc, char** argv) {
            dlg->actions.push_back(pick);
            list->add(btn);
          }
+         // THE ROW KEYS (2026-11-13): r = rename ✓, d = delete (two-press
+         // confirm ✓ — opencode parity ✓), x = export ✓. The keys go
+         // through the DIALOG's own event path ✓ (the app never
+         // registers them ✓ — the collision-erase class ✓).
+         rows->deleteArmed.assign(all.size(), false);
+         dlg->on_row_key = [rows, &agent, &cfg, &appendLine, &theme,
+                            &promptForSessionTitle, &exportSessionTo,
+                            &deleteSessionBy,
+                            dlg_weak = std::weak_ptr<PickerDialog>(dlg)](
+                           char key, int row) {
+           if (row < 0 || row >= (int)rows->ids.size()) return;
+           const std::string& sid = rows->ids[row];
+           if (key == 'r') {
+             // THE PICKER YIELDS ✓ (2026-11-14): the input line is the
+             // rename field ✓ — so the picker CLOSES ✓ (the app's input
+             // takes the focus ✓ — the picker's keys would die otherwise ✓).
+             if (auto d = dlg_weak.lock()) d->dismiss();
+             promptForSessionTitle(sid, std::string());
+           } else if (key == 'x') {
+             std::string mdPath, jsonPath;
+             exportSessionTo(sid, &mdPath, &jsonPath);
+           } else if (key == 'd') {
+             // THE TWO-PRESS CONFIRM (opencode parity ✓): the first press
+             // arms the row ✓, the second deletes ✓ (no undo ✓).
+             if (sid == agent.sessionName()) {
+               appendLine("!error",
+                          "refusing to delete the live session — switch away "
+                          "first");
+               return;
+             }
+             if (!rows->deleteArmed[row]) {
+               rows->deleteArmed[row] = true;
+               StyledText warn;
+               warn.colored("press d again to delete " + sid,
+                            theme.warning);
+               rows->buttons[row]->set_label(warn);
+               return;
+             }
+             if (deleteSessionBy(sid)) {
+               // The row is gone ✓ — the picker closes ✓ (the list is
+               // stale ✓).
+               if (auto d = dlg_weak.lock()) d->dismiss();
+             }
+           }
+         };
          auto sz = Terminal::getSize();
          dlg->fixed_height = std::min((int)all.size() + 4,
                                       std::max(5, sz.second - 4));
@@ -3633,6 +4040,14 @@ int main(int argc, char** argv) {
     for (auto &d : app.dialog_stack)
       if (d->is_open) return;
     std::string text = input->get_value();
+    // THE PENDING RENAME (2026-11-14): the input line is the rename field
+    // ✓ — the next Enter commits the title ✓ (and the input is cleared ✓
+    // — the title is not a prompt ✓).
+    if (!pendingRenameSession.empty()) {
+      input->set_value("");
+      commitPendingRename(text);
+      return;
+    }
     // Empty input + Ctrl+S + a non-empty queue = "steer the queued text in"
     // (kimi-code folds editor-draft INTO the queued window for Ctrl+S).
     if (text.empty()) {
@@ -3762,6 +4177,15 @@ int main(int argc, char** argv) {
     // An open picker owns Esc (dismiss + return focus to the input).
     if (g_activePicker && g_activePicker->is_open) {
       g_activePicker->routeEscape();
+      return;
+    }
+    // THE PENDING RENAME (2026-11-14): Esc CANCELS the rename ✓ (it does
+    // NOT interrupt a turn ✓ — the input is a field ✓, not a prompt ✓).
+    if (!pendingRenameSession.empty()) {
+      pendingRenameSession.clear();
+      input->set_value("");
+      input->placeholder = " Message the agent…";
+      appendLine("·info", "the rename was cancelled");
       return;
     }
     // When a dialog (like the model picker) is on screen, Esc belongs to it

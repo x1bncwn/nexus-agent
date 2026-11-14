@@ -115,9 +115,32 @@ public:
   // Remove one memory. Returns whether a row actually existed.
   bool deleteMemory(const std::string& sessionScope, const std::string& key);
 
-  // Ordered list of session ids seen in the DB (used by /session list and
-  // --resume). Newest-first by last-used time.
-  std::vector<std::pair<std::string, long long>> listSessions();
+  /// One registry row: the session's id, its human-readable TITLE ("" =
+  /// untitled ✓) and its last-used time (epoch ms ✓).
+  ///
+  /// The id NEVER changes ✓ (a rename writes the title only ✓ — opencode
+  /// parity ✓).
+  struct SessionInfo {
+    std::string id;
+    std::string title;
+    long long lastUsed = 0;
+  };
+
+  /// Ordered list of the sessions in the DB (used by /sessions and
+  /// --resume). Newest-first by last-used time ✓.
+  ///
+  /// The sources are the `sessions` table and the TYPED LOG ✓ — the
+  /// legacy conversation_history table is NOT joined ✓ (it is no longer
+  /// written ✓ and nothing depends on it ✓).
+  std::vector<SessionInfo> listSessions();
+
+  /// RENAME a session: writes its title column ✓ (the id never changes
+  /// ✓). An empty title clears it ✓ (the untitled label ✓). Returns
+  /// false when the session does not exist ✓ (nothing is created ✓).
+  bool renameSession(const std::string& sessionId, const std::string& title);
+
+  /// The session's title ("" when untitled or unknown ✓).
+  std::string sessionTitle(const std::string& sessionId);
 
   // === transcript events (plan C resume replay) ============================
   // One row per painted transcript row, in paint order. Kinds and payload

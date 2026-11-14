@@ -107,19 +107,46 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   // the next step boundary, before any prompt queued behind it), else as a
   // synthetic PromptRequest so the next turn carries it. Mailbox send is
   // thread-safe; the sink fires on the worker thread.
-  jobs_->setSettleSink([this](const std::string& id,
-                              const std::string& noticeBody) {
-    // Output-surfacing contract (2026-10-08): the registry-formatted
-    // body (status + inline tail + spill path) rides whole — the model
-    // needs no second read unless it wants full logs.
+  jobs_->setSettleSink([this](const nexus::JobSettle& settle) {
+    // Output-surfacing contract (2026-10-08): the registry formats the
+    // model's notice body (status + inline tail + spill path ✓) — the
+    // model needs no second read unless it wants full logs.
     const std::string notice =
-        "[background job " + id + " finished]\n" + noticeBody +
+        "[background job " + settle.id + " finished]\n" +
+        nexus::formatJobSettleBody(settle) +
         "\nFull output (if truncated): the spill path above; "
         "use job_output to stream more.";
+    // THE ROW FLIP (the operator's pick, 2026-11-13): the transcript's
+    // launch row becomes "background job <id> — <status>" ✓ — the
+    // completion stays attached to its own job ✓. The status is the
+    // EVENT's data ✓ (never parsed out of prose ✓).
+    if (sink_) {
+      AgentEvent ev;
+      ev.type = AgentEvent::JobSettled;
+      ev.jobId = settle.id;
+      ev.jobStatus = nexus::jobStatusName(settle.status);
+      ev.jobDetail = settle.detail;
+      sink_(ev);
+    }
     nexus::routeSettleNotice(
         turnLive_.load(),
-        [this](const std::string& s) { llama_->steerNotice(s); },
-        [this](const std::string& s) {
+        // THE ONE-LINER (the operator's pick): the notice's UI echo says
+        // the job COMPLETED and that the notice was DELIVERED — never the
+        // operator's "steered into the turn" wording ✓.
+        [this, id = settle.id](const std::string& s) {
+          llama_->steerNotice(s, "background job " + id +
+                                        " — delivered to the turn");
+        },
+        // NO LIVE TURN: the notice becomes the next turn ✓ — the operator
+        // still gets the one-liner ✓ (the delivery is the next turn ✓).
+        [this, id = settle.id](const std::string& s) {
+          if (sink_) {
+            AgentEvent ev;
+            ev.type = AgentEvent::Info;
+            ev.text = "background job " + id +
+                      " — completed (delivered as the next turn)";
+            sink_(ev);
+          }
           concurrency::send(
               inferenceTid_,
               nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt, s});
@@ -574,6 +601,9 @@ void Agent::forwardToolEvent(const nexus::LlamaClient::ToolEvent& te) {
   ev.resultBytes = te.resultBytes;
   ev.resultMoreLines = te.resultMoreLines;
   ev.isError = te.isError;
+  /// The background job's id (the launch row's key ✓ — the settle event
+  /// carries the same id ✓).
+  ev.jobId = te.jobId;
   sink_(ev);
 }
 

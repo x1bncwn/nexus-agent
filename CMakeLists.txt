@@ -75,7 +75,8 @@ nexus_tool_plugin(todo     src/tools/plugins/tool_todo.cpp)
 nexus_tool_plugin(think    src/tools/plugins/tool_think.cpp)
 nexus_tool_plugin(ask_user    src/tools/plugins/tool_ask_user.cpp)
 nexus_tool_plugin(remember    src/tools/plugins/tool_remember.cpp)
-nexus_tool_plugin(history     src/tools/plugins/tool_history.cpp)
+nexus_tool_plugin(history     src/tools/plugins/tool_history.cpp
+                             src/core/session_projection.cpp)
 nexus_tool_plugin(skill     src/tools/plugins/tool_skill.cpp)
 nexus_tool_plugin(job_output src/tools/plugins/tool_job_output.cpp)
 nexus_tool_plugin(job_list   src/tools/plugins/tool_job_list.cpp)
@@ -92,6 +93,7 @@ add_executable(nexus-agent
   src/core/model_catalog.cpp
   src/core/context_manager.cpp
   src/core/session_projection.cpp
+  src/core/session_export.cpp
   src/core/tool_validator.cpp
   src/tools/tool_manager.cpp
   src/core/sse_adapter.cpp

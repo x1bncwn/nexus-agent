@@ -4,6 +4,8 @@
 
 #include <json/json.h>
 
+#include "core/tool_output.h"
+
 namespace nexus {
 
 namespace {
@@ -122,7 +124,12 @@ std::vector<ProjectedMessage> projectSurface(const FoldResult& fold) {
       } else {
         m.role = "user";
       }
-      m.content = contentOf(payload);
+      // THE MODEL'S COPY IS BOUNDED (2026-11-14): the tool output's inline
+      // size is capped ✓ (16 KiB ✓ — the measured cap ✓) — the LOG keeps
+      // the full output ✓ (the record is complete ✓). The head AND the
+      // tail survive ✓ (the file's start ✓ and the shell's errors + its
+      // spill marker ✓).
+      m.content = nexus::truncateToolResult(contentOf(payload));
       if (msg.isMember("name")) m.name = msg["name"].asString();
     } else if (node.type == "system/message") {
       m.role = "system";

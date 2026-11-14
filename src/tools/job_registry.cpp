@@ -373,12 +373,14 @@ void JobRegistry::settle(ShellJob& j, JobStatus status, std::string detail) {
     // tail, with the spill path in-band when the stream overflowed the
     // live-retain cap (the shell tool's exact marker shape). The model
     // rarely needs job_output after this.
-    std::string body = "status: " + jobStatusName(status);
-    if (!j.detail.empty()) body += ", " + j.detail;
-    body += "\n";
-    if (!j.outSpillPath.empty()) {
-      body += "[output truncated; full output: " + j.outSpillPath + "]\n";
-    }
+    // THE STRUCTURED SETTLE ✓: the sink gets the DATA (the status, the
+    // exit code, the tails ✓) — no consumer parses a status out of prose ✓.
+    JobSettle settle;
+    settle.id = j.id;
+    settle.kind = j.kind;
+    settle.status = status;
+    settle.detail = j.detail;
+    settle.spillPath = j.outSpillPath;
     // The tail is reconstructed from the ring's STDOUT chunks (the
     // settled ring retains <=16KiB; take the last 2048 bytes of it).
     std::string tail;
@@ -397,20 +399,34 @@ void JobRegistry::settle(ShellJob& j, JobStatus status, std::string detail) {
       }
       if (trim) tail.erase(0, trim);
     }
-    body += tail;
+    settle.outTail = tail;
     // Review finding (2026-10-08): a stderr-only failure must surface its
     // REASON inline — gates and builds error on stderr; a stdout-only
     // tail would hide it. Last 1024 bytes of the retained stderr.
     std::string errTail;
     for (const auto& c : j.ring)
       if (c.channel == JobChannel::Stderr) errTail += c.text;
-    if (!errTail.empty()) {
-      if (errTail.size() > 1024)
-        errTail = errTail.substr(errTail.size() - 1024);
-      body += "\nstderr:\n" + errTail;
-    }
-    settleSink_(j.id, body);
+    if (errTail.size() > 1024)
+      errTail = errTail.substr(errTail.size() - 1024);
+    settle.errTail = errTail;
+    settleSink_(settle);
   }
+}
+
+std::string formatJobSettleBody(const JobSettle& settle) {
+  // Output-surfacing contract (2026-10-08): the notice CARRIES the result
+  // inline — the status + the retained ring tail, with the spill path
+  // in-band when the stream overflowed the live-retain cap (the shell
+  // tool's exact marker shape). The model rarely needs job_output after
+  // this.
+  std::string body = "status: " + jobStatusName(settle.status);
+  if (!settle.detail.empty()) body += ", " + settle.detail;
+  body += "\n";
+  if (!settle.spillPath.empty())
+    body += "[output truncated; full output: " + settle.spillPath + "]\n";
+  body += settle.outTail;
+  if (!settle.errTail.empty()) body += "\nstderr:\n" + settle.errTail;
+  return body;
 }
 
 void JobRegistry::finishSpills(ShellJob& j) {

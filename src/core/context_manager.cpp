@@ -126,6 +126,32 @@ ContextManager::ContextManager(const std::string& dbPath,
               << (err ? err : "?") << std::endl;
     sqlite3_free(err);
   }
+  // THE TITLE COLUMN (2026-11-13): the session's human-readable title ✓
+  // (the id never changes ✓ — opencode parity ✓). The migration is
+  // idempotent ✓: the column is added only when it is missing ✓ (the DDL
+  // above runs on EVERY open ✓).
+  {
+    bool hasTitle = false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "PRAGMA table_info(sessions);", -1, &stmt,
+                           nullptr) == SQLITE_OK) {
+      while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char* name = sqlite3_column_text(stmt, 1);
+        if (name && std::string(reinterpret_cast<const char*>(name)) == "title")
+          hasTitle = true;
+      }
+      sqlite3_finalize(stmt);
+    }
+    if (!hasTitle) {
+      char* alerr = nullptr;
+      if (sqlite3_exec(db_, "ALTER TABLE sessions ADD COLUMN title TEXT;",
+                       nullptr, nullptr, &alerr) != SQLITE_OK) {
+        std::cerr << "ContextManager: the title column migration failed: "
+                  << (alerr ? alerr : "?") << std::endl;
+        sqlite3_free(alerr);
+      }
+    }
+  }
 }
 
 ContextManager::~ContextManager() {
@@ -356,30 +382,94 @@ bool ContextManager::deleteMemory(const std::string& sessionScope,
   return changes > 0;
 }
 
-std::vector<std::pair<std::string, long long>> ContextManager::listSessions() {
+std::vector<ContextManager::SessionInfo> ContextManager::listSessions() {
   std::lock_guard<std::mutex> lock(dbMutex_);
-  std::vector<std::pair<std::string, long long>> out;
+  std::vector<SessionInfo> out;
   if (!db_) return out;
-  // Sessions that have history PLUS rows in the sessions table that have no
-  // history yet (...from a session switch before any turn landed).
+  // THE SOURCES (2026-11-13): the registry table + the TYPED LOG + the
+  // transcript ✓ — the legacy conversation_history table is NOT joined ✓
+  // (it is no longer written ✓ and nothing may depend on it ✓).
+  //
+  // The UNION covers the sessions that exist only in the log (a session
+  // switched to before any turn landed ✓) and the pre-log sessions (their
+  // transcript rows ✓) — every session stays reachable from the picker ✓.
   const char* sql =
-      "SELECT s.session_id, MAX(s.last_used, IFNULL(h.ts, 0)) AS latest"
-      " FROM sessions s"
-      " LEFT JOIN (SELECT session_id, MAX(timestamp) AS ts"
-      "           FROM conversation_history GROUP BY session_id) h"
-      "   ON h.session_id = s.session_id"
-      " GROUP BY s.session_id"
-      " ORDER BY latest DESC;";
+      "WITH ids AS ("
+      "  SELECT session_id FROM sessions"
+      "  UNION SELECT session_id FROM session_events"
+      "  UNION SELECT session_id FROM transcript_events"
+      ") "
+      "SELECT i.session_id, IFNULL(r.title, ''),"
+      " MAX(IFNULL(r.last_used, 0), IFNULL(e.ts, 0), IFNULL(t.ts, 0)) AS latest"
+      " FROM ids i"
+      " LEFT JOIN sessions r ON r.session_id = i.session_id"
+      " LEFT JOIN (SELECT session_id, MAX(ts) AS ts"
+      "           FROM session_events GROUP BY session_id) e"
+      "   ON e.session_id = i.session_id"
+      " LEFT JOIN (SELECT session_id, MAX(ts) AS ts"
+      "           FROM transcript_events GROUP BY session_id) t"
+      "   ON t.session_id = i.session_id"
+      // THE INTERNAL CHILD SESSIONS ARE HIDDEN ✓ (opencode parity: the
+      // session list is ROOT-ONLY ✓ — `parentID: null` ✓). A subagent's
+      // child session carries the `subagent.depth` marker ✓ — it is the
+      // agent's own workspace ✓, never the operator's ✓.
+      //
+      // The live defect (2026-11-14): --resume picks the most-recently-
+      // used session ✓ — and a child session was the most recent ✓ — so
+      // the operator's agent RESUMED INTO A CHILD ✓, whose depth marker
+      // (1 ✓) then refused every subagent spawn (childDepth 2 > max 1 ✓).
+      " WHERE i.session_id NOT IN (SELECT session_scope FROM agent_memory"
+      "                             WHERE key = 'subagent.depth')"
+      " GROUP BY i.session_id"
+      " ORDER BY latest DESC, i.session_id DESC;";
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
   while (sqlite3_step(stmt) == SQLITE_ROW) {
-    std::string id =
-        reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-    long long ts = sqlite3_column_int64(stmt, 1);
-    out.emplace_back(std::move(id), ts);
+    SessionInfo info;
+    const unsigned char* id = sqlite3_column_text(stmt, 0);
+    const unsigned char* title = sqlite3_column_text(stmt, 1);
+    info.id = id ? reinterpret_cast<const char*>(id) : "";
+    info.title = title ? reinterpret_cast<const char*>(title) : "";
+    info.lastUsed = sqlite3_column_int64(stmt, 2);
+    out.emplace_back(std::move(info));
   }
   sqlite3_finalize(stmt);
   return out;
+}
+
+bool ContextManager::renameSession(const std::string& sessionId,
+                                   const std::string& title) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_ || sessionId.empty()) return false;
+  // The rename touches the TITLE ONLY ✓ — the id never changes ✓
+  // (opencode parity ✓).
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "UPDATE sessions SET title = ? WHERE session_id = ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_text(stmt, 1, title.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_step(stmt);
+  const bool changed = sqlite3_changes(db_) > 0;
+  sqlite3_finalize(stmt);
+  return changed;
+}
+
+std::string ContextManager::sessionTitle(const std::string& sessionId) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_) return std::string();
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = "SELECT IFNULL(title, '') FROM sessions WHERE session_id = ?;";
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    return std::string();
+  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
+  std::string title;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    const unsigned char* t = sqlite3_column_text(stmt, 0);
+    if (t) title = reinterpret_cast<const char*>(t);
+  }
+  sqlite3_finalize(stmt);
+  return title;
 }
 
 bool ContextManager::eraseSession(const std::string& sessionId) {
@@ -398,10 +488,14 @@ bool ContextManager::eraseSession(const std::string& sessionId) {
   // replay rows must not linger as ghosts).
   const char* sql4 = "DELETE FROM transcript_events WHERE session_id = ?;";
   const char* sql5 = "DELETE FROM compactions WHERE session_id = ?;";
+  // THE TYPED LOG (2026-11-13): the log IS the record ✓ — a deleted
+  // session must leave NO ghost context behind ✓ (its events would still
+  // fold into a surface ✓).
+  const char* sql6 = "DELETE FROM session_events WHERE session_id = ?;";
   sqlite3_stmt* stmt = nullptr;
 
   bool any = false;
-  for (const char* sql : {sql1, sql2, sql3, sql4, sql5}) {
+  for (const char* sql : {sql1, sql2, sql3, sql4, sql5, sql6}) {
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) continue;
     sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt);

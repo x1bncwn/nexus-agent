@@ -129,7 +129,7 @@ PY
 
 echo "===== PANE ASSERTS ====="
 PASS=0
-TOTAL=6
+TOTAL=7
 
 # 1) the child's session rows exist (reasoning + tool rounds recorded
 #    under the CHILD session id — the child's OWN tool round, which the
@@ -154,6 +154,65 @@ if [ "$child_rows" = "yes" ]; then
 else
   echo "FAIL lane rows: no child-session tool_start/tool_end rows"
 fi
+
+# 1b) THE DUPLICATION PIN (2026-11-14): the child's INNER tool rounds
+#     (shell/read_file/...) live in the CHILD's transcript ONLY ✓ — the
+#     parent's transcript carries the parent's OWN `subagent` call ✓ and
+#     nothing else from the child ✓ (the operator's report: "subagent
+#     output still displaying in main display" ✓).
+dup_state=$(python3 - <<'PY'
+import json, os, re, sqlite3
+# THIS RUN's parent session ✓ (the loadtest db accumulates every run's rows
+# ✓ — the assert must look at the session this run booted with ✓).
+log = max((os.path.join(".", f) for f in os.listdir(".")
+           if re.match(r"nexus-agent-\d+\.log$", f)),
+          key=os.path.getmtime)
+parent = ""
+for line in open(log, errors="replace"):
+    m = re.search(r"\[usage-seed\] session=(\S+)", line)
+    if m:
+        parent = m.group(1)
+        break
+if not parent:
+    # The usage seed only fires for a session with a stored snapshot ✓ —
+    # the request build names the session ✓ (the fresh-session case ✓).
+    for line in open(log, errors="replace"):
+        m = re.search(r"\[request-build\] req=\d+ session=(\S+)", line)
+        if m:
+            parent = m.group(1)
+            break
+if not parent:
+    print("nosession")
+else:
+    db = sqlite3.connect("scripts/loadtest/loadtest.db")
+    try:
+        rows = db.execute(
+            "SELECT payload FROM transcript_events "
+            "WHERE session_id = ? AND kind = 'tool_start'", (parent,)).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    dupes = []
+    for (payload,) in rows:
+        try:
+            name = json.loads(payload).get("name", "")
+        except Exception:
+            name = ""
+        # The parent's OWN subagent call is legitimate ✓; the child's
+        # inner tools (shell/read_file/...) are the duplication ✗.
+        if name and name != "subagent":
+            dupes.append(name)
+    print("clean" if not dupes else "dupes:%s" % ",".join(dupes[:5]))
+PY
+)
+case "$dup_state" in
+  clean)
+    echo "PASS no duplication: the child's tool rows live under the child session only"
+    PASS=$((PASS+1))
+    ;;
+  *)
+    echo "FAIL no duplication: the parent's transcript carries the child's tool rows ($dup_state)"
+    ;;
+esac
 
 # 2) the main transcript's background affordance row. The row flips to
 #    "— done" when the child settles, so the stable part is the row itself

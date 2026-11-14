@@ -64,6 +64,11 @@ struct AgentEvent {
     /// The pending child permission resolved (allowed/denied/cancelled) —
     /// the lane clears the tint.
     ChildPermissionResolved,
+    /// A BACKGROUND JOB settled (the job registry's settle sink ✓): the
+    /// transcript flips the launch row to "background job <id> — <status>"
+    /// ✓ (the completion stays attached to its own job ✓ — the live report:
+    /// the notice read as an operator steer, detached from its row ✓).
+    JobSettled,
   };
   Type type;
   std::string text;
@@ -86,6 +91,12 @@ struct AgentEvent {
   /// "↳ subagent(desc) — running" affordance row for those.
   bool childBackground = false;
   int childKind = -1;
+  /// JobSettled: the job's id ("shell-1") + its status ("completed") + the
+  /// reason ("exit code: 0") ✓ — the EVENT's data ✓ (never parsed out of
+  /// prose ✓).
+  std::string jobId;
+  std::string jobStatus;
+  std::string jobDetail;
 };
 
 using EventSink = std::function<void(const AgentEvent&)>;

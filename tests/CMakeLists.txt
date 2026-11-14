@@ -115,6 +115,38 @@ add_test(NAME session_projection COMMAND test_session_projection)
 
 # The typed session log's fold (Phase 2): the log -> the model-visible
 # surface; a replacement splices its range out, an invalid one is rejected.
+# The background job's structured notices (2026-11-13): the launch
+# envelope's job id (PARSED, never matched as text) + the settled row's
+# line.
+add_executable(test_job_notice EXCLUDE_FROM_ALL test_job_notice.cpp)
+target_include_directories(test_job_notice PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_job_notice PRIVATE jsoncpp_lib)
+add_test(NAME job_notice COMMAND test_job_notice)
+
+# The tool output's bound for the MODEL (2026-11-14): the inline copy is
+# capped; the log keeps the full output.
+add_executable(test_tool_output EXCLUDE_FROM_ALL test_tool_output.cpp)
+target_include_directories(test_tool_output PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_tool_output PRIVATE jsoncpp_lib)
+add_test(NAME tool_output COMMAND test_tool_output)
+
+# The session export (2026-11-13): markdown for humans + JSON for
+# machines; both read the FOLD (the surface the model saw).
+add_executable(test_session_export EXCLUDE_FROM_ALL test_session_export.cpp
+  ../src/core/session_export.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_session_export PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_session_export PRIVATE jsoncpp_lib)
+add_test(NAME session_export COMMAND test_session_export)
+
+# The session registry (2026-11-13): the title column, the rename, the
+# listing without the legacy table, the erase cascade over the typed log.
+add_executable(test_session_registry EXCLUDE_FROM_ALL test_session_registry.cpp
+  ../src/core/context_manager.cpp)
+target_include_directories(test_session_registry PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_session_registry PRIVATE jsoncpp_lib SQLite::SQLite3)
+add_test(NAME session_registry COMMAND test_session_registry)
+
 add_executable(test_session_fold EXCLUDE_FROM_ALL test_session_fold.cpp)
 target_include_directories(test_session_fold PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME session_fold COMMAND test_session_fold)
@@ -319,5 +351,6 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_job_registry test_subagent test_mb_part test_transcript_buffer
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe
-  test_settle_route test_session_fold
+  test_settle_route test_session_fold test_job_notice test_session_registry
+  test_session_export test_tool_output
   test_session_projection)

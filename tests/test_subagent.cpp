@@ -400,9 +400,14 @@ void test_run_parallel() {
     CHECK(results.size() == 2);
     // Both child sessions must carry the seeded completed turn: find
     // any child session with the boundary copy present.
+    //
+    // THE CHILD SESSIONS ARE INTERNAL (2026-11-14): the listing is
+    // ROOT-ONLY ✓ (opencode parity ✓) — the child sessions carry the
+    // `subagent.depth` marker ✓ and never appear ✓ — so the test reads
+    // the children's KNOWN names ✓ (`<parent>-sub-N` ✓).
     bool foundSeeded = false;
-    for (const auto& [sess, ts_] : ctx->listSessions()) {
-      if (sess.find("sub") == std::string::npos) continue;
+    for (const std::string& sess :
+         {std::string("parent-sub-1"), std::string("parent-sub-2")}) {
       for (const auto& m : ctx->getHistory(sess, 10))
         if (m.content == "first question") foundSeeded = true;
     }

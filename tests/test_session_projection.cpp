@@ -5,6 +5,7 @@
 // system node first (the stable prefix), then the operator's messages, the
 // assistant's replies and the tool results.
 #include "core/session_projection.h"
+#include "core/tool_output.h"
 
 #include <cstdio>
 #include <string>
@@ -135,6 +136,28 @@ int main() {
     }
   }
 
-  if (failures == 0) std::printf("PASS: test_session_projection\n");
-  return failures == 0 ? 0 : 1;
+  // The MODEL'S COPY IS BOUNDED (2026-11-14): a huge tool result is
+  // capped in the projection ✓ — the LOG keeps the full output ✓ (the
+  // record is complete ✓ — only the model's copy is bounded ✓).
+  {
+    std::string big;
+    for (int i = 0; i < 40 * 1024; ++i) big += "x";
+    nexus::FoldResult g;
+    g.nodes.push_back({0, "assistant/message",
+                       "{\"role\":\"assistant\",\"message\":{\"content\":["
+                       "{\"type\":\"text\",\"text\":\"calling\"},"
+                       "{\"toolCall\":{\"id\":\"c1\",\"name\":\"shell\"}}]}}"});
+    g.nodes.push_back({1, "tool/result",
+                       "{\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\","
+                       "\"content\":\"" + big + "\"}}"});
+    auto m = nexus::projectSurface(g);
+    CHECK(m.size() == 2);
+    if (m.size() == 2) {
+      CHECK(m[1].content.size() < big.size());
+      CHECK(m[1].content.find("[output truncated") != std::string::npos);
+      CHECK(m[1].content.size() <= nexus::ToolOutputLimits().maxBytes + 512);
+    }
+  }
+
+  if (failures == 0) std::printf("PASS: test_session_projection\n");  return failures == 0 ? 0 : 1;
 }

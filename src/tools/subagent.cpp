@@ -228,8 +228,55 @@ std::string boundedReplyWithSpill(const std::string& full,
          path + "]\n" + full.substr(full.size() - half);
 }
 
-bool childOutcomeOk(const std::string& body, std::string* msgOut) {
-  std::string msg = body;
+/// THE CHILD'S TOOL-EVENT WIRING (2026-11-14) — ONE rule, three paths ✓.
+///
+/// The child's tool events belong to the CHILD'S LANE ✓ (the lane is the
+/// child's own view ✓): the parent's inline rows painted the SAME work a
+/// second time ✓ ("subagent output still displaying in main display" ✓).
+/// The parent's forwarder is the FALLBACK ✓ — only when there is no lane
+/// at all ✓.
+///
+/// The three callers differ in how they DRIVE the child ✓ (the sync
+/// `generate` ✓ vs the async `beginTurn` ✓) — so the wiring lives here ✓
+/// rather than being copied into each ✓.
+void wireChildToolEvents(
+    LlamaClient& client, const std::string& childSession,
+    const std::string& description, bool background,
+    const std::function<void(const SubagentRunner::ChildEvent&)>& childSink,
+    const std::function<void(const LlamaClient::ToolEvent&)>& forwarder) {
+  if (!childSink) {
+    // THE FALLBACK (no lane ✓): the parent's inline rows ✓ — they carry
+    // the attribution tag ✓ (interleaved parallel children stay readable
+    // ✓ — the tag's whole purpose ✓).
+    if (forwarder) {
+      const std::string tag = truncateUtf8(description, 24);
+      client.setToolEventSink(
+          [forwarder, tag](const LlamaClient::ToolEvent& ev) {
+            LlamaClient::ToolEvent e2 = ev;
+            e2.name = "[" + tag + "] " + ev.name;
+            forwarder(e2);
+          });
+    }
+    return;
+  }
+  client.setToolEventSink(
+      [childSink, childSession, description,
+       background](const LlamaClient::ToolEvent& ev) {
+        SubagentRunner::ChildEvent ce;
+        ce.kind = ev.start ? SubagentRunner::ChildEvent::Kind::ToolStart
+                           : SubagentRunner::ChildEvent::Kind::ToolEnd;
+        ce.childSession = childSession;
+        ce.description = description;
+        ce.background = background;
+        ce.tool = ev;  // the RAW event — the child's own buffer paints it
+                       // as its native tool row ✓
+        childSink(ce);
+      });
+  SubagentRunner::wireChildEventLaneTo(client, childSession, description,
+                                        background, childSink);
+}
+
+bool childOutcomeOk(const std::string& body, std::string* msgOut) {  std::string msg = body;
   Json::CharReaderBuilder rb;
   std::unique_ptr<Json::CharReader> rd(rb.newCharReader());
   Json::Value env;
@@ -327,28 +374,14 @@ std::string SubagentRunner::run(const std::string& description,
   childClient.setSessionId(child);
   if (systemPromptProvider_)
     childClient.setSystemPrompt(systemPromptProvider_());
-  // Tool events fan out to BOTH lanes: the parent's inline gutter rows
-  // (the legacy forwarder) and the per-child event lane (tagged).
-  if (childEventSink_) {
-    auto toolSink = toolEventForwarder_;
-    auto childSink = childEventSink_;
-    childClient.setToolEventSink(
-        [toolSink, childSink, child, description](
-            const LlamaClient::ToolEvent& ev) {
-          if (toolSink) toolSink(ev);
-          ChildEvent ce;
-          ce.kind = ev.start ? ChildEvent::Kind::ToolStart
-                              : ChildEvent::Kind::ToolEnd;
-          ce.childSession = child;
-          ce.description = description;
-          ce.tool = ev;
-          childSink(ce);
-        });
-    wireChildEventLaneTo(childClient, child, description,
-                         /*background=*/false, childEventSink_);
-  } else if (toolEventForwarder_) {
-    childClient.setToolEventSink(toolEventForwarder_);
-  }
+  // The child's tool events go to the CHILD'S LANE ONLY ✓ (one rule ✓ —
+  // wireChildToolEvents ✓ — the lane is the child's own view ✓; the
+  // parent's transcript shows the parent's own "● subagent(desc)" row ✓
+  // and the background child's "↳ subagent(desc) — running" affordance
+  // row ✓).
+  wireChildToolEvents(childClient, child, description,
+                      /*background=*/false, childEventSink_,
+                      toolEventForwarder_);
   // The reply sink stays unset: the final body returns through the tool
   // result; the lane carries the streaming half.
 
@@ -449,35 +482,10 @@ std::unique_ptr<LlamaClient> beginChild(
   client->setSessionId(childSession);
   if (systemPromptProvider) client->setSystemPrompt(systemPromptProvider());
   if (forwarder || childSink) {
-    // Attribution prefix (spec: "[<desc ~24>]" on the existing gutter row
-    // shape — no new widget): interleaved parallel children stay readable.
-    const std::string description = req.description;
-    const bool background = req.background;
-    std::string tag = truncateUtf8(req.description, 24);
-    client->setToolEventSink(
-        [forwarder, childSink, tag, childSession, description, background](
-            const LlamaClient::ToolEvent& ev) {
-          LlamaClient::ToolEvent e2 = ev;
-          e2.name = "[" + tag + "] " + ev.name;
-          if (forwarder) forwarder(e2);
-          if (childSink) {
-            SubagentRunner::ChildEvent ce;
-            ce.kind = ev.start ? SubagentRunner::ChildEvent::Kind::ToolStart
-                               : SubagentRunner::ChildEvent::Kind::ToolEnd;
-            ce.childSession = childSession;
-            ce.description = description;
-            ce.background = background;
-            ce.tool = ev;  // the RAW event — the attribution tag is for
-                           // the parent's inline rows; the child's own
-                           // buffer paints it as its native tool row
-            childSink(ce);
-          }
-        });
-  }
-  if (childSink) {
-    SubagentRunner::wireChildEventLaneTo(*client, childSession,
-                                         req.description, req.background,
-                                         childSink);
+    // ONE WIRING ✓ (2026-11-14): the child's tool events go to the lane ✓
+    // (the parent's inline rows showed the same work twice ✓).
+    wireChildToolEvents(*client, childSession, req.description,
+                        req.background, childSink, forwarder);
   }
   if (!client->beginTurn(req.prompt)) {
     if (error) *error = "child turn could not begin";

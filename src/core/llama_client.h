@@ -197,7 +197,14 @@ public:
   /// operator ✓) and as a user message in the request (the providers'
   /// role mapping is a per-provider knob ✓).
   void steerNotice(const std::string& text);
+  /// Steer an ENVIRONMENT notice with a UI LABEL — the one line the
+  /// transcript shows for it (e.g. "background job shell-1 — delivered to
+  /// the turn"). The label is DISPLAY ONLY: the model receives the notice
+  /// text ✓. Without a label the notice echoes as "background job
+  /// completed" ✓.
+  void steerNotice(const std::string& text, const std::string& label);
   void steer(const std::string& text, bool notice);
+  void steer(const std::string& text, bool notice, const std::string& label);
   size_t steerPending() const;
   // Appdata watchdog (2026-09-27, the 08:20 kimi-k3 stall): keepalive
   // bytes defeat the LOW_SPEED guard; the implementation lives in
@@ -238,6 +245,12 @@ public:
     std::size_t resultBytes = 0;   // finish only: full result size
     int resultMoreLines = 0;       // finish only: lines past the truncation
     bool isError = false;          // finish only: result begins with "Error:"
+    /// finish only: the BACKGROUND JOB's id when the tool launched one
+    /// ("shell-1" ✓) — read from the tool's STRUCTURED result envelope
+    /// ({"background":true,"job_id":"shell-1"} ✓), NEVER by matching text
+    /// ✓. The UI ties the launch row to the job by this id ✓ (the settle
+    /// event carries the same id ✓).
+    std::string jobId;
   };
   using ToolEventSink = std::function<void(const ToolEvent&)>;
   void setToolEventSink(ToolEventSink sink);
@@ -549,8 +562,16 @@ private:
   struct SteerEntry {
     std::string text;
     bool notice = false;
+    /// The UI one-liner for a NOTICE (a job/subagent settle ✓) — DISPLAY
+    /// ONLY (the model never sees it ✓). Empty = the generic fallback.
+    std::string label;
   };
   std::deque<SteerEntry> steerQueue_;
+
+  /// The UI echo for an injected message. A NOTICE (a job/subagent settle
+  /// ✓) echoes its LABEL — the environment speaking, NOT the operator's
+  /// steer ✓ (the operator's steers keep the steer wording ✓).
+  void emitSteerEcho(const SteerEntry& entry);
 
   // Cancel flag is in the public block above.
 

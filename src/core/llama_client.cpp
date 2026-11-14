@@ -7,6 +7,7 @@
 #include "tools/tool_manager.h"
 #include "tools/subagent.h"
 #include "tool_call_parse.h"
+#include "job_notice.h"
 #include "envelope_text.h"
 #include "length_cut.h"
 #include "context_compaction.h"
@@ -600,11 +601,21 @@ void LlamaClient::steerNotice(const std::string& text) {
   steer(text, /*notice=*/true);
 }
 
+void LlamaClient::steerNotice(const std::string& text,
+                               const std::string& label) {
+  steer(text, /*notice=*/true, label);
+}
+
 void LlamaClient::steer(const std::string& text, bool notice) {
+  steer(text, notice, /*label=*/std::string());
+}
+
+void LlamaClient::steer(const std::string& text, bool notice,
+                        const std::string& label) {
   if (text.empty()) return;
   {
     std::lock_guard<std::mutex> lk(steerMutex_);
-    steerQueue_.push_back(SteerEntry{text, notice});
+    steerQueue_.push_back(SteerEntry{text, notice, label});
   }
   // QUEUE ONLY — never abort the in-flight request (2026-09-22, per the
   // opencode/ZCode port spec): both references admit steers and inject at
@@ -618,6 +629,20 @@ void LlamaClient::steer(const std::string& text, bool notice) {
 size_t LlamaClient::steerPending() const {
   std::lock_guard<std::mutex> lk(steerMutex_);
   return steerQueue_.size();
+}
+
+void LlamaClient::emitSteerEcho(const SteerEntry& entry) {
+  const auto sink = infoSinkSnapshot();
+  if (!sink) return;
+  if (entry.notice) {
+    // THE ENVIRONMENT SPEAKING (a job/subagent settle ✓) — its own
+    // one-liner, NEVER the operator's steer wording ✓ (the live report:
+    // a background job's completion read as if the operator had typed it ✓).
+    sink(entry.label.empty() ? std::string("background job completed")
+                              : entry.label);
+    return;
+  }
+  sink("steered into the turn: " + entry.text);
 }
 
 LlamaClient::InfoSink LlamaClient::infoSinkSnapshot() const {
@@ -2216,8 +2241,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
                           .count();
         ctxManager_->addMessage(currentSessionId_, m);
         Logger::log("steer injected: " + s.text, Logger::INFO, "llama_client");
-        if (auto info = infoSinkSnapshot())
-          info("steered into the turn: " + s.text);
+        emitSteerEcho(s);
       }
     }
 
@@ -2740,8 +2764,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
             ctxManager_->addMessage(currentSessionId_, m);
             Logger::log("steer injected at turn-close: " + s.text,
                         Logger::INFO, "llama_client");
-            if (auto info = infoSinkSnapshot())
-              info("steered into the turn: " + s.text);
+            emitSteerEcho(s);
           }
           continue;  // the model now answers the steer; turn stays open
         }
@@ -2826,7 +2849,8 @@ std::string LlamaClient::generate(const std::string& prompt) {
           bool isErr = tool_result.rfind("Error:", 0) == 0 ||
                        tool_result.rfind("Error", 0) == 0;
           toolSink({/*start=*/false, tool_name, "", prev,
-                    tool_result.size(), droppedLines, isErr});
+                    tool_result.size(), droppedLines, isErr,
+                    backgroundJobIdOf(tool_result)});
         }
       }
 
@@ -4213,8 +4237,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       if (ids) ids->push_back(seq);
       if (seq > 0 && anchor) *anchor = seq;
       Logger::log("steer injected: " + s.text, Logger::INFO, "llama_client");
-      if (auto info = infoSinkSnapshot())
-        info("steered into the turn: " + s.text);
+      emitSteerEcho(s);
     }
     return (int)batch.size();
   };
@@ -4314,7 +4337,6 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // Summarizer failure degrades to shipping verbatim — this runs on
       // the batch loop's thread, so the extra call only fires on
       // plan.needed (rare, cache-covered).
-      const int fetchN = nexus::kHistoryFetchRows;
       req.messages = Json::Value(Json::arrayValue);
       req.msgRowIds.clear();
       req.checkpointMsgIndex = -1;
@@ -4393,17 +4415,26 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         shipped = !projected.empty();
       }
       if (!shipped) {
-        // THE LEGACY FALLBACK (a session with no events yet ✓): the
-        // conversation_history rows, as before ✓ — fetched HERE ✓ (the
-        // log is the record; this path is the exception ✓).
-        const auto history = ctxManager_->getHistory(req.sessionIdSnap, fetchN);
-        for (const auto& msg : history) {
-          Json::Value jsonMsg;
-          jsonMsg["role"] = msg.role;
-          jsonMsg["content"] = msg.content;
-          req.messages.append(jsonMsg);
-          req.msgRowIds.push_back(msg.id);
-          req.promptAnchorRowId = msg.id;
+        // NO LEGACY FALLBACK (the operator's ruling, 2026-11-13): the typed
+        // log IS the record ✓ — the legacy conversation_history table is not
+        // a source anymore ✓ (the request build ✓, the listing ✓, the
+        // history tool ✓).
+        //
+        // A pre-log session keeps its legacy rows as a READ-ONLY ARCHIVE ✓
+        // (they are never deleted ✓ — the operator's data ✓) — but they are
+        // NOT the model's context ✓.
+        //
+        // The note is LOUD ✓: a silently empty context reads as a bug ✓
+        // (the operator's "the history vanished" report shape ✓).
+        const auto legacy = ctxManager_->getHistory(req.sessionIdSnap, 1);
+        if (!legacy.empty()) {
+          Logger::log("[request-build] the session predates the typed log; "
+                      "its legacy rows are an archive only",
+                      Logger::INFO, "llama_client");
+          if (auto info = infoSinkSnapshot())
+            info("this session predates the typed log — its earlier rows "
+                 "are an archive, not the model's context (/export reads "
+                 "them)");
         }
       }
       Json::Value userMsg;
@@ -5277,7 +5308,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           const bool isErr = tool_result.rfind("Error:", 0) == 0 ||
                              tool_result.rfind("Error", 0) == 0;
           toolSink({/*start=*/false, tool_name, "", prev,
-                    tool_result.size(), droppedLines, isErr});
+                    tool_result.size(), droppedLines, isErr,
+                    backgroundJobIdOf(tool_result)});
         }
       }
       return std::make_pair(tool_name + (tool_id.empty() ? "" :

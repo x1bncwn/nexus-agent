@@ -177,8 +177,13 @@ void test_settle_notice_and_wait_suppression() {
   JobRegistry reg;
   reg.setOwnerSession("s");
   std::vector<std::string> notices;
-  reg.setSettleSink([&](const JobId& id, const std::string& line) {
-    notices.push_back(id + " " + line);
+  std::vector<JobSettle> settles;
+  reg.setSettleSink([&](const JobSettle& settle) {
+    // THE STRUCTURED SETTLE (2026-11-13): the sink gets the DATA ✓ —
+    // the status and the reason are fields ✓ (never parsed out of the
+    // body's prose ✓).
+    settles.push_back(settle);
+    notices.push_back(settle.id + " " + nexus::formatJobSettleBody(settle));
   });
 
   // 1. UN-awaited settle fires the notice (dsh wakeup parity).
@@ -187,6 +192,13 @@ void test_settle_notice_and_wait_suppression() {
   pumpUntilIdle(reg);
   assert(notices.size() == 1 && notices[0].find(a) == 0 &&
           notices[0].find("completed") != std::string::npos);
+  // The structured fields carry the same truth (the UI's row flip reads
+  // them ✓ — it never parses the body ✓).
+  assert(settles.size() == 1);
+  assert(settles[0].id == a);
+  assert(settles[0].status == JobStatus::Completed);
+  assert(settles[0].detail.find("exit code: 0") != std::string::npos);
+  assert(settles[0].outTail.find('a') != std::string::npos);
 
   // 2. A settle inside readJobWait is 'awaited' — NO second notice.
   JobId b = reg.startShellJob(argv1("sleep", "1"), "", err);
@@ -203,8 +215,8 @@ void test_settle_notice_and_wait_suppression() {
     JobRegistry reg2;
     reg2.setOwnerSession("s");
     std::vector<std::string> bodies;
-    reg2.setSettleSink([&](const JobId&, const std::string& body) {
-      bodies.push_back(body);
+    reg2.setSettleSink([&](const JobSettle& settle) {
+      bodies.push_back(nexus::formatJobSettleBody(settle));
     });
     JobId c = reg2.startShellJob(
         argv1("sh", "-c", "seq 1 600 | tr '\n' 'x'"), "", err);
@@ -231,8 +243,8 @@ void test_settle_notice_and_wait_suppression() {
     JobRegistry reg3;
     reg3.setOwnerSession("s");
     std::vector<std::string> bodies;
-    reg3.setSettleSink([&](const JobId&, const std::string& body) {
-      bodies.push_back(body);
+    reg3.setSettleSink([&](const JobSettle& settle) {
+      bodies.push_back(nexus::formatJobSettleBody(settle));
     });
     JobId d = reg3.startShellJob(
         argv1("sh", "-c", "seq 1 60000 | tr '\n' 'x'"), "", err);
@@ -259,8 +271,8 @@ void test_settle_notice_and_wait_suppression() {
     JobRegistry reg5;
     reg5.setOwnerSession("s");
     std::vector<std::string> bodies;
-    reg5.setSettleSink([&](const JobId&, const std::string& body) {
-      bodies.push_back(body);
+    reg5.setSettleSink([&](const JobSettle& settle) {
+      bodies.push_back(nexus::formatJobSettleBody(settle));
     });
     JobId g = reg5.startShellJob(
         argv1("sh", "-c", "echo boom-stderr >&2; exit 3"), "", err);
@@ -280,8 +292,8 @@ void test_settle_notice_and_wait_suppression() {
     JobRegistry reg4;
     reg4.setOwnerSession("s");
     std::vector<std::string> bodies;
-    reg4.setSettleSink([&](const JobId&, const std::string& body) {
-      bodies.push_back(body);
+    reg4.setSettleSink([&](const JobSettle& settle) {
+      bodies.push_back(nexus::formatJobSettleBody(settle));
     });
     JobId f = reg4.startShellJob(argv1("sleep", "30"), "", err);
     reg4.killJob("s", f, "test", err);

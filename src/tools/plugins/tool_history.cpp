@@ -11,6 +11,8 @@
 #include "tool_abi.h"
 #include "schema_helpers.h"
 #include "core/context_manager.h"
+#include "core/session_fold.h"
+#include "core/session_projection.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -26,17 +28,17 @@ std::shared_ptr<nexus::ContextManager> g_ctx;
 /// `[<rowid>] <role>: <content>` with tool-call linkage noted. Long bodies
 /// are head+tail trimmed IN-BAND (the caller can re-read with a bigger
 /// limit); never silently dropped.
-std::string renderMessage(const Message& m, std::size_t cap) {
-  std::string body = m.content;
-  if (body.size() > cap) {
+std::string renderMessage(const std::string& role, const std::string& body,
+                           std::size_t cap) {
+  std::string text = body;
+  if (text.size() > cap) {
     const std::size_t head = cap * 3 / 4;
     const std::size_t tail = cap - head;
-    body = body.substr(0, head) + "\n…[" +
-           std::to_string(m.content.size() - cap) + " bytes trimmed]…\n" +
-           body.substr(m.content.size() - tail);
+    text = text.substr(0, head) + "\n…[" +
+           std::to_string(body.size() - cap) + " bytes trimmed]…\n" +
+           body.substr(body.size() - tail);
   }
-  std::string out = "[" + std::to_string(m.id) + "] " + m.role + ": " + body;
-  if (!m.tool_call_id.empty()) out += "  (tool_call_id=" + m.tool_call_id + ")";
+  std::string out = role + ": " + text;
   out += "\n";
   return out;
 }
@@ -59,12 +61,14 @@ std::string executeHistory(const Json::Value& args) {
     if (sessions.empty()) return "(no sessions)";
     // Newest first (the caller usually wants the live session), bounded.
     std::sort(sessions.begin(), sessions.end(),
-              [](const auto& a, const auto& b) { return a.second > b.second; });
+              [](const auto& a, const auto& b) { return a.lastUsed > b.lastUsed; });
     std::string out;
     const std::size_t kMax = 40;
     for (std::size_t i = 0; i < sessions.size() && i < kMax; ++i) {
-      out += sessions[i].first + "\t" + std::to_string(sessions[i].second) +
-             "\n";
+      // The id + the TITLE (the untitled label falls back to the id ✓).
+      out += sessions[i].id;
+      if (!sessions[i].title.empty()) out += "  (" + sessions[i].title + ")";
+      out += "\t" + std::to_string(sessions[i].lastUsed) + "\n";
     }
     if (sessions.size() > kMax)
       out += "…(" + std::to_string(sessions.size() - kMax) +
@@ -81,16 +85,35 @@ std::string executeHistory(const Json::Value& args) {
       session = std::max_element(
                     sessions.begin(), sessions.end(),
                     [](const auto& a, const auto& b) {
-                      return a.second < b.second;
+                      return a.lastUsed < b.lastUsed;
                     })
-                    ->first;
+                    ->id;
     }
-    auto rows = g_ctx->getHistory(session, limit);
+    // THE SURFACE (2026-11-13): the model's own view of the session ✓ —
+    // the typed log's fold, projected ✓ (the legacy table is not a source
+    // anymore ✓).
+    const auto events = g_ctx->getEvents(session);
+    if (events.empty())
+      return "(no history for session '" + session + "')";
+    const auto folded = nexus::foldSession(events);
+    if (!folded.ok)
+      return "(the session log could not be folded: " + folded.error + ")";
+    auto rows = nexus::projectSurface(folded);
+    // The system node is the agent's own prefix ✓ — not transcript ✓.
+    rows.erase(std::remove_if(rows.begin(), rows.end(),
+                              [](const nexus::ProjectedMessage& m) {
+                                return m.role == "system";
+                              }),
+               rows.end());
     if (rows.empty()) return "(no history for session '" + session + "')";
+    // The newest N (the tail is what the caller wants ✓).
+    if ((int)rows.size() > limit)
+      rows.erase(rows.begin(), rows.end() - limit);
     std::string out = "session " + session + " — last " +
                       std::to_string(rows.size()) + " message(s):\n";
     const std::size_t kPerMsgCap = 4096;  // head+tail per message, in-band
-    for (const auto& m : rows) out += renderMessage(m, kPerMsgCap);
+    for (const auto& m : rows)
+      out += renderMessage(m.role, m.content, kPerMsgCap);
     return out;
   }
 

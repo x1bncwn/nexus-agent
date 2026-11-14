@@ -5,6 +5,8 @@
 #include "schema_helpers.h"
 #include "tools/job_registry.h"
 
+#include <json/json.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -415,7 +417,18 @@ public:
               "Do NOT poll\njob_output while waiting. Briefly tell the "
               "operator what you launched\nand end your turn. "
               "(job_output for full logs mid-run; job_kill to stop.)";
-      return guid.str();
+      // THE STRUCTURED LAUNCH ENVELOPE ✓: the job's id rides as DATA
+      // (job_id ✓) — the engine reads it from here (parsed, never matched
+      // as text ✓) and the transcript ties the launch row to the job ✓
+      // (the settle event carries the same id ✓).
+      Json::Value env;
+      env["background"] = true;
+      env["job_id"] = id;
+      env["status"] = "running";
+      env["message"] = guid.str();
+      Json::StreamWriterBuilder wb;
+      wb["indentation"] = "";
+      return Json::writeString(wb, env);
     }
 
     // unix `&&`: run each stage to completion, in order, and stop at the
