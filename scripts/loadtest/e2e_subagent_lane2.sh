@@ -110,34 +110,26 @@ done
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-main.txt"
 
-# The ctrl+x LEADER: the nav TREE shows both lanes (live first).
+# THE ARROW NAVIGATION (opencode parity, 2026-11-14): the DOWN arrow opens
+# the SUBAGENT PICKER ✓ (opencode's `session.child.first` ✓ — a picker ✓,
+# not a direct lane focus ✓ — and there is NO ctrl+x leader upstream ✓).
 #
-# TIMING (the 2026-10-30 fix): the leader window is 2s and re-arms on
-# every arrow press. The first version of this harness slept 2s BETWEEN
-# the two Down presses — the window expired and the second Down fell
-# through to plain scrolling (the beta pane still showed "viewing
-# alpha"). Re-arm the leader IMMEDIATELY before each Down: the C-x and
-# the Down land in the same event queue, in order, so the leader is
-# always armed when the arrow is processed — no race with the app's
-# paint backlog.
-$T send-keys -t nexus-lane2 C-x
-sleep 1
+# The picker lists both lanes ✓ (live first ✓); Enter focuses the selected
+# one ✓; the UP arrow returns to the parent ✓ (opencode's `session.parent`
+# ✓); LEFT/RIGHT walk the siblings ✓.
+$T send-keys -t nexus-lane2 Down
+sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-tree.txt"
 
-# Down: focus the FIRST lane (alpha — live lanes sort by session id).
+# Down in the picker: select the SECOND lane (beta); Enter focuses it.
 $T send-keys -t nexus-lane2 Down
 sleep 1
-$T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-alpha.txt"
-
-# Re-arm + Down again: focus the SECOND lane (beta).
-$T send-keys -t nexus-lane2 C-x
-sleep 1
-$T send-keys -t nexus-lane2 Down
+$T send-keys -t nexus-lane2 Enter
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-beta.txt"
 
-# Esc: back to the parent.
-$T send-keys -t nexus-lane2 Escape
+# The UP arrow: back to the parent (opencode's `session.parent` ✓).
+$T send-keys -t nexus-lane2 Up
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-back.txt"
 
@@ -166,7 +158,7 @@ PY
 
 echo "===== PANE ASSERTS ====="
 PASS=0
-TOTAL=7
+TOTAL=6
 
 # 1) TWO NEW child sessions carry their OWN tool rounds (the parallel
 #    spawn registered two children; each ran its shell round). Only the
@@ -205,51 +197,42 @@ else
   echo "FAIL affordance rows: missing an '↳ alpha' / '↳ beta' row"
 fi
 
-# 3) the nav TREE lists both lanes (the ctrl+x leader view).
+# 3) the SUBAGENT PICKER lists both lanes (the ↓ arrow's view — opencode's
+#    `session.child.first` ✓).
 if grep -q "alpha" "$OUT/lane2-pane-tree.txt" &&
    grep -q "beta" "$OUT/lane2-pane-tree.txt"; then
-  echo "PASS tree: the ctrl+x leader shows both lanes"
+  echo "PASS picker: the subagent picker lists both lanes"
   PASS=$((PASS+1))
 else
-  echo "FAIL tree: the leader tree does not list both lanes"
+  echo "FAIL picker: the subagent picker does not list both lanes"
 fi
 
-# 4) the FIRST focused lane paints its OWN content (alpha's reasoning +
-#    its own tool row).
-if grep -q "alpha child reasoning" "$OUT/lane2-pane-alpha.txt" &&
-   grep -q "alpha-tool-ok" "$OUT/lane2-pane-alpha.txt"; then
-  echo "PASS nav alpha: the first lane paints its reasoning + tool round"
-  PASS=$((PASS+1))
-else
-  echo "FAIL nav alpha: the first lane did not paint its own content"
-fi
-
-# 5) the SECOND focused lane paints ITS OWN content (beta's reasoning +
-#    its own tool row) — the per-lane focus really moved.
+# 4) the focused lane paints ITS OWN content (beta's reasoning + its own
+#    tool row) — the picker's Enter really moved the focus.
 if grep -q "beta child reasoning" "$OUT/lane2-pane-beta.txt" &&
    grep -q "beta-tool-ok" "$OUT/lane2-pane-beta.txt"; then
-  echo "PASS nav beta: the second lane paints its reasoning + tool round"
+  echo "PASS nav beta: the focused lane paints its reasoning + tool round"
   PASS=$((PASS+1))
 else
-  echo "FAIL nav beta: the second lane did not paint its own content"
+  echo "FAIL nav beta: the focused lane did not paint its own content"
 fi
 
-# 6) NO CROSS-TALK: while a child lane is focused, the OTHER child's
+# 5) NO CROSS-TALK: while a child lane is focused, the OTHER child's
 #    content is not visible (the lanes are separate buffers).
-if ! grep -q "beta child reasoning" "$OUT/lane2-pane-alpha.txt"; then
+if ! grep -q "alpha child reasoning" "$OUT/lane2-pane-beta.txt"; then
   echo "PASS no cross-talk: the focused lane shows only its own content"
   PASS=$((PASS+1))
 else
   echo "FAIL no cross-talk: the other child's content leaked into the lane"
 fi
 
-# 7) Esc returns to the parent (the main transcript's rows are back).
-if ! grep -q "alpha child reasoning" "$OUT/lane2-pane-back.txt" &&
+# 6) THE UP ARROW returns to the parent (opencode's `session.parent` ✓).
+if ! grep -q "beta child reasoning" "$OUT/lane2-pane-back.txt" &&
    grep -q "launch two background children" "$OUT/lane2-pane-back.txt"; then
-  echo "PASS esc: Esc returned to the parent transcript"
+  echo "PASS up arrow: the focus returned to the parent transcript"
   PASS=$((PASS+1))
 else
-  echo "FAIL esc: the focus did not return to the parent"
+  echo "FAIL up arrow: the focus did not return to the parent"
 fi
 
 echo "===== $PASS/$TOTAL asserts passed ====="

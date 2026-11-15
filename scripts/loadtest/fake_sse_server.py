@@ -296,6 +296,50 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        if mode == 'sublanelong':
+            # The CHILD's lane with a LONG stream (2026-11-14): the CPU
+            # measurement rig ✓ — the lane's live paragraphs re-render the
+            # whole accumulated text ✓, so a long child stream is the
+            # O(n^2) probe ✓ (the operator's live report: two subagents →
+            # 45%+ CPU and a hung UI ✓).
+            import textwrap as _tw
+            global _sublane_pass
+            which = _sublane_pass
+            _sublane_pass += 1
+            if which == 0:
+                call = json.dumps({
+                    'messages': [],
+                    'tool_calls': [
+                        {'id': 'call_lane', 'name': 'shell',
+                         'arguments': json.dumps(
+                             {'bin': 'sh',
+                              'args': ['-c', 'echo sublane-tool-ok']})}
+                    ]})
+            else:
+                paras = []
+                for i in range(60):
+                    paras.append(_tw.wrap(
+                        'Child lane section %d: prose that wraps at word '
+                        'boundaries and covers several viewport heights so '
+                        'the lane has something to scroll and the live '
+                        'render has something to measure.' % i, 72))
+                call = envelope('CHILD-HEAD-LONG\n\n' + '\n\n'.join(paras) +
+                                '\n\nCHILD-TAIL-LONG-END')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                for i in range(0, len(call), 24):
+                    self._send(sse_chunk(content=call[i:i + 24]).encode())
+                    time.sleep(0.001)
+                self._send(sse_chunk(content='', finish='stop',
+                                     usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if mode == 'sublane':
             # Subagent child-event lane (2026-10-26 plan, Task 1): the
             # CHILD's requests (manual transport — the harness parent
@@ -304,7 +348,6 @@ class Handler(BaseHTTPRequestHandler):
             # (fast echo), round 1 = the final reply. Gives the ChildEvent
             # sink the full Reason -> ToolStart/ToolEnd -> Reason ->
             # Settled sequence.
-            global _sublane_pass
             which = _sublane_pass
             _sublane_pass += 1
             reason = ('planning the lane work, round %d: decide the '

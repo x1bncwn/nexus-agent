@@ -646,6 +646,30 @@ class TailScroll : public ScrollableVertical {
   }
 };
 
+/// THE LANE'S LIVE TAIL (2026-11-14 — the operator's directive: "buffering
+/// and only rendering live tail per delta" ✓).
+///
+/// The lane accumulates the child's whole stream ✓ (the buffer ✓ — the
+/// settle renders it in full ✓) and the LIVE view shows its TAIL ✓ (the
+/// same tail-retention model as the shell tool's streams ✓ and the job
+/// registry's ring ✓).
+///
+/// WHY: re-rendering the WHOLE accumulated text per delta is O(n²) ✓ —
+/// the operator's live report: two subagents → 45%+ CPU and a hung UI ✓.
+/// A bounded tail makes every delta's render O(1) ✓ (the window ✓).
+///
+/// The cut lands on a UTF-8 boundary ✓ (a split glyph would render as
+/// garbage ✓ — the shell tool's rule ✓).
+inline std::string laneLiveTail(const std::string& buf, std::size_t maxBytes) {
+  if (buf.size() <= maxBytes) return buf;
+  std::size_t start = buf.size() - maxBytes;
+  // UTF-8: back up to a lead byte ✓ (a continuation byte is 10xxxxxx ✓).
+  while (start < buf.size() &&
+         (static_cast<unsigned char>(buf[start]) & 0xC0) == 0x80)
+    ++start;
+  return "…[earlier text hidden]\n" + buf.substr(start);
+}
+
 }  // namespace
 
 // nexus-agent entry point: load config, start the Agent core, run the TUI.
@@ -843,7 +867,8 @@ int main(int argc, char** argv) {
   /// contract: ctrl+x arms a 2s window; the arrows navigate the lanes
   /// inside it).
   std::string focusedSession;      ///< the focused child's session id ("" = main)
-  long long navLeaderUntilMs = 0;  ///< the leader's deadline (steady clock ms)
+  /// (the ctrl+x leader is gone ✓ — opencode parity ✓ — the arrows ARE the
+  /// navigation ✓)
 
   /// Explicit-gesture re-arm (End/submit/bottom-release/turn start):
   /// clears the sticky hold AND re-arms follow — the ONLY paths allowed
@@ -891,6 +916,13 @@ int main(int argc, char** argv) {
     std::shared_ptr<Label> lastToolDot;
     int lastToolPartId = -1;
     std::string lastToolLabel;
+    /// THE LIVE-RENDER THROTTLE (2026-11-14): the lane's live paragraphs
+    /// The lane's LIVE VIEW is the TAIL of the accumulated stream ✓
+    /// (2026-11-14 — the operator's directive: "buffering and only
+    /// rendering live tail per delta" ✓). Re-rendering the whole text per
+    /// delta was O(n²) ✓ (the live report: two subagents → 45%+ CPU and a
+    /// hung UI ✓); the tail is O(1) per delta ✓. The settle renders the
+    /// full body ✓.
     /// The MAIN transcript's affordance row for a BACKGROUND child
     /// ("● ↳ subagent(desc) — running"): painted once, flipped on settle.
     std::shared_ptr<Paragraph> mainRowBody;
@@ -981,10 +1013,6 @@ int main(int argc, char** argv) {
     const int next = nexus::cycleLane(size, navIndex(), dir);
     focusedSession = (next == 0) ? std::string() : order[(std::size_t)next - 1];
     applyFocus();
-  };
-  /// The ctrl+x LEADER is armed: the arrows navigate the lanes.
-  auto navLeaderActive = [&]() {
-    return navLeaderUntilMs > 0 && nowMs() < navLeaderUntilMs;
   };
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
   // THE transcript container must NOT be focusable: ScrollableVertical's
@@ -2112,11 +2140,19 @@ int main(int argc, char** argv) {
       Json::Value r;
       Json::CharReaderBuilder rb;
       std::istringstream is(e.toolResult);
-      if (Json::parseFromStream(rb, is, &r, nullptr) && r.isObject() &&
-          r.isMember("stdout")) {
-        std::string out = r.get("stdout", "").asString();
-        while (!out.empty() && out.back() == '\n') out.pop_back();
-        expandedText = out;
+      if (Json::parseFromStream(rb, is, &r, nullptr) && r.isObject()) {
+        if (r.isMember("stdout")) {
+          std::string out = r.get("stdout", "").asString();
+          while (!out.empty() && out.back() == '\n') out.pop_back();
+          expandedText = out;
+        } else if (r.get("background", false).asBool() &&
+                   r.isMember("message") && r["message"].isString()) {
+          // THE BACKGROUND LAUNCH ENVELOPE ✓ (2026-11-14): the expanded
+          // view shows the launch MESSAGE ✓ — not the raw JSON envelope ✓
+          // (the collapsed view already parses it ✓ — the two views must
+          // agree ✓).
+          expandedText = r["message"].asString();
+        }
       }
     }
     const std::string& text = expanded ? expandedText : pv;
@@ -2589,6 +2625,11 @@ int main(int argc, char** argv) {
   auto childPaint = [&](const agent::AgentEvent& ev) {
     ChildLane& lane = laneFor(ev.childSession);
     const auto& th = Theme::current();
+    // THE LIVE TAIL (2026-11-14): the lane's live paragraphs show the
+    // TAIL of the accumulated stream ✓ — bounded ✓ — so a delta's render
+    // is O(1) ✓ (the operator's live report: two subagents → 45%+ CPU and
+    // a hung UI ✓ — the whole-text re-render per delta was O(n²) ✓).
+    constexpr std::size_t kLaneLiveTailBytes = 16 * 1024;
     // The lane's label: the delegated task's description (the events
     // carry it; the session id is the fallback).
     if (!ev.childDescription.empty()) lane.description = ev.childDescription;
@@ -2604,18 +2645,15 @@ int main(int argc, char** argv) {
                                                        " — running",
                                                    th.secondary));
       lane.mainRowBody = gr.body;
-      // The lane-navigation hint lives HERE, under the launch (the opencode
-      // contract: the transcript teaches "ctrl+x down view subagents"; the
-      // status bar stays one line with "ctrl+p commands" only).
-      addGutterRow("  ↳ ", th.secondary,
-                   StyledText().colored("ctrl+x down view subagents",
-                                        th.input_placeholder));
+      // NO HINT ROW (opencode parity, 2026-11-14 — the operator's ruling):
+      // opencode teaches the subagent affordance with its composer tab ✓,
+      // not with a transcript row ✓ — and our affordance is the ↓ arrow
+      // ✓ (the subagent picker ✓). The status bar stays one line ✓.
     }
     switch (ev.childKind) {
       case 0: {  // Reason: the child's thinking block
         lane.reasonBuf += ev.text;
-        if (!lane.thinkPara) {
-          childGap(lane);
+        if (!lane.thinkPara) {          childGap(lane);
           lane.thinkPara = std::make_shared<Paragraph>(StyledText());
           lane.thinkPara->preserve_whitespace = true;
           lane.thinkPara->first_line_indent = 2;
@@ -2630,10 +2668,11 @@ int main(int argc, char** argv) {
         }
         StyledText st;
         st.colored("∴ Thinking\n", th.input_placeholder);
-        nexus::appendSpans(st, nexus::renderMarkdown(lane.reasonBuf,
-                                                     miniTheme(),
-                                                     th.input_placeholder,
-                                                     &th.background, 0.6));
+        nexus::appendSpans(st, nexus::renderMarkdown(
+                                     laneLiveTail(lane.reasonBuf,
+                                                   kLaneLiveTailBytes),
+                                     miniTheme(), th.input_placeholder,
+                                     &th.background, 0.6));
         lane.thinkPara->set_styled(st);
         fitParagraph(lane.thinkPara,
                      transcript->width > 0 ? transcript->width : 100);
@@ -2662,8 +2701,8 @@ int main(int argc, char** argv) {
         }
         // THE DECODED TEXT WINS (child_lane_text.h): the manual-envelope
         // transport's RAW envelope never reaches the pane.
-        const std::string body =
-            nexus::childSettledBody(std::string(), lane.replyBuf);
+        const std::string body = nexus::childSettledBody(
+            std::string(), laneLiveTail(lane.replyBuf, kLaneLiveTailBytes));
         if (!body.empty()) {
           StyledText st;
           nexus::appendSpans(
@@ -4233,15 +4272,6 @@ int main(int argc, char** argv) {
       return;
     }
     if (delta == 0) return;
-    // The ctrl+x LEADER (the 2026-10-26 plan, Task 4 — the opencode
-    // contract): inside the 2s window the arrows walk the lanes (the main
-    // transcript + this session's children) instead of scrolling. Each
-    // press re-arms the window, so a run of arrows keeps navigating.
-    if (navLeaderActive()) {
-      cycleFocus(delta < 0 ? -1 : +1);
-      navLeaderUntilMs = nowMs() + 2000;
-      return;
-    }
     int maxScroll =
         std::max(0, transcript->content_height - transcript->height);
     // The ACTIVE lane's follow breaks (each lane follows its own tail).
@@ -4258,11 +4288,128 @@ int main(int argc, char** argv) {
   };
   app.register_key(1001, [&] { scrollBy(-transcript->height); }, /*ctrl=*/false);
   app.register_key(1002, [&] { scrollBy(+transcript->height); }, /*ctrl=*/false);
+  /// THE ARROW NAVIGATION (opencode parity, 2026-11-14 — the operator's
+  /// ruling):
+  ///   ↑   = the PARENT (the main transcript) ✓ — opencode's
+  ///         `session.parent` ✓ (`config/keybind.ts:138-141` ✓);
+  ///   ←/→ = the SIBLING lanes ✓ — opencode's DECLARED
+  ///         `session.child.previous` / `session.child.next` ✓ (dead
+  ///         upstream ✓ — the declared intent ✓);
+  ///   ↓   = scroll ✓ (the lane's own tail ✓).
+  ///
+  /// The arrows NAVIGATE only while a CHILD lane is focused ✓ — the main
+  /// transcript keeps its scrollback ✓ (opencode's parent view ✓).
+  auto focusParent = [&]() {
+    if (focusedSession.empty()) return false;
+    focusedSession.clear();
+    applyFocus();
+    return true;
+  };
+  /// The sibling walk (the lanes in the nav order ✓ — the live first, the
+  /// settled after ✓).
+  auto cycleSibling = [&](int dir) {
+    const auto order = navOrder();
+    if (order.empty()) return;
+    int cur = -1;
+    for (std::size_t i = 0; i < order.size(); ++i)
+      if (order[i] == focusedSession) cur = (int)i;
+    const int n = (int)order.size();
+    const int next = cur < 0 ? (dir > 0 ? 0 : n - 1)
+                             : ((cur + dir) % n + n) % n;
+    focusedSession = order[(std::size_t)next];
+    applyFocus();
+  };
+
+  // THE DOWN ARROW OPENS THE SUBAGENT PICKER (opencode parity,
+  // 2026-11-14 — the operator's ruling): opencode's `session.child.first`
+  // (↓) opens the composer on the SUBAGENTS tab ✓ — a PICKER ✓, not a
+  // direct lane focus ✓ — and there is NO ctrl+x leader upstream ✓
+  // (the leader is gone ✓).
+  auto openSubagentPicker = [&]() {
+    if (childLanes.empty()) return;
+    const auto order = navOrder();
+    if (order.empty()) return;
+    auto dlg = std::make_shared<PickerDialog>(&app);
+    dlg->set_title(" subagents — Enter focuses, Esc closes ");
+    auto list = std::make_shared<ScrollableVertical>();
+    for (const auto& sid : order) {
+      auto it = childLanes.find(sid);
+      const std::string desc =
+          (it != childLanes.end() && !it->second.description.empty())
+              ? it->second.description
+              : sid;
+      auto btn = std::make_shared<Button>(desc);
+      btn->fixed_height = 1;
+      auto pick = [sid, &applyFocus, &focusedSession,
+                   dlg_weak = std::weak_ptr<PickerDialog>(dlg)]() {
+        focusedSession = sid;
+        applyFocus();
+        if (auto d = dlg_weak.lock()) d->dismiss();
+      };
+      btn->set_on_click(pick);
+      dlg->rows.push_back(btn);
+      dlg->actions.push_back(pick);
+      list->add(btn);
+    }
+    auto sz = Terminal::getSize();
+    dlg->fixed_height = std::min((int)order.size() + 4,
+                                  std::max(5, sz.second - 4));
+    dlg->fixed_width = std::min(64, std::max(20, sz.first - 4));
+    dlg->height = dlg->fixed_height;
+    dlg->width = dlg->fixed_width;
+    dlg->add(list);
+    dlg->list = list;
+    dlg->swallow_next_enter = true;  // drop the Enter that opened us
+    input->set_focus(false);
+    dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
+      input->set_focus(true);
+      lastFocused = true;
+      reflectFocus();
+    };
+    dlg->open();
+    dlg->select(0);
+  };
+
   // Up/Down arrows scroll line-wise (nexustui key 1065/1066). consume=true so
   // the Input (which would otherwise swallow every key while focused) never
   // sees them — arrows are scrollback keys here, not editing keys.
-  app.register_key(1065, [&] { scrollBy(-3); }, /*ctrl=*/false);
-  app.register_key(1066, [&] { scrollBy(+3); }, /*ctrl=*/false);
+  //
+  // THE UP ARROW IS THE PARENT NAVIGATION when a child lane is focused ✓
+  // (opencode's `session.parent` ✓ — the operator's ask ✓: "up arrow to
+  // return to main agent" ✓).
+  // THE DOWN ARROW OPENS THE SUBAGENT PICKER ✓ (opencode's
+  // `session.child.first` ✓).
+  app.register_key(1065, [&] {
+    // An open picker owns the arrows (its row selection ✓).
+    if (g_activePicker && g_activePicker->is_open) {
+      g_activePicker->routeUp();
+      return;
+    }
+    if (focusParent()) return;
+    scrollBy(-3);
+  }, /*ctrl=*/false);
+  app.register_key(1066, [&] {
+    if (g_activePicker && g_activePicker->is_open) {
+      g_activePicker->routeDown();
+      return;
+    }
+    if (!focusedSession.empty()) {
+      scrollBy(+3);
+      return;
+    }
+    openSubagentPicker();
+  }, /*ctrl=*/false);
+  // LEFT/RIGHT: the sibling lanes ✓ (opencode's declared child
+  // navigation ✓). The main transcript keeps them unbound ✓ (they were
+  // never scroll keys here ✓).
+  app.register_key(1068, [&] {
+    if (focusedSession.empty()) return;
+    cycleSibling(-1);
+  }, /*ctrl=*/false);
+  app.register_key(1067, [&] {
+    if (focusedSession.empty()) return;
+    cycleSibling(+1);
+  }, /*ctrl=*/false);
   // Home/End: jump to the top / re-pin to the tail (End re-arms followTail).
   app.register_key(1003, [&] {
     if (focusedSession.empty()) {
@@ -4284,14 +4431,10 @@ int main(int argc, char** argv) {
     scrollTail();
   }, /*ctrl=*/false);
 
-  // Ctrl+X: the NAVIGATION LEADER (the opencode contract, the 2026-10-26
-  // plan, Task 4): a 2s window in which the arrows cycle the transcript
-  // lanes. The window re-arms on every arrow press. No child lanes = nothing
-  // to navigate, so the leader stays disarmed (and the hint doesn't teach it).
-  app.register_key('x', [&] {
-    if (childLanes.empty()) return;
-    navLeaderUntilMs = nowMs() + 2000;
-  }, /*ctrl=*/true);
+  // NO ctrl+x LEADER (opencode parity, 2026-11-14): the ↑/↓/←/→ arrows
+  // ARE the navigation ✓ (the parent ✓, the subagent picker ✓, the
+  // siblings ✓) — opencode has no leader ✓ (`config/keybind.ts:138-141`
+  // ✓).
   // Ctrl+D: interrupt the FOCUSED child (the picker's kill). The request
   // rides the control channel to the worker (the registry lives there).
   app.register_key('d', [&] {
