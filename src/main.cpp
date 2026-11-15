@@ -1481,18 +1481,34 @@ int main(int argc, char** argv) {
   // from the flush timer (every ~80ms while busy) to advance the spinner.
   // `tickSpinner=true` advances the braille frame; we tick only when the flush
   // timer is refreshing mid-turn, not when BusyChanged transitions the state.
+  /// THE SPINNER'S STATE IS LANE-AWARE (2026-11-14 — the operator's
+  /// report): the status bar's spinner showed the MAIN's turn state ✓ —
+  /// so focusing a still-running child lane showed the calm green "turn
+  /// over" dot ✓ with no running indicator ✓. The focused lane's OWN
+  /// state drives the spinner ✓ (the lane's `settled` flag ✓).
+  auto laneBusyState = [&]() -> bool {
+    if (focusedSession.empty()) return busyNow.load();
+    auto it = childLanes.find(focusedSession);
+    if (it == childLanes.end()) return busyNow.load();
+    return !it->second.settled;
+  };
+
     auto setStatus = [&status, &cfg, &spinPos, &kBrailleFrames, &busyNow,
-                    &agent, &liveTitle](bool busy, bool tickSpinner) {
+                    &agent, &liveTitle, &laneBusyState](bool busy, bool tickSpinner) {
     auto& th = Theme::current();
     busyNow.store(busy);
-    std::string icon = busy ? kBrailleFrames[spinPos % kBrailleN]
-                            : "●";  // filled circle when idle
+    // THE LANE-AWARE SPINNER ✓ (2026-11-14): a focused lane's OWN state
+    // drives the spinner ✓ (the parent's turn may be over ✓ while the
+    // child still runs ✓).
+    const bool showBusy = laneBusyState();
+    std::string icon = showBusy ? kBrailleFrames[spinPos % kBrailleN]
+                                 : "●";  // filled circle when idle
     // Busy spinner is the one place motion + the signature violet accent
     // meet; idle settles to a calm green dot. The glyph lands at the
     // rail column — the exact lead every transcript row uses.
     status->sections[0].styled_content =
-        StyledText().colored_bold(icon, busy ? th.primary : th.success);
-    if (busy && tickSpinner) spinPos++;
+        StyledText().colored_bold(icon, showBusy ? th.primary : th.success);
+    if (showBusy && tickSpinner) spinPos++;
 
     // Provider/vendor + model, humanized ("deepseek-ai/deepseek-v4-pro-0813"
     // -> "DeepSeek V4 Pro 0813"). No path prefix, no full provider name.
@@ -2764,6 +2780,10 @@ int main(int argc, char** argv) {
       }
       case 4: {  // Settled: park the reply + the reasoning as settled
         lane.settled = true;
+        // THE LANE-AWARE SPINNER ✓ (2026-11-14): the focused lane just
+        // settled ✓ — the spinner flips from the live frame to the calm
+        // dot ✓ (the lane's state drives it ✓).
+        setStatus(busyNow.load(), /*tickSpinner=*/false);
         // The main transcript's affordance row flips to the settled state
         // (the row stays — the operator sees the child finished).
         if (lane.mainRowBody) {
@@ -3175,8 +3195,13 @@ int main(int argc, char** argv) {
   // feed.dirty, the delta-triggered paint consumes it).
   auto uiTick = [&]() {
     refitOnResize();
+    // THE LANE-AWARE TICK (2026-11-14): the spinner ticks while the
+    // FOCUSED LANE runs ✓ — the parent's turn may be over ✓ while the
+    // child still works ✓ (the operator's report: the green "turn over"
+    // dot with no running indicator ✓).
+    if (laneBusyState())
+      setStatus(busyNow.load(), /*tickSpinner=*/true);
     if (busyNow.load()) {
-      setStatus(true, /*tickSpinner=*/true);
       if (thinkHeaderPara) {
         // O(1) header repaint ONLY: spin frame + token gauge + seconds.
         // The header reads the CURRENT token count under the feed lock but
@@ -4303,6 +4328,9 @@ int main(int argc, char** argv) {
     if (focusedSession.empty()) return false;
     focusedSession.clear();
     applyFocus();
+    // THE SPINNER FOLLOWS THE FOCUS ✓ (2026-11-14): the lane-aware
+    // spinner ✓ repaints on every focus change ✓.
+    setStatus(busyNow.load(), /*tickSpinner=*/false);
     return true;
   };
   /// The sibling walk (the lanes in the nav order ✓ — the live first, the
@@ -4318,6 +4346,7 @@ int main(int argc, char** argv) {
                              : ((cur + dir) % n + n) % n;
     focusedSession = order[(std::size_t)next];
     applyFocus();
+    setStatus(busyNow.load(), /*tickSpinner=*/false);
   };
 
   // THE DOWN ARROW OPENS THE SUBAGENT PICKER (opencode parity,
