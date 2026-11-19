@@ -11,6 +11,8 @@
 #include "envelope_text.h"
 #include "length_cut.h"
 #include "context_compaction.h"
+#include "context_window.h"
+#include "provider_pool.h"
 #include "session_projection.h"
 #include "http_retry.h"
 #include "sse_adapter.h"
@@ -19,6 +21,7 @@
 #include "tools/job_registry.h"
 #include "core/cpu_probe.hpp"
 #include "core/logger.hpp"
+#include "core/steer_coalesce.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -41,8 +44,15 @@
 
 namespace nexus {
 
-
-
+/// THE REQUEST'S SHAPE, IN ONE LINE ✓ (2026-11-18 ✓ — the operator's ask
+/// ✓): the message count ✓ + the roles ✓, whether the SEED reached this
+/// request ✓ (the subagent handoff ✓ — the marker ✓ — with its fact count ✓
+/// and whether the parent's checkpoint rode along ✓), and nothing else.
+/// The child's context is the SEED + the task ✓ — a copied history would
+/// show a large message count ✓ (the raw copy was removed ✓).
+/// Defined below ✓ (next to the raw-call seam ✓) — declared here ✓ so the
+/// SYNC path ✓ (the subagent's child ✓) can log it too ✓.
+std::string requestShapeSummary(const Json::Value& messages);
 
 static size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::string* userp) {
   size_t totalSize = size * nmemb;
@@ -254,6 +264,14 @@ namespace {
 constexpr long kSyncRequestTimeoutSeconds = 1800;  // 30 min — reasoning-model
                                 // requests can sit unresolved for several minutes
 constexpr long kListTimeoutSeconds = 30;
+/// The memory block's TOKEN BUDGET ✓ (the 2026-11-16 memory system
+/// redesign, phase 4 §4 ✓): the old 8192-BYTE cap became a TOKEN budget ✓
+/// — the block rides the system prompt ✓ (outside the compacted span ✓),
+/// so an unbounded block is a hole no compaction can close ✓. The budget
+/// itself lives in context_manager.h ✓ (kMemoryInjectionTokenBudget ✓ —
+/// the 65536-byte cap in tokens ✓ — the operator's ruling ✓ 2026-11-18 ✓:
+/// at 2048 tokens the operator's OWN explicit facts filled it ✓ and the
+/// LEARNED channel (the distilled records ✓) never rode a request ✓).
 }  // namespace
 
 // File-scope helper for error paths outside stepInflight/generate (used by
@@ -632,17 +650,22 @@ size_t LlamaClient::steerPending() const {
 }
 
 void LlamaClient::emitSteerEcho(const SteerEntry& entry) {
+  emitSteerEcho(entry.notice, entry.label, entry.text);
+}
+
+void LlamaClient::emitSteerEcho(bool notice, const std::string& label,
+                                 const std::string& text) {
   const auto sink = infoSinkSnapshot();
   if (!sink) return;
-  if (entry.notice) {
+  if (notice) {
     // THE ENVIRONMENT SPEAKING (a job/subagent settle ✓) — its own
     // one-liner, NEVER the operator's steer wording ✓ (the live report:
     // a background job's completion read as if the operator had typed it ✓).
-    sink(entry.label.empty() ? std::string("background job completed")
-                              : entry.label);
+    sink(label.empty() ? std::string("background job completed")
+                       : label);
     return;
   }
-  sink("steered into the turn: " + entry.text);
+  sink("steered into the turn: " + text);
 }
 
 LlamaClient::InfoSink LlamaClient::infoSinkSnapshot() const {
@@ -681,6 +704,19 @@ bool LlamaClient::init(const LlamaConfig& config) {
   // and inference defaults.
   rebuildKeyPool();
 
+  // THE DISTILL ROLE'S PROVIDER ✓ (2026-11-18 ✓ — the live distiller ✓):
+  // the memory distiller dispatches to the providers RESERVED for the
+  // "distill" role ✓ (the bot's clients.json shape ✓). With no such
+  // provider the distiller is DISABLED ✓ — say so loudly ✓ at startup ✓
+  // (the capture's own refusal log is the second signal ✓).
+  if (!config_.providers.empty() &&
+      nexus::roleProviderPool(config_.providers, nexus::kDistillRole).empty()) {
+    Logger::log("[distill] NO provider carries role=\"distill\" — the memory "
+                "distiller is disabled (its calls are refused, not silently "
+                "sent to the chat rotation)",
+                Logger::WARN, "llama_client");
+  }
+
   // Backfill config_.model from providers when it's still empty.
   // collectProviders() seeds the model on each Provider from the JSON
   // (falling back to top-level settings.llamaModel), but LlamaConfig::model
@@ -694,34 +730,43 @@ bool LlamaClient::init(const LlamaConfig& config) {
   }
 
   // Resolve the context window at startup. PRECEDENCE (strict, no silent
-  // guessing): (1) an explicit inference.max_context_tokens ALWAYS wins —
-  // the operator knows the endpoint better than any external dataset;
-  // (2) otherwise the model catalog supplies the window (refreshed from
-  // models.dev on miss, cached on disk — never hardcoded in code);
-  // (3) otherwise 0 = unresolved, warned loudly, never a fallback number.
+  // guessing): (1) the PROVIDER POOL's floor — a provider block's
+  // max_context_tokens (the block names the model and the endpoint serving
+  // it; the smallest declared window wins, because a rotation-wide request
+  // must fit the worst endpoint); (2) an explicit
+  // inference.max_context_tokens; (3) the model catalog supplies the window
+  // (refreshed from models.dev on miss, cached on disk — never hardcoded in
+  // code); (4) otherwise 0 = unresolved, warned loudly, never a fallback
+  // number.
   {
     const std::string catalogProvider = catalogProviderFor(config_);
     const std::string where = "provider=" +
                               (catalogProvider.empty() ? std::string("<none>")
                                                        : catalogProvider) +
                               " model=" + config_.model;
-    long long cat = resolveCatalogForModel(config_.model, catalogProvider);
-    if (config_.maxContextTokensSet) {
-      Logger::log("[catalog] " + where + " → context=" +
-                      std::to_string(config_.maxContextTokens) +
-                      " (operator override; catalog " +
-                      (cat > 0 ? std::to_string(cat) : std::string("n/a")) +
-                      " not applied)",
-                  Logger::INFO, "llama_client");
-    } else if (cat > 0) {
-      config_.maxContextTokens = cat;
+    const long long cat = resolveCatalogForModel(config_.model, catalogProvider);
+    const nexus::ContextWindow win = nexus::resolveContextWindow(
+        config_.providers,
+        config_.maxContextTokensSet ? config_.maxContextTokens : 0, cat);
+    config_.maxContextTokens = win.tokens;
+    config_.maxContextTokensSet = win.tokens > 0;
+    if (win.tokens > 0) {
       Logger::log("[catalog] start " + where + " → context=" +
-                      std::to_string(cat) + " tokens",
+                      std::to_string(win.tokens) + " tokens (" +
+                      nexus::contextWindowSourceName(win.source) +
+                      (win.partialPool
+                           ? "; PARTIAL POOL — some endpoints declare no "
+                             "window and may enforce a smaller one"
+                           : "") +
+                      "; catalog " +
+                      (cat > 0 ? std::to_string(cat) : std::string("n/a")) +
+                      ")",
                   Logger::INFO, "llama_client");
     } else {
       Logger::log("[catalog] UNKNOWN " + where +
                       ": context window unresolved"
-                      " — set inference.max_context_tokens",
+                      " — set a provider block's max_context_tokens or "
+                      "inference.max_context_tokens",
                   Logger::WARN, "llama_client");
     }
   }
@@ -737,13 +782,14 @@ bool LlamaClient::init(const LlamaConfig& config) {
 // no auth).
 void LlamaClient::rebuildKeyPool() {
   if (!config_.providers.empty()) {
-    // All configured providers form the general chat pool. There is no
-    // role-based dispatch anymore, so `role` is purely informational.
-    std::vector<Provider> generalPool;
-    generalPool.reserve(config_.providers.size());
-    for (const auto& p : config_.providers) {
-      generalPool.push_back(p);
-    }
+    // THE ROLE SPLIT ✓ (2026-11-18 ✓ — the live distiller ✓): the general
+    // chat pool holds the providers tagged "" or "assistant" ✓; a provider
+    // reserved for another role ✓ ("distill" ✓ — the bot's clients.json
+    // shape ✓) does NOT ride the chat rotation ✓ — it answers that role's
+    // calls only ✓. Before this, `role` was purely informational and every
+    // provider (the distiller's included) shared the chat rotation ✓.
+    std::vector<Provider> generalPool =
+        nexus::generalProviderPool(config_.providers);
     keyRotator_.setKeys(std::move(generalPool));
     return;
   }
@@ -1001,35 +1047,40 @@ void LlamaClient::setModel(const std::string& model) {
   // nothing about this one (2026-10-31).
   promptMeasurement_ = PromptMeasurement();
   // Context window precedence (same as init, since /model and /sessions can
-  // switch models live): (1) an explicit inference.max_context_tokens ALWAYS
-  // wins — until we interrogate the provider for a real context length,
-  // operator config is more trustworthy than the provider-scoped catalog;
-  // (2) otherwise the catalog supplies the model's window; (3) otherwise 0 =
-  // unresolved + loud warning. Never carry the previous model's window over.
+  // switch models live): (1) the PROVIDER POOL's floor — a provider block's
+  // max_context_tokens (the block names the model and the endpoint serving
+  // it; the smallest declared window wins, because a rotation-wide request
+  // must fit the worst endpoint); (2) an explicit
+  // inference.max_context_tokens; (3) the catalog supplies the model's
+  // window (the PROVIDER's entry — e.g. nvidia's minimax-m3.1-flash is
+  // 262144); (4) 0 = unresolved + loud warning. Never carry the previous
+  // model's window over.
   const std::string catalogProvider = catalogProviderFor(config_);
   const std::string where = "provider=" +
                             (catalogProvider.empty() ? std::string("<none>")
                                                      : catalogProvider) +
                             " model=" + model;
-  long long cat =
+  const long long cat =
       resolveCatalogForModel(model, catalogProvider);  // refresh-on-miss inside
-  if (config_.maxContextTokensSet) {
-    Logger::log("[catalog] " + where + " → keeping operator window " +
-                    std::to_string(config_.maxContextTokens) +
-                    " (catalog " + (cat > 0 ? std::to_string(cat)
-                                            : std::string("n/a")) +
-                    " ignored)",
-                Logger::INFO, "llama_client");
-  } else if (cat > 0) {
-    config_.maxContextTokens = cat;
+  const nexus::ContextWindow win = nexus::resolveContextWindow(
+      config_.providers,
+      config_.maxContextTokensSet ? config_.maxContextTokens : 0, cat);
+  config_.maxContextTokens = win.tokens;
+  config_.maxContextTokensSet = win.tokens > 0;
+  if (win.tokens > 0) {
     Logger::log("[catalog] " + where + " → context=" +
-                    std::to_string(cat) + " tokens",
+                    std::to_string(win.tokens) + " tokens (" +
+                    nexus::contextWindowSourceName(win.source) +
+                    (win.partialPool
+                         ? "; PARTIAL POOL — some endpoints declare no window"
+                         : "") +
+                    "; catalog " +
+                    (cat > 0 ? std::to_string(cat) : std::string("n/a")) + ")",
                 Logger::INFO, "llama_client");
   } else {
-    config_.maxContextTokens = 0;
     Logger::log("[catalog] UNKNOWN " + where +
-                    ": context window unresolved; set "
-                    "inference.max_context_tokens",
+                    ": context window unresolved; set a provider block's "
+                    "max_context_tokens or inference.max_context_tokens",
                 Logger::WARN, "llama_client");
   }
   if (!config_.providers.empty()) rebuildKeyPool();
@@ -1414,8 +1465,16 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
                                                             const Json::Value& tools,
                                                             const Json::Value& responseFormat,
                                                             bool sendToolChoice,
-                                                            bool stream) {
-  keyRotator_.reset(); // fresh logical request
+                                                            bool stream,
+                                                            const ApiKeyRotator* altRotator) {
+  // WHICH ROTATOR BACKS THIS CALL ✓ (the qt-irc-test port ✓): the
+  // role-filtered `altRotator` ✓ (the distiller's own pool ✓) or the
+  // global chat rotator ✓. The selected rotator owns the retry loop ✓ —
+  // the global one stays untouched ✓, so a background distill call never
+  // disturbs the chat rotation's round-robin ✓.
+  ApiKeyRotator* rotator = altRotator ? const_cast<ApiKeyRotator*>(altRotator)
+                                      : &keyRotator_;
+  rotator->reset(); // fresh logical request
   const StreamSink sinkSnap = streamSinkSnapshot();
 
   // Cache static setopts once. buildAndStartAttempt re-applies them per
@@ -1626,7 +1685,7 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   constexpr auto kFallbackRetryAfter = std::chrono::milliseconds(15000);
 
   HttpAttemptResult final =
-      driveHttpRetry(perform, keyRotator_, sleepFor, kMaxAttempts,
+      driveHttpRetry(perform, *rotator, sleepFor, kMaxAttempts,
                      kFallbackRetryAfter);
 
   if (final.outcome == HttpAttemptOutcome::Success) {
@@ -1634,11 +1693,11 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
     // the next provider. Caller-friendly — the rotator stays ready for the
     // next request with no extra bookkeeping. reset() is harmless here
     // because advanceForNextRequest() doesn't touch triedSinceReset_.
-    keyRotator_.advanceForNextRequest();
+    rotator->advanceForNextRequest();
   } else {
     // Terminal non-429/5xx outcomes or exhausted retries: clear rotation
     // bookkeeping so the next request starts fresh.
-    keyRotator_.reset();
+    rotator->reset();
   }
 
   RetryResult out;
@@ -1819,21 +1878,33 @@ void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
   // instead of 0 — see seedUsageTotals() and agent.cpp setSession().
   // NOTE: we hold mutex_ here, but ContextManager has its own lock and never
   // calls back into LlamaClient, so no deadlock cycle.
-  if (ctxManager_ && !currentSessionId_.empty()) {
-    // Persist the PEAK, not the last request's count (2026-09-29, the
-    // gauge-regression-on-restart bug): providers re-tokenize the same
-    // history differently (80K vs 90K across the pool), so the LAST
-    // request's count can be lower than the session peak — a restart
-    // seeded that lower value and the gauge read as "fluctuating down".
-    // The peak only ever falls at compaction, which resets it explicitly.
-    ctxManager_->setMemory(currentSessionId_, "usage.prompt_tokens",
-                           std::to_string(
-                               usageTotals_.peakWindowTokens));
-    ctxManager_->setMemory(currentSessionId_, "usage.input_tokens",
-                           std::to_string(usageTotals_.inputTokens));
-    ctxManager_->setMemory(currentSessionId_, "usage.output_tokens",
-                           std::to_string(usageTotals_.outputTokens));
-  }
+  persistUsageSnapshot(currentSessionId_);
+}
+
+/// THE USAGE SNAPSHOT PERSISTENCE (the gauge's durable twin ✓).
+///
+/// Called after every request's usage ✓ AND after every compaction ✓ — the
+/// compaction RESETS the gauge ✓ (the new shape's occupancy ✓) and the
+/// snapshot must follow ✓: otherwise a restart seeds the PRE-compaction
+/// peak ✓ (the operator's live report: the gauge read 6% right after the
+/// compaction ✓ and 66% again after --resume ✓).
+///
+/// THE CALLER HOLDS mutex_ ✓ (noteUsage_ ✓ and the compaction's gauge
+/// block ✓ — a nested lock would deadlock ✓).
+void LlamaClient::persistUsageSnapshot(const std::string& sessionId) {
+  if (!ctxManager_ || sessionId.empty()) return;
+  // Persist the PEAK, not the last request's count (2026-09-29, the
+  // gauge-regression-on-restart bug): providers re-tokenize the same
+  // history differently (80K vs 90K across the pool), so the LAST
+  // request's count can be lower than the session peak — a restart
+  // seeded that lower value and the gauge read as "fluctuating down".
+  // The peak only ever falls at compaction, which resets it explicitly.
+  ctxManager_->setMemory(sessionId, "usage.prompt_tokens",
+                         std::to_string(usageTotals_.peakWindowTokens));
+  ctxManager_->setMemory(sessionId, "usage.input_tokens",
+                         std::to_string(usageTotals_.inputTokens));
+  ctxManager_->setMemory(sessionId, "usage.output_tokens",
+                         std::to_string(usageTotals_.outputTokens));
 }
 
 std::string LlamaClient::generate(const std::string& prompt) {
@@ -2141,6 +2212,17 @@ std::string LlamaClient::generate(const std::string& prompt) {
   userMsg["content"] = prompt;
   messages.append(userMsg);
 
+  // THE REQUEST'S SHAPE, OBSERVABLE ✓ (2026-11-18 ✓ — the operator's ask
+  // ✓) — the SYNC path ✓ (the async path logs it at its request-build seam
+  // ✓). The SUBAGENT'S CHILD rides this path ✓ — and the child's shape is
+  // exactly what the operator wants to SEE ✓: the SEED ✓ (its marker ✓ +
+  // its fact count ✓) and the ABSENCE of a copied history ✓ (the child's
+  // context is the seed + the task ✓ — a copied history would show a large
+  // message count ✓).
+  Logger::log("[request-shape] session=" + currentSessionId_ + " " +
+                  requestShapeSummary(messages) + " memory=none",
+              Logger::DEBUG, "llama_client");
+
   // NOTE: the request body is no longer built here. performWithRotation asks
   // the rotator for the current Provider on each attempt and calls
   // buildRequestBody() with that provider — so top_k on/off, max_tokens_param,
@@ -2153,9 +2235,12 @@ std::string LlamaClient::generate(const std::string& prompt) {
 
   std::string content;
 
-  // Estimate tokens for rate limiting
-  int estimatedInputTokens = static_cast<int>(prompt.length() / 4) + 500;
-  int estimatedTokens = estimatedInputTokens + cfg.maxTokens;
+  // Estimate tokens for rate limiting. THE CAP IS NOT A BILL ✓ (2026-11-19
+  // ✓ — the live defect ✓): the estimate charges the input + a bounded
+  // output allowance ✓ (nexus::estimateRequestTokens ✓) — the old estimate
+  // charged the whole max_tokens cap ✓, so the operator's config (262144 ✓)
+  // refused EVERY sync call ✓ (the subagent's child engine was dead ✓).
+  int estimatedTokens = nexus::estimateRequestTokens(prompt, cfg.maxTokens);
 
   if (rateLimiter_) {
     auto rateLimitStatus = rateLimiter_->checkRateLimit(estimatedTokens);
@@ -2518,6 +2603,11 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // specific correction rather than a generic "please respond".
       int retryCount = 0;
       const int maxRetries = 8;  // native-mode leaks need more correction rounds (operator 2026-10-24: budget 8)
+      // THE RECOVERY FLAG (2026-11-15): the nudge loop below may receive a
+      // REAL native tool call — the model doing exactly what the nudge
+      // asked. That call must be EXECUTED, not discarded, and the turn must
+      // NOT close on it.
+      bool recoveredViaToolCalls = false;
       // NATIVE-MODE: isValidEnvelope validates against the MANUAL envelope
       // schema — a leaked envelope IS a valid envelope, so it would pass and
       // exit the loop as "valid" with the tool calls lost. In native mode
@@ -2623,10 +2713,18 @@ std::string LlamaClient::generate(const std::string& prompt) {
         messages[messages.size() - 1]["role"] = "user";
         messages[messages.size() - 1]["content"] = nudgeMsg;
 
-        auto nudgeResult = performWithRotation(curl, messages,
-                                              Json::Value{},
-                                              responseFormatSnapshot,
-                                              /*sendToolChoice=*/false);
+        // THE NUDGE MUST STILL SHIP THE TOOLS (2026-11-15): the nudge
+        // asks the model to use the tool-calling mechanism — a request
+        // WITHOUT the tool schema gives it no mechanism to use, so the
+        // recovery was impossible by construction (the model could only
+        // repeat the prose the nudge was correcting). tool_choice stays
+        // false ("none"): the nudge ASKS, it does not force.
+        auto nudgeResult = performWithRotation(
+            curl, messages,
+            toolManager_ ? toolManager_->getToolsJson(true)
+                         : Json::Value(Json::arrayValue),
+            responseFormatSnapshot,
+            /*sendToolChoice=*/false);
         long nudgeCode = nudgeResult.httpCode;
         std::string nudgeResp = std::move(nudgeResult.body);
         if (nudgeCode != 200) {
@@ -2639,6 +2737,41 @@ std::string LlamaClient::generate(const std::string& prompt) {
           continue;
         }
         noteUsage_(nudgeRoot);
+        // THE RECOVERY (2026-11-15): the model answered the nudge with a
+        // REAL native tool call — the nudge's job is done and the call must
+        // be EXECUTED. Reading only `content` (as this loop did) threw the
+        // call away, kept nudging, and killed the child with "turn aborted
+        // after the nudge budget" WHILE THE MODEL WAS BEHAVING EXACTLY AS
+        // ASKED. The native batch is handed to the tool-execution code
+        // below in the same shape as a normal native tool turn.
+        {
+          const Json::Value& nudgeMsgObj = nudgeRoot["choices"][0]["message"];
+          if (nudgeMsgObj.isMember("tool_calls") &&
+              nudgeMsgObj["tool_calls"].isArray() &&
+              !nudgeMsgObj["tool_calls"].empty()) {
+            nativeToolBatch = true;
+            nativeToolCallsRaw = nudgeMsgObj["tool_calls"];
+            nativeTurnText = nudgeMsgObj.get("content", "").asString();
+            toolCallsArray = Json::Value(Json::arrayValue);
+            for (const auto& tc : nudgeMsgObj["tool_calls"]) {
+              Json::Value e;
+              e["id"] = tc.get("id", "");
+              e["name"] = tc.get("function", Json::Value()).get("name", "");
+              e["arguments"] = tc.get("function", Json::Value()).get("arguments", "");
+              toolCallsArray.append(e);
+            }
+            Json::Value synth;
+            synth["messages"] = Json::Value(Json::arrayValue);
+            synth["tool_calls"] = toolCallsArray;
+            content = Json::writeString(writerBuilder, synth);
+            recoveredViaToolCalls = true;
+            Logger::log("[llm-nudge] recovered via native tool_calls (N=" +
+                            std::to_string(toolCallsArray.size()) +
+                            ") — executing the call",
+                        Logger::INFO, "llama_client");
+            break;
+          }
+        }
         content = nudgeRoot["choices"][0]["message"].get("content", "").asString();
         retryCount++;
         // DIAGNOSTIC: post-nudge content snapshot. The retryCount was already
@@ -2661,7 +2794,9 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // raw text in a minimal envelope so the envelope contract
       // is honored. Log at WARN with enough context to find the offender
       // (provider URL, model, snippet of the offending output).
-      if (!isValidEnvelope(content)) {
+      // A RECOVERED native tool call is never synthesised over — the call
+      // is real work the model asked for.
+      if (!recoveredViaToolCalls && !isValidEnvelope(content)) {
         std::string rawForEnvelope = content;
         std::string snippet = content;
         if (snippet.size() > 200) snippet = snippet.substr(0, 200) + "...";
@@ -2738,7 +2873,7 @@ std::string LlamaClient::generate(const std::string& prompt) {
       // kimi-code semantics: a live steer keeps the turn open; the reply we
       // just got is echoed into messages[] followed by the steered user
       // text, and we take another loop iteration instead of returning.
-      {
+      if (!recoveredViaToolCalls) {
         std::deque<SteerEntry> pending;
         {
           std::lock_guard<std::mutex> lk(steerMutex_);
@@ -2768,8 +2903,10 @@ std::string LlamaClient::generate(const std::string& prompt) {
           }
           continue;  // the model now answers the steer; turn stays open
         }
+        break; // exit the tool-call loop; we have an envelope compliant final reply
       }
-      break; // exit the tool-call loop; we have an envelope compliant final reply
+      // RECOVERY: the nudge produced a real native tool call — fall through
+      // to the tool-execution code below and run it.
     }
 
     // ----- Execute each tool call ------------------------------------------
@@ -2948,8 +3085,53 @@ std::string LlamaClient::generate(const std::string& prompt) {
   return content;
 }
 
-std::string LlamaClient::generateRaw(const std::string& prompt) {
-  return doRawGenerate(prompt);
+std::string LlamaClient::generateRaw(const std::string& prompt,
+                                    const std::string& systemPrompt,
+                                    const std::string& role) {
+  // NO ROLE ✓ — the general chat pool ✓ (the compaction summarizer rides it
+  // ✓ — the call is on a user's critical path ✓ and must never be refused
+  // because a role pool is unconfigured ✓).
+  if (role.empty()) {
+    Logger::log("[raw-call] role=general pool=chat", Logger::INFO,
+                "llama_client");
+    return doRawGenerate(prompt, systemPrompt, nullptr);
+  }
+
+  // THE ROLE-DISPATCHED POOL ✓ (2026-11-18 ✓ — the live distiller ✓): the
+  // providers RESERVED for this role ✓ (the bot's clients.json shape ✓).
+  // The snapshot is taken under mutex_ ✓ (the config can be reloaded while
+  // the background capture thread runs ✓).
+  std::vector<Provider> pool;
+  {
+    std::lock_guard<std::mutex> lk(mutex_);
+    pool = nexus::roleProviderPool(config_.providers, role);
+  }
+  if (pool.empty()) {
+    // HONEST ERROR ✓ — the call never silently borrows the chat rotation ✓
+    // (a thinking model would burn the raw-call budget and time out ✓ —
+    // the live failure ✓).
+    Logger::log("[raw-call] role=" + role +
+                    " — NO provider is configured for that role (the call is "
+                    "refused; add a provider block with \"role\": \"" + role +
+                    "\")",
+                Logger::WARN, "llama_client");
+    return "Error: no provider configured for role '" + role + "'";
+  }
+  // THE CALL'S SHAPE, OBSERVABLE ✓ (the operator's ask ✓): which endpoint
+  // answers the role ✓, which model ✓, and whether thinking is off ✓ (the
+  // distiller's contract ✓ — the JSON array must not be polluted by
+  // chain-of-thought ✓).
+  const Provider& first = pool.front();
+  Logger::log("[raw-call] role=" + role + " providers=" +
+                  std::to_string(pool.size()) + " first=" +
+                  (first.name.empty() ? std::string("<unnamed>") : first.name) +
+                  " model=" + first.model + " thinking=" +
+                  (first.disableThinking ? "off" : "on"),
+              Logger::INFO, "llama_client");
+  // The role's OWN rotator ✓ — the chat rotation stays untouched ✓ (the
+  // bot's contract ✓).
+  ApiKeyRotator roleRotator(std::move(pool));
+  return doRawGenerate(prompt, systemPrompt, &roleRotator);
 }
 
 std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
@@ -3000,16 +3182,75 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
 // system + user -> raw response body. Bypasses the session-id guard from
 // generate() (compaction has no single ongoing turn), so we don't take the
 // early-return that generate()'s `currentSessionId_.empty()` check would fire.
-std::string LlamaClient::doRawGenerate(const std::string& prompt) {
+/// THE REQUEST'S SHAPE, IN ONE LINE ✓ (2026-11-18 ✓ — the operator's ask
+/// ✓): the message count ✓ + the roles ✓, whether the SEED reached this
+/// request ✓ (the subagent handoff ✓ — the marker ✓ — with its fact count
+/// ✓ and whether the parent's checkpoint rode along ✓), and nothing else.
+/// The child's context is the SEED + the task ✓ — a copied history would
+/// show a large message count ✓ (the raw copy was removed ✓).
+std::string requestShapeSummary(const Json::Value& messages) {
+  std::string roles;
+  bool seed = false;
+  std::string seedFormat;
+  std::size_t seedFacts = 0;
+  bool checkpoint = false;
+  for (Json::ArrayIndex i = 0; i < messages.size(); ++i) {
+    const Json::Value& m = messages[i];
+    if (m.isMember("role")) {
+      if (!roles.empty()) roles += ",";
+      roles += m["role"].asString();
+    }
+    if (!m.isMember("content")) continue;
+    const std::string c = m["content"].asString();
+    const std::size_t p = c.find("[seed ");
+    if (p == std::string::npos || seed) continue;
+    seed = true;
+    const std::size_t q = c.find(' ', p + 6);
+    seedFormat = c.substr(
+        p + 6, (q == std::string::npos ? c.size() : q) - (p + 6));
+    const std::size_t f = c.find("## The parent's durable facts");
+    if (f != std::string::npos) {
+      std::size_t at = c.find('\n', f);
+      while (at != std::string::npos && at + 1 < c.size() && c[at + 1] == '-') {
+        ++seedFacts;
+        at = c.find('\n', at + 1);
+      }
+    }
+    checkpoint = c.find("## The parent's checkpoint") != std::string::npos;
+  }
+  std::string out = "msgs=" + std::to_string(messages.size()) +
+                    " roles=[" + roles + "] seed=";
+  if (!seed) {
+    out += "absent";
+  } else {
+    out += seedFormat + " facts=" + std::to_string(seedFacts);
+    if (checkpoint) out += " checkpoint=yes";
+  }
+  return out;
+}
+
+std::string LlamaClient::doRawGenerate(const std::string& prompt,
+                                       const std::string& systemPrompt,
+                                       const ApiKeyRotator* altRotator) {
   CURL* curl = curl_easy_init();
   if (!curl) return "Error: curl init failed";
 
-  // Neutral summarization system prompt. The compaction prompt embeds the
-  // expected plain-prose output; this short message just pins "summarize, no
-  // extra commentary" behavior.
+  // THE CALLER'S SYSTEM PROMPT ✓ (2026-11-18 ✓ — the live run ✓). The
+  // default is the compaction's neutral summarization prompt ✓ (the
+  // compaction prompt embeds the expected plain-prose output ✓; this short
+  // message pins "summarize, no extra commentary" ✓) — but a caller with a
+  // DIFFERENT contract ✓ (the memory distiller ✓ — its JSON array ✓) must
+  // pass its own ✓: the system prompt outranks the user message ✓, so the
+  // shared default made the distiller answer with prose ✓ and the schema
+  // gate dropped the span ✓ (the live NIM run ✓ — a false green against the
+  // fake server ✓, which ignores the system prompt ✓).
   const std::string kRawSystem =
-      "You summarize prior conversation history into concise plain prose. "
-      "Output only the summary. Do not add commentary or JSON.";
+      systemPrompt.empty()
+          ? std::string(
+                "You summarize prior conversation history into concise plain "
+                "prose. Output only the summary. Do not add commentary or "
+                "JSON.")
+          : systemPrompt;
 
   Json::Value messages(Json::arrayValue);
   Json::Value systemMsg;
@@ -3028,10 +3269,14 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt) {
 
   // No response_format: a summary is prose. Ship an empty format block so
   // buildRequestBody omits response_format entirely.
+  // `altRotator` — the role-dispatched pool ✓ (the distiller's ✓); null =
+  // the general chat pool ✓.
   auto result = performWithRotation(curl, messages,
                                     Json::Value{},       // tools
                                     Json::Value{},       // no response_format
-                                    /*sendToolChoice=*/false);
+                                    /*sendToolChoice=*/false,
+                                    /*stream=*/false,
+                                    altRotator);
   curl_easy_cleanup(curl);
 
   // Unwrap the OpenAI/NIM chat-completion envelope: {"id":...,"choices":
@@ -3893,15 +4138,17 @@ static std::string messageText(const nexus::ProjectedMessage& m) {
   return text;
 }
 
-bool LlamaClient::compactIfNeeded(InflightRequest& req) {
+bool LlamaClient::compactSurface(const std::string& sessionId,
+                                 long long window, int& attempts,
+                                 long long compactionId, bool force) {
   if (!ctxManager_) return false;
-  const long long window = req.cfgSnap.maxContextTokens;
   if (window <= 0) return false;  // the window never resolved — ship as is
+  const long long reserved = config_.reservedContextTokens;
 
   // THE SURFACE (Phase 3): the log's fold — the model's view IS the log
   // now ✓. A session with no events yet (the first turn) has nothing to
   // compact ✓.
-  const auto events = ctxManager_->getEvents(req.sessionIdSnap);
+  const auto events = ctxManager_->getEvents(sessionId);
   if (events.empty()) return false;
   const auto fold = nexus::foldSession(events);
   if (!fold.ok) {
@@ -3938,34 +4185,36 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
     total += nexus::estimateTokens(cm.content) +
              static_cast<int>(cm.role.size()) / 4 + 1;
   if (occupancyFloor > total) total = occupancyFloor;
-  const long long ceiling =
-      nexus::compactionCeiling(window, req.cfgSnap.reservedContextTokens);
-  if (total < ceiling) return false;  // under the ceiling — ship as is
+  const long long ceiling = nexus::compactionCeiling(window, reserved);
+  // THE FORCED PASS (/compact ✓): the ceiling check is bypassed ✓ — the
+  // operator pays the round-trip on purpose ✓.
+  if (!force && total < ceiling) return false;  // under the ceiling — ship as is
 
   // THE SPAN: the oldest conversation nodes, leaving the newest
   // keepTokens worth verbatim ✓.
   const auto span = nexus::selectCompactionSpan(
-      fold.nodes, nodeTokens,
-      nexus::compactionKeepTokens(window, req.cfgSnap.reservedContextTokens));
+      fold.nodes, nodeTokens, nexus::compactionKeepTokens(window, reserved));
   if (span.empty()) return false;
 
   // THE ATTEMPT CAP (the review's finding): a refused or failed
   // compaction must not cost a blocking summarizer round-trip on EVERY
   // request of the turn ✓.
-  if (!nexus::compactionAttemptAllowed(req.compactionAttempts,
-                                       kCompactionAttemptBudget)) {
+  if (!nexus::compactionAttemptAllowed(attempts, kCompactionAttemptBudget)) {
     Logger::log("[compaction] skipped: the turn already spent its "
-                "compaction attempts (" +
-                std::to_string(req.compactionAttempts) + ")",
+                "compaction attempts (" + std::to_string(attempts) + ")",
                 Logger::INFO, "llama_client");
     return false;
   }
-  ++req.compactionAttempts;
+  ++attempts;
 
   if (auto info = infoSinkSnapshot())
-    info("compacting: context crossed the " + std::to_string(window / 1000) +
-         "K token budget — summarizing " + std::to_string(span.size()) +
-         " older message(s)…");
+    info(force
+             ? ("/compact: summarizing " + std::to_string(span.size()) +
+                " older message(s)…")
+             : ("compacting: context crossed the " +
+                std::to_string(window / 1000) + "K token budget — " +
+                "summarizing " + std::to_string(span.size()) +
+                " older message(s)…"));
 
   // THE SUMMARY (an LLM call, nested in the same curl-multi batch). The
   // span's CONTENT is summarized ✓; the consolidating update embeds the
@@ -4004,7 +4253,7 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   std::string summary;
   {
     cpu_probe::ScopeProbe probeSumm("compaction_gate_summarize");
-    summary = compactedHistorySummary(req.sessionIdSnap, overflowMsgs, prev);
+    summary = compactedHistorySummary(sessionId, overflowMsgs, prev);
   }
   long long before = nexus::checkpointTokensEstimate(prev);
   for (const auto& cm : spanMsgs) before += nexus::estimateTokens(cm.content);
@@ -4031,11 +4280,11 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   const long long endSeq = span.back().seq;
   {
     Json::Value start;
-    start["compactionId"] = Json::Int64(req.turnId);
-    appendEvent(req.sessionIdSnap, "compaction/start", writeEventJson(start));
+    start["compactionId"] = Json::Int64(compactionId);
+    appendEvent(sessionId, "compaction/start", writeEventJson(start));
 
     Json::Value sum;
-    sum["compactionId"] = Json::Int64(req.turnId);
+    sum["compactionId"] = Json::Int64(compactionId);
     sum["summary"] = summary;
     sum["shadowedRange"]["start"] = Json::Int64(startSeq);
     sum["shadowedRange"]["end"] = Json::Int64(endSeq);
@@ -4043,7 +4292,7 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
     for (const auto& node : span) shadowed.append(Json::Int64(node.seq));
     sum["shadowedSeqs"] = shadowed;
     sum["shadowedTokenCount"] = Json::Int64(before);
-    appendEvent(req.sessionIdSnap, "compaction/summary", writeEventJson(sum));
+    appendEvent(sessionId, "compaction/summary", writeEventJson(sum));
 
     // The replacement's payload: the surfaceOp FIRST ✓ (the fold's scanner
     // takes the first match ✓) and in the REPLACE form ✓ — the generic
@@ -4058,12 +4307,12 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
         "{\"surfaceOp\":{\"op\":\"replace\",\"startSeq\":" +
         std::to_string(startSeq) + ",\"endSeq\":" + std::to_string(endSeq) +
         "}," + writeEventJson(replBody).substr(1);
-    appendEvent(req.sessionIdSnap, "user/message", replPayload);
+    appendEvent(sessionId, "user/message", replPayload);
 
     Json::Value end;
-    end["compactionId"] = Json::Int64(req.turnId);
+    end["compactionId"] = Json::Int64(compactionId);
     end["ok"] = true;
-    appendEvent(req.sessionIdSnap, "compaction/end", writeEventJson(end));
+    appendEvent(sessionId, "compaction/end", writeEventJson(end));
   }
 
   // THE GAUGE: the new shape's occupancy, scaled by the session's
@@ -4076,7 +4325,37 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
       if (m.id > endSeq) rawNew += nexus::estimateTokens(m.content);
     usageTotals_.peakWindowTokens = std::max(
         nexus::calibratedOccupancy(rawNew, before, occupancyFloor), 1LL);
+    // THE SNAPSHOT FOLLOWS THE GAUGE ✓ (2026-11-14): the compaction
+    // lowered the peak ✓ — the durable snapshot must lower with it ✓ (a
+    // restart seeded the PRE-compaction peak ✓ — the operator's live
+    // report: 6% right after the compaction ✓, 66% again after --resume
+    // ✓).
+    persistUsageSnapshot(sessionId);
   }
+
+  // THE REBUILD lives in the REQUEST path ✓ (compactIfNeeded ✓): the
+  // forced path (/compact ✓) has no request to rebuild ✓ — the next
+  // request reads the new surface from the log ✓ ✓.
+  Logger::log("[compaction] checkpoint recorded: seqs " +
+                  std::to_string(startSeq) + ".." + std::to_string(endSeq) +
+                  " tokens " + std::to_string(before) + "->" +
+                  std::to_string(after),
+              Logger::INFO, "llama_client");
+  if (auto info = infoSinkSnapshot()) {
+    info("compacted " + std::to_string(span.size()) + " message(s) (~" +
+         std::to_string(before) + " tokens) — the context is now this summary:");
+    info(summary);
+  }
+  return true;
+}
+
+bool LlamaClient::compactIfNeeded(InflightRequest& req) {
+  // THE GATE (the request path ✓): the shared core ✓ — the ceiling decides
+  // ✓ (the forced path bypasses it ✓).
+  if (!compactSurface(req.sessionIdSnap, req.cfgSnap.maxContextTokens,
+                      req.compactionAttempts, req.turnId,
+                      /*force=*/false))
+    return false;
 
   // THE REBUILD: the request's messages = the projection of the NEW
   // surface ✓ (the fold applied the replacement ✓).
@@ -4110,17 +4389,28 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
     req.msgRowIds.push_back(m.seq);
     req.promptAnchorRowId = m.seq;
   }
-  Logger::log("[compaction] checkpoint recorded: seqs " +
-                  std::to_string(startSeq) + ".." + std::to_string(endSeq) +
-                  " tokens " + std::to_string(before) + "->" +
-                  std::to_string(after),
-              Logger::INFO, "llama_client");
-  if (auto info = infoSinkSnapshot()) {
-    info("compacted " + std::to_string(span.size()) + " message(s) (~" +
-         std::to_string(before) + " tokens) — the context is now this summary:");
-    info(summary);
-  }
   return true;
+}
+
+bool LlamaClient::compactNow(const std::string& sessionId) {
+  // THE FORCED PASS (/compact ✓): the same core ✓ — the ceiling is
+  // bypassed ✓ (the operator pays the round-trip on purpose ✓).
+  long long window = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    window = config_.maxContextTokens;
+  }
+  if (window <= 0) {
+    if (auto info = infoSinkSnapshot())
+      info("the context window is unresolved for model '" + getModel() +
+           "' — set inference.max_context_tokens; refusing to compact on a "
+           "guessed window");
+    return false;
+  }
+  int attempts = 0;  // the forced pass gets its own budget ✓
+  const long long compactionId = nextTurnId();
+  return compactSurface(sessionId, window, attempts, compactionId,
+                         /*force=*/true);
 }
 
 bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
@@ -4208,6 +4498,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // conversation db; the InfoSink echo tells the UI it landed. `ids` (when
   // given) rides along so the request's row-id mapping stays aligned with
   // the messages array — a steered row IS a durable row.
+  //
+  // THE COALESCING (kimi parity, 2026-11-15): CONSECUTIVE OPERATOR steers
+  // become ONE user message (the texts joined by "\n\n"). The operator's
+  // rapid Ctrl+S presses are one intent; a flood of separate user turns
+  // reorders the conversation and reads as spam to the model. A NOTICE (a
+  // settle notice ✓) stays its own developer message and BREAKS the
+  // operator run ✓ — the environment speaking must never be merged into
+  // the operator's words.
   auto drainSteers = [&](Json::Value& msgs,
                          std::vector<long long>* ids = nullptr,
                          long long* anchor = nullptr) -> int {
@@ -4216,30 +4514,34 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       std::lock_guard<std::mutex> lk(steerMutex_);
       if (!steerQueue_.empty()) batch.swap(steerQueue_);
     }
-    for (const auto& s : batch) {
+    std::vector<nexus::SteerInput> inputs;
+    inputs.reserve(batch.size());
+    for (const auto& s : batch)
+      inputs.push_back(nexus::SteerInput{s.text, s.notice, s.label});
+    const std::vector<nexus::SteerGroup> groups = nexus::coalesceSteers(inputs);    for (const auto& g : groups) {
       // The NOTICE (a settle notice ✓) rides as a developer message in
       // the typed log — the environment speaking, not the operator (the
       // operator's steers are user messages ✓).
-      const char* role = s.notice ? "developer" : "user";
+      const char* role = g.notice ? "developer" : "user";
       Json::Value um;
       um["role"] = role;
-      um["content"] = s.text;
+      um["content"] = g.text;
       msgs.append(um);
       // The event ✓ (the log's record of the injection ✓ — the legacy
       // conversation_history row is no longer written ✓).
       Json::Value ev;
       ev["role"] = role;
-      ev["message"]["content"] = s.text;
+      ev["message"]["content"] = g.text;
       const long long seq =
           appendEvent(req.sessionIdSnap,
-                      s.notice ? "developer/message" : "user/message",
+                      g.notice ? "developer/message" : "user/message",
                       surfacePayload(ev));
       if (ids) ids->push_back(seq);
       if (seq > 0 && anchor) *anchor = seq;
-      Logger::log("steer injected: " + s.text, Logger::INFO, "llama_client");
-      emitSteerEcho(s);
+      Logger::log("steer injected: " + g.text, Logger::INFO, "llama_client");
+      emitSteerEcho(g.notice, g.label, g.text);
     }
-    return (int)batch.size();
+    return (int)groups.size();
   };
 
   switch (req.phase) {
@@ -4345,7 +4647,6 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       systemMsg["content"] = systemContent;
       req.messages.append(systemMsg);
       req.msgRowIds.push_back(0);  // the system message is not a db row
-
       // THE TURN'S FIRST EVENT (Phase 2): turn/start, then the system
       // message (the surface's node 0 — once per session: a system change
       // is a REPLACEMENT, which lands with Phase 3's compaction on the
@@ -4442,6 +4743,46 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       userMsg["content"] = req.fullPrompt;
       req.messages.append(userMsg);
       req.msgRowIds.push_back(0);  // the durable id lands after the persist
+      // THE BUDGETED MEMORY INJECTION (the 2026-11-16 memory system
+      // redesign, phase 4 §4 ✓): the memory block rides the SYSTEM prompt
+      // ✓ — outside the compacted span ✓ — so it must be BOUNDED ✓ (the
+      // 8192-byte cap became a TOKEN budget ✓) and RELEVANT ✓ (the
+      // distilled records are selected by SIMILARITY to this turn's prompt
+      // ✓ — not by recency ✓).
+      //
+      // It is composed HERE ✓ — per request ✓ — because only the request
+      // path knows the query ✓ (the operator's prompt ✓). The operator's
+      // explicit facts (the legacy KV ✓) come first ✓ (they are the
+      // explicit instruction ✓); the distilled records fill what is left ✓.
+      std::string memoryBlock;
+      if (ctxManager_ && !req.sessionIdSnap.empty()) {
+        memoryBlock = ctxManager_->buildMemoryBlock(
+            req.sessionIdSnap, req.fullPrompt,
+            nexus::kMemoryInjectionTokenBudget);
+        if (!memoryBlock.empty() && req.messages.size() > 0) {
+          std::string composed = req.messages[0]["content"].asString();
+          composed += "\n\n";
+          composed += memoryBlock;
+          req.messages[0]["content"] = composed;
+        }
+      }
+      // THE REQUEST'S SHAPE, OBSERVABLE ✓ (2026-11-18 ✓ — the operator's
+      // ask ✓): the message count ✓ + the roles ✓, whether the SEED
+      // reached this request ✓ (the subagent handoff ✓ — the marker ✓ —
+      // with its fact count ✓), and whether the memory block rode it ✓.
+      // The child's context is the SEED + the task ✓ — a copied history
+      // would show a large message count ✓ (the raw copy was removed ✓).
+      //
+      // IT LOGS UNCONDITIONALLY ✓ (the child's client carries no
+      // ContextManager ✓ — so the old gate skipped the child's request ✓
+      // — exactly the request the operator wants to SEE ✓).
+      Logger::log("[request-shape] req=" + std::to_string(req.reqId) +
+                      " session=" + req.sessionIdSnap + " " +
+                      requestShapeSummary(req.messages) + " memory=" +
+                      (memoryBlock.empty()
+                           ? std::string("none")
+                           : std::to_string(memoryBlock.size()) + "B"),
+                  Logger::DEBUG, "llama_client");
       // THE PROMPT'S EVENT (Phase 3): the log is the record ✓ — the
       // legacy conversation_history row is no longer written ✓ (the table
       // stays the backfill's source and a read-only archive ✓).
@@ -4466,6 +4807,16 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           req.promptAnchorRowId = promptSeq;
         }
       }
+
+      // THE ORPHAN-STEER DRAIN (kimi parity, 2026-11-15): a steer that
+      // arrived BEFORE this request was assembled (the operator pressed
+      // Ctrl+S between the prompt submission and the request build) must
+      // ride THIS request — not wait for the next step boundary, where it
+      // would land after the model had already answered the prompt it
+      // belongs with. Drained AFTER the prompt's event, so the log's order
+      // is prompt → steer ✓ (and the surface for the NEXT turn reads it
+      // from the log exactly once ✓).
+      drainSteers(req.messages, &req.msgRowIds, &req.promptAnchorRowId);
 
       // Reset per-request tool-call + nudge state (on a fresh request these
       // are already zero, but reset is idempotent and self-documents).
@@ -5174,6 +5525,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // Tool-call branch: stash parsed toolCallsArray + contentStr for the
     // ToolCallPending phase to consume.
     req.content = contentStr;
+    // THE NUDGE STREAK RESETS ON RECOVERY (2026-11-15). The nudge budget
+    // measures CONSECUTIVE malformed replies, not the turn total: a model
+    // that recovers by emitting a proper native `message.tool_calls` has
+    // broken the streak, so the next slip starts a fresh budget. Without
+    // the reset an early slip kept counting for the whole request and the
+    // turn could still abort with "turn aborted after the nudge budget"
+    // long after the model had learned the mechanism.
+    req.nudgeCount = 0;
     // Carry toolCallsArray through phase transition via a member. We use a
     // JSON-serialized form stashed in a transient field — but the simpler
     // approach is to re-parse from req.content in ToolCallPending (the

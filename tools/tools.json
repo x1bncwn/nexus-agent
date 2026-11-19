@@ -163,7 +163,7 @@
     },
     {
       "name": "remember",
-      "description": "Store and recall durable facts the TUI re-injects into the system prompt at session start. Scope: WITHOUT a `scope` arg the fact is GLOBAL (the shared \"main\" scope \u2014 visible to every session); pass scope: \"<session-id>\" to write a session-local fact instead. Args: {action: set|get|list|clear, key?, value?, scope?}",
+      "description": "Store and recall durable facts the TUI re-injects into the system prompt on every request (the explicit channel — always live, even when unrelated to the current turn). A `set` also lands in the record store, so a reworded fact merges into one revision instead of piling up near-duplicates. Scope: WITHOUT a `scope` arg the fact is GLOBAL (the shared \"main\" scope — visible to every session); pass scope: \"<session-id>\" to write a session-local fact instead. Args: {action: set|get|list|clear, key?, value?, scope?}",
       "handler": "libtool_remember.so",
       "admin_only": false,
       "parameters": {

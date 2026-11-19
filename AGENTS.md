@@ -195,6 +195,23 @@ src/
                               text wins over the raw streamed envelope
                               (header-only, pure).
     theme.h                   Theme registry (built-ins + customs)
+- **ONE RENDERER, MANY TARGETS (the 2026-11-16 child-lane parity):** the
+  transcript's painters read a CURRENT PAINT TARGET (`PaintTarget` in
+  main.cpp) instead of closing over the main's state — the parts buffer,
+  the widget→part map, the ROW ORDER, the live tool rows, the expandable
+  results, the job-row map, the recorder and the live state (the thinking
+  trio, the reply row, the collapsed blocks, the amortization cache, the
+  segment clock). The main's target holds the main's state; each child
+  lane owns its own target and paints through the SAME painters (the tool
+  rows with the arg marquee + the click-to-expand body ✓, the thinking
+  trio with the settled "∴ ± Thought: <title> · <duration>" header ✓, the
+  "● " reply row ✓). The transcript widget POINTS at the main target's
+  buffer — its widget-tree child list is GONE (the parts are the single
+  source of truth ✓ — the child's geometry was never assigned ✓). The
+  `curTarget` swap is SCOPED (the lane's event only ✓) and the session
+  replay paints into BOTH views ✓ (the main's + the child's lane ✓).
+  Plan: `plans/2026-11-14-child-lane-rendering-plan.md` ✓ — ledger:
+  `.superpowers/sdd/2026-11-14-child-lane-rendering-plan/progress.md` ✓.
 tests/                        29 unit-test binaries (pure logic only; 30 CTest
                               entries — the cpu_probe suite runs twice, off
                               and on)
@@ -222,7 +239,7 @@ plans/                        Design/plan documents
 - **Provider compatibility is data-driven**, not code-branchy: per-provider booleans in `Provider` gate `top_k`, `seed`, `response_format`, streaming, etc.; `maxTokensParam` selects the max-tokens field name. Add new provider quirks as config knobs, not `#if`.
 - **Sampling knobs are `double`, never `float`** — float widening makes jsoncpp emit values like `0.949999988079071` which real providers reject with HTTP 400 (see the comment in `provider.h`).
 - **SQLite timestamps are epoch milliseconds**; `getHistory` selects `ORDER BY id DESC LIMIT ?` then reverses in C++ — do not change this to `ORDER BY timestamp ASC` (see the comment in `context_manager.h`).
-- **Context budget is the MODEL's context length in tokens** — there is NO message-count knob (the legacy `context_window` was removed; the config key is ignored with a warning). No hardcoded catalog table either (NIM's roster churns): `model_catalog.{h,cpp}` caches `https://models.dev/api.json` to `<dbPath>.models.json`, refreshes on miss/stale(7d) and on `/models`. **Precedence: explicit `inference.max_context_tokens` ALWAYS wins → catalog → 0 (unresolved, loud UI warning; never a guessed default).** Token-estimate (chars/4) planning lives in `context_compaction.h`; overflow is summarized by an LLM call into a cached summary prefix (`compactedHistorySummary`). `/compact` forces one pass. Engine emits Info rows when compaction fires (`LlamaClient::setInfoSink`).
+- **Context budget is the MODEL's context length in tokens** — there is NO message-count knob (the legacy `context_window` was removed; the config key is ignored with a warning). No hardcoded catalog table either (NIM's roster churns): `model_catalog.{h,cpp}` caches `https://models.dev/api.json` to `<dbPath>.models.json`, refreshes on miss/stale(7d) and on `/models`. **Precedence: the PROVIDER POOL's floor (a provider block's `max_context_tokens`; the smallest declared window wins — a rotation-wide request must fit the worst endpoint) → explicit `inference.max_context_tokens` → catalog → 0 (unresolved, loud UI warning; never a guessed default).** Token-estimate (chars/4) planning lives in `context_compaction.h`; overflow is summarized by an LLM call into a cached summary prefix (`compactedHistorySummary`). `/compact` forces one pass. Engine emits Info rows when compaction fires (`LlamaClient::setInfoSink`).
 - **Input semantics (kimi-code port):** Enter submits a new prompt; while a turn is busy the text parks in a UI-side FIFO (`queuedPrompts` in main.cpp), which turn-end auto-dispatches (BusyChanged "0" → pop head → submit). Ctrl+S while a turn runs **steers**: queue contents + current input combine into one user message to `LlamaClient::steer()`, which the tool loop appends at the next step boundary AND at turn-close (a steer arriving mid-final-request keeps the turn open — kimi's drain). **A turn never ends with unconsumed steers** (2026-10-19): the interrupt path drains pending steers before closing — steers pending at Esc keep the turn OPEN (drain + re-arm; the model answers the steer next round); no pending steers closes as before; a second Esc still kills the turn. Esc/Ctrl+G cancel only the running turn; the UI-side queue is untouched.
 - **Sessions: NO shared default** (operator ruling 2026-10-17): every no-flag boot creates a fresh `s-YYYYMMDD-HHMMSS` session (`Agent::newSessionId`). `--session NAME` opens a named session; `--resume/-c/--continue` picks the most recent. The active `session_id` drives `Agent::setSession`/`Agent::sessionName`, and the `remember` tool's scope. **cpptui key ordering:** REORDER pipeline events every time: `registered keys` fire FIRST, then the focused widget, then dialogs, then root. If you silently swallow input, the Input's `on_event` returning true for everything is almost always the cause. `Fixed_height`/`fixed_width` are REQUESTS; `width/height` are realized.
 - **Output-surfacing contracts (2026-10-08):** the bg-LAUNCH tool result scripts the notification promise ("you will be notified automatically — do NOT poll — end your turn"); the SETTLE notice carries the output tail inline (last 2048 bytes of the ring, spill path in-band when overflowed, registry-formatted); job_output is the optional full-log tool, not a mandatory second read. Subagent results: decoded message text only, bounded 64KiB head+tail with in-band spill, `(subagent returned no output)` guard (the engine's "(no response)" backfill maps to it).

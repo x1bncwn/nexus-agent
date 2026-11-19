@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "core/context_manager.h"
+#include "core/seed_snapshot.h"
 #include "core/logger.hpp"
 #include "tools/skill_manager.h"
 #include "tools/tool_manager.h"
@@ -33,6 +34,17 @@ void sweepStaleReplySpills() {
     if (e.last_write_time(tec) < cutoff && !tec) fs::remove(e.path(), tec);
   }
 }
+
+/// THE SEED'S FACT BUDGET ✓ — the tokens the child's seed may carry ✓.
+///
+/// The child inherits the parent's WINDOW ✓ (the same model ✓), so the
+/// seed must be a FOCUSED set ✓ — the facts the child's task actually
+/// needs ✓ (the similarity selection ✓), not the parent's whole memory ✓.
+/// 1024 tokens ✓ — a FOCUSED slice ✓ (the request's memory block budget is
+/// 16384 ✓ — nexus::kMemoryInjectionTokenBudget ✓ — so the seed is a small
+/// share ✓ of it ✓): enough for a dozen facts ✓, small enough that the seed
+/// never crowds out the task ✓.
+constexpr long long kSeedTokenBudget = 1024;
 }  // namespace
 
 void SubagentRunner::wireChildEventLaneTo(
@@ -105,29 +117,86 @@ std::string SubagentRunner::nextChildSession(std::string& error) {
   return session_ + "-sub-" + std::to_string(seq);
 }
 
+SubagentRunner::SeedHandoff SubagentRunner::buildSeed(
+    const std::string& task) const {
+  SeedHandoff handoff;
+  handoff.formatId = nexus::kSeedFormatId;
+  if (!ctx_) return handoff;
+
+  // THE FACTS ✓ — the parent's distilled records ✓, selected by SIMILARITY
+  // to the child's task ✓ (not by recency ✓). The global scope ("main")
+  // holds them ✓ — the distilled facts are the PROJECT's ✓, so they outlive
+  // the session that learned them ✓.
+  std::vector<nexus::SeedEntry> entries;
+  if (!task.empty()) {
+    // The seed's fact budget ✓ — the child's context is the parent's
+    // window ✓, so the seed must be a FOCUSED set ✓ (the caps in
+    // seed_snapshot.h hold the canonical form ✓; this bounds the shipped
+    // text ✓).
+    const auto records = ctx_->selectRecords("main", task, kSeedTokenBudget);
+    for (const auto& r : records) {
+      nexus::SeedEntry e;
+      e.id = r.id;
+      e.fact = r.fact;
+      e.confidence = r.confidence;
+      e.provenance = r.provenance;
+      entries.push_back(std::move(e));
+    }
+  }
+
+  // THE CHECKPOINT ✓ — the parent's fold-based compaction summary ✓ (the
+  // legacy `compactions` table is a Phase-1 artifact ✓).
+  std::string checkpoint;
+  ctx_->latestCheckpointSummary(session_, checkpoint);
+
+  const auto snapshot = nexus::buildSeedSnapshot(entries, checkpoint,
+                                                  session_);
+  handoff.text = nexus::seedPromptText(snapshot);
+  handoff.digest = snapshot.digest;
+  handoff.ledger = nexus::seedLedgerJson(snapshot);
+  handoff.entries = (int)snapshot.entries.size();
+  return handoff;
+}
+
 std::string SubagentRunner::prepChildSession(int childDepth,
                                             long long& seeded,
                                             const std::string& tag,
+                                            const std::string& task,
                                             std::string& error) {
   // Durable seq-named child session (C2: round-unique), depth KV, and the
-  // boundary history copy (C1: children inherit the parent's completed
-  // turns — shared by run() and the P3 wave path).
+  // SEED HANDOFF (the spec §6 ✓): the child receives the parent's distilled
+  // facts + the checkpoint summary ✓ — a canonical, hash-committed snapshot
+  // ✓ — NOT a raw copy of the parent's history ✓ (shared by run() and the
+  // P3 wave path ✓).
   const std::string child = nextChildSession(error);
   if (child.empty()) return {};
   ctx_->touchSession(child);
   ctx_->setMemory(child, "subagent.depth", std::to_string(childDepth));
-  const long long boundary = ctx_->lastUserPromptRowId(session_);
-  seeded = 0;
-  if (boundary > 0) {
-    seeded = ctx_->copyHistoryToSession(session_, child, boundary);
-    if (seeded < 0) {
-      error = "history seed copy failed";
-      return {};
-    }
+
+  const SeedHandoff seed = buildSeed(task);
+  seeded = seed.entries;
+  if (!seed.text.empty()) {
+    // THE SEED ENTERS THE CHILD'S CONTEXT ✓ — as the child's first surface
+    // message ✓ (the child's client folds its own log ✓, so the seed rides
+    // the child's context ✓ — ahead of its task ✓).
+    Json::Value u;
+    u["role"] = "user";
+    u["message"]["content"] = seed.text;
+    Json::StreamWriterBuilder wb;
+    wb["indentation"] = "";
+    ctx_->appendEvent(child, "user/message",
+                      nexus::surfacePayload(Json::writeString(wb, u)));
   }
+  // THE COMMITMENT ✓ — recorded in the child's session ✓ (the spec ✓): the
+  // format id ✓, the digest ✓, and the ledger of what was consumed ✓.
+  ctx_->setMemory(child, "seed.format", seed.formatId);
+  ctx_->setMemory(child, "seed.digest", seed.digest);
+  ctx_->setMemory(child, "seed.ledger", seed.ledger);
+
   Logger::log("[subagent] child session " + child + " (" + tag +
-                  ", depth " + std::to_string(childDepth) + ", seeded " +
-                  std::to_string(seeded) + " rows)",
+                  ", depth " + std::to_string(childDepth) + ", seed " +
+                  std::to_string(seed.entries) + " record(s), digest " +
+                  seed.digest.substr(0, 12) + ")",
               Logger::INFO, "subagent");
   return child;
 }
@@ -322,7 +391,7 @@ std::string SubagentRunner::run(const std::string& description,
   // --- child session + history seed (fork provider parity) --------------
   long long seeded = 0;
   const std::string child =
-      prepChildSession(childDepth, seeded, "run", error);
+      prepChildSession(childDepth, seeded, "run", prompt, error);
   if (child.empty()) return {};
   Logger::log("[subagent] child session " + child + " (depth " +
               std::to_string(childDepth) + ", seeded " +
@@ -365,7 +434,9 @@ std::string SubagentRunner::run(const std::string& description,
   //     (MAX_TOOL_ITERATIONS inside generate()); no mailbox, no threads.
   LlamaClient childClient;
   LlamaConfig cfg = parentConfig_;
-  if (!modelOverride.empty()) cfg.model = modelOverride;
+  // The override must reach the PROVIDER POOL — the wire takes the model
+  // from the picked provider, not from the flat config field (2026-11-15).
+  applySubagentModelOverride(cfg, modelOverride);
   childClient.init(cfg);
   childClient.loadSchema("schemas/default.json");
   childClient.applySchema("default");
@@ -472,7 +543,9 @@ std::unique_ptr<LlamaClient> beginChild(
 
   auto client = std::make_unique<LlamaClient>();
   LlamaConfig cfg = parentConfig;
-  if (!req.model.empty()) cfg.model = req.model;
+  // The override must reach the PROVIDER POOL — the wire takes the model
+  // from the picked provider, not from the flat config field (2026-11-15).
+  applySubagentModelOverride(cfg, req.model);
   if (!req.testApiUrl.empty()) cfg.apiUrl = req.testApiUrl;
   client->init(cfg);
   client->loadSchema("schemas/default.json");
@@ -560,7 +633,7 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
       // boundary history copy (parallel children inherit the parent's
       // completed turns like sequential ones always did).
       const std::string childSession =
-          prepChildSession(childDepth, seeded, "parallel", err);
+          prepChildSession(childDepth, seeded, "parallel", children[i].prompt, err);
       if (childSession.empty()) {
         ChildResult r;
         r.callId = children[i].callId;
@@ -711,7 +784,7 @@ std::string SubagentRunner::runBackground(std::vector<ChildRequest> children,
     std::string err;
     long long seeded = 0;
     const std::string childSession =
-        prepChildSession(childDepth, seeded, "bg", err);
+        prepChildSession(childDepth, seeded, "bg", c.prompt, err);
     if (childSession.empty()) {
       error = err;
       return {};

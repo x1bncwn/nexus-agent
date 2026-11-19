@@ -30,6 +30,7 @@
 #include "mcp/mcp_client.h"
 #include "core/context_manager.h"
 #include "core/llama_client.h"
+#include "core/memory_capture.h"
 #include "tools/skill_manager.h"
 #include "tools/job_registry.h"
 #include "tools/subagent.h"
@@ -303,6 +304,14 @@ class Agent {
   // worker-thread-owned; run() executes synchronously inside the subagent
   // tool call. The ToolEvent forwarder reuses the parent's UI lane.
   std::shared_ptr<nexus::SubagentRunner> subagents_;
+  // The memory CAPTURE (the 2026-11-16 memory system redesign, phase 4 ✓):
+  // the distiller thread ✓ — it turns the finished turns into durable
+  // memory records ✓. It borrows the context manager and the llama client ✓
+  // (raw pointers ✓ — the JOIN contract ✓ is the lifetime guarantee ✓:
+  // stop() joins the thread BEFORE those two die ✓, the jobs-registry
+  // precedent ✓). Null when the operator turned it off ✓
+  // (`inference.memory_capture: false` ✓).
+  std::unique_ptr<nexus::MemoryCapture> capture_;
 
   EventSink sink_;
   // Worker handle: spawn() gives us the routing Tid + the std::thread

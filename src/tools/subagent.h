@@ -27,9 +27,14 @@
 //   * depth: parent depth (KV subagent.depth, absent = 0) + 1; refused
 //     above maxDepth (default 1). The child ALSO lacks the subagent tool
 //     structurally — belt and suspenders.
-//   * history seed: rows strictly below the parent's CURRENT turn opener
-//     (ContextManager::lastUserPromptRowId) — the in-flight turn is
-//     unbalanced and cannot be replayed (fork provider's rule).
+//   * memory seed: the parent's DURABLE FACTS (the distilled records —
+//     selected by SIMILARITY to the child's task ✓) + the parent's
+//     checkpoint summary ✓ — as a canonical, sha256-COMMITTED snapshot ✓
+//     (the spec §6 ✓ — REA's shape ✓). The commitment is recorded in the
+//     child's session ✓ (the format id ✓, the digest ✓, the ledger of
+//     what was consumed ✓). It REPLACED the raw history copy ✓ (the
+//     parent's whole conversation no longer rides every child ✓ — the
+//     tokens ✓, the noise ✓, and the parent's unfinished business ✓).
 //   * system prompt: the parent's CURRENT composed prompt (catalog +
 //     memories) — a fork inherits context.
 //   * tools: registerSubagentChildTools — every builtin EXCEPT ask_user
@@ -54,6 +59,25 @@ namespace nexus {
 class ContextManager;
 class SkillManager;
 class ToolManager;
+
+/// Apply a child's model override to a config.
+///
+/// The request body takes the model from the PICKED PROVIDER
+/// (Provider::model) — the flat `LlamaConfig::model` is NOT what the
+/// endpoint receives. Overriding only the flat field therefore left the
+/// child on the parent's model: the live run asked for
+/// 'moonshotai/kimi-k3' and the wire carried
+/// 'minimaxai/minimax-m3.1-flash' (2026-11-15). The override lands on the
+/// flat field AND on every provider in the pool, BEFORE init() builds the
+/// pool from it.
+///
+/// Thread-safety: pure config edit, no shared state.
+inline void applySubagentModelOverride(LlamaConfig& cfg,
+                                        const std::string& model) {
+  if (model.empty()) return;
+  cfg.model = model;
+  for (auto& p : cfg.providers) p.model = model;
+}
 
 class SubagentRunner {
  public:
@@ -232,12 +256,35 @@ class SubagentRunner {
   std::vector<ChildResult> runParallel(std::vector<ChildRequest> children,
                                        const std::atomic<bool>& cancel);
 
+  /// THE CHILD'S SEED ✓ — the canonical, committed fact set ✓ (the spec §6
+  /// ✓ — REA's shape ✓). The handoff REPLACES the raw history copy ✓: a
+  /// child receives the parent's distilled records (selected by SIMILARITY
+  /// to its task ✓) + the checkpoint summary ✓ — under hard caps ✓ — and
+  /// the set COMMITS to a digest ✓ so the handoff is auditable ✓.
+  struct SeedHandoff {
+    std::string text;      ///< what the child receives ✓ (empty = nothing ✓)
+    std::string formatId;  ///< "nexus-seed-v1" ✓
+    std::string digest;    ///< the sha256 commitment ✓
+    std::string ledger;    ///< what was consumed ✓ (the ids ✓)
+    int entries = 0;       ///< the consumed record count ✓
+  };
+
+  /// Build the child's seed ✓ — the parent's distilled records ✓ (the
+  /// similarity selection ✓ — the global scope ✓ — the distilled facts are
+  /// the project's ✓) + the parent's checkpoint summary ✓.
+  ///
+  /// `task` is the child's prompt ✓ — it is the similarity query ✓ (the
+  /// child's facts are the ones RELEVANT to its work ✓).
+  SeedHandoff buildSeed(const std::string& task) const;
+
  private:
   /// Shared child-session prep (run() + runParallel): durable seq-named
-  /// session, depth KV, boundary history copy. Empty string + `error`
-  /// set on failure; `seeded` reports copied rows for logging.
+  /// session, depth KV, and the SEED handoff ✓ (the snapshot ✓ — not the
+  /// raw history copy ✓). Empty string + `error` set on failure; `seeded`
+  /// reports the consumed record count for logging ✓.
   std::string prepChildSession(int childDepth, long long& seeded,
-                               const std::string& tag, std::string& error);
+                               const std::string& tag, const std::string& task,
+                               std::string& error);
   int parentDepth() const;         // KV subagent.depth; 0 when absent
   std::string nextChildSession(std::string& error);
 

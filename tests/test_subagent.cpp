@@ -6,20 +6,24 @@
 #include <algorithm>
 #include <atomic>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/wait.h>
 
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <thread>
 #include <vector>
 
 #include "core/context_manager.h"
 #include "core/llama_client.h"
+#include "core/build_request_body.h"
 #include "tools/subagent.h"
 #include "tools/tool_manager.h"
 
@@ -57,50 +61,96 @@ void addRow(ContextManager& ctx, const std::string& session,
   ctx.addMessage(session, std::move(m));
 }
 
-void seedTurn(ContextManager& ctx, const std::string& session,
-              const std::string& prompt, const std::string& reply) {
-  // Engine's row shapes: user prompt row, assistant reply row. Tool-result
-  // rows use role=user with the "Tool results:" prefix.
-  addRow(ctx, session, "user", prompt);
-  addRow(ctx, session, "assistant", reply);
-}
+// THE SEED HANDOFF (the 2026-11-16 memory system redesign, phase 4, task 4
+// ✓ — the spec §6 ✓): the child receives a canonical, hash-committed
+// snapshot of the parent's DURABLE facts ✓ — NOT a raw copy of the
+// parent's history ✓ (that copy was removed with the function ✓).
+//
+// WHAT THIS PINS:
+//   1. THE SELECTION ✓ — the child's TASK is the similarity query ✓ (the
+//      child gets the facts RELEVANT to its work ✓ — not the parent's
+//      whole memory ✓).
+//   2. THE CHECKPOINT ✓ — the parent's compaction summary rides along ✓.
+//   3. THE COMMITMENT ✓ — a sha256 digest ✓ + the ledger naming what was
+//      consumed ✓ (and ONLY that ✓).
+//   4. AN EMPTY PARENT ✓ — no facts, no checkpoint → nothing is handed
+//      over ✓ (the commitment still records the empty handoff ✓).
+void test_seed_handoff() {
+  const std::string path = g_db;
+  std::filesystem::remove(path);
+  auto ctx = std::make_shared<ContextManager>(path);
+  ctx->touchSession("parent");
 
-void test_boundary_and_copy() {
-  std::string path = g_db;
-  ContextManager ctx(path);
+  // THE PARENT'S DURABLE FACTS (the global scope — the distilled facts are
+  // the PROJECT's ✓, so they outlive the session that learned them ✓).
+  const std::string deployFact =
+      "the deploy script lives in scripts/loadtest/deploy.sh";
+  const std::string styleFact =
+      "the operator prefers tabs over spaces in the C++ code";
+  const std::string deployId =
+      ctx->rememberRecord("main", deployFact, "distill",
+                          "{\"source\":\"distill\"}", 0.9, "open");
+  ctx->rememberRecord("main", styleFact, "distill", "{\"source\":\"distill\"}",
+                      0.8, "open");
+  // THE PARENT'S CHECKPOINT (the fold-based compaction's summary ✓ — the
+  // legacy `compactions` table is a Phase-1 artifact ✓).
+  ctx->appendEvent("parent", "compaction/summary",
+                   "{\"summary\":\"the shell plugin was hardened; the deploy "
+                   "script is next\"}");
 
-  // Completed turn 1 + the CURRENT (in-flight) turn's opener.
-  seedTurn(ctx, "parent", "first question", "first answer");
-  addRow(ctx, "parent", "user", "Tool results: shell ok");   // in-turn
-  addRow(ctx, "parent", "assistant", "partial tool talk");
-  addRow(ctx, "parent", "user", "second question");           // opener
+  SubagentRunner runner(ctx, nullptr, LlamaConfig{});
+  runner.setSession("parent");
 
-  // The boundary is the CURRENT opener ("second question") — tool-result
-  // rows must NOT be mistaken for turn openers.
-  const long long b = ctx.lastUserPromptRowId("parent");
-  assert(b > 0);
+  // 1. THE RELEVANT FACTS + THE CHECKPOINT ✓.
+  {
+    const auto seed = runner.buildSeed("where does the deploy script live?");
+    CHECK(seed.formatId == "nexus-seed-v1");
+    CHECK(seed.entries == 1);
+    CHECK(seed.text.find("the deploy script lives in") != std::string::npos);
+    // The IRRELEVANT fact does NOT ride along ✓ (the selection is by
+    // similarity ✓ — the child's task decides ✓).
+    CHECK(seed.text.find("the operator prefers tabs") == std::string::npos);
+    // THE CHECKPOINT ✓.
+    CHECK(seed.text.find("the shell plugin was hardened") !=
+          std::string::npos);
+    // THE COMMITMENT ✓ — a sha256 hex digest ✓.
+    CHECK(seed.digest.size() == 64);
+    // THE LEDGER ✓ — the format ✓, the digest ✓, and the consumed ids ✓.
+    CHECK(seed.ledger.find("nexus-seed-v1") != std::string::npos);
+    CHECK(seed.ledger.find(seed.digest) != std::string::npos);
+    CHECK(seed.ledger.find(deployId) != std::string::npos);
+    CHECK(seed.ledger.find(styleFact) == std::string::npos);
+  }
 
-  // Child seed: strictly below the opener = the ENTIRE completed first
-  // turn, tool middles included (dsh: everything up to the last turn end —
-  // the in-flight turn's opener and after are excluded).
-  const long long copied = ctx.copyHistoryToSession("parent", "child", b);
-  assert(copied == 4 && "seed = the balanced completed-turn prefix");
-  auto hist = ctx.getHistory("child", 10);
-  assert(hist.size() == 4);
-  assert(hist[0].role == "user" && hist[0].content == "first question");
-  assert(hist[1].role == "assistant" && hist[1].content == "first answer");
-  assert(hist[2].content == "Tool results: shell ok" && "tool middles carry");
-  assert(hist[3].content == "partial tool talk");
+  // 2. A TASK THAT MATCHES NOTHING ✓ — the facts are filtered ✓ (the
+  //    checkpoint still rides ✓ — it is the parent's state ✓).
+  {
+    const auto seed = runner.buildSeed("zzzz unrelated qqqq");
+    CHECK(seed.entries == 0);
+    CHECK(seed.text.find("the shell plugin was hardened") !=
+          std::string::npos);
+    CHECK(seed.text.find("the deploy script lives in") == std::string::npos);
+    CHECK(seed.digest.size() == 64);
+  }
 
-  // An empty session: no boundary, no seed (fork starts fresh — dsh rule).
-  assert(ctx.lastUserPromptRowId("empty-session") == -1);
+  // 3. AN EMPTY PARENT ✓ — nothing is handed over ✓ (the commitment still
+  //    records the empty handoff ✓ — the audit says "nothing was handed
+  //    over" ✓, not "the handoff was forgotten" ✓).
+  {
+    const std::string emptyPath = g_db + ".empty";
+    std::filesystem::remove(emptyPath);
+    auto empty = std::make_shared<ContextManager>(emptyPath);
+    empty->touchSession("parent");
+    SubagentRunner bare(empty, nullptr, LlamaConfig{});
+    bare.setSession("parent");
+    const auto seed = bare.buildSeed("anything at all");
+    CHECK(seed.entries == 0);
+    CHECK(seed.text.empty());
+    CHECK(seed.digest.size() == 64);
+    CHECK(seed.ledger.find("\"count\":0") != std::string::npos);
+    std::filesystem::remove(emptyPath);
+  }
 
-  // Session with ONLY tool-result rows: no real prompt -> -1.
-  addRow(ctx, "toolsonly", "user", "Tool results: x");
-  assert(ctx.lastUserPromptRowId("toolsonly") == -1);
-
-  // Copy with a boundary beyond all rows copies the whole session.
-  assert(ctx.copyHistoryToSession("parent", "child2", b + 100) == 5);
   std::filesystem::remove(path);
 }
 
@@ -233,6 +283,266 @@ std::string driveTurn(LlamaClient& c) {
     c.pumpActiveTurn();
   }
   return c.takeTurnResult();
+}
+
+// A scripted HTTP server for the nudge-recovery case — the TEST owns it
+// (scripts/loadtest/* is off limits).
+//
+//   request 1 → the brace-rooted tool-call leak (SSE — the nudge trigger)
+//   request 2 → the nudge's answer: a REAL native tool call (plain JSON —
+//                the sync nudge request is non-streaming)
+//   request 3+ → the prose final (SSE)
+//
+// The responses are keyed by the request COUNT (the engine's order is
+// fixed: main → nudge → main-after-the-tool).
+pid_t spawnScriptedServer(int port) {
+  const pid_t pid = fork();
+  if (pid != 0) return pid;  // parent (or -1)
+  // CHILD: the server.
+  const int srv = socket(AF_INET, SOCK_STREAM, 0);
+  if (srv < 0) _exit(1);
+  int one = 1;
+  setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0) _exit(1);
+  if (listen(srv, 8) != 0) _exit(1);
+
+  Json::StreamWriterBuilder wb;
+  wb["indentation"] = "";
+  auto sseBody = [&](const std::string& content) {
+    Json::Value chunk;
+    chunk["id"] = "chatcmpl-test";
+    chunk["object"] = "chat.completion.chunk";
+    chunk["created"] = 1;
+    chunk["model"] = "loadtest/fake";
+    Json::Value delta;
+    delta["content"] = content;
+    Json::Value choice;
+    choice["index"] = 0;
+    choice["delta"] = delta;
+    choice["finish_reason"] = "stop";
+    chunk["choices"].append(choice);
+    return "data: " + Json::writeString(wb, chunk) + "\n\n";
+  };
+  auto httpResponse = [&](const std::string& contentType,
+                          const std::string& body) {
+    return "HTTP/1.1 200 OK\r\nContent-Type: " + contentType +
+           "\r\nContent-Length: " + std::to_string(body.size()) +
+           "\r\nConnection: close\r\n\r\n" + body;
+  };
+
+  int served = 0;
+  for (int conn = 0; conn < 16; ++conn) {
+    const int c = accept(srv, nullptr, nullptr);
+    if (c < 0) break;
+    // Read the request (headers + body). The body is ignored, but it MUST
+    // be consumed — an unread body leaves the client's send pending.
+    std::string req;
+    char buf[8192];
+    size_t headerEnd = std::string::npos;
+    size_t contentLength = 0;
+    ssize_t n;
+    while ((n = read(c, buf, sizeof(buf))) > 0) {
+      req.append(buf, (size_t)n);
+      if (headerEnd == std::string::npos) {
+        headerEnd = req.find("\r\n\r\n");
+        if (headerEnd != std::string::npos) {
+          std::string lower = req.substr(0, headerEnd);
+          for (auto& ch : lower) ch = (char)tolower((unsigned char)ch);
+          const auto pos = lower.find("content-length:");
+          if (pos != std::string::npos)
+            contentLength = (size_t)strtoul(lower.c_str() + pos + 15, nullptr, 10);
+          // curl sends "Expect: 100-continue" for a body over 1KiB and
+          // WAITS for the interim response before sending it — without it
+          // the client and the server wait for each other.
+          if (lower.find("expect: 100-continue") != std::string::npos) {
+            const std::string cont = "HTTP/1.1 100 Continue\r\n\r\n";
+            if (write(c, cont.data(), cont.size()) < 0) break;
+          }
+        }
+      }
+      if (headerEnd != std::string::npos &&
+          req.size() >= headerEnd + 4 + contentLength)
+        break;
+    }
+    if (req.find("POST") == std::string::npos) {
+      // A READINESS PROBE (connect + close), not a request — it must not
+      // consume a scripted round.
+      close(c);
+      continue;
+    }
+    const int round = served++;
+    if (getenv("NEXUS_RECOVER_REQ_DIR")) {
+      fprintf(stderr, "[srv] round=%d reqsize=%zu headerEnd=%zu contentLength=%zu head=%.160s\n",
+              round, req.size(), headerEnd, contentLength, req.c_str());
+      fflush(stderr);
+    }
+    // Dump the request body so the test can assert what the engine SENT
+    // (the nudge request must ship the tools — the model needs the
+    // mechanism the nudge asks it to use).
+    const char* dumpDir = getenv("NEXUS_RECOVER_REQ_DIR");
+    if (dumpDir && headerEnd != std::string::npos) {
+      const std::string bodyText = req.substr(headerEnd + 4);
+      const std::string path =
+          std::string(dumpDir) + "/req-" + std::to_string(round) + ".json";
+      FILE* df = fopen(path.c_str(), "wb");
+      if (df) {
+        fwrite(bodyText.data(), 1, bodyText.size(), df);
+        fclose(df);
+      }
+    }
+
+    std::string response;
+    if (round == 1) {
+      // THE RECOVERY: the nudge's answer — a real native tool call.
+      Json::Value args;
+      args["thought"] = "recovered from the nudge";
+      Json::Value fn;
+      fn["name"] = "think";
+      fn["arguments"] = Json::writeString(wb, args);
+      Json::Value tc;
+      tc["id"] = "call_nr1";
+      tc["type"] = "function";
+      tc["function"] = fn;
+      Json::Value msg;
+      msg["role"] = "assistant";
+      msg["content"] = "";
+      msg["tool_calls"].append(tc);
+      Json::Value choice;
+      choice["index"] = 0;
+      choice["message"] = msg;
+      choice["finish_reason"] = "tool_calls";
+      Json::Value body;
+      body["id"] = "chatcmpl-test";
+      body["object"] = "chat.completion";
+      body["created"] = 1;
+      body["model"] = "loadtest/fake";
+      body["choices"].append(choice);
+      response = httpResponse("application/json", Json::writeString(wb, body));
+    } else if (round == 0) {
+      // THE LEAK: the tool call written as brace-rooted text (the nudge
+      // trigger on the native transport).
+      response = httpResponse(
+          "text/event-stream",
+          sseBody("{\"bin\":\"echo\",\"args\":[\"recovered\"],"
+                  "\"background\":false}"));
+    } else {
+      response = httpResponse(
+          "text/event-stream",
+          sseBody("Recovered from the nudge — the tool call ran and this is "
+                  "the final reply."));
+    }
+    size_t off = 0;
+    while (off < response.size()) {
+      const ssize_t w = write(c, response.data() + off, response.size() - off);
+      if (w <= 0) break;
+      off += (size_t)w;
+    }
+    shutdown(c, SHUT_WR);
+    close(c);
+  }
+  close(srv);
+  _exit(0);
+}
+
+// The NUDGE RECOVERY (2026-11-15). The child's engine drives the SYNC
+// generate() path. When the model leaked its tool call as brace-rooted
+// text, the engine nudged it — and the nudge's answer, a REAL native tool
+// call, was DISCARDED (the nudge loop read only `content`). The loop kept
+// nudging until the budget ran out and the child died with "turn aborted
+// after the nudge budget" while the model was behaving exactly as asked.
+//
+// Two defects, both pinned here:
+//   1. the nudge request shipped NO tools, so the model had no mechanism to
+//      recover with;
+//   2. the recovery's native tool call was thrown away instead of executed.
+void test_nudge_recovery_executes_the_tool_call() {
+  const std::string pre = std::filesystem::current_path().string();
+  const int port = 8101;  // free port: the other cases own 8091-8099
+  // The request dump dir must exist BEFORE the server forks (the child
+  // inherits the environment).
+  const std::string reqDir =
+      (std::filesystem::temp_directory_path() /
+       ("nx-nudgerecover-req-" + std::to_string(getpid())))
+          .string();
+  std::filesystem::remove_all(reqDir);
+  std::filesystem::create_directories(reqDir);
+  setenv("NEXUS_RECOVER_REQ_DIR", reqDir.c_str(), 1);
+  pid_t srv = spawnScriptedServer(port);
+  waitServerReady(port);
+  {
+    const std::string db = (std::filesystem::temp_directory_path() /
+                            ("nx-nudgerecover-" + std::to_string(getpid()) + ".db"))
+                               .string();
+    auto ctx = std::make_shared<ContextManager>(db);
+    ctx->touchSession("nudgerecover");
+    auto tools = std::make_shared<ToolManager>();
+    tools->setContextManager(ctx);
+    tools->setPluginLibDir(NEXUS_SOURCE_DIR "/tools/lib");
+    tools->loadFromFile(NEXUS_SOURCE_DIR "/tools/child-tools.json", true);
+
+    LlamaClient client;
+    LlamaConfig cfg;
+    // The schema path is relative — chdir to the source root BEFORE the
+    // client loads it (the other cases chdir before they construct).
+    std::filesystem::current_path(NEXUS_SOURCE_DIR);
+    // An explicit provider block: the native-tools transport is the one
+    // where the brace-rooted leak is nudged (the structural gate).
+    nexus::Provider p;
+    p.name = "fake";
+    p.apiUrl = "http://127.0.0.1:" + std::to_string(port) +
+               "/v1/chat/completions";
+    p.apiKey = "test";
+    p.model = "loadtest/fake";
+    p.sendNativeTools = true;
+    cfg.providers = {p};
+    cfg.stream = true;
+    client.init(cfg);
+    client.loadSchema("schemas/default.json");
+    client.applySchema("default");
+    client.setContextManager(ctx);
+    client.setToolManager(tools);
+    client.setSessionId("nudgerecover");
+
+    // The tool events prove the RECOVERED call actually ran.
+    std::vector<std::string> toolNames;
+    client.setToolEventSink([&](const LlamaClient::ToolEvent& ev) {
+      if (ev.start) toolNames.push_back(ev.name);
+    });
+
+    std::filesystem::current_path(NEXUS_SOURCE_DIR);  // schema paths
+    const std::string out = client.generate("do the thing");
+    unsetenv("NEXUS_RECOVER_REQ_DIR");
+    CHECK(toolNames.size() == 1 && "the recovered tool call must run");
+    if (!toolNames.empty())
+      CHECK(toolNames[0] == "think");
+    CHECK(out.find("Recovered from the nudge") != std::string::npos);
+    CHECK(out.find("turn aborted after the nudge budget") ==
+          std::string::npos);
+    // The leak must NOT be shipped as the answer.
+    CHECK(out.find("\"background\":false") == std::string::npos);
+    // THE NUDGE REQUEST MUST SHIP THE TOOLS: the nudge asks the model to
+    // use the tool-calling mechanism — a request WITHOUT the tool schema
+    // gives it no mechanism to recover with (the recovery was impossible
+    // by construction).
+    {
+      std::ifstream nudge(reqDir + "/req-1.json");
+      std::stringstream ss;
+      ss << nudge.rdbuf();
+      const std::string body = ss.str();
+      std::printf("[dump] req-1 size=%zu head=%.300s\n", body.size(),
+                  body.c_str());
+      CHECK(body.find("\"tools\"") != std::string::npos);
+      CHECK(body.find("\"think\"") != std::string::npos);
+    }
+    std::filesystem::remove_all(reqDir);
+    std::filesystem::remove(db);
+  }
+  killServer(srv);
+  std::filesystem::current_path(pre);
 }
 
 void test_external_drive() {
@@ -373,7 +683,9 @@ void test_run_parallel() {
     }
   }
 
-  // C1 (review): children inherit the parent's completed-turn history.
+  // C1 (2026-11-16, the seed handoff): the child receives the parent's
+  // DURABLE FACTS as a committed snapshot ✓ — NOT a raw copy of the
+  // parent's history ✓ (that copy was removed with the function ✓).
   {
     std::filesystem::remove(stamps);
     const std::string db = (std::filesystem::temp_directory_path() /
@@ -382,9 +694,16 @@ void test_run_parallel() {
     std::filesystem::remove(db);
     auto ctx = std::make_shared<ContextManager>(db);
     ctx->touchSession("parent");
+    // The parent's conversation — it must NOT reach the child ✓.
     addRow(*ctx, "parent", "user", "first question");
     addRow(*ctx, "parent", "assistant", "first answer");
     addRow(*ctx, "parent", "user", "second question");  // opener
+    // The parent's DURABLE FACT (the global scope — the distilled facts are
+    // the project's ✓).
+    const std::string fact = "the deploy script lives in scripts/loadtest/deploy.sh";
+    const std::string factId =
+        ctx->rememberRecord("main", fact, "distill", "{\"source\":\"distill\"}",
+                            0.9, "open");
     LlamaConfig cfg;
     cfg.apiUrl = "http://127.0.0.1:8094/v1/chat/completions";
     cfg.apiKey = "test"; cfg.model = "loadtest/fake"; cfg.stream = true;
@@ -394,24 +713,44 @@ void test_run_parallel() {
     runner.setMaxDepth(1);
     runner.setSystemPromptProvider([] { return std::string("sys"); });
     std::vector<SubagentRunner::ChildRequest> cs;
-    cs.push_back({"c0", "hist probe", "go"});
-    cs.push_back({"c1", "hist probe b", "go"});
+    cs.push_back({"c0", "hist probe", "where does the deploy script live?"});
+    cs.push_back({"c1", "hist probe b", "where does the deploy script live?"});
     auto results = runner.runParallel(cs, noCancel);
     CHECK(results.size() == 2);
-    // Both child sessions must carry the seeded completed turn: find
-    // any child session with the boundary copy present.
     //
     // THE CHILD SESSIONS ARE INTERNAL (2026-11-14): the listing is
     // ROOT-ONLY ✓ (opencode parity ✓) — the child sessions carry the
     // `subagent.depth` marker ✓ and never appear ✓ — so the test reads
     // the children's KNOWN names ✓ (`<parent>-sub-N` ✓).
-    bool foundSeeded = false;
+    bool sawSeedText = false;
+    bool sawCommitment = false;
+    bool sawParentHistory = false;
     for (const std::string& sess :
          {std::string("parent-sub-1"), std::string("parent-sub-2")}) {
+      // THE SEED ENTERS THE CHILD'S CONTEXT ✓ (the child's typed log ✓ —
+      // the fold ships it ahead of the child's task ✓).
+      for (const auto& ev : ctx->getEvents(sess))
+        if (ev.type == "user/message" &&
+            ev.data.find("the deploy script lives in") != std::string::npos)
+          sawSeedText = true;
+      // THE COMMITMENT ✓ — recorded in the child's session ✓ (the spec §6
+      // ✓): the format id ✓, the digest ✓, the ledger of what was
+      // consumed ✓.
+      ContextManager::MemoryEntry fmt, dig, ledger;
+      if (ctx->getMemory(sess, "seed.format", &fmt) &&
+          ctx->getMemory(sess, "seed.digest", &dig) &&
+          ctx->getMemory(sess, "seed.ledger", &ledger) &&
+          fmt.value == "nexus-seed-v1" && dig.value.size() == 64 &&
+          ledger.value.find(factId) != std::string::npos)
+        sawCommitment = true;
+      // NO RAW HISTORY COPY ✓ — the parent's conversation does NOT reach
+      // the child ✓ (the seed replaced it ✓).
       for (const auto& m : ctx->getHistory(sess, 10))
-        if (m.content == "first question") foundSeeded = true;
+        if (m.content == "first question") sawParentHistory = true;
     }
-    CHECK(foundSeeded);
+    CHECK(sawSeedText);
+    CHECK(sawCommitment);
+    CHECK(!sawParentHistory);
     std::filesystem::remove(db);
   }
 
@@ -1011,22 +1350,67 @@ void test_run_background() {
   std::filesystem::current_path(pre);
 }
 
+// The child's model override must reach the WIRE (2026-11-15). The request
+// body takes the model from the PICKED PROVIDER (Provider::model) — the
+// flat LlamaConfig::model is not what the endpoint receives. Overriding
+// only the flat field left the child on the parent's model: the live run
+// asked for 'moonshotai/kimi-k3' and the wire carried
+// 'minimaxai/minimax-m3.1-flash'.
+void test_model_override_reaches_the_wire() {
+  nexus::LlamaConfig cfg;
+  nexus::Provider a, b;
+  a.name = "p1";
+  a.apiUrl = "https://example.test/v1/chat/completions";
+  a.model = "parent-model-a";
+  b.name = "p2";
+  b.apiUrl = "https://example.test/v1/chat/completions";
+  b.model = "parent-model-b";
+  cfg.providers = {a, b};
+  cfg.model = "parent-model-a";
+
+  nexus::applySubagentModelOverride(cfg, "moonshotai/kimi-k3");
+  CHECK(cfg.model == "moonshotai/kimi-k3");
+  CHECK(cfg.providers.size() == 2);
+  CHECK(cfg.providers[0].model == "moonshotai/kimi-k3");
+  CHECK(cfg.providers[1].model == "moonshotai/kimi-k3");
+
+  // The wire: the request body carries the picked provider's model.
+  nexus::Provider picked = cfg.providers[1];
+  Json::Value body = nexus::buildRequestBody(
+      picked, Json::Value(Json::arrayValue), Json::Value(Json::arrayValue),
+      Json::Value(), false);
+  CHECK(body["model"].asString() == "moonshotai/kimi-k3");
+
+  // An empty override leaves the parent's routing untouched.
+  nexus::LlamaConfig keep = cfg;
+  nexus::applySubagentModelOverride(keep, "");
+  CHECK(keep.model == "moonshotai/kimi-k3");
+  CHECK(keep.providers[0].model == "moonshotai/kimi-k3");
+}
+
 }  // namespace
 
 int main() {
   g_db = (std::filesystem::temp_directory_path() /
           ("nexus-subagent-test-" + std::to_string(::getpid()) + ".db"))
              .string();
-  test_boundary_and_copy();
-  test_depth_gate_and_naming();
-  test_child_registry_composition();
-  test_external_drive();
-  test_run_parallel();
-  test_engine_grouping();
-  test_attribution_prefix();
-  test_output_surfacing_bounds();
-  test_child_event_lane();
-  test_run_background();
+#define RUN(t)                                                           \
+  do {                                                                   \
+    const char* only = getenv("NEXUS_TEST_ONLY");                        \
+    if (!only || std::string(only) == #t) t();                           \
+  } while (0)
+  RUN(test_seed_handoff);
+  RUN(test_depth_gate_and_naming);
+  RUN(test_child_registry_composition);
+  RUN(test_external_drive);
+  RUN(test_run_parallel);
+  RUN(test_engine_grouping);
+  RUN(test_attribution_prefix);
+  RUN(test_output_surfacing_bounds);
+  RUN(test_child_event_lane);
+  RUN(test_run_background);
+  RUN(test_nudge_recovery_executes_the_tool_call);
+  RUN(test_model_override_reaches_the_wire);
   if (failures > 0) {
     std::printf("subagent: %d failure(s)\n", failures);
     return 1;

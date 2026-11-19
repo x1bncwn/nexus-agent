@@ -105,6 +105,28 @@ Portable rule for nexus-agent: the trigger must be evaluated **per
 request**, and the model must keep its working memory (the tool results of
 the current turn) across the compaction.
 
+## The steer semantics (investigated 2026-11-16)
+
+kimi-code's input semantics (the port source for our Ctrl+S steer) treat a
+run of operator input as ONE intent:
+
+- consecutive operator steers are **coalesced into a single user message**
+  (the texts joined by a blank line) — a flood of separate user turns
+  reorders the conversation and reads as spam to the model;
+- a **notice** (the environment speaking — a job settle) stays its own
+  message and **breaks** the operator's run: the environment's words are
+  never merged into the operator's;
+- a steer that arrives **before the request is built** rides THAT request
+  (the first boundary), not the next one — otherwise the model answers the
+  prompt the steer belongs with before the steer is even seen;
+- a turn never ends with unconsumed steers: the interrupt path drains them
+  and keeps the turn open.
+
+Our port (2026-11-16): `src/core/steer_coalesce.h` (the pure coalescing,
+pinned by `tests/test_steer_coalesce.cpp`), the drain in
+`llama_client.cpp`'s request build (the orphan-steer drain at the first
+request boundary), and the turn-close/interrupt drains.
+
 ## Design rules worth copying
 
 - Actor-service turn loop: the loop is a service, not a function —

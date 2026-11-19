@@ -223,6 +223,12 @@ class JobRegistry {
 
     // children + pipes
     std::vector<pid_t> children;   // -1 once reaped
+    // Child-exit notification fds (pidfd, Linux >= 5.3) — parallel to
+    // `children`, -1 when unavailable. The job's pipes reach EOF a moment
+    // BEFORE the child becomes reapable; without an exit notification the
+    // registry would have no fd left to wake the actor's single wait on,
+    // and the job could sit unsettled for the whole wait budget (2026-11-15).
+    std::vector<int> pidFds;
     int outFd = -1;               // last stage's stdout (read end)
     int errFd = -1;               // fan-in stderr (read end)
     bool outOpen = true, errOpen = true;

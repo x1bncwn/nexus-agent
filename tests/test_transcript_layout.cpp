@@ -1,0 +1,138 @@
+// The transcript's ROW SHAPES (the 2026-11-16 child-lane parity, plan
+// task 5) — the pure pieces the row-producing painters share, pinned
+// WITHOUT a terminal ✓.
+//
+// "One renderer, many targets": the main transcript and every child lane
+// paint their rows through the SAME code ✓ — so the shapes (the arg
+// marquee ✓, the result body's collapsed/expanded text ✓, the thinking
+// headers ✓) are the SAME for both ✓. These are the pure functions those
+// painters share ✓ (src/tui/transcript_layout.h ✓).
+//
+// Pure logic: no TUI window, no network.
+#include "../src/tui/transcript_layout.h"
+
+#include <cstdio>
+#include <string>
+
+static int failures = 0;
+#define CHECK(cond)                                                   \
+  do {                                                                \
+    if (!(cond)) {                                                    \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+      ++failures;                                                     \
+    }                                                                 \
+  } while (0)
+
+// The painted text of a StyledText (the rows' shapes are TEXT ✓).
+static std::string textOf(const nexustui::StyledText& st) {
+  std::string out;
+  for (const auto& sp : st.spans()) out += sp.text;
+  return out;
+}
+
+int main() {
+  // 1. THE ARG MARQUEE (the tool call row's label ✓): the ONE identifying
+  //    field per tool ✓ — the shell's command ✓, a file's path ✓, a
+  //    glob's pattern ✓. A shape the marquee doesn't render shows as BARE
+  //    "name" ✓ (the live report ✓).
+  CHECK(nexus::toolArgMarquee("shell",
+                              "{\"bin\":\"sh\",\"args\":[\"-c\",\"echo hi\"]}") ==
+        "sh -c echo hi");
+  CHECK(nexus::toolArgMarquee("read_file", "{\"path\":\"src/main.cpp\"}") ==
+        "src/main.cpp");
+  CHECK(nexus::toolArgMarquee("glob", "{\"pattern\":\"*.md\"}") == "*.md");
+  CHECK(nexus::toolArgMarquee("grep", "{\"pattern\":\"needle\"}") == "needle");
+  // An unknown tool renders NO marquee ✓ (the row shows the bare name ✓).
+  CHECK(nexus::toolArgMarquee("think", "{\"thought\":\"x\"}").empty());
+
+  // 2. THE RESULT BODY (collapsed ✓ / expanded ✓) — the main's fold ✓ and
+  //    the lane's are the same function ✓ (the parity ✓).
+  {
+    const std::string shellOut =
+        "{\"exit_code\":0,\"stdout\":\"one\\ntwo\\nthree\\nfour\\nfive\\n\","
+        "\"stderr\":\"\"}";
+    const std::string collapsed = textOf(nexus::buildResultBody(
+        "shell", shellOut, false, /*expanded=*/false, std::string()));
+    CHECK(collapsed.find("one") != std::string::npos);
+    CHECK(collapsed.find("… +2 more lines (click to expand)") !=
+          std::string::npos);
+    const std::string expanded = textOf(nexus::buildResultBody(
+        "shell", shellOut, false, /*expanded=*/true, std::string()));
+    CHECK(expanded.find("(click to collapse)") != std::string::npos);
+    CHECK(expanded.find("five") != std::string::npos);
+    // The EMPTY forms ✓.
+    CHECK(textOf(nexus::buildResultBody("shell", "", false, false,
+                                        std::string())) == "(no output)");
+    CHECK(textOf(nexus::buildResultBody("shell", "", true, false,
+                                        std::string())) == "(error)");
+    // THE SETTLED ROW (a job that finished ✓) rides its own row ✓.
+    CHECK(textOf(nexus::buildResultBody("shell", shellOut, false, false,
+                                        "background job shell-1 — done")) ==
+          "background job shell-1 — done");
+  }
+
+  // 3. THE THINKING HEADERS (the live ✓ + the settled ✓ — the form the
+  //    lane's settled block carries ✓ (the parity ✓)).
+  {
+    const auto [icon, label] = nexus::buildThinkHeaderLive("", 1200, 0);
+    CHECK(!icon.empty());
+    CHECK(label == "Thinking · 1.2K tok");
+    const auto [icon2, label2] = nexus::buildThinkHeaderLive("the title", 12, 3);
+    CHECK(label2 == "Thinking: the title · 12 tok");
+    // The settled form: collapsed ✓ / expanded ✓ — the disclosure marker
+    // flips ✓ (opencode's ± ✓).
+    CHECK(nexus::buildThinkHeaderDone("", 0.138f, false) == "∴ + Thought: 138ms");
+    CHECK(nexus::buildThinkHeaderDone("", 0.138f, true) == "∴ - Thought: 138ms");
+    CHECK(nexus::buildThinkHeaderDone("a title", 61.0f, false) ==
+          "∴ + Thought: a title · 1m 1s");
+    // An UNKNOWN duration (a legacy row ✓) omits the timer ✓ — it never
+    // paints a fake 0ms ✓.
+    CHECK(nexus::buildThinkHeaderDone("t", -1.0f, false) == "∴ + Thought: t");
+  }
+
+  // 4. THE DURATION FORMAT (opencode's locale ✓) — the lane's duration is
+  //    REAL ✓ (the child's first reasoning delta → its settle ✓).
+  CHECK(nexus::opencodeDuration(0.138f) == "138ms");
+  CHECK(nexus::opencodeDuration(1.5f) == "1.5s");
+  CHECK(nexus::opencodeDuration(61.0f) == "1m 1s");
+  CHECK(nexus::opencodeDuration(3661.0f) == "1h 1m");
+
+  // 5. THE PREVIEW FOLD (the collapsed result ✓): three lines shown ✓, the
+  //    rest counted ✓.
+  {
+    const nexus::ResultPreview pv = nexus::toolResultPreview(
+        "{\"exit_code\":0,\"stdout\":\"a\\nb\\nc\\nd\\ne\\n\"}", false);
+    CHECK(pv.text == "a\nb\nc");
+    CHECK(pv.hidden == 2);
+    CHECK(!pv.error);
+    // A non-zero exit is an ERROR ✓.
+    const nexus::ResultPreview err = nexus::toolResultPreview(
+        "{\"exit_code\":2,\"stdout\":\"\"}", false);
+    CHECK(err.error);
+  }
+
+  // 6. THE LANE'S LIVE WINDOW (the phase 6 optimization ✓): a rendering
+  //    WINDOW over the shared painter ✓ (the spec §5 ✓ — never a second
+  //    renderer ✓). Bounded in rows and bytes ✓, the earlier text is
+  //    marked ✓, and the cut lands on a UTF-8 boundary ✓.
+  {
+    const std::string text = "l1\nl2\nl3\nl4\nl5\n";
+    const std::string win = nexus::laneLiveWindow(text, 1024, 2);
+    CHECK(win.rfind("…[earlier text hidden]\n", 0) == 0);
+    CHECK(win.find("l5") != std::string::npos);
+    CHECK(win.size() < text.size() + 32);
+    // A short text passes through UNTOUCHED ✓ (no marker ✓).
+    CHECK(nexus::laneLiveWindow("short", 1024, 5) == "short");
+    // The byte bound ✓.
+    const std::string byBytes = nexus::laneLiveWindow("abcdefghij", 4, 0);
+    CHECK(byBytes.find("…[earlier text hidden]") != std::string::npos);
+    CHECK(byBytes.find("hij") != std::string::npos);
+    // The UTF-8 boundary ✓: a multi-byte glyph is never split ✓.
+    const std::string utf8 = "éé\n";
+    const std::string cut = nexus::laneLiveWindow(utf8, 3, 0);
+    CHECK((static_cast<unsigned char>(cut[cut.size() - 3]) & 0xC0) != 0x80);
+  }
+
+  if (failures == 0) std::printf("transcript_layout: all passed\n");
+  return failures == 0 ? 0 : 1;
+}

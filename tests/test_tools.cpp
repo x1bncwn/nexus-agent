@@ -1,5 +1,6 @@
 // Pins the native ToolRegistry contract + builtin tool behaviors that are
 // safe to test offline (edit_file, read_file, write_file, todo, glob, grep).
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -40,10 +41,11 @@ int main(int argc, char** argv) {
   nexus::ToolManager tm;
   tm.setPluginLibDir(argc > 1 ? argv[1]
                               : std::string(NEXUS_SOURCE_DIR "/tools/lib"));
-  tm.setContextManager(std::make_shared<nexus::ContextManager>(
+  auto ctx = std::make_shared<nexus::ContextManager>(
       (std::filesystem::temp_directory_path() /
        ("nexus_agent_tools_test_" + std::to_string(::getpid()) + ".db"))
-          .string()));
+          .string());
+  tm.setContextManager(ctx);
   tm.setSelfPromptHandler(&testSelfPromptFn, nullptr);
   auto report = tm.loadFromFile(NEXUS_SOURCE_DIR "/tools/tools.json",
                                  /*force=*/true);
@@ -86,6 +88,39 @@ int main(int argc, char** argv) {
     CHECK(tm.executeTool("self_prompt", a).find("Error:") == 0);
   }
 
+  // --- remember (the memory system's OPERATOR channel) ----------------------
+  // The tool writes the operator's EXPLICIT fact ✓ — the KV row ✓ (the
+  // always-live channel ✓) AND a RECORD ✓ (the store ✓ — so the fact
+  // MERGES ✓ instead of accumulating near-duplicates ✓ — the spec §4a ✓).
+  {
+    Json::Value a;
+    a["action"] = "set";
+    a["key"] = "deploy.path";
+    a["value"] = "scripts/loadtest/deploy.sh";
+    a["scope"] = "main";
+    const std::string r = tm.executeTool("remember", a);
+    CHECK(r.find("remembered deploy.path") != std::string::npos);
+    // The KV row ✓ (the explicit channel ✓).
+    nexus::ContextManager::MemoryEntry e;
+    CHECK(ctx->getMemory("main", "deploy.path", &e));
+    CHECK(e.value == "scripts/loadtest/deploy.sh");
+    // The RECORD ✓ (the store ✓ — the new memory system ✓).
+    const auto recs = ctx->listRecords("main");
+    CHECK(recs.size() == 1);
+    if (!recs.empty()) {
+      CHECK(recs[0].provenance == "operator");
+      CHECK(recs[0].fact.find("deploy.path") != std::string::npos);
+      CHECK(recs[0].fact.find("scripts/loadtest/deploy.sh") !=
+            std::string::npos);
+    }
+    // `get` still reads the explicit channel ✓ (the tool's contract ✓).
+    Json::Value g;
+    g["action"] = "get";
+    g["key"] = "deploy.path";
+    g["scope"] = "main";
+    CHECK(tm.executeTool("remember", g) == "scripts/loadtest/deploy.sh");
+  }
+
   // shell: bin+args is the single-command shape.
   {
     Json::Value a;
@@ -95,6 +130,78 @@ int main(int argc, char** argv) {
     std::string r = tm.executeTool("shell", a);
     CHECK(r.find("\"stdout\":\"hello") != std::string::npos);
     CHECK(r.find("\"exit_code\":0") != std::string::npos);
+  }
+
+  // shell: a command that reads stdin gets an EMPTY stdin (2026-11-15 —
+  // the operator's live report: the child's `sed -n '40,300p'` with no
+  // filename waited on the agent's TUI stdin for 60 s and was killed with
+  // TERM). The test process's own stdin is an OPEN PIPE whose write end is
+  // held here: without the fix the command waits for an EOF that never
+  // comes and hits the timeout.
+  //
+  // The timeout seam (5 s) is deliberately WIDER than the promptness bound
+  // (2 s): the seam is what kills a hung child, the bound is what says
+  // "this must not wait". Tying them together (seam == bound) makes the
+  // assertion a coin flip — the kill fires at seam+ε and the bound
+  // rejects it.
+  {
+    int pfd[2] = {-1, -1};
+    CHECK(pipe(pfd) == 0);
+    const int savedStdin = dup(STDIN_FILENO);
+    dup2(pfd[0], STDIN_FILENO);
+    close(pfd[0]);
+    setenv("NEXUS_TEST_SHELL_TIMEOUT_S", "5", 1);
+    Json::Value a;
+    a["bin"] = "cat";
+    a["args"] = Json::Value(Json::arrayValue);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string r = tm.executeTool("shell", a);
+    const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    unsetenv("NEXUS_TEST_SHELL_TIMEOUT_S");
+    dup2(savedStdin, STDIN_FILENO);
+    close(savedStdin);
+    close(pfd[1]);
+    CHECK(r.find("\"exit_code\":0") != std::string::npos);
+    CHECK(r.find("\"timed_out\":true") == std::string::npos);
+    CHECK(r.find("\"stdout\":\"\"") != std::string::npos);
+    if (dt >= 2000)
+      std::printf("NOTE: the empty-stdin command took %lld ms\n",
+                  (long long)dt);
+    CHECK(dt < 2000 && "the command must not wait for a stdin EOF");
+  }
+
+  // shell: the wait loop must NOT sleep to the deadline when the child has
+  // already exited (2026-11-15). A child that closes stdout+stderr and
+  // exits a moment later used to burn the FULL timeout: both capture pipes
+  // reached EOF, the loop had no fd left to poll, and it slept until the
+  // deadline instead of reaping the exited child. Production symptom: the
+  // operator's `cat`/`sed` calls intermittently hung for the whole 60 s
+  // timeout (3 of 8 runs), even though the child had already exited.
+  //
+  // The seam (5 s) is wider than the bound (1500 ms) so the failure names
+  // the deadline wait rather than the kill.
+  {
+    setenv("NEXUS_TEST_SHELL_TIMEOUT_S", "5", 1);
+    Json::Value a;
+    a["bin"] = "sh";
+    a["args"] = Json::Value(Json::arrayValue);
+    a["args"].append("-c");
+    a["args"].append("exec 1>&- 2>&-; sleep 0.2; exit 0");
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string r = tm.executeTool("shell", a);
+    const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    unsetenv("NEXUS_TEST_SHELL_TIMEOUT_S");
+    CHECK(r.find("\"exit_code\":0") != std::string::npos);
+    CHECK(r.find("\"timed_out\":true") == std::string::npos);
+    if (dt >= 1500)
+      std::printf("NOTE: the exited-child command took %lld ms\n",
+                  (long long)dt);
+    CHECK(dt < 1500 &&
+          "the wait loop must not sleep to the deadline after the child exits");
   }
 
   // shell: pipeline = unix `|` — stage output feeds the next stage.

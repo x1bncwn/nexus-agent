@@ -158,7 +158,7 @@ PY
 
 echo "===== PANE ASSERTS ====="
 PASS=0
-TOTAL=6
+TOTAL=7
 
 # 1) TWO NEW child sessions carry their OWN tool rounds (the parallel
 #    spawn registered two children; each ran its shell round). Only the
@@ -207,11 +207,17 @@ else
   echo "FAIL picker: the subagent picker does not list both lanes"
 fi
 
-# 4) the focused lane paints ITS OWN content (beta's reasoning + its own
-#    tool row) — the picker's Enter really moved the focus.
-if grep -q "beta child reasoning" "$OUT/lane2-pane-beta.txt" &&
+# 4) the focused lane paints ITS OWN content (beta's thinking block + its
+#    own tool row) — the picker's Enter really moved the focus.
+#    The reasoning BODY is hidden by default (the main's hide mode ✓ — the
+#    parity task 3: the lane's thinking IS the main's thinking block ✓), so
+#    the assert pins the SETTLED HEADER (the "∴ ± Thought" form ✓ with the
+#    duration ✓) + the tool round ✓.
+#    The DURATION is real ✓ (the child's first reasoning delta → its settle
+#    ✓ — the legacy "dur = -1" header carried no timer ✓).
+if grep -qE "Thought: [0-9]" "$OUT/lane2-pane-beta.txt" &&
    grep -q "beta-tool-ok" "$OUT/lane2-pane-beta.txt"; then
-  echo "PASS nav beta: the focused lane paints its reasoning + tool round"
+  echo "PASS nav beta: the focused lane paints its thinking block + tool round"
   PASS=$((PASS+1))
 else
   echo "FAIL nav beta: the focused lane did not paint its own content"
@@ -219,7 +225,7 @@ fi
 
 # 5) NO CROSS-TALK: while a child lane is focused, the OTHER child's
 #    content is not visible (the lanes are separate buffers).
-if ! grep -q "alpha child reasoning" "$OUT/lane2-pane-beta.txt"; then
+if ! grep -q "alpha" "$OUT/lane2-pane-beta.txt"; then
   echo "PASS no cross-talk: the focused lane shows only its own content"
   PASS=$((PASS+1))
 else
@@ -233,6 +239,19 @@ if ! grep -q "beta child reasoning" "$OUT/lane2-pane-back.txt" &&
   PASS=$((PASS+1))
 else
   echo "FAIL up arrow: the focus did not return to the parent"
+fi
+
+# 7) THE LANE TOOL-ROW PARITY PIN (2026-11-16, the parity plan's task 2):
+#    the lane's tool rows are the MAIN's rows — the arg MARQUEE (not the
+#    raw args JSON) and the PARSED result preview (not the raw result
+#    envelope). The lane's bespoke renderer painted the raw arg truncated
+#    at 60 bytes and the raw result's first line.
+if ! grep -q '"bin":"sh"' "$OUT/lane2-pane-beta.txt" &&
+   ! grep -q '"exit_code"' "$OUT/lane2-pane-beta.txt"; then
+  echo "PASS lane tool parity: the lane's tool rows are the main's (marquee + parsed result)"
+  PASS=$((PASS+1))
+else
+  echo "FAIL lane tool parity: the lane's tool rows still carry the raw args/result"
 fi
 
 echo "===== $PASS/$TOTAL asserts passed ====="

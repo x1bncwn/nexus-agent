@@ -14,6 +14,7 @@
 //   7. the span lookup over a many-span map: every char carries its own
 //      span's color (the binary-search patch's equivalence oracle).
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -165,6 +166,58 @@ int main() {
       CHECK(b.get(i, 0).content == text.substr(i, 1));
       CHECK(b.get(i, 0).fg_color == expected[i]);
     }
+  }
+
+  // 8. THE INCREMENTAL WRAP over the app's REAL usage (2026-11-16): the
+  //    thinking body grows by whole PARAGRAPHS (the closed blocks) and
+  //    its text is STYLED (the markdown spans). The incremental path must
+  //    paint EXACTLY like a fresh paragraph with the same text — the
+  //    operator's live report: the reasoning came out "truncated / wrapped
+  //    mid word / missing" with NEXUS_INCREMENTAL_WRAP=1 ✓.
+  {
+    setenv("NEXUS_INCREMENTAL_WRAP", "1", 1);
+    const int W = 24, H = 12;
+    const std::string a = "Alpha paragraph one with a few words to wrap.";
+    const std::string b = "Beta paragraph two also wraps across the line.";
+    const std::string c = "Gamma paragraph three closes the reasoning out.";
+    auto paintedOf = [&](const std::string& text) {
+      StyledText st = StyledText().colored(text, Color(1, 2, 3));
+      Paragraph fresh;
+      fresh.set_styled(st);
+      fresh.x = 0; fresh.y = 0; fresh.width = W; fresh.height = H;
+      Buffer fb(W + 6, H + 2);
+      fresh.render(fb);
+      std::string out;
+      for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+          const std::string& cell = fb.get(x, y).content;
+          if (!cell.empty() && cell != " ") out += cell;
+        }
+      return out;
+    };
+    // The GROWING paragraph — the app's thinking body (the closed blocks
+    // land one paragraph at a time ✓).
+    Paragraph p;
+    p.x = 0; p.y = 0; p.width = W; p.height = H;
+    p.set_styled(StyledText().colored(a + "\n\n", Color(1, 2, 3)));
+    for (const std::string& block : {b, c}) {
+      const std::string text = a + "\n\n" + block + "\n\n";
+      p.set_styled(StyledText().colored(text, Color(1, 2, 3)));
+      Buffer buf(W + 6, H + 2);
+      p.render(buf);
+      std::string painted;
+      for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+          const std::string& cell = buf.get(x, y).content;
+          if (!cell.empty() && cell != " ") painted += cell;
+        }
+      const std::string expect = paintedOf(text);
+      CHECK(painted == expect);
+      if (painted != expect)
+        std::printf("  incremental=%.120s\n  fresh      =%.120s\n",
+                    painted.c_str(), expect.c_str());
+    }
+    unsetenv("NEXUS_INCREMENTAL_WRAP");
   }
 
   if (failures == 0) std::printf("wrap regression: ALL PASS\n");

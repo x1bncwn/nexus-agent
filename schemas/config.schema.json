@@ -120,6 +120,10 @@
           "minimum": 0,
           "description": "Tokens kept free below the model's context limit; the compaction fires at (window - buffer). 0 (default) = 15% of the window, minimum 16000."
         },
+        "memory_capture": {
+          "type": "boolean",
+          "description": "The memory capture: the distiller thread that turns the finished turns into durable memory records. true (default) = on; false = no distiller calls."
+        },
         "reserved_context_tokens": {
           "type": "integer",
           "minimum": 0,
@@ -165,9 +169,12 @@
               "role": {
                 "type": "string",
                 "enum": [
+                  "",
                   "assistant",
-                  "subagent"
-                ]
+                  "subagent",
+                  "distill"
+                ],
+                "description": "Purpose tag. '' or 'assistant' = the GENERAL CHAT pool (the rotation your turns ride). Any OTHER role RESERVES the provider for that role: it leaves the chat rotation and answers only that role's calls. 'distill' serves the memory distiller's one-shot calls — pair it with disable_thinking: true and a fast model (the distiller's contract is a strict JSON array; a thinking model reasons for minutes and blows the raw-call budget — measured live 2026-11-18: 78s vs 0.3s)."
               },
               "api_url": {
                 "type": "string"
@@ -186,6 +193,10 @@
               },
               "catalog_provider": {
                 "type": "string"
+              },
+              "max_context_tokens": {
+                "type": "integer",
+                "minimum": 0
               },
               "temperature": {
                 "type": "number",

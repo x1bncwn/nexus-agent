@@ -69,6 +69,14 @@ void applyProviderBlock(const Json::Value& p, nexus::Provider& prov,
   else prov.repetitionPenalty = tld.repetitionPenalty;
   if (p.isMember("seed")) prov.seed = p["seed"].asInt();  // default -1 = server picks
   if (p.isMember("max_tokens_param")) prov.maxTokensParam = p["max_tokens_param"].asString();
+  // THE PER-PROVIDER CONTEXT WINDOW (2026-11-15): the provider block names
+  // the model AND the endpoint that serves it, so the window belongs HERE
+  // (data the operator controls) — not in a constant in the code, and not
+  // inherited from a catalog entry that may be stale for this endpoint (the
+  // operator's live model: the catalog's nvidia entry says 262144, the
+  // model is a 1M-window model everywhere else). 0 = unset (inherit).
+  if (p.isMember("max_context_tokens"))
+    prov.maxContextTokens = p["max_context_tokens"].asInt64();
   if (p.isMember("disable_thinking")) prov.disableThinking = p["disable_thinking"].asBool();
   if (p.isMember("enable_thinking")) prov.enableThinking = p["enable_thinking"].asBool();
   // GLM clear_thinking inherits the top-level inference block (the user's
@@ -162,6 +170,11 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
                 Logger::WARN, "config");
   if (inf.isMember("compaction_buffer_tokens"))
     cfg.reservedContextTokens = inf["compaction_buffer_tokens"].asInt64();
+  // The memory CAPTURE (the 2026-11-16 memory system redesign, phase 4 ✓):
+  // the distiller thread ✓ — ON by default ✓ (the spec ✓). The operator
+  // turns it off when the extra LLM call is not wanted ✓.
+  if (inf.isMember("memory_capture"))
+    cfg.memoryCapture = inf["memory_capture"].asBool();
   // Requests ship stream:true ONLY when streaming is explicitly enabled.
   if (inf.isMember("stream")) cfg.stream = inf["stream"].asBool();
   // Carrier for provider-block inheritance (see applyProviderBlock): the

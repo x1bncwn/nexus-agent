@@ -32,6 +32,14 @@ std::string executeRemember(const Json::Value& args) {
   if (action == "set") {
     if (key.empty() || value.empty()) return "Error: set needs key+value";
     g_ctx->setMemory(scope, key, value);
+    // THE RECORD STORE ✓ (the 2026-11-16 memory system redesign, phase 4
+    // §4a ✓ — "remember merges, it does not append" ✓): the fact also
+    // lands as a RECORD ✓ — with its sketch ✓ — so a reworded fact
+    // REVISES the chain ✓ (the revision chain ✓) instead of accumulating
+    // near-duplicates ✓. The KV row stays ✓ (the EXPLICIT channel ✓ —
+    // always live ✓ — the injection's first section ✓).
+    g_ctx->rememberRecord(scope, key + ": " + value, "operator", value, 1.0,
+                          "open");
     return "remembered " + key + " = " + value;
   }
   if (action == "get") {

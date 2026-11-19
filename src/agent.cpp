@@ -62,6 +62,19 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
     Logger::log("context store failed to open: " + cfg_.dbPath,
                 Logger::ERROR, "agent");
   }
+  // THE MEMORY MIGRATION ✓ (the phase-4 task 2 step 5 ✓ — the operator's
+  // instruction ✓): the legacy KV's FACT rows become records ✓ (the store
+  // ✓ — with their sketches ✓ — so they merge ✓ instead of accumulating
+  // near-duplicates ✓). ADDITIVE ✓ (the KV rows stay ✓ — the operator's
+  // facts keep the always-live channel ✓) and IDEMPOTENT ✓ (the
+  // content-addressed id ✓) → the count is 0 after the first run ✓.
+  {
+    const int migrated = ctx_->migrateLegacyMemories();
+    if (migrated > 0)
+      Logger::log("[memory] migrated " + std::to_string(migrated) +
+                      " legacy memory row(s) into records",
+                  Logger::INFO, "agent");
+  }
 
   llama_ = std::make_unique<nexus::LlamaClient>();
   llama_->init(cfg_.llama);
@@ -165,6 +178,15 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
       [this] { return llama_->currentSystemPrompt(); });
   subagents_->setToolEventForwarder(
       [this](const nexus::LlamaClient::ToolEvent& te) { forwardToolEvent(te); });
+  // The memory CAPTURE (the 2026-11-16 memory system redesign, phase 4 ✓):
+  // the distiller thread ✓ — it borrows the context manager and the llama
+  // client ✓ (the JOIN contract ✓ is the lifetime guarantee ✓ — stop()
+  // joins it before either dies ✓). Off when the operator turned it off ✓
+  // (`inference.memory_capture: false` ✓).
+  if (cfg_.llama.memoryCapture) {
+    capture_ = std::make_unique<nexus::MemoryCapture>(ctx_.get(), llama_.get(),
+                                                      sessionId_);
+  }
   /// Background children (the 2026-10-26 plan, Task 2): the wake triple
   /// (pump at the loop top, fds + deadline in the single wait) — the
   /// job-hook pattern, wired to the runner's registry.
@@ -557,6 +579,10 @@ void Agent::setSession(const std::string& name) {
   tools_->pushStateToPlugins();
   if (jobs_) jobs_->setOwnerSession(sessionId_);
   if (subagents_) subagents_->setSession(sessionId_);
+  // The memory CAPTURE follows the session ✓ — the watermark is per
+  // session ✓ (the LOG is the watermark ✓), so the capture's cached
+  // watermark is dropped ✓ and the new session's log is re-read ✓.
+  if (capture_) capture_->setSession(sessionId_);
   llama_->resetWindowPeak();  // session switch: re-peak the occupancy gauge
   // Rebuild the system prompt with this session's memory block — before
   // any turns run. Caller expects refreshMemorySystemBlock to be available.
@@ -575,6 +601,7 @@ void Agent::startWithSession(const std::string& name) {
   tools_->pushStateToPlugins();
   if (jobs_) jobs_->setOwnerSession(sessionId_);
   if (subagents_) subagents_->setSession(sessionId_);
+  if (capture_) capture_->setSession(sessionId_);
   refreshMemorySystemBlock();
   seedUsageFromSnapshot();  // same 0-gauge fix as setSession
   // GAUGE = THE SHAPE THE NEXT REQUEST SHIPS (setSession parity): the
@@ -680,47 +707,25 @@ void Agent::refreshMemorySystemBlock() {
     }
   }
 
-  /// BOTH SCOPES (the memory-system fixes plan, Task 6): "main" carries
-  /// the global facts (remember's DEFAULT scope) and the session scope
-  /// carries session-local ones — the old writer/reader scope split made
-  /// plain `remember` writes invisible to named sessions (the gap
-  /// analysis #3). Session wins on key collision. The block is
-  /// BYTE-CAPPED (claude-code's memdir bound class): rows render
-  /// newest-first per scope, SESSION ROWS FIRST (they're the most
-  /// relevant to the running session; main-first would starve them
-  /// under the cap), and an oversized row is SKIPPED, not fatal — one
-  /// giant value must not eat the prompt OR erase the other rows.
-  constexpr std::size_t kMemoryBlockByteCap = 8192;
-  auto sessMems = ctx_->listMemories(sessionId_, 32);
-  std::set<std::string> sessKeys;
-  for (const auto& m : sessMems) sessKeys.insert(m.key);
-  std::string memBlock;
-  auto addMemRow = [&](const std::string& key,
-                       const std::string& value) {
-    const std::string line = "- " + key + ": " + value + "\n";
-    if (memBlock.size() + line.size() > kMemoryBlockByteCap) return;  // skip
-    memBlock += line;
-  };
-  for (const auto& m : sessMems) addMemRow(m.key, m.value);
-  for (const auto& m : ctx_->listMemories("main", 32))
-    if (!sessKeys.count(m.key)) addMemRow(m.key, m.value);
-  if (!memBlock.empty()) {
-    sys += "\n\n# Session memories (remembered facts — always live).\n";
-    sys += memBlock;
-    sys += "They persist restart/compaction. Use `remember` to update.";
-  }
+  /// THE MEMORY BLOCK IS NOT COMPOSED HERE ✓ — the CLIENT owns it ✓
+  /// (the 2026-11-16 memory system redesign, phase 4 §4 ✓): the injected
+  /// records live in the SYSTEM PROMPT ✓ — outside the compacted span ✓ —
+  /// so the block must be bounded by a TOKEN budget ✓ AND selected by
+  /// SIMILARITY to the turn's prompt ✓ (not by recency ✓). Only the
+  /// request path knows the query ✓ — so the block is composed per
+  /// request ✓, in LlamaClient's request build ✓
+  /// (ContextManager::buildMemoryBlock ✓).
+  ///
+  /// The operator's explicit facts (the legacy KV ✓) ride in that same
+  /// block ✓ — one budget ✓, one owner ✓.
 
   // Always re-set (even when sys == cfg_.systemPrompt) — a session switch
-  // may have shrunk the memory block to empty and the OLD composed prompt
+  // may have shrunk the skill catalog to empty and the OLD composed prompt
   // must not linger in the client.
   llama_->setSystemPrompt(sys);
-  const std::size_t memoryRowCount =
-      std::count(memBlock.begin(), memBlock.end(), '\n');
-  if (memoryRowCount > 0 || skillCount > 0) {
+  if (skillCount > 0) {
     Logger::log("system prompt composed (skills=" +
-                    std::to_string(skillCount) +
-                    ", memories=" + std::to_string(memoryRowCount) +
-                    " (" + std::to_string(memBlock.size()) + "b)",
+                    std::to_string(skillCount) + ")",
                 Logger::INFO, "agent");
   }
 }
@@ -745,6 +750,10 @@ void Agent::start() {
   auto [tid, thd] = concurrency::spawn([this] { run(); });
   inferenceTid_ = tid;
   inferenceThread_ = std::move(thd);
+  // The memory CAPTURE's thread ✓ — spawned AFTER the worker ✓ (the
+  // capture's fork runs through the shared client ✓ — the worker must
+  // exist before the capture can make a call ✓).
+  if (capture_) capture_->start();
 }
 
 void Agent::stop() {
@@ -771,6 +780,13 @@ void Agent::stop() {
     // Abort any in-flight HTTP so an active transfer doesn't outlive the
     // 30-minute request timeout inside the shutdown path.
     llama_->cancelCurrent();
+    // THE MEMORY CAPTURE ✓ — the JOIN contract ✓ (the jobs-registry
+    // precedent ✓): the thread is stopped and joined HERE ✓ — after the
+    // cancel ✓ (the cancel aborts the distiller's in-flight request ✓ so
+    // the join does not wait out the HTTP timeout ✓) and BEFORE the
+    // context manager and the llama client die ✓ (the members are
+    // destroyed after stop() returns ✓).
+    if (capture_) capture_->stop();
     /// Background children die with the process (the plan's ruling):
     /// cancel them BEFORE the worker joins — the registry teardown
     /// aborts their in-flight turns at the final pump.
@@ -889,102 +905,20 @@ void Agent::onControlPayload(const std::string& verb) {
     } busyDrain{this};
     if (sink_) sink_({AgentEvent::Info, "compact: requesting summary of context…"});
     try {
-      // Pull the pending high-watermark compaction set, run the summarizer.
-      auto history = ctx_->getHistory(sessionId_, nexus::kHistoryFetchRows);
-      if (history.empty()) {
-        if (sink_) sink_({AgentEvent::Info, "nothing to compact yet"});
-        return;
-      }
-      // The durable checkpoint defines the effective history: rows it
-      // covers are ALREADY summarized — a forced pass consolidates
-      // them onward; it never re-summarizes the covered span.
-      nexus::ContextManager::CompactionRow ckpt;
-      const bool haveCkpt = ctx_->latestCompaction(sessionId_, ckpt);
-      std::vector<nexus::CompactionMsg> cmsgs;
-      cmsgs.reserve(history.size());
-      for (const auto& m : history)
-        cmsgs.push_back({m.id, m.role, m.content});
-      std::vector<nexus::CompactionMsg> effective =
-          haveCkpt ? nexus::trimCovered(cmsgs, ckpt.coversId) : cmsgs;
-      // Use the RESOLVED model window from the llama client (catalog-config
-      // resolved at init); explicit operator overrides win.
-      const long long window = llama_->getMaxContextTokens();
-      if (window <= 0) {
+      // ONE COMPACTION IMPLEMENTATION (2026-11-14): the forced pass runs
+      // the ENGINE's fold-based compaction ✓ — the same core the
+      // request-build gate uses ✓ (the bracket + the replacement ✓).
+      //
+      // The legacy path (the conversation_history rows ✓ + the
+      // `compactions` table ✓) read tables nothing writes anymore ✓ — so
+      // /compact always answered "nothing to compact yet" ✓ (the
+      // operator's live report: after --resume ✓ and after reloading the
+      // session from /sessions ✓).
+      if (!llama_->compactNow(sessionId_)) {
         if (sink_)
           sink_({AgentEvent::Info,
-                 "context window unresolved for model '" + llama_->getModel() +
-                     "' — set inference.max_context_tokens; refusing to "
-                     "compact on a guessed window"});
-        return;
-      }
-      // /compact FORCES the pass (its documented contract): the trigger
-      // and the minimum-overflow economy check are bypassed — the
-      // operator pays the summarizer round-trip on purpose (flushing
-      // polluted/bloated history below the window is the whole point).
-      auto plan = nexus::planCompaction(
-          effective, window, llama_->getReservedContextTokens(),
-          nexus::compactionKeepTokens(window,
-                                      llama_->getReservedContextTokens()),
-          /*force=*/true);
-      if (!plan.needed) {
-        if (sink_)
-          sink_({AgentEvent::Info,
-                 "the whole history is inside the keep-token tail — "
-                 "nothing older to summarize"});
-        return;
-      }
-      if (sink_)
-        sink_({AgentEvent::Info, "compact: summarizing " +
-                                     std::to_string(plan.toSummarize.size()) +
-                                     " older message(s)…"});
-      const int summarized = (int)plan.toSummarize.size();
-      const int kept = (int)plan.recent.size();
-      std::vector<nexus::Message> overflowMsgs;
-      overflowMsgs.reserve(plan.toSummarize.size());
-      for (const auto& cm : plan.toSummarize) {
-        nexus::Message m;
-        m.id = cm.id;
-        m.role = cm.role;
-        m.content = cm.content;
-        overflowMsgs.push_back(std::move(m));
-      }
-      // CONSOLIDATING UPDATE: the previous checkpoint is embedded; the
-      // result replaces it (never stacks).
-      const std::string prev = haveCkpt ? ckpt.summary : std::string();
-      std::string summary =
-          llama_->compactedHistorySummary(sessionId_, overflowMsgs, prev);
-      // PERSIST + REBASE + HONEST FEEDBACK (Task 5): the checkpoint
-      // becomes the durable request shape; the gauge drops; the Info
-      // row says what actually happens next.
-      long long before = nexus::checkpointTokensEstimate(prev);
-      for (const auto& cm : plan.toSummarize)
-        before += nexus::estimateTokens(cm.content);
-      const long long after = nexus::checkpointTokensEstimate(summary);
-      if (!summary.empty() &&
-          nexus::summaryIsSmaller(summary, plan.toSummarize, prev)) {
-        const long long newCovers = plan.toSummarize.back().id;
-        if (ctx_->recordCompaction(sessionId_, summary, newCovers,
-                                   before, after)) {
-          llama_->resetWindowPeak();  // the gauge drops to the compacted shape
-          // THE SUMMARY IS VISIBLE (the reference contract — claude-code
-          // paints the compact summary as a transcript message; opencode
-          // persists a compaction message row): the operator SEES what
-          // the context became, not just the counts.
-          if (sink_) {
-            sink_({AgentEvent::Info,
-                   "compacted " + std::to_string(summarized) +
-                       " row(s) (~" + std::to_string(before) +
-                       " tokens shadowed) — the context is now this "
-                       "summary:"});
-            sink_({AgentEvent::Info, summary});
-          }
-        } else if (sink_) {
-          sink_({AgentEvent::Error, "compact: failed to persist the checkpoint"});
-        }
-      } else if (sink_) {
-        sink_({AgentEvent::Error,
-               "compact: summarizer returned nothing usable — nothing "
-               "compacted (history ships as-is)"});
+                 "nothing to compact yet (the log has no older span to "
+                 "summarize)"});
       }
     } catch (const std::exception& e) {
       if (sink_) sink_({AgentEvent::Error, e.what()});

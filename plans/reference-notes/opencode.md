@@ -18,6 +18,42 @@ repo-relative to packages/core unless noted.
 - **Duplicate re-emit suppression**, click-to-expand tool bodies, spinner on
   the 250ms tick — ours.
 
+## The child lane (2026-11-15 — the one renderer, many targets)
+
+Sources: `packages/tui/src/mini/footer.subagent.tsx`,
+`packages/tui/src/mini/stream-v2.subagent.ts`,
+`packages/tui/src/mini/scrollback.writer.tsx` (RunEntryContent),
+`packages/tui/src/mini/types.ts` (FooterSubagentDetail/Tab).
+
+**THE CONTRACT: one renderer, many targets.** opencode has NO "child
+renderer". The child's detail view renders through `RunEntryContent` —
+the SAME component that renders the parent's entries — with the same
+theme and the same `separatorRows` logic. The child state is *reduced
+from the same live event stream the parent uses*; only the STATE differs
+(its own commits, its own dedup prefix, its own limits). That is exactly
+the shape of our PaintTarget plan (plans/2026-11-14-child-lane-rendering-spec.md):
+the target owns the per-lane state, the painters are shared.
+
+**The child's detail rebuilds from the projection, then continues from
+live deltas** — "detail transcripts rebuild from projected messages on
+discovery, selection, and reconnect, then continue from live deltas
+using the same projected-prefix dedup the parent transport uses". Our
+lane's replay (step 4) + the live deltas (step 3) mirror this.
+
+**The child's history is BOUNDED by default** (not an optimization):
+`CHILD_MESSAGE_LIMIT = 80`, `CHILD_FRAME_LIMIT = 80`,
+`CHILD_EVENT_BUFFER_LIMIT = 64`, `FAMILY_LIST_LIMIT = 100`. The live
+view is a bounded window over the child's own stream. Our plan had the
+bounded window as a phase-5 optimization — opencode ships it as the
+DEFAULT; align the lane's live view to a bounded window (the full body
+still lands on settle).
+
+**The child's detail is a separate scroll surface with its own keys**:
+Escape closes, Tab cycles siblings, Up/Down scroll. Our arrow protocol
+(Up = parent, Down = the picker, Left/Right = siblings) is the same
+shape, in opencode's keymap idiom (`session.parent` / `session.child.first`
+/ `session.child.next`).
+
 ## Portable, unported
 
 1. **Execution claim (crash marker)** — session/store.ts `claim`/`release`/
@@ -138,3 +174,30 @@ Sources: `packages/core/src/models-dev.ts`, `packages/core/src/config/plugin/pro
    guess; opencode's 200k default is deliberately NOT ported because a wrong
    window is worse than a loud "unknown"). 5. Refresh on miss once per process
    (a fresh-but-outdated cache is still a miss).
+
+## The child-lane rendering contract (checked 2026-11-16 — the parity work)
+
+opencode's contract is **one renderer, many targets**: a session's parts are
+painted by the SAME component as the parent's — the same theme, the same
+separator rules, the same behaviors (the expansion, the markdown, the
+recording, the replay, the diff coloring, the marquee). Our port
+(`PaintTarget` in main.cpp, the 2026-11-16 parity plan) is that contract:
+the painters read a current target; a child lane owns its own target.
+
+The upstream delta we checked (2026-11-16, ~/claude/opencode):
+- `refactor(core): remove the unused foreground path from SubagentJob`
+  (#63223) and `remove leftover foreground subagent and reattach code`
+  (#63392) — opencode has ONLY the background child path; the foreground
+  child's output inlines into the parent's transcript. We keep both (the
+  foreground child inlines ✓, the background child gets a lane ✓) — the
+  background lane is the one the parity work made 1:1 with the main ✓.
+- `feat(core): report subagent results to the parent every time a child
+  goes idle` (#63209) — the child's result reaches the parent on IDLE, not
+  only on exit. Our settle-notice routing (src/core/settle_route.h) has
+  the same shape ✓ (a live turn steers the notice in ✓, an idle agent gets
+  it as the next prompt ✓).
+- `refactor(core): remove the subagent notify option` (#63413) — the
+  notify knob is gone; the result reporting is unconditional ✓.
+
+Nothing in the delta changes the RENDERING contract above ✓ — the parity
+work stands as ported ✓.

@@ -3607,30 +3607,147 @@ class Paragraph : public Widget {
   bool cache_word_wrap_ = false;
   bool cache_preserve_ws_ = false;
   long long wrap_computations_ = 0;
+  /// Test-visible: how many rebuilds took the INCREMENTAL path (the
+  /// prefix-extension wrap). Zero means the incremental path never ran —
+  /// the equality oracle would then be vacuous.
+  long long incremental_rebuilds_ = 0;
   std::vector<std::vector<CharInfo>> cache_line_chars_;
   std::vector<SpanPos> cache_span_map_;
   std::vector<CharInfo> cache_plain_chars_;
 
-  void render(Buffer &buffer) override {
+  // ---- nexus-tui patch: incremental (prefix-extension) wrap (2026-10-31)
+  //
+  // WHY: the wrap-layout cache above only helps an UNCHANGED paragraph.
+  // A STREAMING paragraph (the live reasoning body) changes on every
+  // delta, so the whole body was re-wrapped AND re-decoded on every
+  // paint — O(n^2) across the stream. The operator measured it: 71.8%
+  // average / 93.6% peak CPU on a thinklong stream (the per-second trace
+  // climbed 21% -> 94%), against 9.2% with the body collapsed.
+  //
+  // WHAT: when the text only GREW (the new text starts with the cached
+  // text — the streaming case) and every layout input is unchanged, the
+  // cached layout is still valid except for its LAST paragraph: a new
+  // word can re-flow that paragraph's lines. So the last paragraph is
+  // re-wrapped and the lines before it are kept as they are — O(delta)
+  // instead of O(body).
+  //
+  // ENV-GATED until the layout equality is verified live:
+  // NEXUS_INCREMENTAL_WRAP=1 enables it; unset (or 0) keeps the
+  // upstream full re-wrap.
+  std::string cache_plain_;  // the plain text the cached layout was built from
+
+  // The MEASUREMENT's own cache (the line count at the width the app
+  // pins) — separate from the render's layout cache on purpose (see
+  // line_count()).
+  std::string count_plain_;
+  size_t count_version_ = 0;
+  int count_width_ = -1;
+  int count_first_indent_ = -1;
+  int count_hang_indent_ = -1;
+  bool count_word_wrap_ = false;
+  bool count_preserve_ws_ = false;
+  int count_lines_ = 0;
+
+  /// The start of the LAST paragraph a text produced (getline
+  /// semantics: a trailing '\n' yields no extra line, so the last '\n'
+  /// that is the text's final byte does not start a paragraph).
+  static size_t last_paragraph_start(const std::string &s) {
+    for (size_t i = s.size(); i-- > 0;) {
+      if (s[i] == '\n' && i + 1 < s.size()) return i + 1;
+    }
+    return 0;
+  }
+
+  static bool incremental_wrap_enabled() {
+    static const bool enabled = [] {
+      const char *v = std::getenv("NEXUS_INCREMENTAL_WRAP");
+      return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+  }
+
+  /// The incremental layout rebuild (prefix extension). Returns false when
+  /// it does not apply — the caller then does the full rebuild.
+  ///
+  /// CORRECTNESS: the rebuilt lines must be byte-identical to what the
+  /// full re-wrap produces. The last paragraph is re-wrapped from the
+  /// SOURCE text (not from the cached lines), so the wrap sees the same
+  /// words, the same whitespace normalization and the same indent rule
+  /// (a continuation paragraph uses the hanging indent for every line —
+  /// the `first_line_uses_first_indent` flag below).
+  bool apply_incremental_layout_(const std::string &plain) {
+    // The start of the LAST paragraph the cached text produced.
+    const size_t para_start = last_paragraph_start(cache_plain_);
+    const bool para_is_first = (para_start == 0);
+
+    const std::string old_para = cache_plain_.substr(para_start);
+    const std::string new_para = plain.substr(para_start);
+    const std::vector<std::string> old_lines =
+        wrap_text_static(old_para, width, first_line_indent, hanging_indent,
+                         preserve_whitespace, para_is_first);
+    const std::vector<std::string> new_lines =
+        wrap_text_static(new_para, width, first_line_indent, hanging_indent,
+                         preserve_whitespace, para_is_first);
+
+    // The cached layout must end with that paragraph's lines — otherwise
+    // the incremental path does not apply (defensive: full rebuild).
+    if (old_lines.size() > cache_line_chars_.size()) return false;
+
+    cache_line_chars_.resize(cache_line_chars_.size() - old_lines.size());
+    for (const auto &l : new_lines)
+      cache_line_chars_.push_back(TextHelper::prepare_text_for_render(l));
+    cache_plain_ = plain;
+    ++incremental_rebuilds_;
+    return true;
+  }
+
+  /// Rebuild the layout for width `w`: the wrap, the decoded lines, the
+  /// span map and the plain chars. The render and the CALLER's height
+  /// measurement share this ONE path.
+  ///
+  /// WHY (nexus-tui patch 2026-10-31): the app measured a paragraph's
+  /// height by calling wrap_text_static() ITSELF — a SECOND full wrap of
+  /// the whole text per paint, outside this cache (the streaming
+  /// reasoning body: a full wrap of a 70KB body per delta). The
+  /// measurement now asks for the line count (line_count()), which
+  /// shares this layout — one wrap per content change, and with the
+  /// incremental path, O(delta) instead of O(body).
+  void rebuild_layout(int w) {
     const std::string &plain = text;
 
-    if (cache_version_ != content_version_ || cache_width_ != width ||
-        cache_first_indent_ != first_line_indent ||
-        cache_hang_indent_ != hanging_indent ||
-        cache_word_wrap_ != word_wrap ||
-        cache_preserve_ws_ != preserve_whitespace) {
-      ++wrap_computations_;
-      cache_version_ = content_version_;
-      cache_width_ = width;
-      cache_first_indent_ = first_line_indent;
-      cache_hang_indent_ = hanging_indent;
-      cache_word_wrap_ = word_wrap;
-      cache_preserve_ws_ = preserve_whitespace;
+    // The layout inputs, captured BEFORE the cache fields are refreshed:
+    // the incremental path needs to know that only the CONTENT changed.
+    const bool layout_same = cache_width_ == w &&
+                             cache_first_indent_ == first_line_indent &&
+                             cache_hang_indent_ == hanging_indent &&
+                             cache_word_wrap_ == word_wrap &&
+                             cache_preserve_ws_ == preserve_whitespace;
 
+    if (cache_version_ == content_version_ && layout_same) return;
+
+    ++wrap_computations_;
+    cache_version_ = content_version_;
+    cache_width_ = w;
+    cache_first_indent_ = first_line_indent;
+    cache_hang_indent_ = hanging_indent;
+    cache_word_wrap_ = word_wrap;
+    cache_preserve_ws_ = preserve_whitespace;
+
+    // THE INCREMENTAL WRAP (2026-10-31, env-gated): the text only grew
+    // and the layout inputs are unchanged -> keep the cached lines and
+    // re-wrap the last paragraph only (O(delta) instead of O(body)).
+    bool incremental = false;
+    if (incremental_wrap_enabled() && layout_same && word_wrap &&
+        !cache_plain_.empty() && plain.size() > cache_plain_.size() &&
+        plain.compare(0, cache_plain_.size(), cache_plain_) == 0) {
+      incremental = apply_incremental_layout_(plain);
+    }
+
+    if (!incremental) {
       std::vector<std::string> lines;
       if (word_wrap)
-        lines = wrap_text_static(plain, width, first_line_indent,
-                                 hanging_indent, preserve_whitespace);
+        lines = wrap_text_static(plain, w, first_line_indent, hanging_indent,
+                                 preserve_whitespace);
       else {
         std::istringstream stream(plain);
         std::string line;
@@ -3640,16 +3757,83 @@ class Paragraph : public Widget {
       cache_line_chars_.reserve(lines.size());
       for (const auto &l : lines)
         cache_line_chars_.push_back(TextHelper::prepare_text_for_render(l));
-      cache_span_map_.clear();
-      if (!styled_content.empty()) {
-        int pos = 0;
-        for (const auto &span : styled_content.spans()) {
-          cache_span_map_.push_back({pos, &span});
-          pos += (int)TextHelper::prepare_text_for_render(span.text).size();
-        }
-      }
-      cache_plain_chars_ = TextHelper::prepare_text_for_render(plain);
+      cache_plain_ = plain;
     }
+    cache_span_map_.clear();
+    if (!styled_content.empty()) {
+      int pos = 0;
+      for (const auto &span : styled_content.spans()) {
+        cache_span_map_.push_back({pos, &span});
+        pos += (int)TextHelper::prepare_text_for_render(span.text).size();
+      }
+    }
+    cache_plain_chars_ = TextHelper::prepare_text_for_render(plain);
+  }
+
+  /// The wrapped line count at width `w` — WITHOUT touching the render
+  /// layout.
+  ///
+  /// WHY A SEPARATE CACHE (nexus-tui patch 2026-10-31): the app pins a
+  /// paragraph's height by MEASURING it (at the width it pins) and the
+  /// renderer lays it out at the REALIZED width. Sharing one layout
+  /// between the two thrashes it: every paint rebuilt the layout twice
+  /// (the operator's measured regression: 61% -> 80% render CPU). So the
+  /// measurement keeps its own count cache, and the render keeps its own
+  /// layout cache.
+  ///
+  /// The count is incremental too (the streaming reasoning body's count
+  /// grows with the body): the last paragraph's line count changes, the
+  /// rest does not — O(delta) instead of a full wrap per paint.
+  int line_count(int w) {
+    const std::string &plain = text;
+    const bool same = count_width_ == w && count_word_wrap_ == word_wrap &&
+                      count_preserve_ws_ == preserve_whitespace &&
+                      count_first_indent_ == first_line_indent &&
+                      count_hang_indent_ == hanging_indent;
+    if (same && count_version_ == content_version_) return count_lines_;
+
+    int lines = 0;
+    const bool grown = same && !count_plain_.empty() &&
+                       plain.size() > count_plain_.size() &&
+                       plain.compare(0, count_plain_.size(), count_plain_) == 0;
+    if (grown && word_wrap && incremental_wrap_enabled()) {
+      const size_t para_start = last_paragraph_start(count_plain_);
+      const bool is_first = (para_start == 0);
+      const int old_lines = (int)wrap_text_static(
+                                count_plain_.substr(para_start), w,
+                                first_line_indent, hanging_indent,
+                                preserve_whitespace, is_first)
+                                .size();
+      const int new_lines = (int)wrap_text_static(
+                                plain.substr(para_start), w, first_line_indent,
+                                hanging_indent, preserve_whitespace, is_first)
+                                .size();
+      lines = count_lines_ - old_lines + new_lines;
+      if (lines < 0) lines = 0;
+    } else if (word_wrap) {
+      lines = (int)wrap_text_static(plain, w, first_line_indent,
+                                    hanging_indent, preserve_whitespace)
+                  .size();
+    } else {
+      std::istringstream stream(plain);
+      std::string line;
+      lines = 0;
+      while (std::getline(stream, line)) ++lines;
+    }
+    count_width_ = w;
+    count_version_ = content_version_;
+    count_plain_ = plain;
+    count_lines_ = lines;
+    count_word_wrap_ = word_wrap;
+    count_preserve_ws_ = preserve_whitespace;
+    count_first_indent_ = first_line_indent;
+    count_hang_indent_ = hanging_indent;
+    return lines;
+  }
+
+  void render(Buffer &buffer) override {
+    rebuild_layout(width);
+    const std::string &plain = text;
 
     const auto &lines = cache_line_chars_;
     const auto &plain_chars = cache_plain_chars_;
@@ -3665,6 +3849,15 @@ class Paragraph : public Widget {
     // character — O(spans) per char, ~16M comparisons per paint on a
     // span-heavy reasoning body (measured: 71.8% -> 60.9% render CPU).
     auto get_span_at = [&](int pos) -> const TextSpan * {
+      // BINARY SEARCH (nexus-tui patch 2026-10-31, re-applied 2026-11-14):
+      // the span map is sorted by `first`, so the span covering a position is
+      // the LAST one with `first <= pos`. The old scan walked the map
+      // BACKWARDS from the end for EVERY CHARACTER — O(spans) per char. With
+      // a 5000-span reasoning body and a 3200-char viewport that was ~16M
+      // comparisons PER PAINT: the operator's measured 90% render CPU on a
+      // thinklong stream (the per-thread split: main 1086 ticks vs worker 47
+      // — 95% of the CPU was the render thread). The fork's own
+      // 2026-11-01 patch measured the same win (71.8% -> 60.9%).
       size_t lo = 0;
       size_t hi = span_map.size();
       while (lo < hi) {
@@ -3674,7 +3867,7 @@ class Paragraph : public Widget {
         else
           hi = mid;
       }
-      if (lo == 0) return nullptr;
+      if (lo == 0) return nullptr;  // before the first span
       return span_map[lo - 1].second;
     };
 
@@ -3861,11 +4054,20 @@ class Paragraph : public Widget {
     selection_state_.end = e;
   }
 
+  /// Wrap `input` into lines.
+  ///
+  /// `first_line_uses_first_indent` (nexus-tui patch 2026-10-31, the
+  /// incremental wrap): false = the input CONTINUES an earlier paragraph,
+  /// so every line — including the first — uses the hanging indent.
+  /// The incremental rebuild re-wraps the last paragraph of a growing
+  /// text on its own, and that paragraph is a continuation paragraph
+  /// unless it is the text's first.
   static std::vector<std::string> wrap_text_static(const std::string &input,
                                                    int max_width,
                                                    int first_indent,
                                                    int hang_indent,
-                                                   bool preserve_ws = false) {
+                                                   bool preserve_ws = false,
+                                                   bool first_line_uses_first_indent = true) {
     std::vector<std::string> result;
     int first_width = max_width - first_indent;
     int other_width = max_width - hang_indent;
@@ -3893,7 +4095,9 @@ class Paragraph : public Widget {
         }
 
         std::string current_line;
-        int current_width = result.empty() ? first_width : other_width;
+        int current_width =
+            (first_line_uses_first_indent && result.empty()) ? first_width
+                                                            : other_width;
         for (const auto &w : words) {
           if (current_line.empty())
             current_line = w;
@@ -3961,7 +4165,9 @@ class Paragraph : public Widget {
 
         /* Rebuild lines preserving original whitespace between words */
         std::string current_line;
-        int current_width = result.empty() ? first_width : other_width;
+        int current_width =
+            (first_line_uses_first_indent && result.empty()) ? first_width
+                                                            : other_width;
         for (int wi = 0; wi < static_cast<int>(words.size()); ++wi) {
           const auto &w = words[wi].word;
           const auto &ws = words[wi].ws;

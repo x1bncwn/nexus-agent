@@ -92,6 +92,7 @@ add_executable(nexus-agent
   src/core/build_request_body.cpp
   src/core/model_catalog.cpp
   src/core/context_manager.cpp
+  src/core/memory_capture.cpp
   src/core/session_projection.cpp
   src/core/session_export.cpp
   src/core/tool_validator.cpp

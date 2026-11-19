@@ -75,6 +75,13 @@ struct LlamaConfig {
   // window and, with a large output budget, would have halved the usable
   // window.
   long long reservedContextTokens = 0;
+  // The memory CAPTURE (the 2026-11-16 memory system redesign, phase 4 ✓):
+  // the distiller thread that turns the finished turns into durable memory
+  // records ✓. ON by default ✓ (the spec ✓) — the operator turns it OFF
+  // with `inference.memory_capture: false` ✓ when the extra LLM call is
+  // not wanted ✓ (the capture's trigger is ≥5K tokens of growth AND 3 tool
+  // calls ✓ — see memory_capture.h ✓).
+  bool memoryCapture = true;
   // Stream the main tool-loop requests over SSE (deltas → the UI's live
   // thinking/reply blocks). Requests carry stream:true ONLY when this is set
   // — operators opt in per config (`inference.stream`), so providers without
@@ -129,7 +136,28 @@ public:
   // returns the raw assistant content. Used by context compaction to produce
   // a plain-prose summary of overflowing history. Reuses performWithRotation
   // so 429/5xx + provider rotation apply. Kept off the sync generate() path.
-  std::string generateRaw(const std::string& prompt);
+  //
+  // THE SYSTEM PROMPT IS THE CALLER'S ✓ (2026-11-18 ✓ — the live run ✓):
+  // the default is the compaction's neutral "plain prose, no JSON" prompt ✓
+  // — but a caller with a DIFFERENT contract ✓ (the memory distiller ✓ —
+  // its JSON array ✓) MUST pass its own ✓: the system prompt outranks the
+  // user message ✓, so the shared default made the distiller answer with
+  // prose ✓ and the schema gate dropped the span ✓ (the live NIM run ✓ —
+  // a false green against the fake server ✓, which ignores the system
+  // prompt ✓). An empty `systemPrompt` keeps the default ✓.
+  //
+  // THE ROLE ✓ (2026-11-18 ✓ — the live distiller ✓): a non-empty `role`
+  // dispatches the call to the providers RESERVED for that role ✓ (the
+  // qt-irc-test port ✓ — the bot's clients.json provider blocks carry a
+  // `role` tag ✓) instead of the general chat pool ✓. The memory distiller
+  // asks for "distill" ✓ — the operator dedicates a fast, thinking-off
+  // endpoint to it there ✓ (live: the general pool's `reasoning_effort:
+  // "max"` made the distiller reason for MINUTES ✓ and the 300s raw-call
+  // budget expired before the first token ✓). A role with NO provider is an
+  // HONEST error ✓ — the call never silently borrows the chat rotation ✓.
+  std::string generateRaw(const std::string& prompt,
+                          const std::string& systemPrompt = std::string(),
+                          const std::string& role = std::string());
 
   void setSessionId(const std::string& sessionId) { currentSessionId_ = sessionId; }
   void setContextManager(std::shared_ptr<ContextManager> mgr) { ctxManager_ = mgr; }
@@ -572,6 +600,10 @@ private:
   /// ✓) echoes its LABEL — the environment speaking, NOT the operator's
   /// steer ✓ (the operator's steers keep the steer wording ✓).
   void emitSteerEcho(const SteerEntry& entry);
+  /// The same echo for a COALESCED group (consecutive operator steers
+  /// merged into one user message — the echo carries the merged text).
+  void emitSteerEcho(bool notice, const std::string& label,
+                     const std::string& text);
 
   // Cancel flag is in the public block above.
 
@@ -615,6 +647,14 @@ private:
                   const std::string& sessionId = std::string(),
                   const std::string& model = std::string());
 
+  /// THE USAGE SNAPSHOT PERSISTENCE (the gauge's durable twin ✓): the
+  /// per-session usage KV ✓ — written after every request's usage ✓ AND
+  /// after every compaction ✓ (the compaction lowers the peak ✓ — the
+  /// snapshot must follow ✓, or a restart seeds the pre-compaction peak ✓).
+  ///
+  /// THE CALLER HOLDS mutex_ ✓ (a nested lock would deadlock ✓).
+  void persistUsageSnapshot(const std::string& sessionId);
+
   // The compaction trigger's occupancy floor for this session: the
   // provider's measured prompt count + the rows appended since the
   // measurement's anchor (see measuredOccupancy()). -1 = no usable
@@ -631,8 +671,15 @@ private:
   // blanks dropped, active key first). Caller holds mutex_.
   void rebuildKeyPool();
 
-  // Shared helper: one-shot raw LLM call over the main provider pool.
-  std::string doRawGenerate(const std::string& prompt);
+  // Shared helper: one-shot raw LLM call over a provider pool. `altRotator`
+  // — when set, the call runs on THAT pool (the role-dispatched pool — the
+  // qt-irc-test port: the bot's generateDistill hands performWithRotation a
+  // role-filtered rotator and the global one stays untouched, so a
+  // background distill call never disturbs the chat rotation's round-robin).
+  // Null = the general chat pool.
+  std::string doRawGenerate(const std::string& prompt,
+                            const std::string& systemPrompt = std::string(),
+                            const ApiKeyRotator* altRotator = nullptr);
 
   // Perform one HTTP request through the rotator-driven 429/5xx retry
   // policy. Unlike the old (curl, body) signature, this takes the request
@@ -674,7 +721,8 @@ private:
                                   const Json::Value& tools,
                                   const Json::Value& responseFormat,
                                   bool sendToolChoice,
-                                  bool stream = false);
+                                  bool stream = false,
+                                  const ApiKeyRotator* altRotator = nullptr);
 
   // === Async multi-handle state machine (spec §2.2, §3) ============
   //
@@ -984,6 +1032,26 @@ private:
   /// Worker-thread only (it runs on the dispatch loop's thread). Returns
   /// true when the request's shape changed.
   bool compactIfNeeded(InflightRequest& req);
+
+ public:
+  /// THE FORCED COMPACTION (the /compact verb ✓): the same fold-based
+  /// compaction ✓ — the ceiling check is BYPASSED ✓ (the operator pays
+  /// the round-trip on purpose ✓).
+  ///
+  /// ONE implementation ✓: the verb and the request-build gate share the
+  /// core ✓ (the legacy path — the conversation_history rows + the
+  /// `compactions` table — is gone ✓: it read a table nothing writes
+  /// anymore ✓, so /compact always said "nothing to compact yet" ✓).
+  /// Returns false when there was nothing to compact ✓.
+  ///
+  /// Worker-thread only ✓ (the summarizer is a nested LLM round-trip ✓).
+  bool compactNow(const std::string& sessionId);
+
+ private:
+  /// The compaction core (the fold ✓ + the span ✓ + the summarizer ✓ +
+  /// the bracket + the replacement ✓). `force` bypasses the ceiling ✓.
+  bool compactSurface(const std::string& sessionId, long long window,
+                      int& attempts, long long compactionId, bool force);
 
   /**
    * Append one typed event to a session's log (Phase 2).

@@ -597,6 +597,49 @@ static void test_output_budget_clamp() {
   CHECK_EQ(nexus::clampOutputBudget(0, 262144, 100), 0);
 }
 
+// THINKING OFF ⇒ NO REASONING KNOBS (2026-11-18 — the live distiller).
+// A provider with `disable_thinking: true` must NOT ship `reasoning_effort`
+// NOR a reasoning budget: the two contradict each other ("reason as hard as
+// you can" + "do not think"), and the distiller's provider block inherits
+// the rotation-wide `reasoning_effort: "max"` unless the body suppresses it.
+// LIVE EVIDENCE (2026-11-18, NIM): the thinking model needs ~78s to answer
+// "OK" even with enable_thinking=false (and ~3m20s with reasoning on) — the
+// distiller's 300s raw-call budget is barely enough, so the reason knobs must
+// not survive a thinking-off provider. The bot's distill provider ships
+// neither (qt-irc-test's build_request_body.cpp has no reasoning_effort at
+// all).
+static void test_disable_thinking_suppresses_reasoning_knobs() {
+  auto p = defaultProvider();
+  p.disableThinking = true;
+  p.reasoningEffort = "max";
+  p.sendReasoningBudget = true;
+  p.reasoningBudgetTokens = 16384;
+  p.reasoningBudgetParam = "reasoning_budget";
+  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                            Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(req.isMember("chat_template_kwargs"));
+  CHECK_EQ(req["chat_template_kwargs"]["enable_thinking"].asBool(), false);
+  CHECK(!req.isMember("reasoning_effort"));
+  CHECK(!req.isMember("reasoning_budget"));
+  // The DOTTED budget path must not leak either (it nests under
+  // chat_template_kwargs — the same object enable_thinking created).
+  p.reasoningBudgetParam = "chat_template_kwargs.thinking_budget";
+  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+                                Json::Value{}, /*sendToolChoice=*/false);
+  CHECK(!req["chat_template_kwargs"].isMember("thinking_budget"));
+  // REGRESSION GUARD: thinking ON keeps the knobs exactly as before — the
+  // suppression is scoped to the thinking-off provider, not a global change.
+  auto q = defaultProvider();
+  q.reasoningEffort = "max";
+  q.sendReasoningBudget = true;
+  q.reasoningBudgetTokens = 16384;
+  q.reasoningBudgetParam = "reasoning_budget";
+  req = nexus::buildRequestBody(q, sampleMessages(), Json::Value{},
+                                Json::Value{}, /*sendToolChoice=*/false);
+  CHECK_EQ(req["reasoning_effort"].asString(), std::string("max"));
+  CHECK_EQ(req["reasoning_budget"].asInt64(), 16384);
+}
+
 int main() {
   test_default_provider_emits_all_fields();
   test_send_tool_choice_ignored_no_field_emitted();
@@ -631,6 +674,7 @@ int main() {
   test_reasoning_knobs();
   test_clear_thinking();
   test_output_budget_clamp();
+  test_disable_thinking_suppresses_reasoning_knobs();
 
   if (g_failures == 0) {
     std::printf("ALL BUILD-REQUEST-BODY TESTS PASSED\n");

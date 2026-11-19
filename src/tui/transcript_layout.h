@@ -1,0 +1,361 @@
+// The transcript's ROW LAYOUT pieces (the 2026-11-16 child-lane parity,
+// plan task 5) — the pure functions the row-producing painters share.
+//
+// "One renderer, many targets": the main transcript and every child lane
+// paint their rows through the SAME code ✓, so the shapes those rows take
+// (the arg marquee, the result body's collapsed/expanded text, the
+// thinking headers) live here — header-only ✓ — and a test can pin them
+// WITHOUT a terminal ✓ (the parity contract ✓).
+//
+// The pieces take their INPUTS as values ✓ (never a widget, never a
+// target, never an AgentEvent ✓) — so the header stays independent of
+// the Agent ✓ and of the TUI's widget tree ✓.
+#ifndef NEXUS_TRANSCRIPT_LAYOUT_H
+#define NEXUS_TRANSCRIPT_LAYOUT_H
+
+#include <cstdio>
+#include <sstream>
+#include <string>
+#include <utility>
+
+#include <json/json.h>
+#include <nexus_tui.hpp>
+
+#include "tui/mini_highlight.h"
+#include "tui/theme.h"
+
+namespace nexus {
+
+// The vendored TUI's types (nexustui ✓ — the nexus:: aliases in
+// mini_highlight.h/theme.h do the same ✓).
+using nexustui::Color;
+using nexustui::StyledText;
+
+/// The compact number form ("1.2K", "340") — the live header's token
+/// gauge ✓ (the bytes/4 estimate ✓).
+inline std::string prettyCount(long long n) {
+  if (n < 1000) return std::to_string(n);
+  if (n < 1000000) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%.1fK", n / 1000.0);
+    return std::string(buf);
+  }
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "%.1fM", n / 1000000.0);
+  return std::string(buf);
+}
+
+/// opencode duration (util/locale.ts): 999ms -> "999ms", 61_000 ->
+/// "1m 1s". Exact thresholds below.
+inline std::string opencodeDuration(float sec) {
+  long long ms = (long long)(sec * 1000.0f);
+  if (ms < 1000) return std::to_string(ms) + "ms";
+  if (ms < 60000) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%.1fs", ms / 1000.0);
+    return std::string(buf);
+  }
+  if (ms < 3600000) {
+    long long m = ms / 60000, r = (ms % 60000) / 1000;
+    return std::to_string(m) + "m " + std::to_string(r) + "s";
+  }
+  long long h = ms / 3600000, r = (ms % 3600000) / 60000;
+  return std::to_string(h) + "h " + std::to_string(r) + "m";
+}
+
+/// The spinner frames (the live thinking header's icon ✓).
+inline const char* brailleFrame(int frame) {
+  static const char* kFrames[] = {"⠋", "⠙", "⠹", "⠸", "⠼",
+                                  "⠴", "⠦", "⠧", "⠇", "⠏"};
+  return kFrames[((frame % 10) + 10) % 10];
+}
+
+/// The live thinking header — opencode's ReasoningHeader: the animated
+/// icon + "Thinking"/"Thinking: <title> · <N> tok" ✓.
+inline std::pair<std::string, std::string> buildThinkHeaderLive(
+    const std::string& title, long long tok, int frame) {
+  const std::string gauge = " · " + prettyCount(tok) + " tok";
+  const std::string icon = brailleFrame(frame);
+  const std::string label = title.empty() ? "Thinking" + gauge
+                                          : "Thinking: " + title + gauge;
+  return {icon + " ", label};
+}
+
+/// The settled thinking header — "+ Thought: <title> · <duration>"
+/// (collapsed) / "- Thought: ..." (expanded) ✓. A NEGATIVE duration means
+/// UNKNOWN ✓ (a legacy pre-dur row ✓) — the timer is omitted ✓ rather
+/// than painting a fake 0ms ✓.
+inline std::string buildThinkHeaderDone(const std::string& title, float sec,
+                                        bool open) {
+  const std::string out = open ? "∴ - Thought" : "∴ + Thought";
+  std::string detail;
+  if (!title.empty()) detail = title;
+  if (sec >= 0) {
+    const std::string dur = opencodeDuration(sec);
+    detail = detail.empty() ? dur : detail + " · " + dur;
+  }
+  return detail.empty() ? out : out + ": " + detail;
+}
+
+/// The tool call row's ARG MARQUEE ✓ — the ONE identifying field per tool
+/// ✓ (the shell's command ✓, the file's path ✓ …). A shape the marquee
+/// doesn't render shows as BARE "name" ✓ (the live report ✓).
+///
+/// BYTE-IDENTICAL with the pre-extraction implementation ✓ (the main's
+/// rendering must not change ✓ — this is the SAME code, moved ✓).
+inline std::string toolArgMarquee(const std::string& name,
+                                  const std::string& argsJson) {
+    auto oneLine = [](std::string s, size_t cap) {
+      for (auto& ch : s)
+        if (ch == '\n') ch = ' ';
+      return s.size() > cap ? s.substr(0, cap) + "…" : s;
+    };
+    Json::Value a;
+    {
+      Json::CharReaderBuilder rb;
+      std::istringstream is(argsJson);
+      std::string errs;
+      if (!Json::parseFromStream(rb, is, &a, nullptr)) {
+        return oneLine(argsJson, 100);
+      }
+    }
+    if (name == "shell") {
+      // Cover the SCHEMA's declared shapes (tools.json): bin+args (one
+      // command), pipeline (unix |), sequence (unix &&). A shape the
+      // marquee doesn't render shows as BARE "shell" — the live report.
+      auto stageJoin = [](const Json::Value& stages,
+                         const char* sep) -> std::string {
+        std::string s;
+        bool firstStage = true;
+        for (const auto& st : stages) {
+          if (!st.isArray()) continue;
+          if (!firstStage) s += sep;
+          firstStage = false;
+          bool firstWord = true;
+          for (const auto& w : st) {
+            if (!firstWord) s += " ";
+            firstWord = false;
+            s += w.asString();
+          }
+        }
+        return s;
+      };
+      std::string cmd;
+      if (a.isMember("pipeline") && a["pipeline"].isArray())
+        cmd = stageJoin(a["pipeline"], " | ");
+      else if (a.isMember("sequence") && a["sequence"].isArray())
+        cmd = stageJoin(a["sequence"], " && ");
+      else {
+        cmd = a.get("bin", "").asString();
+        if (a.isMember("args") && a["args"].isArray())
+          for (const auto& av : a["args"]) cmd += " " + av.asString();
+      }
+      return oneLine(cmd, 100);
+    }
+    if (name == "read_file" || name == "write_file" || name == "edit_file") {
+      std::string s = a.get("path", "").asString();
+      if (name == "write_file" && a.isMember("content"))
+        s += " (" + std::to_string(a["content"].asString().size()) + " bytes)";
+      if (name == "edit_file") {
+        s += " (" + std::to_string(a.isMember("edits") &&
+                                           a["edits"].isArray()
+                                       ? a["edits"].size()
+                                       : 1) +
+             " edit(s))";
+      }
+      return s;
+    }
+    if (name == "glob" || name == "grep")
+      return oneLine(a.get("pattern", "").asString(), 100);
+    if (name == "web_search")
+      return oneLine(a.get("query", "").asString(), 100);
+    if (name == "remember")
+      return oneLine(a.get("key", "").asString(), 60);
+    if (name == "ask_user")
+      return oneLine(a.get("question", "").asString(), 100);
+    if (name == "think" || name == "todo") return std::string();
+    // Unknown tool: compact single-line dump.
+    return oneLine(argsJson, 100);
+}
+
+/// The tool RESULT's collapsed preview ✓ — the parsed preview text ✓, the
+/// hidden-line count ✓, the note ✓ and the error flag ✓.
+struct ResultPreview {
+  std::string text;   ///< the collapsed body ✓
+  int hidden = 0;     ///< the lines the fold hides ✓
+  std::string note;   ///< the stderr note ✓
+  bool error = false; ///< the result failed ✓
+};
+
+inline ResultPreview toolResultPreview(const std::string& toolResult,
+                                       bool isError) {
+  const size_t kLines = 3;
+  const size_t kLineCap = 200;
+  ResultPreview out;
+  std::string body = toolResult;
+  out.error = isError;
+  Json::Value r;
+  bool parsed = false;
+  {
+    Json::CharReaderBuilder rb;
+    std::istringstream is(toolResult);
+    if (Json::parseFromStream(rb, is, &r, nullptr)) parsed = r.isObject();
+  }
+  if (parsed && r.get("background", false).asBool() &&
+      r.isMember("message") && r["message"].isString()) {
+    // THE BACKGROUND LAUNCH ENVELOPE ✓: the human message rides in the
+    // envelope's "message" field ✓ (the pane shows it ✓ — the raw JSON
+    // would be noise ✓).
+    body = r["message"].asString();
+  }
+  if (parsed && r.isMember("stdout")) {
+    // shell shape: {exit_code, stdout, stderr, ...}
+    const long long exitCode = r.get("exit_code", 0).asInt64();
+    if (exitCode != 0) out.error = true;
+    std::string stdoutText = r.get("stdout", "").asString();
+    std::string stderrText = r.get("stderr", "").asString();
+    body = stdoutText.empty() ? std::string() : stdoutText;
+    while (!body.empty() && body.back() == '\n') body.pop_back();
+    if (!stderrText.empty()) {
+      std::string flat = stderrText;
+      for (auto& ch : flat)
+        if (ch == '\n') ch = ' ';
+      if (flat.size() > 120) flat = flat.substr(0, 120) + "…";
+      out.note = "stderr: " + flat;
+    }
+  }
+  // The fold: the first kLines lines ✓ (the rest are counted ✓).
+  std::vector<std::string> lines;
+  {
+    std::istringstream is(body);
+    std::string line;
+    while (std::getline(is, line)) lines.push_back(line);
+  }
+  if (lines.empty() && !body.empty()) lines.push_back(body);
+  std::string shown;
+  for (size_t i = 0; i < lines.size() && i < kLines; ++i) {
+    if (i) shown += "\n";
+    shown += lines[i].size() > kLineCap ? lines[i].substr(0, kLineCap) + "…"
+                                       : lines[i];
+  }
+  out.text = shown;
+  out.hidden = (int)(lines.size() > kLines ? lines.size() - kLines : 0);
+  return out;
+}
+
+/// The result row's BODY ✓ — the collapsed fold ("… +N more lines (click
+/// to expand)") ✓, the expanded form ("(click to collapse)") ✓, the
+/// diff colouring for edit_file ✓ and the "(no output)"/"(error)" forms ✓.
+/// The lane and the main paint the SAME body ✓ (the parity ✓).
+inline StyledText buildResultBody(const std::string& toolName,
+                                  const std::string& toolResult,
+                                  bool isError, bool expanded,
+                                  const std::string& settledLine) {
+  const auto& theme = Theme::current();
+  const MiniTheme miniTheme;  // the callable theme factory ✓
+  // THE SETTLED ROW ✓: a background job that finished flips its launch
+  // row to "background job <id> — <status>" ✓ — the completion stays
+  // attached to its own job ✓.
+  if (!settledLine.empty()) {
+    StyledText st;
+    st.colored(settledLine, theme.secondary);
+    return st;
+  }
+  const ResultPreview pv = toolResultPreview(toolResult, isError);
+  StyledText st;
+  std::string expandedText = toolResult;
+  if (expanded) {
+    // Shell-shaped results: expanded shows the PARSED stdout, not the raw
+    // JSON envelope (the collapsed preview parses; the expanded state must
+    // not regress to {"exit_code":0,...} soup).
+    Json::Value r;
+    Json::CharReaderBuilder rb;
+    std::istringstream is(toolResult);
+    if (Json::parseFromStream(rb, is, &r, nullptr) && r.isObject()) {
+      if (r.isMember("stdout")) {
+        std::string out = r.get("stdout", "").asString();
+        while (!out.empty() && out.back() == '\n') out.pop_back();
+        expandedText = out;
+      } else if (r.get("background", false).asBool() &&
+                 r.isMember("message") && r["message"].isString()) {
+        // THE BACKGROUND LAUNCH ENVELOPE ✓: the expanded view shows the
+        // launch MESSAGE ✓ — the collapsed view already parses it ✓ (the
+        // two views must agree ✓).
+        expandedText = r["message"].asString();
+      }
+    }
+  }
+  const std::string& text = expanded ? expandedText : pv.text;
+  const std::string& note2 = expanded ? std::string() : pv.note;
+  const int hidden2 = expanded ? 0 : pv.hidden;
+  const bool isDiff = toolName == "edit_file" && !pv.error &&
+                      text.find('\n') != std::string::npos;
+  const Color bodyC = pv.error ? theme.error : theme.secondary;
+  if (text.empty() && note2.empty())
+    st.colored(pv.error ? "(error)" : "(no output)", theme.input_placeholder);
+  if (!text.empty()) {
+    if (isDiff) {
+      // First line is the "Edited path (N replaced)" summary; the rest are
+      // diff lines → MiniHighlight's diff role colors.
+      const size_t nl = text.find('\n');
+      st.colored(text.substr(0, nl), bodyC);
+      st.colored("\n", bodyC);
+      appendSpans(st, highlightCode(text.substr(nl + 1), "diff", miniTheme,
+                                     nullptr, 1.0));
+    } else {
+      st.colored(text, bodyC);
+    }
+  }
+  if (!note2.empty())
+    st.colored(std::string(text.empty() ? "" : "\n  ") + note2,
+                pv.error ? theme.error : theme.input_placeholder);
+  if (hidden2 > 0)
+    st.colored("\n  … +" + std::to_string(hidden2) +
+                   " more lines (click to expand)",
+               theme.input_placeholder);
+  else if (expanded)
+    st.colored("\n  (click to collapse)", theme.input_placeholder);
+  return st;
+}
+
+/// THE LANE'S LIVE WINDOW (the 2026-11-16 parity phase 6 ✓): the lane
+/// renders the TAIL of its stream ✓ — a RENDERING WINDOW over the SHARED
+/// painter ✓ (never a second renderer ✓ — the spec §5 ✓). The window lives
+/// in the DATA ✓ (the text handed to the shared painter ✓), so the main's
+/// and the lane's rendering stay ONE code path ✓.
+///
+/// WHY (the operator's probe ✓): the lane's live body re-wraps per layout ✓
+/// — a 16 KiB tail is ~400 lines ✓ → 7.9 ms per layout ✓ → 427 s over
+/// 54191 layouts ✓ (the two-subagents → 45%-CPU report ✓). The window is
+/// bounded in ROWS and BYTES ✓ so a delta's render is O(window) ✓ ✓.
+///
+/// The cut lands on a UTF-8 boundary ✓ (a split glyph would render as
+/// garbage ✓ — the shell tool's rule ✓).
+inline std::string laneLiveWindow(const std::string& buf, std::size_t maxBytes,
+                                  int maxLines) {
+  // THE ROW BOUND ✓ (the last `maxLines` lines ✓ — the newest text ✓).
+  std::size_t start = 0;
+  if (maxLines > 0) {
+    int lines = 1;
+    for (std::size_t i = buf.size(); i > 0; --i) {
+      if (buf[i - 1] != '\n') continue;
+      if (++lines > maxLines) {
+        start = i;
+        break;
+      }
+    }
+  }
+  // THE BYTE BOUND ✓ (the last resort ✓).
+  if (buf.size() - start > maxBytes) start = buf.size() - maxBytes;
+  // NOTHING WAS CUT ✓ → the text passes through untouched ✓ (no marker ✓).
+  if (start == 0) return buf;
+  // UTF-8: back up to a lead byte ✓ (a continuation byte is 10xxxxxx ✓).
+  while (start < buf.size() &&
+         (static_cast<unsigned char>(buf[start]) & 0xC0) == 0x80)
+    ++start;
+  return "…[earlier text hidden]\n" + buf.substr(start);
+}
+
+}  // namespace nexus
+
+#endif  // NEXUS_TRANSCRIPT_LAYOUT_H

@@ -4,7 +4,10 @@
 // (echo / sleep / sh -c) — no network, no TUI.
 
 #include "tools/job_registry.h"
+#include "tools/child_exit_fd.h"
 
+#include <poll.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -351,6 +354,57 @@ void test_kill_all_teardown() {
     assert(v.status == JobStatus::Killed || v.status == JobStatus::Completed);
 }
 
+// The job's capture pipes reach EOF a moment BEFORE the child becomes
+// reapable (the child's fds close in exit_files(), the zombie appears a
+// moment later). The actor's single wait multiplexes the registry's fds, so
+// the registry MUST expose a CHILD-EXIT notification fd — otherwise the job
+// has no fd left to wake the wait on and the settle notice can be delayed
+// by the whole wait budget (2026-11-15).
+//
+// The check is behavioural: after the pipes EOF, the wait set must still
+// hold an fd that becomes READABLE when the child exits.
+void test_exit_notification_fd() {
+  // pidfd needs Linux >= 5.3; on an older kernel there is no exit
+  // notification and the case does not apply.
+  pid_t probe = fork();
+  if (probe == 0) _exit(0);
+  const int probeFd = nexus::openChildExitFd(probe);
+  int pst = 0;
+  waitpid(probe, &pst, 0);
+  if (probeFd < 0) return;
+  close(probeFd);
+
+  JobRegistry reg;
+  reg.setOwnerSession("s1");
+  std::string err;
+  // The child closes stdout+stderr at once and exits a moment later.
+  JobId id = reg.startShellJob(
+      argv1("sh", "-c", "exec 1>&- 2>&-; sleep 0.3; exit 0"), "", err);
+  assert(!id.empty());
+
+  // Pump until the capture pipes have EOF'd and been closed.
+  std::vector<int> fds;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  for (;;) {
+    reg.pump();
+    fds.clear();
+    reg.collectWaitFds(fds);
+    if (fds.size() == 1) break;  // only the exit notification is left
+    assert(std::chrono::steady_clock::now() < deadline && "pipes never EOF");
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  // The exit notification must become readable when the child exits.
+  struct pollfd pfd{fds[0], POLLIN, 0};
+  const int pret = poll(&pfd, 1, 1500);
+  assert(pret == 1 && "the exit notification must fire when the child exits");
+
+  pumpUntilIdle(reg);
+  JobRead rd;
+  assert(reg.readJob("s1", id, rd, err));
+  assert(rd.job.status == JobStatus::Completed);
+  assert(rd.job.detail == "exit code: 0");
+}
+
 }  // namespace
 
 int main() {
@@ -365,6 +419,7 @@ int main() {
   test_wait_timeout_keeps_running();
   test_admission_cap();
   test_kill_all_teardown();
+  test_exit_notification_fd();
   std::printf("job_registry: all passed\n");
   return 0;
 }

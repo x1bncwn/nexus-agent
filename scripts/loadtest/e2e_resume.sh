@@ -63,7 +63,23 @@ fi
 $T kill-server 2>/dev/null
 $T new-session -d -s nexus-res -x 100 -y 30 \
   "./build/nexus-agent --config scripts/loadtest/config.manual.json"
-sleep 2
+# READINESS POLL (the same shape as e2e_subagent_lane2.sh): the startup
+# costs ~14s (the model-catalog refresh + the tool dlopen wave) — a fixed
+# sleep sent the prompt into a window that was not ready yet and the keys
+# were lost (the round-A pane showed the banner only).
+ready=0; i=0
+while [ "$i" -lt 90 ]; do
+  if $T capture-pane -p -t nexus-res 2>/dev/null | grep -q "nexus-agent ready"; then
+    ready=1; break
+  fi
+  sleep 1; i=$((i+1))
+done
+if [ "$ready" -ne 1 ]; then
+  echo "FAIL: the app never painted (not ready after 90s) — aborting."
+  $T kill-server 2>/dev/null
+  kill "$srv" 2>/dev/null
+  exit 1
+fi
 $T send-keys -t nexus-res hello Enter
 wait_idle nexus-res 40 || echo "WARN: round A never went idle (continuing)"
 sleep 1
@@ -75,7 +91,20 @@ $T kill-server 2>/dev/null
 echo "===== ROUND B: --resume ====="
 $T new-session -d -s nexus-res -x 100 -y 30 \
   "./build/nexus-agent --config scripts/loadtest/config.manual.json --resume"
-sleep 4
+# READINESS POLL (the same shape as round A).
+ready=0; i=0
+while [ "$i" -lt 90 ]; do
+  if $T capture-pane -p -t nexus-res 2>/dev/null | grep -q "nexus-agent ready"; then
+    ready=1; break
+  fi
+  sleep 1; i=$((i+1))
+done
+if [ "$ready" -ne 1 ]; then
+  echo "FAIL: the resumed app never painted (not ready after 90s) — aborting."
+  $T kill-server 2>/dev/null
+  kill "$srv" 2>/dev/null
+  exit 1
+fi
 $T capture-pane -p -S -80 -t nexus-res > "$OUT/resume-pane-B.txt"
 $T kill-server 2>/dev/null
 kill "$srv" 2>/dev/null

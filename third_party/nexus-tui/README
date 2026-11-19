@@ -113,9 +113,30 @@ an operator ruling (it would be a new patch (8), not a restoration).
     reasoning body. The result is identical — the span covering a position is
     the LAST one with `first <= pos`, which is exactly what the backwards
     scan returned, and `nullptr` before the first span. Measured on the
-    operator's thinklong stream: render CPU 71.8% -> 60.9% (the only win
-    from the reverted 2026-10-31 incremental-wrap attempt; that attempt's
-    other changes — the incremental wrap, the shared layout/line_count and
-    the App frame budget — produced NO measurable benefit and stay reverted).
+    operator's thinklong stream: render CPU 71.8% -> 60.9%.
     Pinned by tests/test_wrap_spans.cpp case 7 (200 single-char spans, every
     painted cell must carry its own span's color).
+
+11. (2026-11-15, RE-APPLIED, THEN TRIMMED) The INCREMENTAL (prefix-extension)
+    wrap — the 2026-10-31 attempt, reverted then, is back. The revert's
+    reason ("produced NO measurable benefit") was measured on the 2026-10-31
+    workload; the operator's 2026-11-14 probe shows exactly the case it
+    targets: formatAll_layout = 427 s over 54191 layouts (7.9 ms per layout)
+    and lane_think_render = 115 s over 45087 calls — the unchanged text of a
+    live paragraph was re-wrapped and re-rendered on every frame, while the
+    app laid out on EVERY event (~107 layouts/s).
+    - the INCREMENTAL WRAP: when the text only GREW (the streaming case ✓)
+      and the layout inputs are unchanged, the cached layout stays valid
+      except for its LAST paragraph ✓ — the new word can re-flow that one ✓
+      — so the lines before it are kept ✓ (O(delta) ✓, not O(body) ✓).
+      ENV-GATED: NEXUS_INCREMENTAL_WRAP=1 enables it ✓ (unset/0 keeps
+      upstream's full re-wrap ✓) — the layout-equality oracle is
+      tests/test_wrap_spans.cpp ✓.
+    The APP FRAME BUDGET that shipped with it was REMOVED again the same day
+    (2026-11-15, operator ruling: "WE DO NOT LIKE FRAME BUDGET AT ALL"). The
+    budget coalesced the render into ~30fps windows — it HIDES latency
+    instead of removing work, and it fights the streaming contract (the
+    live body must paint as it arrives). The measured win came from the
+    INCREMENTAL WRAP half, which stays.
+    Pinned by tests/test_wrap_spans.cpp (the layout equality ✓) and
+    tests/test_clickable_paragraph.cpp ✓.

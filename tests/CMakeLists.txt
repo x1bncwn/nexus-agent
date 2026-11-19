@@ -7,7 +7,10 @@ enable_testing()
 add_executable(test_context_manager EXCLUDE_FROM_ALL test_context_manager.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_context_manager PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_context_manager PRIVATE SQLite::SQLite3)
+# jsoncpp ✓ — context_manager.cpp parses the typed event payloads ✓ (the
+# checkpoint summary ✓ — the 2026-11-16 seed handoff ✓).
+target_link_libraries(test_context_manager PRIVATE jsoncpp_lib SQLite::SQLite3
+                               OpenSSL::Crypto)
 
 add_test(NAME context_manager COMMAND test_context_manager)
 
@@ -37,7 +40,8 @@ add_dependencies(test_tools tool_shell tool_read_file tool_write_file
 target_include_directories(test_tools PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_tools PRIVATE
   NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_tools PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl)
+target_link_libraries(test_tools PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl
+                       OpenSSL::Crypto)
 # The shell plugin resolves JobRegistry host symbols at call time under
 # RTLD_LAZY — test_tools must export them (the bg-launch contract pin).
 set_target_properties(test_tools PROPERTIES ENABLE_EXPORTS ON)
@@ -144,7 +148,8 @@ add_test(NAME session_export COMMAND test_session_export)
 add_executable(test_session_registry EXCLUDE_FROM_ALL test_session_registry.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_session_registry PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_session_registry PRIVATE jsoncpp_lib SQLite::SQLite3)
+target_link_libraries(test_session_registry PRIVATE jsoncpp_lib SQLite::SQLite3
+                               OpenSSL::Crypto)
 add_test(NAME session_registry COMMAND test_session_registry)
 
 add_executable(test_session_fold EXCLUDE_FROM_ALL test_session_fold.cpp)
@@ -157,7 +162,9 @@ add_test(NAME session_fold COMMAND test_session_fold)
 add_executable(test_transcript_events EXCLUDE_FROM_ALL test_transcript_events.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_transcript_events PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_transcript_events PRIVATE SQLite::SQLite3)
+# jsoncpp ✓ — context_manager.cpp parses the typed event payloads ✓.
+target_link_libraries(test_transcript_events PRIVATE jsoncpp_lib SQLite::SQLite3
+                                 OpenSSL::Crypto)
 add_test(NAME transcript_events COMMAND test_transcript_events)
 
 # Compactions store: append-only per-session checkpoints, latest read-back,
@@ -165,7 +172,9 @@ add_test(NAME transcript_events COMMAND test_transcript_events)
 add_executable(test_compaction_store EXCLUDE_FROM_ALL test_compaction_store.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_compaction_store PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_compaction_store PRIVATE SQLite::SQLite3)
+# jsoncpp ✓ — context_manager.cpp parses the typed event payloads ✓.
+target_link_libraries(test_compaction_store PRIVATE jsoncpp_lib SQLite::SQLite3
+                                OpenSSL::Crypto)
 add_test(NAME compaction_store COMMAND test_compaction_store)
 
 # Header-only compaction planner.
@@ -331,7 +340,8 @@ target_link_options(test_subagent PRIVATE "-rdynamic")
 target_include_directories(test_subagent PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_subagent PRIVATE
   NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_subagent PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl)
+target_link_libraries(test_subagent PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl
+                            OpenSSL::Crypto)
 if(HAVE_VALIJSON)
   target_compile_definitions(test_subagent PRIVATE HAVE_VALIJSON)
 endif()
@@ -343,6 +353,93 @@ add_executable(test_settle_route EXCLUDE_FROM_ALL test_settle_route.cpp)
 target_include_directories(test_settle_route PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME settle_route COMMAND test_settle_route)
 
+# The context-window resolution (2026-11-15): the provider pool's floor →
+# the explicit global → the catalog → 0. Header-only.
+add_executable(test_context_window EXCLUDE_FROM_ALL test_context_window.cpp)
+target_include_directories(test_context_window PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME context_window COMMAND test_context_window)
+
+# The steer coalescing (2026-11-15, kimi parity): consecutive operator
+# steers merge into ONE user message; a notice stays separate and breaks
+# the run. Header-only.
+add_executable(test_steer_coalesce EXCLUDE_FROM_ALL test_steer_coalesce.cpp)
+target_include_directories(test_steer_coalesce PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME steer_coalesce COMMAND test_steer_coalesce)
+
+# The per-target live state (2026-11-16): the park settles the TARGET's
+# segment text (the review's C1 ✓). Header-only.
+add_executable(test_paint_target EXCLUDE_FROM_ALL test_paint_target.cpp)
+target_include_directories(test_paint_target PRIVATE ${CMAKE_SOURCE_DIR}/src
+                           ${CMAKE_SOURCE_DIR}/third_party/nexus-tui)
+add_test(NAME paint_target COMMAND test_paint_target)
+
+# The transcript's ROW SHAPES (2026-11-16, the parity plan's task 5): the
+# pure pieces the row-producing painters share (the marquee, the result
+# body, the thinking headers) — the main's and the lanes' are the SAME
+# functions ✓. Header-only.
+add_executable(test_transcript_layout EXCLUDE_FROM_ALL test_transcript_layout.cpp)
+target_include_directories(test_transcript_layout PRIVATE ${CMAKE_SOURCE_DIR}/src
+                           ${CMAKE_SOURCE_DIR}/third_party/nexus-tui)
+target_link_libraries(test_transcript_layout PRIVATE jsoncpp_lib)
+add_test(NAME transcript_layout COMMAND test_transcript_layout)
+
+# The background job's OWNER resolution (2026-11-16): the settle event
+# arrives on the parent's path but the row it flips lives in the LAUNCHING
+# view's target (the main's or a child lane's). Header-only.
+add_executable(test_job_owner EXCLUDE_FROM_ALL test_job_owner.cpp)
+target_include_directories(test_job_owner PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME job_owner COMMAND test_job_owner)
+
+# The LSH sketch (2026-11-16, the memory system's phase 4, task 1): the
+# memory record's INDEX — the fixed-size weighted token-hash vector + the
+# banded buckets (Ghidra's shape ✓). Header-only.
+add_executable(test_memory_sketch EXCLUDE_FROM_ALL test_memory_sketch.cpp)
+target_include_directories(test_memory_sketch PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME memory_sketch COMMAND test_memory_sketch)
+
+# The memory RECORD STORE + the banded index (2026-11-16, phase 4, task 2):
+# the merge-under-similarity path + the similarity selection under a token
+# budget. SQLite (a temp DB ✓ — never the production one ✓).
+add_executable(test_memory_store EXCLUDE_FROM_ALL test_memory_store.cpp
+  ../src/core/context_manager.cpp)
+target_include_directories(test_memory_store PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_memory_store PRIVATE jsoncpp_lib SQLite::SQLite3
+                       OpenSSL::Crypto)
+add_test(NAME memory_store COMMAND test_memory_store)
+
+# The memory CAPTURE (2026-11-16, phase 4, task 3): the distiller's trigger
+# + its watermark (the log IS the watermark) + its prompt + its two-layer
+# output gate. Pure logic (header-only) — no DB, no network, no thread.
+add_executable(test_memory_capture EXCLUDE_FROM_ALL test_memory_capture.cpp)
+target_include_directories(test_memory_capture PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_memory_capture PRIVATE jsoncpp_lib)
+add_test(NAME memory_capture COMMAND test_memory_capture)
+
+# The SEED SNAPSHOT (2026-11-16, phase 4, task 4): the canonical,
+# hash-committed fact set the subagent handoff carries (the spec §6 — REA's
+# shape ✓). Pure logic (header-only) — no DB, no network.
+add_executable(test_seed_snapshot EXCLUDE_FROM_ALL test_seed_snapshot.cpp)
+target_include_directories(test_seed_snapshot PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_seed_snapshot PRIVATE OpenSSL::Crypto)
+add_test(NAME seed_snapshot COMMAND test_seed_snapshot)
+
+# The ROLE-SPLIT provider pool (2026-11-18 — the live distiller fix): the
+# general chat pool vs the role-reserved pools (the qt-irc-test port — the
+# bot's clients.json provider blocks carry a `role` tag ✓). Pure logic
+# (header-only) — no network, no curl.
+add_executable(test_provider_pool EXCLUDE_FROM_ALL test_provider_pool.cpp)
+target_include_directories(test_provider_pool PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME provider_pool COMMAND test_provider_pool)
+
+# The RATE-LIMITER's request-cost estimate (2026-11-19 — the live defect):
+# a max_tokens CAP is not a reservation ✓ (the live NIM run: the subagent's
+# child engine was refused because the estimate charged the whole cap ✓).
+# Pure logic — the limiter + the estimate ✓ (no network ✓).
+add_executable(test_rate_limit_estimate EXCLUDE_FROM_ALL test_rate_limit_estimate.cpp
+  ../src/core/llm_rate_limiter.cpp)
+target_include_directories(test_rate_limit_estimate PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME rate_limit_estimate COMMAND test_rate_limit_estimate)
+
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
   test_compaction_store
@@ -352,5 +449,8 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_job_registry test_subagent test_mb_part test_transcript_buffer
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe
   test_settle_route test_session_fold test_job_notice test_session_registry
-  test_session_export test_tool_output
+  test_session_export test_tool_output test_context_window
+  test_steer_coalesce test_paint_target test_transcript_layout test_job_owner
+  test_memory_sketch test_memory_store test_memory_capture
+  test_seed_snapshot test_provider_pool test_rate_limit_estimate
   test_session_projection)

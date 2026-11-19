@@ -1,0 +1,266 @@
+// The memory CAPTURE — the distiller's trigger, its watermark, its prompt and
+// its output gate (the 2026-11-16 memory system redesign, phase 4, task 3;
+// the spec §5).
+//
+// WHAT THIS PINS:
+//   1. THE TRIGGER — claude-code's shape: every ≥5K tokens of growth AND 3
+//      tool calls since the watermark.
+//   2. THE WATERMARK — the LOG IS THE WATERMARK: the last distill event's
+//      covered seq. There is no second ledger to keep in sync.
+//   3. THE PROMPT — the code-agent work log (the user, the assistant, the
+//      tool calls, the tool results) + the strict output contract. The
+//      events BEFORE the watermark are never re-read (a fact is distilled
+//      once, not every pass).
+//   4. THE OUTPUT GATE — the two-layer parse (qt-irc-test's contract):
+//      structural (a JSON array) then schema (every item carries exactly
+//      {fact, confidence, status}). All-or-nothing: one bad item rejects
+//      the whole body. A valid "[]" is a PASS with zero records.
+//
+// Pure logic: no DB, no network, no thread.
+#include "../src/core/memory_capture.h"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(cond)                                                   \
+  do {                                                                \
+    if (!(cond)) {                                                    \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+      ++failures;                                                     \
+    }                                                                 \
+  } while (0)
+
+using nexus::SessionEvent;
+
+static SessionEvent ev(long long seq, const std::string& type,
+                       const std::string& data) {
+  SessionEvent e;
+  e.seq = seq;
+  e.type = type;
+  e.data = data;
+  return e;
+}
+
+static std::string userMsg(const std::string& text) {
+  return "{\"surfaceOp\":\"append\",\"role\":\"user\",\"message\":{\"content\":\"" +
+         text + "\"}}";
+}
+
+static std::string toolCall(const std::string& name,
+                            const std::string& args) {
+  return "{\"turn\":1,\"step\":1,\"callId\":\"c1\",\"name\":\"" + name +
+         "\",\"arguments\":\"" + args + "\"}";
+}
+
+static std::string toolResult(const std::string& name,
+                              const std::string& text) {
+  return "{\"surfaceOp\":\"append\",\"message\":{\"role\":\"tool\","
+         "\"toolCallId\":\"c1\",\"name\":\"" + name +
+         "\",\"content\":\"" + text + "\"}}";
+}
+
+int main() {
+  using namespace nexus;
+
+  // 1. THE WATERMARK ✓ — the log IS the watermark ✓ (the last distill
+  //    event's covered seq ✓). No distill event → 0 ✓.
+  {
+    std::vector<SessionEvent> events;
+    events.push_back(ev(1, "user/message", userMsg("hello")));
+    events.push_back(ev(2, "memory/distill", "{\"coversSeq\":1,\"records\":2}"));
+    events.push_back(ev(3, "user/message", userMsg("more")));
+    events.push_back(ev(4, "memory/distill", "{\"coversSeq\":3,\"records\":1}"));
+    CHECK(distillWatermark(events) == 3);
+    CHECK(distillWatermark({}) == 0);
+    // A garbage payload does not move the watermark ✓ (a corrupt event
+    // must not rewind the capture to 0 — that would re-distill everything ✓).
+    std::vector<SessionEvent> junk;
+    junk.push_back(ev(1, "memory/distill", "not json"));
+    CHECK(distillWatermark(junk) == 0);
+  }
+
+  // 2. THE GROWTH ✓ — only the events AFTER the watermark count ✓.
+  {
+    std::vector<SessionEvent> events;
+    events.push_back(ev(1, "user/message", userMsg("old")));
+    events.push_back(ev(2, "tool/call", toolCall("shell", "{}")));
+    events.push_back(ev(3, "user/message", userMsg("new")));
+    events.push_back(ev(4, "tool/call", toolCall("read_file", "{}")));
+    events.push_back(ev(5, "tool/call", toolCall("grep", "{}")));
+    const auto growth = captureGrowth(events, /*watermark=*/2);
+    CHECK(growth.toolCalls == 2);       // the call at seq 2 is excluded ✓
+    CHECK(growth.lastSeq == 5);         // the newest event ✓
+    CHECK(growth.tokens > 0);
+    // The watermark itself (seq 2) is EXCLUDED — fromSeq is inclusive, so
+    // the caller must pass watermark+1 ✓ (the growth helper takes the
+    // exclusive watermark and does the +1 itself ✓).
+    const auto all = captureGrowth(events, /*watermark=*/0);
+    CHECK(all.toolCalls == 3);
+  }
+
+  // 3. THE TRIGGER ✓ — ≥5K tokens AND ≥3 tool calls ✓ (claude-code's
+  //    shape ✓). Either one alone is NOT enough ✓.
+  {
+    CaptureTrigger trigger;  // 5000 tokens + 3 tool calls ✓
+    CaptureGrowth g;
+    g.tokens = 6000;
+    g.toolCalls = 3;
+    CHECK(shouldDistill(g, trigger));
+    g.toolCalls = 2;
+    CHECK(!shouldDistill(g, trigger));   // too few tool calls ✓
+    g.toolCalls = 3;
+    g.tokens = 4999;
+    CHECK(!shouldDistill(g, trigger));   // too few tokens ✓
+    g.tokens = 5000;
+    CHECK(shouldDistill(g, trigger));
+  }
+
+  // 4. THE PROMPT ✓ — the code-agent work log ✓ + the output contract ✓.
+  {
+    std::vector<SessionEvent> events;
+    events.push_back(ev(1, "user/message", userMsg("fix the shell hang")));
+    events.push_back(ev(2, "tool/call", toolCall("shell", "{\"cmd\":\"ls\"}")));
+    events.push_back(ev(3, "tool/result", toolResult("shell", "a.txt")));
+    events.push_back(ev(4, "memory/distill", "{\"coversSeq\":3,\"records\":1}"));
+    events.push_back(ev(5, "user/message", userMsg("now the seed")));
+    // The watermark is EXCLUSIVE ✓: the operator's message at seq 1 is
+    // already distilled ✓ (it never re-enters the prompt ✓) while the
+    // tool call (seq 2), its result (seq 3) and the new message (seq 5)
+    // are the span ✓.
+    const std::string prompt = buildDistillPrompt(events, /*watermark=*/1);
+    CHECK(prompt.find("fix the shell hang") == std::string::npos);
+    CHECK(prompt.find("now the seed") != std::string::npos);
+    CHECK(prompt.find("shell") != std::string::npos);
+    // The OUTPUT CONTRACT ✓ — the strict shape the gate enforces ✓.
+    CHECK(prompt.find("\"fact\"") != std::string::npos);
+    CHECK(prompt.find("\"confidence\"") != std::string::npos);
+    CHECK(prompt.find("\"status\"") != std::string::npos);
+    CHECK(prompt.find("JSON") != std::string::npos);
+    // The distiller's rules name the CODE-AGENT facts ✓ (a project
+    // convention, the build commands, the operator's preferences ✓) and
+    // forbid the chatty trivia ✓.
+    CHECK(prompt.find("convention") != std::string::npos);
+    CHECK(prompt.find("preference") != std::string::npos);
+  }
+
+  // 4a. THE DISTILLER'S SYSTEM PROMPT ✓ (2026-11-18 ✓ — the live run ✓):
+  // the system prompt outranks the user message ✓ — the raw fork's shared
+  // default is the compaction's neutral "plain prose, no JSON" prompt ✓ and
+  // it made the LIVE model answer with prose ✓ → the schema gate dropped
+  // the span ✓ (the fake server ignores the system prompt ✓ — a false
+  // green ✓). The distiller's own system prompt must AGREE with the
+  // contract ✓ — the JSON array ✓.
+  {
+    const std::string sys = distillSystemPrompt();
+    CHECK(sys.find("JSON array") != std::string::npos);
+    CHECK(sys.find("no prose") != std::string::npos);
+    CHECK(sys.find("plain prose") == std::string::npos);  // the contradiction ✓
+    CHECK(sys.find("Do not add commentary or JSON") == std::string::npos);
+    CHECK(sys.find("\"fact\"") != std::string::npos);
+    CHECK(sys.find("\"confidence\"") != std::string::npos);
+    CHECK(sys.find("\"status\"") != std::string::npos);
+  }
+
+  // 4b. THE RAW-CALL SPEC ✓ (2026-11-18 ✓ — the live run ✓): the
+  // distiller's one-shot call carries BOTH the JSON system prompt ✓ (the
+  // contract must be authoritative ✓) AND the DISTILL ROLE ✓ (the
+  // role-dispatched provider pool ✓ — the bot's clients.json shape ✓ —
+  // which is what lets the operator dedicate a fast, thinking-off
+  // endpoint to the distiller ✓: the live run's distiller rode the
+  // general pool, where `reasoning_effort: "max"` made the model
+  // reason for minutes ✓ and the 300s raw-call timeout fired before
+  // the first token ✓).
+  {
+    const auto spec = distillRawCallSpec();
+    CHECK(spec.role == std::string("distill"));
+    CHECK(spec.systemPrompt.find("JSON array") != std::string::npos);
+    CHECK(spec.systemPrompt.find("no prose") != std::string::npos);
+    CHECK(spec.systemPrompt.find("plain prose") == std::string::npos);
+  }
+
+  // 5. THE OUTPUT GATE ✓ — layer 1 (the structure) + layer 2 (the schema) ✓.
+  {
+    std::vector<DistilledRecord> recs;
+    // A valid body ✓.
+    CHECK(parseDistillRecords(
+        "[{\"fact\":\"the build command is cmake --build build\","
+        "\"confidence\":0.9,\"status\":\"open\"}]",
+        recs));
+    CHECK(recs.size() == 1);
+    if (!recs.empty()) {
+      CHECK(recs[0].fact == "the build command is cmake --build build");
+      CHECK(recs[0].confidence > 0.89 && recs[0].confidence < 0.91);
+      CHECK(recs[0].status == "open");
+    }
+    // A valid EMPTY array ✓ — a PASS with zero records ✓ (the model found
+    // nothing durable ✓ — that is not a failure ✓).
+    recs.clear();
+    CHECK(parseDistillRecords("[]", recs));
+    CHECK(recs.empty());
+    // Layer 1: not an array ✓ → refused ✓.
+    recs.clear();
+    CHECK(!parseDistillRecords("{\"fact\":\"x\"}", recs));
+    CHECK(recs.empty());
+    CHECK(!parseDistillRecords("not json at all", recs));
+    CHECK(recs.empty());
+    // A markdown fence is a carrier, not a violation ✓.
+    recs.clear();
+    CHECK(parseDistillRecords(
+        "```json\n[{\"fact\":\"the tests live in tests/\",\"confidence\":0.8,"
+        "\"status\":\"open\"}]\n```",
+        recs));
+    CHECK(recs.size() == 1);
+    // Layer 2: an EXTRA property → the whole body is refused ✓
+    // (all-or-nothing ✓).
+    recs.clear();
+    CHECK(!parseDistillRecords(
+        "[{\"fact\":\"a durable fact here\",\"confidence\":0.8,\"status\":"
+        "\"open\",\"extra\":1}]",
+        recs));
+    CHECK(recs.empty());
+    // Layer 2: a MISSING property → refused ✓.
+    recs.clear();
+    CHECK(!parseDistillRecords(
+        "[{\"fact\":\"a durable fact here\",\"confidence\":0.8}]", recs));
+    CHECK(recs.empty());
+    // Layer 2: a bad STATUS → refused ✓.
+    recs.clear();
+    CHECK(!parseDistillRecords(
+        "[{\"fact\":\"a durable fact here\",\"confidence\":0.8,\"status\":"
+        "\"weird\"}]",
+        recs));
+    // Layer 2: an out-of-range CONFIDENCE → refused ✓.
+    recs.clear();
+    CHECK(!parseDistillRecords(
+        "[{\"fact\":\"a durable fact here\",\"confidence\":7,\"status\":\"open\"}]",
+        recs));
+    // Layer 2: a non-string FACT → refused ✓.
+    recs.clear();
+    CHECK(!parseDistillRecords(
+        "[{\"fact\":42,\"confidence\":0.8,\"status\":\"open\"}]", recs));
+    // ONE bad item rejects the WHOLE body ✓ (the good item does not
+    // survive ✓ — a half-parsed body is worse than none ✓).
+    recs.clear();
+    CHECK(!parseDistillRecords(
+        "[{\"fact\":\"a durable fact here\",\"confidence\":0.8,\"status\":"
+        "\"open\"},{\"fact\":\"bad\",\"confidence\":0.8,\"status\":\"nope\"}]",
+        recs));
+    CHECK(recs.empty());
+    // The quality gate ✓ (NOT a structural failure ✓): a fact with no
+    // alphanumerics is skipped ✓ and the body stays valid ✓.
+    recs.clear();
+    CHECK(parseDistillRecords(
+        "[{\"fact\":\"...\",\"confidence\":0.8,\"status\":\"open\"},"
+        "{\"fact\":\"the operator prefers dark mode\",\"confidence\":0.8,"
+        "\"status\":\"open\"}]",
+        recs));
+    CHECK(recs.size() == 1);
+    if (!recs.empty())
+      CHECK(recs[0].fact == "the operator prefers dark mode");
+  }
+
+  if (failures == 0) std::printf("memory_capture: all passed\n");
+  return failures == 0 ? 0 : 1;
+}

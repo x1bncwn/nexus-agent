@@ -7,7 +7,7 @@
     "temperature": 0.2,
     "top_p": 0.9,
     "max_tokens": 8192,
-    "max_context_tokens": 128000,
+    "comment_context_window": "The context window is the PROVIDER's business: the catalog resolves it from the provider's entry (nvidia's minimax-m3.1-flash is 262144; models.dev/api.json). Set inference.max_context_tokens ONLY to override that, or a provider block's max_context_tokens to state one endpoint's own window (the pool's smallest declared window wins).",
     "compaction_buffer_tokens": 0,
     "comment_stream": "stream:true requests + live SSE deltas (thinking/reply) in the UI; default false. Also requires per-provider send_stream.",
     "stream": true,
@@ -27,6 +27,44 @@
         "send_stream": true,
         "send_native_tools": false,
         "sse_adapter": "openai"
+      },
+      {
+        "name": "opencode-free",
+        "comment_opencode": "OpenCode's FREE tier (Zen): NO api_key — the endpoint serves the dynamic free roster (https://opencode.ai/zen/v1/models) and applies daily/session request limits (over them, the provider answers with a free-usage-limit notice). minimax-m3.1-flash-free is the free MiniMax M3.1 Flash. The roster ROTATES — the model id must be one the endpoint currently serves.",
+        "api_url": "https://opencode.ai/zen/v1/chat/completions",
+        "api_key": "",
+        "model": "minimax-m3.1-flash-free",
+        "catalog_provider": "opencode",
+        "max_context_tokens": 1000000,
+        "role": "assistant",
+        "send_stream": true,
+        "send_native_tools": true,
+        "sse_adapter": "openai"
+      },
+      {
+        "name": "opencode-inference",
+        "comment_opencode": "OpenCode's general inference API (the bearer token comes from the OpenCode console): the PAID roster (kimi-k3, claude-sonnet-5, gpt-5.6-sol, ...). The base is https://opencode.ai/inference — the OpenAI-compatible chat path is /inference/openai/v1/chat/completions.",
+        "api_url": "https://opencode.ai/inference/openai/v1/chat/completions",
+        "api_key": "YOUR_OPENCODE_TOKEN",
+        "model": "kimi-k3",
+        "catalog_provider": "opencode",
+        "max_context_tokens": 1048576,
+        "role": "assistant",
+        "send_stream": true,
+        "send_native_tools": true,
+        "sse_adapter": "openai"
+      },
+      {
+        "name": "nim-distill",
+        "comment_distill": "The MEMORY DISTILLER's endpoint (role 'distill'). A role-tagged provider is RESERVED: it leaves the chat rotation and answers only the distiller's one-shot calls. The distiller's contract is a strict JSON array of durable facts — it wants a FAST, non-thinking model: disable_thinking true (which also drops reasoning_effort/reasoning_budget from the body — 'think as hard as you can' contradicts 'do not think'), a low temperature, and its own max_tokens (the facts are small; the cap is a ceiling, not a reservation). Measured live on NIM 2026-11-18: the thinking model needed ~78s per call (and ~3m20s with reasoning on) and blew the 300s raw-call budget, while this model answered the JSON contract in 1.5s.",
+        "api_url": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "api_key": "nvapi-YOUR_KEY_HERE",
+        "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "role": "distill",
+        "disable_thinking": true,
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "max_tokens": 8192
       }
     ]
   },

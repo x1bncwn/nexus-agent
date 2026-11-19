@@ -13,7 +13,7 @@
 
 #include <csignal>
 #include <cstdlib>  // getenv — NEXUS_TRACE_SCROLL (Phase 0 scroll trace)
-#include <map>      // mbufWidgetToPart_ (Task 3)
+#include <map>      // the paint target's widget -> part map
 
 #include "agent.h"
 #include "config.h"
@@ -27,6 +27,13 @@
 #include "tui/clickable_paragraph.h"
 #include "tui/mb_part.h"
 #include "tui/transcript_buffer.h"
+#include "tui/paint_target.h"
+#include "tui/transcript_layout.h"
+
+// The per-target live state + the parked block (src/tui/paint_target.h ✓
+// — unit-pinned by tests/test_paint_target.cpp ✓).
+using nexus::PaintLiveState;
+using nexus::ThinkBlock;
 #include "tui/lane_nav.h"
 #include "tui/child_lane_text.h"
 #include "tui/status_fit.h"
@@ -154,6 +161,140 @@ struct TurnFeed {
   std::string content;    // folded delta.content (envelope JSON), this turn
   bool dirty = false;
 };
+
+/// A parked thinking block: the settled thought row plus its raw text.
+///
+/// A live tool row: the pending dot of a tool call row.
+///
+/// The rows belong to one paint target (the main transcript's or a child
+/// lane's) — the shared painters resolve the matching row through the
+/// current target.
+struct ToolRowLive {
+  std::shared_ptr<Label> dot;
+  std::string name;
+  /// The painted label (the name + the arg marquee) — the permission tint
+  /// re-styles the row with it (the 2026-10-28 opencode port: a blocked
+  /// command turns the warning color).
+  std::string label;
+  /// The label's body paragraph (the tint re-styles it in place).
+  std::shared_ptr<Paragraph> body;
+  bool resolved = false;
+  std::shared_ptr<Widget> row;  ///< the compound row — the part key for
+                                ///< the re-render when the dot recolors
+};
+
+/// A click-to-expand tool result: each result body keeps its payload so
+/// the click handler can repaint it collapsed (the short fold) or
+/// expanded (the full body).
+struct ExpandableResult {
+  std::shared_ptr<Horizontal> row;
+  std::shared_ptr<Paragraph> body;
+  agent::AgentEvent ev;
+  bool expanded = false;
+  int gutterWidth = 2;  ///< row's gutter cells (the toggle refits the body)
+  /// The background job's id when this row launched one (the tool event's
+  /// structured job id) — the row's key (the settle event carries the same
+  /// id — no text matching anywhere).
+  std::string jobId;
+  /// The settled line, set when the job settles (the row flips to it).
+  std::string settledLine;
+};
+
+/// One paint target: the parts buffer plus the per-target state the
+/// transcript's painters read (the 2026-11-15 parity plan, step 1).
+///
+/// The painters (appendPara, gapBeforeBlockRow, addGutterRow,
+/// addAgentRow, renderToolEvent, collapseThinking, the result toggle)
+/// read the current target instead of closing over the main transcript's
+/// state — no signature churn.
+///
+/// The main's target holds the main's state verbatim (the refactor is
+/// behavior-preserving by construction). A child lane's target holds
+/// the lane's own buffer, map, rows and live state.
+///
+/// Thread safety: the UI thread owns the target and everything it
+/// points at (the painters run on the UI thread only).
+struct PaintTarget {
+  /// The render truth (the parts registry) — the target owns it: the
+  /// main's registry and a lane's registry are the SAME KIND of thing.
+  nexus::TranscriptBuffer parts;
+  /// The app-level widget to part id map (the re-render signal's key).
+  std::map<std::shared_ptr<Widget>, int> widgetToPart;
+  /// The target's row widgets in paint order (the gap rule, the resize
+  /// refit and the expand-toggle anchor read it). The transcript widget
+  /// does NOT own the rows — the target does — so a lane's rows are the
+  /// same kind of thing as the main's.
+  std::vector<std::shared_ptr<Widget>> rows;
+  /// The live tool rows (the dots).
+  std::vector<ToolRowLive> liveRows;
+  /// The click-to-expand tool results.
+  std::vector<ExpandableResult> expandables;
+  /// The live job id to the expandable result index.
+  std::map<std::string, size_t> jobRows;
+  /// The recorder (which session the rows belong to).
+  std::function<void(const std::string&, const Json::Value&)> record;
+  /// The target's VIEW stores (the scroll offset + the tail-follow flag ✓
+  /// — the main's are the transcript's scroll_offset + followTail ✓; a
+  /// lane's are its own ✓). The result toggle anchors against the OWNER's
+  /// ✓ (the review's I2 ✓).
+  int* scrollOffset = nullptr;
+  bool* follow = nullptr;
+  /// The per-target live state (the thinking trio, the reply row, the
+  /// collapsed blocks, the amortization cache, the segment clock).
+  PaintLiveState live;
+
+  /// Register a part for an appended row (the creator hook).
+  int appendPart(const std::shared_ptr<Widget>& w) {
+    const int id = parts.appendPart();
+    widgetToPart[w] = id;
+    return id;
+  }
+  /// The part for a widget, or -1 when untracked. Compound-child
+  /// resolution: a gutter row's body maps to its parent part.
+  int partOf(const std::shared_ptr<Widget>& w) const {
+    auto it = widgetToPart.find(w);
+    if (it != widgetToPart.end()) return it->second;
+    for (const auto& [rowWidget, id] : widgetToPart) {
+      if (auto cont = std::dynamic_pointer_cast<Container>(rowWidget)) {
+        for (const auto& child : cont->get_children())
+          if (child == w) return id;
+      }
+    }
+    return -1;
+  }
+  /// Mark the part owning the widget dirty — the re-render signal.
+  void markDirty(const std::shared_ptr<Widget>& w) {
+    const int id = partOf(w);
+    if (id >= 0) parts.part(id).markDirty();
+  }
+  /// Rebase the widget to part map onto a reordered registry (the steer
+  /// delivery reconciliation).
+  void remapParts(const std::vector<int>& remap) {
+    for (auto& [w, id] : widgetToPart) {
+      if (id >= 0 && id < (int)remap.size()) id = remap[(size_t)id];
+    }
+  }
+  /// Append a row widget (the target's row list IS the row order).
+  void addRow(const std::shared_ptr<Widget>& w) { rows.push_back(w); }
+  /// Drop every row, part and per-row table (a session switch). The live
+  /// state is reset by the caller (it owns the hooks).
+  void clearRows() {
+    parts.clearParts();
+    widgetToPart.clear();
+    rows.clear();
+    liveRows.clear();
+    expandables.clear();
+    jobRows.clear();
+  }
+};
+
+/// The CURRENT paint target — the painters read it (the 2026-11-15 parity
+/// plan's decision: the target is a POINTER, not a parameter — no painter
+/// signature changes). The main's target is the default; a lane's target
+/// is swapped in for the duration of that lane's event and restored after
+/// (the swap is SCOPED and the UI thread owns both — a lane's rows can
+/// never land in the main's buffer).
+PaintTarget* curTarget = nullptr;
 
 // Width-fitted paragraph height — Paragraph has no auto-height, and
 // ScrollableVertical flex-distributes container height across unfixed
@@ -320,56 +461,17 @@ class TailScroll : public ScrollableVertical {
    // content_height from the parts (+2 = the permanent blank window
    // under the content) and pins the tail THERE — layout precedes render
    // in the frame, so the pin never sees a stale height.
-   nexus::TranscriptBuffer mbuf_;
-   /// Map: app-level widget → mbuf part id (the creators register their
-   /// parts here; in-place mutations (the live tail) update the PART, not
-   /// the widget — the widget under mbuf is a placeholder that never
-   /// paints).
-   std::map<std::shared_ptr<Widget>, int> mbufWidgetToPart_;
-   /// Create a part for an appended row (the creator hook). Returns the
-   /// part id. The caller owns filling the part's spans.
-   int mbufAppendPart(const std::shared_ptr<Widget>& w) {
-     const int id = mbuf_.appendPart();
-     mbufWidgetToPart_[w] = id;
-     return id;
-   }
-    /// The part for a widget (or -1 when untracked). Compound-child
-    /// resolution: a gutter row's BODY (the child Paragraph that the
-    /// creators return — appendLine hands back addGutterRow().body) maps
-    /// to its PARENT part — the registry keys the row widget. Without
-    /// this, the pending-steer pin on the marker's body resolved to -1
-    /// and silently no-opped (live 2026-10-24: tool rows painted beneath
-    /// the marker — the pin was never set).
-    int mbufPartOf(const std::shared_ptr<Widget>& w) const {
-      auto it = mbufWidgetToPart_.find(w);
-      if (it != mbufWidgetToPart_.end()) return it->second;
-      for (const auto& [rowWidget, id] : mbufWidgetToPart_) {
-        if (auto cont =
-                std::dynamic_pointer_cast<Container>(rowWidget)) {
-          for (const auto& child : cont->get_children())
-            if (child == w) return id;
-        }
-      }
-      return -1;
-    }
-    /// Mark the part owning `w` dirty — THE re-render signal. EVERY widget
-    /// mutation site fires this (or the part paints stale/empty forever):
-    /// the live thinking header, the tick's spinner/token refresh, the
-    /// settle merge, the final-reply overwrite, the parked-block
-    /// re-render, the tool-row dot recolor.
-    void mbufMarkDirty(const std::shared_ptr<Widget>& w) {
-      const int id = mbufPartOf(w);
-      if (id >= 0) mbuf_.part(id).markDirty();
-    }
-
-    /// Steer-delivery reconciliation (see TranscriptBuffer::
-    /// deliverPendingSteers): rebase the widget→part map onto the
-    /// reordered registry so markDirty keeps hitting the right part.
-    void mbufRemapParts(const std::vector<int>& remap) {
-      for (auto& [w, id] : mbufWidgetToPart_) {
-        if (id >= 0 && id < (int)remap.size()) id = remap[(size_t)id];
-      }
-    }
+   /// THE MAIN TRANSCRIPT'S PARTS BUFFER (the 2026-11-16 parity step 1):
+   /// the buffer lives in the MAIN's paint target — the SINGLE SOURCE OF
+   /// TRUTH for the rows. The widget tree's child list was the
+   /// DUPLICATION this removes: the transcript's layout, render and event
+   /// walk all read the PARTS, never the children (the children's geometry
+   /// is never assigned — layout() is fully overridden). The transcript
+   /// widget POINTS at the main target's buffer.
+   nexus::TranscriptBuffer* mainParts_ = nullptr;
+   /// Point the transcript at the main's parts buffer (the app wires it
+   /// once the main target exists).
+   void setMainParts(nexus::TranscriptBuffer* p) { mainParts_ = p; }
 
     /// The ACTIVE render lane (the 2026-10-26 plan, Tasks 3-4): the
     /// main transcript by default, or a child lane's parts while the
@@ -392,7 +494,7 @@ class TailScroll : public ScrollableVertical {
     }
     /// The active lane's parts (never null — defaults to the main).
     nexus::TranscriptBuffer& activeBuf() {
-      return activeParts_ ? *activeParts_ : mbuf_;
+      return activeParts_ ? *activeParts_ : *mainParts_;
     }
     /// The active lane's scroll offset (the main lane's until a child
     /// lane is focused).
@@ -657,19 +759,6 @@ class TailScroll : public ScrollableVertical {
 /// WHY: re-rendering the WHOLE accumulated text per delta is O(n²) ✓ —
 /// the operator's live report: two subagents → 45%+ CPU and a hung UI ✓.
 /// A bounded tail makes every delta's render O(1) ✓ (the window ✓).
-///
-/// The cut lands on a UTF-8 boundary ✓ (a split glyph would render as
-/// garbage ✓ — the shell tool's rule ✓).
-inline std::string laneLiveTail(const std::string& buf, std::size_t maxBytes) {
-  if (buf.size() <= maxBytes) return buf;
-  std::size_t start = buf.size() - maxBytes;
-  // UTF-8: back up to a lead byte ✓ (a continuation byte is 10xxxxxx ✓).
-  while (start < buf.size() &&
-         (static_cast<unsigned char>(buf[start]) & 0xC0) == 0x80)
-    ++start;
-  return "…[earlier text hidden]\n" + buf.substr(start);
-}
-
 }  // namespace
 
 // nexus-agent entry point: load config, start the Agent core, run the TUI.
@@ -892,30 +981,19 @@ int main(int argc, char** argv) {
   struct ChildLane {
     std::string session;
     std::string description;
-    nexus::TranscriptBuffer parts;
+    /// THE LANE'S PAINT TARGET (the 2026-11-16 parity task 2): the lane
+    /// owns its buffer, its row order, its live tool rows, its expandable
+    /// results, its job rows, its recorder (the CHILD's session) and its
+    /// live state — the SAME kind of thing the main's target is. The lane
+    /// paints through the main's painters by swapping curTarget.
+    PaintTarget target;
     int scrollOffset = 0;
     bool follow = true;  ///< the lane follows its OWN tail
-    /// Lean live state: child reasoning and the streaming reply each
-    /// paint into ONE paragraph, re-rendered per event batch (child
-    /// streams are short; the main transcript's closed-block
-    /// amortization exists for 300KB streams).
+    /// The lane's OWN streamed text (the reasoning and the reply) — the
+    /// lane paints them through the MAIN's painters ✓ (the parity task 3 ✓
+    /// — the lane's private paragraphs are GONE ✓).
     std::string reasonBuf;
     std::string replyBuf;
-    std::shared_ptr<Paragraph> thinkPara;
-    int thinkPartId = -1;  ///< the registry id (markDirty per mutation)
-    std::shared_ptr<Paragraph> replyPara;
-    int replyPartId = -1;  ///< the registry id (markDirty per mutation)
-    /// The lane's most recent TOOL row: the permission tint (the 2026-10-28
-    /// opencode port — the blocked command turns the warning color while
-    /// the parent's approval is pending) rides its body.
-    std::shared_ptr<Paragraph> lastToolBody;
-    /// The lane's most recent tool DOT ✓ — the pending dot turns green /
-    /// red when the call finishes ✓ (the main transcript's contract ✓ —
-    /// the lane's dots were stuck dim ✓ — the operator's report, 2026-11-14
-    /// ✓).
-    std::shared_ptr<Label> lastToolDot;
-    int lastToolPartId = -1;
-    std::string lastToolLabel;
     /// THE LIVE-RENDER THROTTLE (2026-11-14): the lane's live paragraphs
     /// The lane's LIVE VIEW is the TAIL of the accumulated stream ✓
     /// (2026-11-14 — the operator's directive: "buffering and only
@@ -1003,7 +1081,8 @@ int main(int argc, char** argv) {
       transcript->setActiveLane(nullptr, nullptr);
       return;
     }
-    transcript->setActiveLane(&it->second.parts, &it->second.scrollOffset);
+    transcript->setActiveLane(&it->second.target.parts,
+                              &it->second.scrollOffset);
   };
   /// Move the focus one lane (dir +1 = down, -1 = up). Clamped: up at the
   /// main stays on the main, down at the last lane stays there.
@@ -1132,7 +1211,7 @@ int main(int argc, char** argv) {
   auto refitOnResize = [&]() {
     if (transcript->width <= 0 || transcript->width == seenWidth) return;
     seenWidth = transcript->width;
-    for (const auto& ch : transcript->get_children()) {
+    for (const auto& ch : curTarget->rows) {
       if (auto p = std::dynamic_pointer_cast<Paragraph>(ch)) {
         fitPara(p);
       } else if (auto row = std::dynamic_pointer_cast<Horizontal>(ch)) {
@@ -1159,11 +1238,11 @@ int main(int argc, char** argv) {
                             // itself whenever selectable — the static
                             // focused_widget_ swap that killed typing
     fitPara(p);
-    transcript->add(p);
+    curTarget->addRow(p);
     // MBUF fidelity step 2: the part's ENGINE is the widget itself (the
     // Paragraph renders into the part's buffer at wrapAt; spans feed it).
     {
-      auto& part = transcript->mbuf_.part(transcript->mbufAppendPart(p));
+      auto& part = curTarget->parts.part(curTarget->appendPart(p));
       part.spans = st;
       part.widget = p;
     }
@@ -1182,15 +1261,15 @@ int main(int argc, char** argv) {
   // agent text, tool-call starts, system notes, user rows, thinking
   // headers. Tool RESULT rows (↳) skip it — they hug their call row.
   auto gapBeforeBlockRow = [&]() {
-    if (transcript->get_children().empty()) return;
+    if (curTarget->rows.empty()) return;
     auto blank = std::make_shared<Paragraph>(StyledText());
     blank->tab_stop = false;
     blank->focusable = false;
     blank->selectable = false;
     blank->fixed_height = 1;
-    transcript->add(blank);
+    curTarget->addRow(blank);
     // MBUF step 2: the blank Paragraph is the gap part's engine.
-    transcript->mbuf_.part(transcript->mbufAppendPart(blank)).widget = blank;
+    curTarget->parts.part(curTarget->appendPart(blank)).widget = blank;
   };
 
   auto addGutterRow = [&](const std::string& glyph, Color glyphColor,
@@ -1208,13 +1287,13 @@ int main(int argc, char** argv) {
                    : transcript->width;
     fitPara(gr.body, rowW);
     gr.row->fixed_height = gr.body->fixed_height;
-    transcript->add(gr.row);
+    curTarget->addRow(gr.row);
     // MBUF fidelity step 2: the compound row IS the part's engine — the
     // [gutter Label][body Paragraph] Horizontal renders the glyph + the
     // wrapped body itself (the deleted hangIndent span-assembly was the
     // parallel reimplementation). The body child carries content; live
     // appends go set_styled(body) + part.markDirty() (see the reply tail).
-    transcript->mbuf_.part(transcript->mbufAppendPart(gr.row)).widget = gr.row;
+    curTarget->parts.part(curTarget->appendPart(gr.row)).widget = gr.row;
     scrollTail();
     return gr;
   };
@@ -1271,7 +1350,7 @@ int main(int argc, char** argv) {
     Json::Value payload;
     payload["who"] = "agent";
     payload["text"] = text;
-    recordTranscript("line", payload);
+    curTarget->record("line", payload);
     return gr;
   };
 
@@ -1341,7 +1420,7 @@ int main(int argc, char** argv) {
     Json::Value payload;
     payload["who"] = who;
     payload["text"] = text;
-    recordTranscript("line", payload);
+    curTarget->record("line", payload);
     return p;
   };
 
@@ -1694,25 +1773,14 @@ int main(int argc, char** argv) {
 
   // === per-turn live widgets + stream buffers ================================
   TurnFeed feed;
-  std::shared_ptr<Paragraph> thinkingPara;    // live "thinking" header para
-  std::shared_ptr<Paragraph> liveReplyPara;   // live reply body (text only)
-  std::shared_ptr<Horizontal> liveReplyRow;   // its "● " gutter row container
   std::chrono::steady_clock::time_point turnStart;
-  // Per-SEGMENT clock: reset at turn start AND at every thinking
-  // segment boundary (tool-call collapse) — the header counts THIS
-  // segment's thinking time, not the cumulative turn (opencode shows
-  // per-part durations too).
-  std::chrono::steady_clock::time_point segmentStart;
-  bool liveConsumed = false;  // final ReplyChunk overwrote the live block
-  /// Once-per-reply park arm (2026-10-12): the content-arrival park fires
-  /// ONCE per reply row, not per content delta — GLM interleaves reasoning
-  /// and content at the delta level (~2 alternations/sec), and a per-delta
-  /// park fragmented one logical round into a ∴ header per word. Armed at
-  /// turn start and at every reply-row reset; disarmed by the first
-  /// content-arrival park. Later reasoning bursts merge into ONE live
-  /// segment below the reply and park at the next round boundary.
-  bool replyParkArmed = true;
-
+  // The main transcript's paint target: its parts buffer (the render truth),
+  // its widget to part map, its ROW ORDER, its live rows, its expandable
+  // results, its job rows, its recorder and its live state (the thinking
+  // trio, the reply row, the collapsed blocks, the markdown amortization
+  // cache, the segment clock). The painters read it through curTarget; a
+  // child lane owns its own target (the 2026-11-15 parity plan, step 1).
+  PaintTarget mainTarget;
   // Collapsible thinking blocks (claudex pattern): while the model thinks the
   // block is a live header only; on turn end it collapses to a one-line
   // MessageBuffer pattern (qt-irc-test): raw deltas append to the feed,
@@ -1723,12 +1791,6 @@ int main(int argc, char** argv) {
   // the italic rendering is the only thing that marks the body as thought
   // output, since the header and body share the dim placeholder tint).
   bool showThinking = false;
-  struct ThinkBlock {
-    std::shared_ptr<Paragraph> para;
-    std::string full;     // full reasoning text (for the expanded view)
-    std::string summary;  // "Thought for Xs · N tokens" (timing preserved)
-  };
-  std::vector<ThinkBlock> collapsedThink;
 
   // Mid-turn Info/tool events are DEFERRED here instead of appended
   // (The old pendingRows deferral queue is GONE: event-driven painting via
@@ -1742,195 +1804,26 @@ int main(int argc, char** argv) {
   // head as a fresh prompt automatically. UI-thread only.
   std::deque<std::string> queuedPrompts;
 
-  // Live tool rows this turn: ToolCallStart appends a "● name(args)" row
-  // with a dim pending dot; ToolCallEnd recolors its dot (green/red) and
-  // appends the indented result row. Sequential single-threaded tool loop,
-  // so name+order matching is exact.
-  struct ToolRowLive {
-    std::shared_ptr<Label> dot;
-    std::string name;
-    bool resolved = false;
-    std::shared_ptr<Widget> row;  // the compound [dot][body] row — the part key
-                                  // for the mbuf re-render when the dot recolors
+  // The main target's wiring: the transcript widget POINTS at the main's
+  // parts buffer (the buffer is the single source of truth for the rows —
+  // the widget tree's child list is the duplication this removes), the
+  // recorder (the main's session), and the painters' current target.
+  transcript->setMainParts(&mainTarget.parts);
+  // THE MAIN'S VIEW STORES (the result toggle anchors against them ✓).
+  mainTarget.scrollOffset = &transcript->scroll_offset;
+  mainTarget.follow = &followTail;
+  mainTarget.record = [&](const std::string& kind, const Json::Value& payload) {
+    recordTranscript(kind, payload);
   };
-  std::vector<ToolRowLive> liveToolRows;
-
-  // Click-to-expand tool results: each ↳ body keeps its payload so the
-  // click handler can repaint collapsed (3-line fold) or expanded (full).
-  struct ExpandableResult {
-    std::shared_ptr<Horizontal> row;
-    std::shared_ptr<Paragraph> body;
-    agent::AgentEvent ev;
-    bool expanded = false;
-    int gutterWidth = 2;  // row's gutter cells (toggle refits body against it)
-    /// The BACKGROUND JOB's id when this row launched one ✓ (the tool
-    /// event's structured job_id ✓) — the row's key ✓ (the settle event
-    /// carries the same id ✓ — no text matching anywhere ✓).
-    std::string jobId;
-    /// The settled line ("background job shell-1 — completed (exit code:
-    /// 0)" ✓) — set when the job settles ✓ (the row flips ✓).
-    std::string settledLine;
-  };
-  std::vector<ExpandableResult> expandableResults;
-  /// The live job id → the expandableResults index ✓ (the row flip's
-  /// lookup ✓ — by ID, never by matching the row's text ✓).
-  std::map<std::string, size_t> jobRows;
+  curTarget = &mainTarget;
 
   // ---- tool marquee + result formatting (claudex per-tool style) ---------
   // Args arrive as compact JSON; reduce to the ONE identifying field per
   // tool (shell → command line, read/write/edit → path, glob/grep →
   // pattern, …). Unknown tools / unparseable args (truncated write_file
   // blobs) fall back to a single-line capped dump.
-  auto toolArgMarquee = [](const std::string& name,
-                           const std::string& argsJson) {
-    auto oneLine = [](std::string s, size_t cap) {
-      for (auto& ch : s)
-        if (ch == '\n') ch = ' ';
-      return s.size() > cap ? s.substr(0, cap) + "…" : s;
-    };
-    Json::Value a;
-    {
-      Json::CharReaderBuilder rb;
-      std::istringstream is(argsJson);
-      std::string errs;
-      if (!Json::parseFromStream(rb, is, &a, nullptr)) {
-        return oneLine(argsJson, 100);
-      }
-    }
-    if (name == "shell") {
-      // Cover the SCHEMA's declared shapes (tools.json): bin+args (one
-      // command), pipeline (unix |), sequence (unix &&). A shape the
-      // marquee doesn't render shows as BARE "shell" — the live report.
-      auto stageJoin = [](const Json::Value& stages,
-                         const char* sep) -> std::string {
-        std::string s;
-        bool firstStage = true;
-        for (const auto& st : stages) {
-          if (!st.isArray()) continue;
-          if (!firstStage) s += sep;
-          firstStage = false;
-          bool firstWord = true;
-          for (const auto& w : st) {
-            if (!firstWord) s += " ";
-            firstWord = false;
-            s += w.asString();
-          }
-        }
-        return s;
-      };
-      std::string cmd;
-      if (a.isMember("pipeline") && a["pipeline"].isArray())
-        cmd = stageJoin(a["pipeline"], " | ");
-      else if (a.isMember("sequence") && a["sequence"].isArray())
-        cmd = stageJoin(a["sequence"], " && ");
-      else {
-        cmd = a.get("bin", "").asString();
-        if (a.isMember("args") && a["args"].isArray())
-          for (const auto& av : a["args"]) cmd += " " + av.asString();
-      }
-      return oneLine(cmd, 100);
-    }
-    if (name == "read_file" || name == "write_file" || name == "edit_file") {
-      std::string s = a.get("path", "").asString();
-      if (name == "write_file" && a.isMember("content"))
-        s += " (" + std::to_string(a["content"].asString().size()) + " bytes)";
-      if (name == "edit_file") {
-        s += " (" + std::to_string(a.isMember("edits") &&
-                                           a["edits"].isArray()
-                                       ? a["edits"].size()
-                                       : 1) +
-             " edit(s))";
-      }
-      return s;
-    }
-    if (name == "glob" || name == "grep")
-      return oneLine(a.get("pattern", "").asString(), 100);
-    if (name == "web_search")
-      return oneLine(a.get("query", "").asString(), 100);
-    if (name == "remember")
-      return oneLine(a.get("key", "").asString(), 60);
-    if (name == "ask_user")
-      return oneLine(a.get("question", "").asString(), 100);
-    if (name == "think" || name == "todo") return std::string();
-    // Unknown tool: compact single-line dump.
-    return oneLine(argsJson, 100);
-  };
-
-  // Result preview: shell-shaped JSONs render stdout-first with an exit
-  // marker; every other tool gets its first 3 lines as-is. Long lines are
-  // hard-capped so a minified JSON blob can't flatten the transcript.
-  auto toolResultPreview = [](const agent::AgentEvent& ev) {
-    const size_t kLines = 3;
-    const size_t kLineCap = 200;
-    std::string body = ev.toolResult;
-    std::string note;
-    bool err = ev.isError;
-    Json::Value r;
-    bool parsed = false;
-    {
-      Json::CharReaderBuilder rb;
-      std::istringstream is(ev.toolResult);
-      if (Json::parseFromStream(rb, is, &r, nullptr)) parsed = r.isObject();
-    }
-    if (parsed && r.get("background", false).asBool() &&
-        r.isMember("message") && r["message"].isString()) {
-      // THE BACKGROUND LAUNCH ENVELOPE ✓: the human message rides in the
-      // envelope's "message" field ✓ (the pane shows it ✓ — the raw JSON
-      // would be noise ✓).
-      body = r["message"].asString();
-    }
-    if (parsed && r.isMember("stdout")) {
-      // shell shape: {exit_code, stdout, stderr, ...}
-      long long exitCode = r.get("exit_code", 0).asInt64();
-      if (exitCode != 0) err = true;
-      std::string out = r.get("stdout", "").asString();
-      std::string serr = r.get("stderr", "").asString();
-      body = out.empty() ? std::string() : out;
-      while (!body.empty() && body.back() == '\n') body.pop_back();
-      if (!serr.empty()) {
-        std::string flat = serr;
-        for (auto& ch : flat)
-          if (ch == '\n') ch = ' ';
-        if (flat.size() > 120) flat = flat.substr(0, 120) + "…";
-        note = "stderr: " + flat;
-      }
-      if (exitCode != 0)
-        note = "exit " + std::to_string(exitCode) +
-               (note.empty() ? "" : " · " + note);
-    }
-    std::vector<std::string> lines;
-    std::istringstream is(body);
-    std::string ln;
-    while (std::getline(is, ln)) lines.push_back(ln);
-    std::string preview;
-    size_t shown = 0;
-    for (; shown < lines.size() && shown < kLines; ++shown) {
-      if (shown) preview += "\n";
-      preview += lines[shown].size() > kLineCap
-                     ? lines[shown].substr(0, kLineCap) + "…"
-                     : lines[shown];
-    }
-    int hidden = (int)lines.size() - (int)shown + ev.resultMoreLines;
-    if (body.empty() && !note.empty()) {
-      preview = note;
-      note.clear();
-    }
-    return std::tuple<std::string, int, std::string, bool>{preview, hidden,
-                                                           note, err};
-  };
 
   // Compact token counter display ("1.2K" for >=1000, plain otherwise).
-  auto prettyCount = [](long long n) {
-    if (n < 1000) return std::to_string(n);
-    double k = n / 1000.0;
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%.1fK", k);
-    std::string s = buf;
-    auto dot = s.find('.');
-    if (dot != std::string::npos && s.substr(dot) == ".0K")
-      s = s.substr(0, dot) + "K";
-    return s;
-  };
   // opencode reasoning-summary split (context/thinking.ts): a leading
   // bolded title block "**Title**\n\n" is disclosure metadata styled in
   // the header; the rest is the markdown body.
@@ -1968,21 +1861,6 @@ int main(int argc, char** argv) {
 
   // opencode duration (util/locale.ts): 999ms -> "999ms", 61_000 ->
   // "1.0m"? no — "1m 1s". Exact thresholds below.
-  auto opencodeDuration = [](float sec) {
-    long long ms = (long long)(sec * 1000.0f);
-    if (ms < 1000) return std::to_string(ms) + "ms";
-    if (ms < 60000) {
-      char buf[24];
-      std::snprintf(buf, sizeof(buf), "%.1fs", ms / 1000.0);
-      return std::string(buf);
-    }
-    if (ms < 3600000) {
-      long long m = ms / 60000, r = (ms % 60000) / 1000;
-      return std::to_string(m) + "m " + std::to_string(r) + "s";
-    }
-    long long h = ms / 3600000, r = (ms % 3600000) / 60000;
-    return std::to_string(h) + "h " + std::to_string(r) + "m";
-  };
 
   // Header line for the live/collapsed thinking block — opencode's
   // ReasoningHeader: streaming -> "Thinking"/"Thinking: <title>"; settled ->
@@ -1993,28 +1871,6 @@ int main(int argc, char** argv) {
   // Parts: the animated icon (status-spinner braille frame) and the static
   // label. paintLiveBlocks styles them separately: icon = colored_bold
   // th.primary (same accent as the busy spinner), label = dim.
-  auto buildThinkHeaderLive = [&](const std::string& title, long long tok,
-                                  int frame) {
-    std::string gauge = " · " + prettyCount(tok) + " tok";
-    std::string icon = kBrailleFrames[frame % kBrailleN];
-    std::string label = title.empty() ? "Thinking" + gauge
-                                      : "Thinking: " + title + gauge;
-    return std::make_pair(icon + " ", label);
-  };
-  auto buildThinkHeaderDone = [&](const std::string& title, float sec,
-                                  bool open) {
-    std::string out = open ? "∴ - Thought" : "∴ + Thought";
-    std::string detail;
-    if (!title.empty()) detail = title;
-    /// sec < 0 = UNKNOWN duration (a legacy pre-dur event row): the
-    /// header omits the timer rather than painting a fake 0ms — the
-    /// honest gap for rows recorded before the hook persisted it.
-    if (sec >= 0) {
-      std::string dur = opencodeDuration(sec);
-      detail = detail.empty() ? dur : detail + " · " + dur;
-    }
-    return detail.empty() ? out : out + ": " + detail;
-  };
 
   // Finalize ("park") the live thinking block — opencode's
   // `reasoning-end`: the header settles to "∴ ± Thought: <title> · <dur>"
@@ -2025,16 +1881,13 @@ int main(int argc, char** argv) {
   // part flow: reasoning that streams after a tool batch is a NEW part
   // rendering below the tool rows (think → act → think → act). The
   // reasoning buffer is CONSUMED here (cleared under the lock) and
-  // thinkingPara reset, so the next ReasonChunk opens a FRESH block.
+  // curTarget->live.thinkingPara reset, so the next ReasonChunk opens a FRESH block.
   // MessageBuffer incremental render state (2026-09-28, the 27% CPU
   // incident): per-delta + per-tick full-body markdown passes on a 300KB
   // reasoning stream burned the UI thread. Each CLOSED markdown block
   // (blank-line separated) renders EXACTLY ONCE into cached spans; only
   // the active tail block re-renders per paint. Reset at segment/turn
   // boundaries (collapseThinking).
-  StyledText reasonSpansCache;
-  std::string reasonRenderedUpTo;   // the exact body prefix already cached
-  bool reasonClosedDirty = false;  // cache grew since last body set_styled
   // Live reasoning renders across THREE paragraphs (2026-10-10 CPU fix):
   // header (1 line, re-rendered per tick for the spinner — O(1)), closed
   // blocks (set_styled ONLY when a block closes — amortized, the wrap
@@ -2043,28 +1896,28 @@ int main(int argc, char** argv) {
   // tail) per paint: the content-version bump re-wrapped the WHOLE
   // body every 250ms tick + every delta — O(n²) across the stream, the
   // operator's climbing-CPU report.
-  std::shared_ptr<Paragraph> thinkHeaderPara;
-  std::shared_ptr<Paragraph> thinkTailPara;
   auto collapseThinking = [&]() {
-    if (!thinkingPara) return;
+    if (!curTarget->live.thinkingPara) return;
     // Phase 0: parks are the LEGAL shrink events (plan carve-out) — mark
     // them so height deltas at parks read as by-design in the trace.
     traceScroll("park: segment parks (legal shrink; body merges)");
-    std::string rt;
-    {
+    // THE TARGET'S SEGMENT TEXT ✓ (the target owns it ✓ — the main's is
+    // copied from the feed ✓, a lane's is its own buffer ✓ — the helper
+    // is the header's ✓ so the contract is unit-pinned ✓).
+    std::string rt = nexus::takeSegmentText(curTarget->live);
+    if (curTarget == &mainTarget) {
       std::lock_guard<std::mutex> lk(feed.m);
-      rt = feed.reasoning;
       feed.reasoning.clear();
     }
     float sec = std::chrono::duration<float>(
-                    std::chrono::steady_clock::now() - segmentStart)
+                    std::chrono::steady_clock::now() - curTarget->live.segmentStart)
                     .count();
     // opencode done-header: "+ Thought: <title> · <duration>" (collapsed)
     // / "- Thought: ..." (expanded). Title from the leading bold block;
     // duration via the locale formatter. No token count, no binding hint.
     const auto [title, body] = reasoningSummary(rt);
     const std::string summary =
-        buildThinkHeaderDone(title, sec, showThinking);
+        nexus::buildThinkHeaderDone(title, sec, showThinking);
     // Park: header settles; the body STAYS rendered in show mode (opencode
     // renders a finalized part's body whenever the mode isn't hide). Hide
     // mode folds to the header line only.
@@ -2082,12 +1935,12 @@ int main(int argc, char** argv) {
                                       &theme.background, 0.6));
     // The live trio merges into the settled single para; the aux paras
     // (header + active tail) hide — layout skips invisible children.
-    thinkingPara->set_styled(st);
+    curTarget->live.thinkingPara->set_styled(st);
     // The parked block is NEVER empty (summary always carries the
     // "∴ ± Thought" line) — force visible. The creation-time
     // visible=false would otherwise swallow the parked header AND body
     // at settle: the whole block vanished from the transcript.
-    thinkingPara->visible = true;
+    curTarget->live.thinkingPara->visible = true;
     // Parked para line 0 = the "∴ ± Thought" HEADER: indent resets to
     // flush (the live header's position). The BODY lines below it
     // carry the same 2-cell indent as the agent reply beneath
@@ -2096,17 +1949,17 @@ int main(int argc, char** argv) {
     // FULL fit width the indent yields the reply body's exact content
     // width and right edge — the wrap cache keys on the indent, so
     // this re-wraps rather than shifting paint.
-    thinkingPara->first_line_indent = 0;
-    thinkingPara->hanging_indent = 2;
-    fitPara(thinkingPara);
+    curTarget->live.thinkingPara->first_line_indent = 0;
+    curTarget->live.thinkingPara->hanging_indent = 2;
+    fitPara(curTarget->live.thinkingPara);
     // Buffer path: the settled header+body must re-render through the
     // part (without this the ∴ ± Thought row never painted — the
     // live-session "no thinking header" report, 2026-10-16).
-    transcript->mbufMarkDirty(thinkingPara);
-    if (thinkHeaderPara) { thinkHeaderPara->visible = false; thinkHeaderPara.reset(); }
-    if (thinkTailPara) { thinkTailPara->visible = false; thinkTailPara.reset(); }
-    collapsedThink.push_back({thinkingPara, rt, summary});
-    thinkingPara.reset();
+    curTarget->markDirty(curTarget->live.thinkingPara);
+    if (curTarget->live.thinkHeaderPara) { curTarget->live.thinkHeaderPara->visible = false; curTarget->live.thinkHeaderPara.reset(); }
+    if (curTarget->live.thinkTailPara) { curTarget->live.thinkTailPara->visible = false; curTarget->live.thinkTailPara.reset(); }
+    curTarget->live.collapsedThink.push_back({curTarget->live.thinkingPara, rt, summary});
+    curTarget->live.thinkingPara.reset();
     /// Plan-C record (see recordTranscript): the settled thought block is
     /// painted — persist its twin. Body = the FULL raw reasoning, capped
     /// at kThoughtBodyCap (64 KiB, the subagent-result bound class) with a
@@ -2122,110 +1975,50 @@ int main(int argc, char** argv) {
         bodyCapped = bodyCapped.substr(0, kThoughtBodyCap) +
                      "\n… [thought body capped at 64 KiB for replay]";
       payload["body"] = bodyCapped;
-      recordTranscript("thought_settled", payload);
+      curTarget->record("thought_settled", payload);
     }
     // Segment closed: the live-render cache is for the LIVE block only.
-    reasonSpansCache = StyledText();
-    reasonRenderedUpTo.clear();
+    curTarget->live.reasonSpansCache = StyledText();
+    curTarget->live.reasonRenderedUpTo.clear();
     // Next segment (post-tool reasoning) counts from NOW.
-    segmentStart = std::chrono::steady_clock::now();
+    curTarget->live.segmentStart = std::chrono::steady_clock::now();
   };
 
   // Result-body renderer, shared by the initial collapsed paint
 // and the click-to-expand toggle. MUST live at main scope: the
 // click lambda captures it by reference and fires long after
 // renderToolEvent returned (the pre-fix local capture dangled).
-  auto buildResultBody =
-      [&](const agent::AgentEvent& e, bool expanded,
-          const std::string& settledLine) -> StyledText {
-    // THE SETTLED ROW (the operator's pick, 2026-11-13): a background job
-    // that finished flips its launch row to "background job <id> —
-    // <status>" ✓ — the completion stays attached to its own job ✓.
-    if (!settledLine.empty()) {
-      StyledText st;
-      st.colored(settledLine, theme.secondary);
-      return st;
-    }
-    const auto [pv, hid, nt, err] = toolResultPreview(e);
-    StyledText st;
-    std::string expandedText = e.toolResult;
-    if (expanded) {
-      // Shell-shaped results: expanded shows the PARSED stdout, not the raw
-      // JSON envelope (the collapsed preview parses; the expanded state must
-      // not regress to {"exit_code":0,...} soup).
-      Json::Value r;
-      Json::CharReaderBuilder rb;
-      std::istringstream is(e.toolResult);
-      if (Json::parseFromStream(rb, is, &r, nullptr) && r.isObject()) {
-        if (r.isMember("stdout")) {
-          std::string out = r.get("stdout", "").asString();
-          while (!out.empty() && out.back() == '\n') out.pop_back();
-          expandedText = out;
-        } else if (r.get("background", false).asBool() &&
-                   r.isMember("message") && r["message"].isString()) {
-          // THE BACKGROUND LAUNCH ENVELOPE ✓ (2026-11-14): the expanded
-          // view shows the launch MESSAGE ✓ — not the raw JSON envelope ✓
-          // (the collapsed view already parses it ✓ — the two views must
-          // agree ✓).
-          expandedText = r["message"].asString();
-        }
-      }
-    }
-    const std::string& text = expanded ? expandedText : pv;
-    const std::string& note2 = expanded ? std::string() : nt;
-    const int hidden2 = expanded ? 0 : hid;
-    const bool isDiff = e.toolName == "edit_file" && !err &&
-                        text.find('\n') != std::string::npos;
-    const Color bodyC = err ? theme.error : theme.secondary;
-    if (text.empty() && note2.empty())
-      st.colored(err ? "(error)" : "(no output)",
-                 theme.input_placeholder);
-    if (!text.empty()) {
-      if (isDiff) {
-        // First line is the "Edited path (N replaced)" summary; the
-        // rest are diff lines → MiniHighlight's diff role colors.
-        const size_t nl = text.find('\n');
-        st.colored(text.substr(0, nl), bodyC);
-        st.colored("\n", bodyC);
-        nexus::appendSpans(st,
-                           nexus::highlightCode(text.substr(nl + 1), "diff",
-                                               miniTheme(), nullptr, 1.0));
-      } else {
-        st.colored(text, bodyC);
-      }
-    }
-    if (!note2.empty())
-      st.colored(std::string(text.empty() ? "" : "\n  ") + note2,
-                 err ? theme.error : theme.input_placeholder);
-    if (hidden2 > 0)
-      st.colored("\n  … +" + std::to_string(hidden2) +
-                     " more lines (click to expand)",
-                 theme.input_placeholder);
-    else if (expanded)
-      st.colored("\n  (click to collapse)", theme.input_placeholder);
-    return st;
-  };
 
   // Expand/collapse a tool-result row (shared by the click handler and
   // the Ctrl+O key binding — Claude Code's binding; on touchscreens the
   // keyboard path is the reliable one).
-  auto toggleResult = [&](size_t idx) {
-    if (idx >= expandableResults.size()) return;
-    auto& r = expandableResults[idx];
+  auto toggleResult = [&](size_t idx, PaintTarget* owner = nullptr) {
+    // THE OWNER (the 2026-11-16 parity task 2): a lane's result row is
+    // clicked LONG AFTER the lane's event finished — curTarget is the
+    // MAIN's then ✓ — so the click must resolve against the target that
+    // OWNS the row ✓ (the lane's expandables ✓).
+    PaintTarget& T = owner ? *owner : *curTarget;
+    if (idx >= T.expandables.size()) return;
+    auto& r = T.expandables[idx];
     r.expanded = !r.expanded;
-    r.body->set_styled(buildResultBody(r.ev, r.expanded, r.settledLine));
+    r.body->set_styled(nexus::buildResultBody(r.ev.toolName, r.ev.toolResult, r.ev.isError, r.expanded, r.settledLine));
     fitPara(r.body, transcript->width - r.gutterWidth);
     if (r.row) r.row->fixed_height = r.body->fixed_height;
     // MBUF: the compound row IS the result part's engine — the toggled
     // body must re-render through it (markDirty; the render loop wraps).
     if (r.row) {
-      transcript->mbuf_.part(transcript->mbufPartOf(r.row)).markDirty();
+      T.parts.part(T.partOf(r.row)).markDirty();
     }
     // (1) Anchor the toggled row: an expanded 40-line block pushes its
     // "(click to collapse)" hint past the fold when the tail pin shows
     // the transcript's end — open blocks from their TOP instead
     // ("click to collapse not appearing").
-    const auto& kids = transcript->get_children();
+    // THE OWNER'S ROWS (the review's I2 ✓): a lane's row is clicked LONG
+    // after the lane's event ✓ — curTarget is the MAIN's then ✓ — so the
+    // anchor walk must read the OWNER's rows ✓ (the main's rows would
+    // never contain the lane's row ✓ → the anchor landed at the main's
+    // bottom ✓ and the lane's expanded row never scrolled into view ✓).
+    const auto& kids = T.rows;
     int rowTop = 0;
     for (const auto& ch : kids) {
       if (ch == r.row) break;
@@ -2241,8 +2034,11 @@ int main(int argc, char** argv) {
     for (const auto& ch : kids)
       content += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
     int maxScroll = std::max(0, content - transcript->height);
-    transcript->scroll_offset = std::min(rowTop, maxScroll);
-    followTail = false;  // deliberate anchor; submit re-arms follow
+    // THE OWNER'S VIEW (the lane's own offset + follow ✓): the main's
+    // scroll/follow must not move when a LANE's row is toggled ✓ (the
+    // review's I2 ✓ — the main silently stopped following its tail ✓).
+    if (T.scrollOffset) *T.scrollOffset = std::min(rowTop, maxScroll);
+    if (T.follow) *T.follow = false;  // deliberate anchor; submit re-arms follow
     // (2) The Input is the app's ONLY keyboard consumer; the global
     // click-to-focus walk can hand focus to chrome widgets (sidebar,
     // status row), after which typed text vanishes. Re-focus after
@@ -2270,7 +2066,10 @@ int main(int argc, char** argv) {
       // re-extracted and repainted round-1's message verbatim (the log
       // showed the text in ONE envelope only — our accumulation, not a
       // model re-emit). Each round's stream must anchor its OWN envelope.
-      {
+      // THE FEED IS THE MAIN'S (the parent streams into it): a LANE's tool
+      // event must NOT clear the parent's accumulated content ✓ (the lane
+      // has no feed — its events carry their own text ✓).
+      if (ev.childSession.empty()) {
         std::lock_guard<std::mutex> lk(feed.m);
         feed.content.clear();
       }
@@ -2279,20 +2078,23 @@ int main(int argc, char** argv) {
       // handle-dropped so the turn's FINAL ReplyChunk never overwrites
       // it and the NEXT envelope's stream opens a FRESH row — the settled
       // row stays painted where it streamed (above the tool rows).
-       if (liveReplyPara) {
-         liveConsumed = true;
-         replyParkArmed = true;  // fresh round: re-arm the once-per-reply park
+       if (curTarget->live.liveReplyPara) {
+         curTarget->live.liveConsumed = true;
+         curTarget->live.replyParkArmed = true;  // fresh round: re-arm the once-per-reply park
          traceScroll("park: armed (round boundary)");
-         liveReplyPara.reset();
-         liveReplyRow.reset();
+         curTarget->live.liveReplyPara.reset();
+         curTarget->live.liveReplyRow.reset();
        }
       StyledText st;
       st.bold(ev.toolName);
-      const std::string marquee = toolArgMarquee(ev.toolName, ev.toolArg);
+      const std::string marquee = nexus::toolArgMarquee(ev.toolName, ev.toolArg);
       if (!marquee.empty())
         st.colored("(" + marquee + ")", theme.secondary);
       auto gr = addGutterRow("● ", theme.secondary, st);
-      liveToolRows.push_back({gr.gutter, ev.toolName, false, gr.row});
+      const std::string rowLabel =
+          ev.toolName + (marquee.empty() ? "" : " (" + marquee + ")");
+      curTarget->liveRows.push_back(
+          {gr.gutter, ev.toolName, rowLabel, gr.body, false, gr.row});
       /// Plan-C record (see recordTranscript): the start row is painted —
       /// persist its twin. `arg` holds the ENGINE's arg preview (not the
       /// marquee): replay re-runs toolArgMarquee on it so the painted row
@@ -2301,14 +2103,19 @@ int main(int argc, char** argv) {
         Json::Value payload;
         payload["name"] = ev.toolName;
         payload["arg"] = ev.toolArg;
-        recordTranscript("tool_start", payload);
+        curTarget->record("tool_start", payload);
       }
     } else if (ev.type == agent::AgentEvent::ToolCallEnd) {
       // Resolve the matching start row (FIFO by name: the tool loop is
       // strictly sequential on the worker thread).
-      auto [preview, hidden, note, isErr] = toolResultPreview(ev);
+      const nexus::ResultPreview pvR =
+          nexus::toolResultPreview(ev.toolResult, ev.isError);
+      const std::string& preview = pvR.text;
+      const int hidden = pvR.hidden;
+      const std::string& note = pvR.note;
+      const bool isErr = pvR.error;
       bool matched = false;
-      for (auto& tr : liveToolRows) {
+      for (auto& tr : curTarget->liveRows) {
         if (tr.resolved || tr.name != ev.toolName) continue;
         tr.resolved = true;
         tr.dot->fg_color = isErr ? theme.error : theme.success;
@@ -2316,7 +2123,7 @@ int main(int argc, char** argv) {
         // part must re-render or the cached cells keep the pending color
         // forever (the operator's "dots never turn green/red" report:
         // the stock walk repainted this for free; parts need the mark).
-        transcript->mbufMarkDirty(tr.row);
+        curTarget->markDirty(tr.row);
         matched = true;
         break;
       }
@@ -2325,22 +2132,22 @@ int main(int argc, char** argv) {
       // to expand)". Expanded: the full payload (bounded by the engine's
       // preview cap) + "(click to collapse)". edit_file diffs color
       // through MiniHighlight's diff roles in BOTH states.
-      if (matched || !liveToolRows.empty()) {
+      if (matched || !curTarget->liveRows.empty()) {
         // Normal case: hang under its call row via the ↳ gutter, with a
         // CLICKABLE body that toggles collapsed/expanded.
         auto gr = addGutterRow("  ↳  ", theme.input_placeholder,
-                               buildResultBody(ev, false, std::string()),
+                               nexus::buildResultBody(ev.toolName, ev.toolResult, ev.isError, false, std::string()),
                                /*clickableBody=*/true, /*blockGap=*/false);
-        expandableResults.push_back({gr.row, gr.body, ev, false,
+        curTarget->expandables.push_back({gr.row, gr.body, ev, false,
                                      gr.gutter->fixed_width, ev.jobId,
                                      std::string()});
-        const size_t idx = expandableResults.size() - 1;
+        const size_t idx = curTarget->expandables.size() - 1;
         // THE JOB KEY (structured ✓): the launch row is keyed by the job
         // id the tool event carried ✓ — the settle event flips THAT row
         // ✓ (no text matching ✓).
-        if (!ev.jobId.empty()) jobRows[ev.jobId] = idx;
+        if (!ev.jobId.empty()) curTarget->jobRows[ev.jobId] = idx;
         std::static_pointer_cast<ClickableParagraph>(gr.body)->on_activate =
-            [&, idx]() { toggleResult(idx); };
+            [&, idx, owner = curTarget]() { toggleResult(idx, owner); };
       } else {
         // Orphan finish (start event missed, e.g. mid-turn collapse): show
         // the result with the tool name so it isn't free-floating.
@@ -2364,7 +2171,7 @@ int main(int argc, char** argv) {
         // record ✓ — the replay keys the row by it ✓ (the settle twin
         // flips it ✓).
         if (!ev.jobId.empty()) payload["job_id"] = ev.jobId;
-        recordTranscript("tool_end", payload);
+        curTarget->record("tool_end", payload);
       }
     }
   };
@@ -2383,38 +2190,57 @@ int main(int argc, char** argv) {
   /// conversation_history (user/assistant rows only) + one honest info
   /// row; a session with neither paints nothing. UI-thread only (same
   /// contract as its painters).
-  auto replayTranscriptForSession = [&](const std::string& sid, bool clearFirst) {
+  auto replayInto = [&](const std::string& sid, bool clearFirst,
+                         PaintTarget* target) {
     replayingTranscript = true;
+    // THE REPLAY TARGET (the 2026-11-16 parity task 4 — the operator's
+    // ruling: "we need subagent replay also" ✓): the MAIN's replay paints
+    // into the main's target ✓ (byte-identical ✓); a CHILD session ALSO
+    // replays into its LANE ✓ (the lane is the child's view ✓ — 1:1 with
+    // the main ✓). The swap is SCOPED ✓.
+    PaintTarget* savedReplayTarget = curTarget;
+    if (target) curTarget = target;
+    struct ReplayTargetRestore {
+      PaintTarget** slot;
+      PaintTarget* saved;
+      ~ReplayTargetRestore() { *slot = saved; }
+    } replayRestore{&curTarget, savedReplayTarget};
 
     if (clearFirst) {
       // Clear what the transcript owns: rows, parts, the widget→part map,
-      // and every per-turn live structure (a stale liveReplyPara would make
+      // and every per-turn live structure (a stale curTarget->live.liveReplyPara would make
       // the next real reply overwrite a replayed row).
-      transcript->clear_children();
-      transcript->mbuf_.clearParts();
-      transcript->mbufWidgetToPart_.clear();
+      curTarget->clearRows();
+      curTarget->parts.clearParts();
+      curTarget->widgetToPart.clear();
       transcript->drag_anchor_y_ = -1;
-      liveToolRows.clear();
-      expandableResults.clear();
-      jobRows.clear();  // the job-id keys belong to the OLD session's rows ✓
-      collapsedThink.clear();
-      liveReplyPara.reset();
-      liveReplyRow.reset();
-      liveConsumed = false;
-      replyParkArmed = true;  // re-armed park = normal first-reply behavior
-      thinkingPara.reset();
-      thinkHeaderPara.reset();
-      thinkTailPara.reset();
-      reasonSpansCache = StyledText();
-      reasonRenderedUpTo.clear();
-      reasonClosedDirty = false;
-      {
+      curTarget->liveRows.clear();
+      curTarget->expandables.clear();
+      curTarget->jobRows.clear();  // the job-id keys belong to the OLD session's rows ✓
+      curTarget->live.collapsedThink.clear();
+      curTarget->live.liveReplyPara.reset();
+      curTarget->live.liveReplyRow.reset();
+      curTarget->live.liveConsumed = false;
+      curTarget->live.replyParkArmed = true;  // re-armed park = normal first-reply behavior
+      curTarget->live.thinkingPara.reset();
+      curTarget->live.thinkHeaderPara.reset();
+      curTarget->live.thinkTailPara.reset();
+      curTarget->live.reasonSpansCache = StyledText();
+      curTarget->live.reasonRenderedUpTo.clear();
+      curTarget->live.reasonClosedDirty = false;
+      // THE FEED IS THE MAIN'S ✓ — a LANE's replay must not clear the
+      // parent's live stream ✓.
+      if (curTarget == &mainTarget) {
         std::lock_guard<std::mutex> lk(feed.m);
         feed.reasoning.clear();
         feed.content.clear();
         feed.dirty = false;
       }
-      rearmFollow();  // the rebuilt transcript tail-follows by default
+      // THE MAIN'S TAIL-FOLLOW (the main's view only ✓): a LANE's replay
+      // must not clear the operator's manual hold ✓ nor re-arm the main's
+      // follow ✓ (the review's M8 ✓).
+      if (curTarget == &mainTarget)
+        rearmFollow();  // the rebuilt transcript tail-follows by default
     }
 
     std::vector<nexus::ContextManager::TranscriptEvent> events;
@@ -2495,18 +2321,18 @@ int main(int argc, char** argv) {
         // its settled line ✓ — the replay shows "completed", not "started"
         // ✓. The lookup is BY ID ✓ (the recorded job_id ✓).
         const std::string jobId = payload.get("id", "").asString();
-        auto it = jobRows.find(jobId);
-        if (it != jobRows.end()) {
-          auto& r = expandableResults[it->second];
+        auto it = curTarget->jobRows.find(jobId);
+        if (it != curTarget->jobRows.end()) {
+          auto& r = curTarget->expandables[it->second];
           const std::string status = payload.get("status", "").asString();
           const std::string detail = payload.get("detail", "").asString();
           r.settledLine =
               nexus::jobSettledLine(jobId, status, detail);
           r.body->set_styled(
-              buildResultBody(r.ev, r.expanded, r.settledLine));
+              nexus::buildResultBody(r.ev.toolName, r.ev.toolResult, r.ev.isError, r.expanded, r.settledLine));
           fitPara(r.body, transcript->width - r.gutterWidth);
           if (r.row) r.row->fixed_height = r.body->fixed_height;
-          transcript->mbufMarkDirty(r.row);
+          curTarget->markDirty(r.row);
         }
       } else if (e.kind == "thought_open") {
         /// Position anchor (the two-event protocol): the block opened
@@ -2545,7 +2371,7 @@ int main(int argc, char** argv) {
           para = appendPara(StyledText());
         }
         const std::string summary =
-            buildThinkHeaderDone(title, dur, showThinking);
+            nexus::buildThinkHeaderDone(title, dur, showThinking);
         StyledText st;
         const std::string doneHdr =
             (showThinking && !body.empty()) ? summary + "\n" : summary;
@@ -2562,17 +2388,28 @@ int main(int argc, char** argv) {
         para->first_line_indent = 0;
         para->hanging_indent = 2;
         fitPara(para);
-        transcript->mbufMarkDirty(para);
-        collapsedThink.push_back({para, body, summary});
+        curTarget->markDirty(para);
+        curTarget->live.collapsedThink.push_back({para, body, summary});
       }
     }
     // The replayed tool rows are settled history — drop the live per-turn
-    // tracker (expandableResults SURVIVES: click-to-expand handlers index
+    // tracker (curTarget->expandables SURVIVES: click-to-expand handlers index
     // it; every replayed entry is resolved=true so a stale row can never
     // match a future ToolCallEnd anyway — this is hygiene, not a fix).
-    liveToolRows.clear();
+    curTarget->liveRows.clear();
 
     replayingTranscript = false;
+  };
+  // THE SESSION REPLAY (the 2026-11-16 parity task 4 — the operator's
+  // ruling: "we need subagent replay also" ✓): the MAIN's view replays the
+  // session ✓ (byte-identical ✓) AND, when the session has a LANE ✓, the
+  // lane replays it too ✓ — the lane is that session's view ✓ (1:1 with
+  // the main ✓: both views show the same transcript ✓).
+  auto replayTranscriptForSession = [&](const std::string& sid, bool clearFirst) {
+    replayInto(sid, clearFirst, /*target=*/nullptr);
+    auto laneIt = childLanes.find(sid);
+    if (laneIt != childLanes.end())
+      replayInto(sid, clearFirst, &laneIt->second.target);
   };
 
   /// Child lanes (the 2026-10-26 plan, Task 3): ChildActivity events
@@ -2581,71 +2418,72 @@ int main(int argc, char** argv) {
   /// only gains the background affordance row. Rows record under the
   /// CHILD session so `--session <child>` replays them through the
   /// standard machinery.
+  /// THE LIVE PAINT (the 2026-11-16 parity task 3) — declared here, defined
+  /// below (the lane's painter calls it ✓). One painter, many targets ✓: the
+  /// TEXT comes from the caller (the main's feed or a lane's own buffer ✓)
+  /// and the paragraphs live in the CURRENT target's live state ✓.
+  std::function<void(const std::string&, const std::string&)> paintLiveBlocks;
+
   auto laneFor = [&](const std::string& session) -> ChildLane& {
     auto it = childLanes.find(session);
     if (it != childLanes.end()) return it->second;
     ChildLane lane;
     lane.session = session;
     lane.description = session;
+    // THE LANE'S RECORDER (the parity task 2): the lane's rows record
+    // under the CHILD's session ✓ — the same recorder shape the main's
+    // target carries (the replay reads both the same way ✓).
+    // The session id BY VALUE — the lane is MOVED into the map right
+    // after this ✓ (a capture of the local would dangle ✗ and the lane's
+    // rows would record under an empty session ✗).
+    const std::string sess = session;
+    lane.target.record =
+        [sess, &transcriptRec, &replayingTranscript](const std::string& kind,
+                               const Json::Value& payload) {
+          // A REPLAY MUST NOT RE-RECORD ITSELF ✓ (the main's rule ✓ — the
+          // review's I3 ✓): without it, replaying a child session into its
+          // lane appended the child's history AGAIN ✓ (the child's log grew
+          // without bound ✓).
+          if (replayingTranscript || !transcriptRec) return;
+          Json::FastWriter w;
+          transcriptRec->recordTranscriptEvent(sess, kind, w.write(payload));
+        };
     auto ins = childLanes.emplace(session, std::move(lane));
-    return ins.first->second;
-  };
-  auto childGap = [&](ChildLane& lane) {
-    auto blank = std::make_shared<Paragraph>(StyledText());
-    blank->tab_stop = false;
-    blank->focusable = false;
-    blank->selectable = false;
-    blank->fixed_height = 1;
-    lane.parts.part(lane.parts.appendPart()).widget = blank;
-  };
-  /// The lane-local [gutter][body] row: the same compound shape as the
-  /// main transcript's, registered into the LANE's registry. Returns the
-  /// body paragraph (the permission tint re-styles it in place) AND the
-  /// dot (the lane's tool rows recolor it when the call finishes ✓).
-  struct ChildRow {
-    std::shared_ptr<Paragraph> body;
-    std::shared_ptr<Label> dot;
-  };
-  auto childGutterRow = [&](ChildLane& lane, const std::string& glyph,
-                            Color glyphColor, const StyledText& body) {
-    auto g = std::make_shared<Label>(StyledText(glyph));
-    g->fg_color = glyphColor;
-    g->fixed_width = (int)prepare_text_for_render(glyph).size();
-    g->fixed_height = 1;
-    g->focusable = false;
-    g->selectable = false;
-    auto p = std::make_shared<Paragraph>(body);
-    p->tab_stop = false;
-    p->focusable = false;
-    p->selectable = false;
-    p->preserve_whitespace = true;
-    auto row = std::make_shared<Horizontal>();
-    row->add(g);
-    row->add(p);
-    row->tab_stop = false;
-    row->focusable = false;
-    fitParagraph(p, transcript->width > 0
-                           ? transcript->width - g->fixed_width
-                           : 100);
-    lane.parts.part(lane.parts.appendPart()).widget = row;
-    return ChildRow{p, g};
-  };
-  auto childRecord = [&](const ChildLane& lane, const std::string& kind,
-                         const Json::Value& payload) {
-    if (transcriptRec) {
-      Json::FastWriter w;
-      transcriptRec->recordTranscriptEvent(lane.session, kind,
-                                           w.write(payload));
-    }
+    ChildLane& created = ins.first->second;
+    // THE LANE'S VIEW STORES (the lane's own offset + follow ✓ — the
+    // result toggle anchors against the OWNER's ✓).
+    created.target.scrollOffset = &created.scrollOffset;
+    created.target.follow = &created.follow;
+    // THE LANE'S REPLAY (the parity task 4 — the operator's ruling ✓):
+    // the lane opens with the child's RECORDED history ✓ — the same
+    // painter path as the main's replay ✓ (1:1 ✓). The lane is empty ✓,
+    // so the clear is a no-op ✓; the live events paint on top ✓.
+    // (The replay runs on the lane's FINAL home ✓ — the map's entry ✓.)
+    replayInto(session, /*clearFirst=*/true, &created.target);
+    return created;
   };
   auto childPaint = [&](const agent::AgentEvent& ev) {
     ChildLane& lane = laneFor(ev.childSession);
+    // THE LANE'S TARGET (the parity task 2): the shared painters write
+    // through curTarget ✓ — the lane's rows land in the LANE's buffer, its
+    // map and its live rows ✓ (the main's rows stay in the main's ✓).
+    // The swap is SCOPED (the lane's event only) ✓ — the parent's rows
+    // never land in a lane's buffer ✓.
+    PaintTarget* savedTarget = curTarget;
+    curTarget = &lane.target;
+    struct TargetRestore {
+      PaintTarget** slot;
+      PaintTarget* saved;
+      ~TargetRestore() { *slot = saved; }
+    } targetRestore{&curTarget, savedTarget};
     const auto& th = Theme::current();
-    // THE LIVE TAIL (2026-11-14): the lane's live paragraphs show the
-    // TAIL of the accumulated stream ✓ — bounded ✓ — so a delta's render
-    // is O(1) ✓ (the operator's live report: two subagents → 45%+ CPU and
-    // a hung UI ✓ — the whole-text re-render per delta was O(n²) ✓).
+    // THE LANE'S LIVE WINDOW (the parity phase 6 ✓ — the operator's probe:
+    // the lane's live body re-wraps per layout ✓ — 16 KiB is ~400 lines ✓
+    // → 7.9 ms per layout ✓ → 427 s over 54191 layouts ✓). The window
+    // is in the DATA ✓ (the text handed to the shared painter ✓) — the
+    // full text stays in the buffer ✓ (the settle renders it in full ✓).
     constexpr std::size_t kLaneLiveTailBytes = 16 * 1024;
+    constexpr int kLaneLiveTailLines = 60;
     // The lane's label: the delegated task's description (the events
     // carry it; the session id is the fallback).
     if (!ev.childDescription.empty()) lane.description = ev.childDescription;
@@ -2656,10 +2494,16 @@ int main(int argc, char** argv) {
     // row) — no second row.
     if (ev.childBackground && !lane.hasMainRow) {
       lane.hasMainRow = true;
+      // THE MAIN'S AFFORDANCE ROW: it belongs to the MAIN's transcript ✓ —
+      // the lane's target is the active one here ✓ — so the main's target
+      // paints it ✓ (the lane's rows stay in the lane ✓).
+      PaintTarget* mainSaved = curTarget;
+      curTarget = &mainTarget;
       auto gr = addGutterRow("● ↳ ", th.secondary,
                              StyledText().colored(lane.description +
                                                        " — running",
                                                    th.secondary));
+      curTarget = mainSaved;
       lane.mainRowBody = gr.body;
       // NO HINT ROW (opencode parity, 2026-11-14 — the operator's ruling):
       // opencode teaches the subagent affordance with its composer tab ✓,
@@ -2667,115 +2511,77 @@ int main(int argc, char** argv) {
       // ✓ (the subagent picker ✓). The status bar stays one line ✓.
     }
     switch (ev.childKind) {
-      case 0: {  // Reason: the child's thinking block
+      case 0: {  // Reason: the child's thinking block — the MAIN's trio
         lane.reasonBuf += ev.text;
-        if (!lane.thinkPara) {          childGap(lane);
-          lane.thinkPara = std::make_shared<Paragraph>(StyledText());
-          lane.thinkPara->preserve_whitespace = true;
-          lane.thinkPara->first_line_indent = 2;
-          lane.thinkPara->hanging_indent = 2;
-          lane.thinkPara->tab_stop = false;
-          lane.thinkPara->focusable = false;
-          lane.thinkPara->selectable = false;
-          fitParagraph(lane.thinkPara,
-                       transcript->width > 0 ? transcript->width : 100);
-          lane.thinkPartId = lane.parts.appendPart();
-          lane.parts.part(lane.thinkPartId).widget = lane.thinkPara;
+        // THE LANE'S LIVE WINDOW (the parity phase 6 ✓): the lane's live
+        // body renders the TAIL of its stream ✓ — a rendering window over
+        // the SHARED painter ✓ (never a second renderer ✓). The full text
+        // stays in the buffer ✓ (the settle renders it in full ✓).
+        // THE LANE'S THINKING IS THE MAIN'S THINKING (the parity task 3):
+        // the live header, the closed blocks, the active tail, the
+        // amortization cache and the segment clock ✓ — painted into the
+        // LANE's target ✓ (the main's paintLiveBlocks ✓, the lane's text ✓).
+        if (!curTarget->live.thinkingPara)
+          curTarget->live.segmentStart = std::chrono::steady_clock::now();
+        {
+          cpu_probe::ScopeProbe p("lane_think_render");
+          // THE FULL SEGMENT ✓ (the park settles it ✓) — the live paint
+          // gets the WINDOW ✓ (the render window ✓).
+          curTarget->live.reasoning = lane.reasonBuf;
+          paintLiveBlocks(nexus::laneLiveWindow(lane.reasonBuf,
+                                                kLaneLiveTailBytes,
+                                                kLaneLiveTailLines),
+                          std::string());
         }
-        StyledText st;
-        st.colored("∴ Thinking\n", th.input_placeholder);
-        nexus::appendSpans(st, nexus::renderMarkdown(
-                                     laneLiveTail(lane.reasonBuf,
-                                                   kLaneLiveTailBytes),
-                                     miniTheme(), th.input_placeholder,
-                                     &th.background, 0.6));
-        lane.thinkPara->set_styled(st);
-        fitParagraph(lane.thinkPara,
-                     transcript->width > 0 ? transcript->width : 100);
-        lane.parts.part(lane.thinkPartId).markDirty();
         break;
       }
-      case 1: {  // Text: the streaming reply
+      case 1: {  // Text: the streaming reply — the MAIN's live reply row
         if (lane.settled) break;
         lane.replyBuf += ev.text;
-        // THE LIVE REPLY PAINTS (2026-11-14): the lane's reply paragraph
-        // is created on the FIRST delta and re-rendered per delta (the
-        // child's streams are short — the main transcript's amortized
-        // closed-block model exists for the 300KB streams).
-        //
-        // Before this the lane accumulated the reply and NEVER painted it:
-        // the child's output appeared only when it settled (the operator's
-        // "subagent output not being rendered in its own display").
-        if (!lane.replyPara) {
-          childGap(lane);
-          lane.replyPara = std::make_shared<Paragraph>(StyledText());
-          lane.replyPara->preserve_whitespace = true;
-          lane.replyPara->focusable = false;
-          lane.replyPara->selectable = false;
-          lane.replyPartId = lane.parts.appendPart();
-          lane.parts.part(lane.replyPartId).widget = lane.replyPara;
-        }
+        // THE LANE'S REPLY IS THE MAIN'S REPLY (the parity task 3): the
+        // same "● " gutter row, the same markdown ✓ — painted into the
+        // LANE's target ✓ (the live row is created on the first delta ✓
+        // and re-rendered per delta ✓).
         // THE DECODED TEXT WINS (child_lane_text.h): the manual-envelope
-        // transport's RAW envelope never reaches the pane.
-        const std::string body = nexus::childSettledBody(
-            std::string(), laneLiveTail(lane.replyBuf, kLaneLiveTailBytes));
-        if (!body.empty()) {
-          StyledText st;
-          nexus::appendSpans(
-              st, nexus::renderMarkdown(body, miniTheme(), th.foreground,
-                                        &th.background, 1.0));
-          lane.replyPara->set_styled(st);
-          fitParagraph(lane.replyPara,
-                       transcript->width > 0 ? transcript->width : 100);
-          lane.parts.part(lane.replyPartId).markDirty();
+        // transport's RAW envelope never reaches the pane ✓.
+        {
+          cpu_probe::ScopeProbe p("lane_reply_render");
+          curTarget->live.reasoning = lane.reasonBuf;  // the FULL segment ✓
+          paintLiveBlocks(nexus::laneLiveWindow(lane.reasonBuf,
+                                                kLaneLiveTailBytes,
+                                                kLaneLiveTailLines),
+                          nexus::childSettledBody(
+                              std::string(),
+                              nexus::laneLiveWindow(lane.replyBuf,
+                                                    kLaneLiveTailBytes,
+                                                    kLaneLiveTailLines)));
         }
         break;
       }
-      case 2: {  // ToolStart: the ● row
-        childGap(lane);
-        std::string arg = ev.toolArg;
-        if (arg.size() > 60) arg = arg.substr(0, 60) + "…";
-        const std::string label = ev.toolName + "(" + arg + ")";
-        auto row = childGutterRow(
-            lane, "● ", th.secondary,
-            StyledText().colored_bold(label, th.secondary));
-        lane.lastToolBody = row.body;
-        lane.lastToolDot = row.dot;
-        lane.lastToolLabel = label;
-        lane.lastToolPartId = lane.parts.parts() - 1;
-        Json::Value payload;
-        payload["name"] = ev.toolName;
-        payload["arg"] = ev.toolArg;
-        childRecord(lane, "tool_start", payload);
+      case 2: {  // ToolStart: the ● row — the MAIN's tool-row painter
+        // (the parity task 2: the lane's tool rows ARE the main's rows —
+        // the same marquee, the same gutter, the same dot).
+        agent::AgentEvent tev;
+        tev.type = agent::AgentEvent::ToolCallStart;
+        tev.toolName = ev.toolName;
+        tev.toolArg = ev.toolArg;
+        tev.childSession = ev.childSession;
+        renderToolEvent(tev);
         break;
       }
-      case 3: {  // ToolEnd: the ↳ preview
-        std::string prev = ev.toolResult;
-        const auto nl = prev.find('\n');
-        if (nl != std::string::npos) prev = prev.substr(0, nl) + " …";
-        if (ev.resultMoreLines > 0)
-          prev += " (+" + std::to_string(ev.resultMoreLines) + " more)";
-        childGutterRow(lane, "  ↳  ", th.input_placeholder,
-                       StyledText().colored(prev, ev.isError
-                                                    ? th.error
-                                                    : th.secondary));
-        // THE DOT TURNS (2026-11-14): the pending dot goes green/red when
-        // the call finishes ✓ — the main transcript's contract ✓ (the
-        // lane's dots were stuck dim ✓ — the operator's report ✓).
-        if (lane.lastToolDot) {
-          lane.lastToolDot->fg_color = ev.isError ? th.error : th.success;
-          // The ROW's part re-renders ✓ (the dot is inside the row widget ✓
-          // — the same contract as the main transcript's dot recolor ✓).
-          if (lane.lastToolPartId >= 0)
-            lane.parts.part(lane.lastToolPartId).markDirty();
-        }
-        Json::Value payload;
-        payload["name"] = ev.toolName;
-        payload["preview"] = ev.toolResult;
-        payload["bytes"] = static_cast<Json::Int64>(ev.resultBytes);
-        payload["more_lines"] = ev.resultMoreLines;
-        payload["is_error"] = ev.isError;
-        childRecord(lane, "tool_end", payload);
+      case 3: {  // ToolEnd: the ↳ result row — the MAIN's tool-row painter
+        // (the parity task 2: the parsed preview, the click-to-expand
+        // body, the dot recolor — the main's contract, the lane's rows).
+        agent::AgentEvent tev;
+        tev.type = agent::AgentEvent::ToolCallEnd;
+        tev.toolName = ev.toolName;
+        tev.toolResult = ev.toolResult;
+        tev.resultBytes = ev.resultBytes;
+        tev.resultMoreLines = ev.resultMoreLines;
+        tev.isError = ev.isError;
+        tev.jobId = ev.jobId;         // the lane's job row is keyed by it ✓
+        tev.childSession = ev.childSession;
+        renderToolEvent(tev);
         break;
       }
       case 4: {  // Settled: park the reply + the reasoning as settled
@@ -2790,9 +2596,19 @@ int main(int argc, char** argv) {
           lane.mainRowBody->set_styled(
               StyledText().colored(lane.description + " — done",
                                     th.foreground));
-          transcript->mbufMarkDirty(lane.mainRowBody);
+          // THE MAIN'S AFFORDANCE ROW (the MAIN's map owns it ✓ — the
+          // lane's target is the active one here ✓).
+          mainTarget.markDirty(lane.mainRowBody);
         }
-        childGap(lane);
+        // THE LANE'S THINKING PARKS LIKE THE MAIN'S (the parity task 3):
+        // the same done-header ("∴ ± Thought: <title> · <duration>") ✓ —
+        // and the duration is REAL ✓ (the child's first reasoning delta →
+        // its settle ✓ — the legacy dur = -1 goes away ✓).
+        if (!lane.reasonBuf.empty()) {
+          collapseThinking();
+          lane.reasonBuf.clear();
+        }
+        gapBeforeBlockRow();
         // The settled body: the engine's DECODED text wins. The lane's
         // streamed accumulation is the manual-envelope transport's RAW
         // envelope JSON (one envelope per round), so using it here
@@ -2804,31 +2620,31 @@ int main(int argc, char** argv) {
         // THE LIVE PARAGRAPH CARRIES THE FINAL TEXT ✓ (2026-11-14): the
         // lane painted the reply live ✓ — so the settle REPLACES that
         // paragraph's text ✓ (no second row with the same words ✓).
-        if (lane.replyPara) {
+        // THE LANE'S FINAL REPLY (the main's contract ✓): the LIVE row
+        // carries the final text ✓ (no second row with the same words ✓).
+        if (curTarget->live.liveReplyPara) {
           StyledText st;
           nexus::appendSpans(
               st, nexus::renderMarkdown(body, miniTheme(), th.foreground,
                                         &th.background, 1.0));
-          lane.replyPara->set_styled(st);
-          fitParagraph(lane.replyPara,
-                       transcript->width > 0 ? transcript->width : 100);
-          lane.parts.part(lane.replyPartId).markDirty();
+          curTarget->live.liveReplyPara->set_styled(st);
+          fitPara(curTarget->live.liveReplyPara, transcript->width - 2);
+          if (curTarget->live.liveReplyRow)
+            curTarget->live.liveReplyRow->fixed_height =
+                curTarget->live.liveReplyPara->fixed_height;
+          curTarget->markDirty(curTarget->live.liveReplyRow);
+          curTarget->live.liveConsumed = true;
         } else {
-          childGutterRow(lane, "● ", th.foreground,
+          addGutterRow("● ", th.foreground,
                          StyledText().colored(body, th.foreground));
         }
-        if (!lane.reasonBuf.empty()) {
-          Json::Value tp;
-          tp["title"] = "";
-          tp["dur"] = -1.0f;  // legacy honesty: the duration never rode
-                              // the lane; the header omits the timer
-          tp["body"] = lane.reasonBuf;
-          childRecord(lane, "thought_settled", tp);
-        }
+        // The thinking block's record is the PARK's ✓ (the same
+        // thought_settled payload the main writes ✓ — with the REAL
+        // duration ✓; the legacy lane record with dur = -1 is gone ✓).
         Json::Value lp;
         lp["who"] = "agent";
         lp["text"] = body;
-        childRecord(lane, "line", lp);
+        curTarget->record("line", lp);
         break;
       }
       default:
@@ -2853,11 +2669,15 @@ int main(int argc, char** argv) {
   // O(n²) work per frame, the 30%-CPU stall/hang on expanded reasoning.
   // feed.dirty is set by the Reason/TextChunk sink and cleared by the LAST
   // paint below; a queued post that finds nothing new bails immediately.
-  auto paintLiveBlocks = [&]() {
-    {
-      std::lock_guard<std::mutex> lk(feed.m);
-      if (!feed.dirty) return;
-    }
+  // THE LIVE PAINT (the 2026-11-16 parity task 3): the text comes from
+  // the CALLER ✓ — the main's feed or a lane's own buffer ✓ — while the
+  // paragraphs, the amortization and the clock live in the CURRENT
+  // TARGET's live state ✓ (one painter, many targets ✓).
+  paintLiveBlocks = [&](const std::string& reasoningText,
+                             const std::string& replyText) {
+    // NO dirty gate here ✓ — the gate is the MAIN's feed flag ✓ and the
+    // main's CALLERS own it ✓ (a lane's paint has its own source ✓ and
+    // must not consume the main's flag ✓).
     // Focus chrome: dialogs unfocus the Input; keep the rails honest.
     {
       bool focused = input->has_focus();
@@ -2907,19 +2727,14 @@ int main(int argc, char** argv) {
     }
     scrollTail();
 
-    bool haveReasoning = false;
-    std::string liveReply;
-    {
-      std::lock_guard<std::mutex> lk(feed.m);
-      if (!feed.reasoning.empty()) haveReasoning = true;
-      {
-        cpu_probe::ScopeProbe p("liveReplyText_copy");
-        liveReply = liveReplyText(feed.content);
-      }
-      feed.dirty = false;
-    }
+    const bool haveReasoning = !reasoningText.empty();
+    const std::string& liveReply = replyText;
+    // THE SEGMENT TEXT IS THE CALLER'S ✓ (the FULL text ✓ — the park
+    // settles the whole segment ✓; the live WINDOW is a render window ✓
+    // only — the caller passes the windowed text for the paint ✓ and
+    // keeps the full text here ✓).
     if (haveReasoning) {
-      if (!thinkingPara) {
+      if (!curTarget->live.thinkingPara) {
         gapBeforeBlockRow();
         /// Plan C position anchor: the block's POSITION is where it
         /// OPENS — ABOVE the tool rows that stream after it. Recording
@@ -2927,20 +2742,20 @@ int main(int argc, char** argv) {
         /// live position instead of below the tool rows (where the
         /// settle event lands). Payload is empty — the anchor IS the
         /// event.
-        recordTranscript("thought_open", Json::Value(Json::objectValue));
+        curTarget->record("thought_open", Json::Value(Json::objectValue));
         // The live trio: header (spinner line), closed blocks (amortized),
         // active tail (per delta). Contiguous paragraphs read as ONE
         // block visually.
-        thinkHeaderPara = appendPara(StyledText());
-        thinkingPara = appendPara(StyledText());
-        thinkTailPara = appendPara(StyledText());
+        curTarget->live.thinkHeaderPara = appendPara(StyledText());
+        curTarget->live.thinkingPara = appendPara(StyledText());
+        curTarget->live.thinkTailPara = appendPara(StyledText());
         // Empty body/tail paras are INVISIBLE until they hold content —
         // an eagerly-created empty paragraph paints a BLANK ROW inside
         // the reasoning block (start of stream, /thinking hide mode,
         // between block closes): the operator's visual-artifact report
         // on soft-kb resize repaints. Visible flips on at first content.
-        thinkingPara->visible = false;
-        thinkTailPara->visible = false;
+        curTarget->live.thinkingPara->visible = false;
+        curTarget->live.thinkTailPara->visible = false;
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the
         // vendored char-count span fix. UNIFORM BODY INDENT: every body
@@ -2949,28 +2764,24 @@ int main(int argc, char** argv) {
         // wrapped identically to the reply beneath; at the full fit
         // width the indent yields the reply's exact content width and
         // right edge). The HEADER is its own para and stays flush.
-        for (auto* p : {thinkingPara.get(), thinkTailPara.get()}) {
+        for (auto* p : {curTarget->live.thinkingPara.get(), curTarget->live.thinkTailPara.get()}) {
           p->preserve_whitespace = true;
           p->first_line_indent = 2;
           p->hanging_indent = 2;
         }
-        reasonClosedDirty = false;
+        curTarget->live.reasonClosedDirty = false;
         // Body geometry from birth; the frame's 2-col pads carry the
         // edge margin structurally — no per-row subtractions.
-        fitPara(thinkingPara);
+        fitPara(curTarget->live.thinkingPara);
       }
       const Color dimColor = theme.input_placeholder;
-      size_t rlen = 0;
+      const size_t rlen = reasoningText.size();
       std::string rt;
-      {
-        std::lock_guard<std::mutex> lk(feed.m);
-        rlen = feed.reasoning.size();
-        // opencode parity: expanded mode renders the FULL markdown body as
-        // it streams (title split into the header). Perf rests on the
-        // Paragraph wrap cache (paint-side) + the dirty gate; the markdown
-        // pass per delta is the same cost opencode pays.
-        if (showThinking) rt = feed.reasoning;
-      }
+      // opencode parity: expanded mode renders the FULL markdown body as
+      // it streams (title split into the header). Perf rests on the
+      // Paragraph wrap cache (paint-side) + the dirty gate; the markdown
+      // pass per delta is the same cost opencode pays.
+      if (showThinking) rt = reasoningText;
       // opencode live header: "Thinking" / "Thinking: <title>" — the title
       // is the leading bold block of the FULL reasoning; probe just the
       // head (constant work), never the whole buffer. The HEAD PROBE feeds
@@ -2978,12 +2789,8 @@ int main(int argc, char** argv) {
       // can only live in the head — everything past 256 bytes is body by
       // construction, O(1) per paint instead of reasoningSummary's O(n)
       // full-buffer trim + compare).
-      std::string headProbe;
-      {
-        std::lock_guard<std::mutex> lk(feed.m);
-        headProbe = feed.reasoning.substr(
-            0, std::min<size_t>(feed.reasoning.size(), 256));
-      }
+      const std::string headProbe =
+          reasoningText.substr(0, std::min<size_t>(reasoningText.size(), 256));
       std::string liveTitle, liveBody;
       {
         // Constant-work title probe: reasoningSummary over the head only.
@@ -3009,19 +2816,19 @@ int main(int argc, char** argv) {
       // tail:   O(active block) per paint
       StyledText hdr;
       const auto [hdrIcon, hdrLabel] =
-          buildThinkHeaderLive(liveTitle, (long long)rlen / 4, spinPos);
+          nexus::buildThinkHeaderLive(liveTitle, (long long)rlen / 4, spinPos);
       hdr.colored_bold(hdrIcon, theme.primary);
       hdr.colored(hdrLabel, dimColor);
-      if (thinkHeaderPara) {
-        thinkHeaderPara->set_styled(hdr);
+      if (curTarget->live.thinkHeaderPara) {
+        curTarget->live.thinkHeaderPara->set_styled(hdr);
         {
           cpu_probe::ScopeProbe p("fitPara_header");
-          fitPara(thinkHeaderPara);
+          fitPara(curTarget->live.thinkHeaderPara);
         }
         // Buffer path: same — the live "∴ Thinking · N tok" header is
         // the ONLY visible streaming activity in hide-body mode
         // (default); unmarked it never painted at all.
-        transcript->mbufMarkDirty(thinkHeaderPara);
+        curTarget->markDirty(curTarget->live.thinkHeaderPara);
       }
       if (showThinking && !liveBody.empty()) {
         // MessageBuffer model (qt-irc-test): invalidation is EVENT-DRIVEN
@@ -3030,14 +2837,14 @@ int main(int argc, char** argv) {
         // The ONLY per-paint invariant: append-only streaming GROWS the
         // cached prefix; a SHRINK is the non-append signature (steer rewrite)
         // and rebuilds the cache from scratch.
-        if (liveBody.size() < reasonRenderedUpTo.size()) {
-          reasonSpansCache = StyledText();
-          reasonRenderedUpTo.clear();
-          reasonClosedDirty = true;
+        if (liveBody.size() < curTarget->live.reasonRenderedUpTo.size()) {
+          curTarget->live.reasonSpansCache = StyledText();
+          curTarget->live.reasonRenderedUpTo.clear();
+          curTarget->live.reasonClosedDirty = true;
         }
-        if ((std::size_t)liveBody.size() > reasonRenderedUpTo.size()) {
+        if ((std::size_t)liveBody.size() > curTarget->live.reasonRenderedUpTo.size()) {
           const std::string tail =
-              liveBody.substr(reasonRenderedUpTo.size());
+              liveBody.substr(curTarget->live.reasonRenderedUpTo.size());
           // Blocks close at the stream's NATURAL boundaries only (blank
           // lines) — the MessageBuffer's item boundaries. No synthetic
           // size-threshold cuts: a cut is not an item boundary and can split
@@ -3047,68 +2854,68 @@ int main(int argc, char** argv) {
           if (cut != std::string::npos && cut > 0) {
             // Close the finished block: render once, extend the cache.
             const std::string closed = tail.substr(0, cut + 2);
-            nexus::appendSpans(reasonSpansCache,
+            nexus::appendSpans(curTarget->live.reasonSpansCache,
                 nexus::renderMarkdown(closed, miniTheme(),
                                       theme.input_placeholder,
                                       &theme.background, 0.6));
-            reasonRenderedUpTo += closed;
-            reasonClosedDirty = true;  // body para must re-set_styled
+            curTarget->live.reasonRenderedUpTo += closed;
+            curTarget->live.reasonClosedDirty = true;  // body para must re-set_styled
           }
         }
         // Closed blocks: ONLY on cache growth (amortized) — this is
         // the whole point; per-paint set_styled re-wrapped the full body.
-        if (thinkingPara && reasonClosedDirty) {
+        if (curTarget->live.thinkingPara && curTarget->live.reasonClosedDirty) {
           StyledText closedSt;
-          nexus::appendSpans(closedSt, reasonSpansCache);
-          thinkingPara->set_styled(closedSt);
+          nexus::appendSpans(closedSt, curTarget->live.reasonSpansCache);
+          curTarget->live.thinkingPara->set_styled(closedSt);
           // Visible iff it holds content: the paras are created hidden
           // (no blank rows at stream start); a closed block just landed.
           const bool closedVis = !closedSt.empty();
-          if (closedVis != thinkingPara->visible) {
+          if (closedVis != curTarget->live.thinkingPara->visible) {
             traceScroll("tail-para: closed-body visible " +
                         (closedVis ? std::string("true")
                                    : std::string("false")) +
                         " (content_height oscillation suspect)");
           }
-          thinkingPara->visible = closedVis;
+          curTarget->live.thinkingPara->visible = closedVis;
           {
             cpu_probe::ScopeProbe p("fitPara_thinkBody");
-            fitPara(thinkingPara);
+            fitPara(curTarget->live.thinkingPara);
           }
           // Step 2: the widget IS the engine — both paths feed it above;
           // the part just needs the re-render signal (the render loop's
           // formatAll wraps; the deleted branch re-wrapped per paint AND
           // re-built the shadow spans).
-          transcript->mbufMarkDirty(thinkingPara);
-          reasonClosedDirty = false;
+          curTarget->markDirty(curTarget->live.thinkingPara);
+          curTarget->live.reasonClosedDirty = false;
         }
         // Active tail (open block) renders fresh each paint — small.
-        if (thinkTailPara) {
+        if (curTarget->live.thinkTailPara) {
           StyledText tailSt;
-          if (liveBody.size() > reasonRenderedUpTo.size()) {
+          if (liveBody.size() > curTarget->live.reasonRenderedUpTo.size()) {
             cpu_probe::ScopeProbe p("renderMarkdown_tail");
             nexus::appendSpans(tailSt,
-                nexus::renderMarkdown(liveBody.substr(reasonRenderedUpTo.size()),
+                nexus::renderMarkdown(liveBody.substr(curTarget->live.reasonRenderedUpTo.size()),
                                       miniTheme(), theme.input_placeholder,
                                       &theme.background, 0.6));
           }
-          thinkTailPara->set_styled(tailSt);
+          curTarget->live.thinkTailPara->set_styled(tailSt);
           // Same rule: empty tail == hidden (the blank-row artifact the
           // creation-time visible=false guards against), content shows.
           const bool tailVis = !tailSt.empty();
-          if (tailVis != thinkTailPara->visible) {
+          if (tailVis != curTarget->live.thinkTailPara->visible) {
             traceScroll("tail-para: active-tail visible " +
                         (tailVis ? std::string("true")
                                  : std::string("false")) +
                         " (Issue 2: hide-on-block-close oscillation)");
           }
-          thinkTailPara->visible = tailVis;
+          curTarget->live.thinkTailPara->visible = tailVis;
           // Tail IS active body: identical geometry to the closed blocks.
           {
             cpu_probe::ScopeProbe p("fitPara_thinkTail");
-            fitPara(thinkTailPara);
+            fitPara(curTarget->live.thinkTailPara);
           }
-          transcript->mbufMarkDirty(thinkTailPara);
+          curTarget->markDirty(curTarget->live.thinkTailPara);
         }
       }
     }
@@ -3120,23 +2927,23 @@ int main(int argc, char** argv) {
       // per word (the 16-micro-block session). After the first park,
       // later reasoning bursts merge into ONE live segment below the
       // reply; the next round boundary (tool/turn settle) parks it.
-      if (thinkHeaderPara && replyParkArmed) {
+      if (curTarget->live.thinkHeaderPara && curTarget->live.replyParkArmed) {
         traceScroll("park: content-arrival park fires (reply row below)");
         collapseThinking();
-        replyParkArmed = false;
+        curTarget->live.replyParkArmed = false;
       }
-      if (!liveReplyPara) {
+      if (!curTarget->live.liveReplyPara) {
         // Live reply stream paints inside a "● " gutter row; only the body
         // paragraph updates per delta. Markdown roles render live too —
         // partial text degrades gracefully (unparsed fences stay plain).
         auto gr = addGutterRow("● ", theme.foreground, StyledText());
-        liveReplyRow = gr.row;
-        liveReplyPara = gr.body;
+        curTarget->live.liveReplyRow = gr.row;
+        curTarget->live.liveReplyPara = gr.body;
         // Fresh envelope -> fresh live row: it re-earns overwrite rights.
         // The ToolCallStart settlement consumed the PREVIOUS row; without
         // this reset every round-2+ ReplyChunk took the addAgentRow path
         // and double-rendered each envelope's text (live row + emit row).
-        liveConsumed = false;
+        curTarget->live.liveConsumed = false;
       }
       StyledText liveBody;
       {
@@ -3144,7 +2951,7 @@ int main(int argc, char** argv) {
         nexus::appendSpans(liveBody, nexus::renderMarkdown(liveReply, miniTheme(),
                                               theme.foreground, nullptr, 1.0));
       }
-      liveReplyPara->set_styled(liveBody);
+      curTarget->live.liveReplyPara->set_styled(liveBody);
       // Measure at the PAINT width: the body lives in a "● " gutter row
       // (layout gives it width-2). The old full-width measure undercounted
       // wrapped lines and the render's `line_idx < height` clipped the
@@ -3152,32 +2959,39 @@ int main(int argc, char** argv) {
       // change was (unknowingly) compensating for exactly this gutter.
       {
         cpu_probe::ScopeProbe p("fitPara_reply");
-        fitPara(liveReplyPara, transcript->width - 2);
+        fitPara(curTarget->live.liveReplyPara, transcript->width - 2);
       }
-      if (liveReplyRow) liveReplyRow->fixed_height = liveReplyPara->fixed_height;
+      if (curTarget->live.liveReplyRow) curTarget->live.liveReplyRow->fixed_height = curTarget->live.liveReplyPara->fixed_height;
       // Step 2: the compound row IS the reply part's engine — the body
       // child carries the content (fed above); the part just needs the
       // re-render signal. The deleted branch rebuilt the shadow spans
       // (glyph + full body) per delta — O(n) stores for a dead copy.
-      if (liveReplyRow) {
+      if (curTarget->live.liveReplyRow) {
         cpu_probe::ScopeProbe p("mbufMarkDirty_reply");
-        transcript->mbufMarkDirty(liveReplyRow);
+        curTarget->markDirty(curTarget->live.liveReplyRow);
       }
-      // Periodic probe flush during a live turn: paintLiveBlocks is the
-      // per-delta render path that actually runs (the uiTick timer may not
-      // fire without user input), so flush here once per second of paint
-      // activity. Zero-cost when probing is off.
-      static cpu_probe::Clock::time_point plbLastFlush = cpu_probe::Clock::now();
-      if (cpu_probe::enabled() &&
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              cpu_probe::Clock::now() - plbLastFlush).count() >= 1000) {
-        // The part count travels with the timings: the window walk's
-        // cost scales with it, so a per-call microsecond number is
-        // meaningless without the denominator.
-        cpu_probe::setGauge("parts", transcript->activeBuf().parts());
-        cpu_probe::flushProbes();
-        plbLastFlush = cpu_probe::Clock::now();
-      }
+    }
+    // Periodic probe flush (2026-11-16): paintLiveBlocks is the per-delta
+    // render path that actually runs (the uiTick timer may not fire
+    // without user input), so flush here once per second of paint
+    // activity. Zero-cost when probing is off.
+    //
+    // IT MUST NOT SIT INSIDE THE REASONING BLOCK (the 2026-11-16 fix ✓):
+    // a turn that streams NO reasoning (the model answers with tool calls
+    // directly ✓) never reached the flush ✓ → the probe reported NOTHING ✓
+    // (the operator's "the probe doesn't show the lane" ✓ — the rig was
+    // silently dead ✓). The flush is UNCONDITIONAL now ✓ — every paint
+    // reports ✓.
+    static cpu_probe::Clock::time_point plbLastFlush = cpu_probe::Clock::now();
+    if (cpu_probe::enabled() &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            cpu_probe::Clock::now() - plbLastFlush).count() >= 1000) {
+      // The part count travels with the timings: the window walk's
+      // cost scales with it, so a per-call microsecond number is
+      // meaningless without the denominator.
+      cpu_probe::setGauge("parts", transcript->activeBuf().parts());
+      cpu_probe::flushProbes();
+      plbLastFlush = cpu_probe::Clock::now();
     }
   };
 
@@ -3202,7 +3016,7 @@ int main(int argc, char** argv) {
     if (laneBusyState())
       setStatus(busyNow.load(), /*tickSpinner=*/true);
     if (busyNow.load()) {
-      if (thinkHeaderPara) {
+      if (curTarget->live.thinkHeaderPara) {
         // O(1) header repaint ONLY: spin frame + token gauge + seconds.
         // The header reads the CURRENT token count under the feed lock but
         // never marks the feed dirty — no body work, no tail re-render.
@@ -3218,19 +3032,43 @@ int main(int argc, char** argv) {
         StyledText hdr;
         const auto [liveTitle, discardBody] = reasoningSummary(headProbe);
         const auto [hdrIcon, hdrLabel] =
-            buildThinkHeaderLive(liveTitle, (long long)rlen / 4, spinPos);
+            nexus::buildThinkHeaderLive(liveTitle, (long long)rlen / 4, spinPos);
         hdr.colored_bold(hdrIcon, theme.primary);
         hdr.colored(hdrLabel, dimColor);
-        thinkHeaderPara->set_styled(hdr);
-        fitPara(thinkHeaderPara);
-        transcript->mbufMarkDirty(thinkHeaderPara);
+        curTarget->live.thinkHeaderPara->set_styled(hdr);
+        fitPara(curTarget->live.thinkHeaderPara);
+        curTarget->markDirty(curTarget->live.thinkHeaderPara);
         // No feed.dirty = true. No paintLiveBlocks(). Body/tail repaint
         // stays delta-driven (once per CHANGE, the model's contract).
       }
-    } else {
-      // (timer opt-out was inert in the fork — not re-applied; see the
-      // vendored README's dropped-set)
     }
+    // THE LANES' HEADERS TICK TOO (the 2026-11-16 parity ✓): the lane's
+    // header is the main's ✓ — so the spinner must animate in the lane as
+    // well ✓ (the review's M6 ✓). The lane's OWN text feeds its header ✓
+    // (its reasoning ✓ — the main's feed is the main's ✓). NOT gated on
+    // the MAIN's busy flag ✓ — a background child keeps working after the
+    // parent's turn ends ✓.
+    {
+      for (auto& [laneSession, lane] : childLanes) {
+        (void)laneSession;
+        if (!lane.target.live.thinkHeaderPara) continue;
+        size_t laneLen = lane.reasonBuf.size();
+        const std::string laneHead = lane.reasonBuf.substr(
+            0, std::min<size_t>(lane.reasonBuf.size(), 256));
+        const auto [laneTitle, laneDiscard] = reasoningSummary(laneHead);
+        (void)laneDiscard;
+        const auto [laneIcon, laneLabel] =
+            nexus::buildThinkHeaderLive(laneTitle, (long long)laneLen / 4, spinPos);
+        StyledText laneHdr;
+        laneHdr.colored_bold(laneIcon, theme.primary);
+        laneHdr.colored(laneLabel, theme.input_placeholder);
+        lane.target.live.thinkHeaderPara->set_styled(laneHdr);
+        fitPara(lane.target.live.thinkHeaderPara);
+        lane.target.markDirty(lane.target.live.thinkHeaderPara);
+      }
+    }
+    // (the timer opt-out was inert in the fork — not re-applied; see the
+    // vendored README's dropped-set)
   };
   TimerId tickTimer{};
   std::atomic<bool> tickAlive{false};
@@ -3261,31 +3099,42 @@ int main(int argc, char** argv) {
           // of earlier rounds' envelopes is possible.
         }
         feed.dirty = true;
-        app.post([&paintLiveBlocks]() {
+        app.post([&paintLiveBlocks, &feed]() {
           cpu_probe::ScopeProbe p("PLB_total");
-          paintLiveBlocks();
+          std::string reasoning, reply;
+          {
+            std::lock_guard<std::mutex> lk(feed.m);
+            // THE MAIN'S PAINT GATE (the feed's dirty flag ✓): a queued
+            // post with nothing new bails ✓ (the O(n²) burst guard ✓).
+            if (!feed.dirty) return;
+            reasoning = feed.reasoning;
+            reply = liveReplyText(feed.content);
+            // The flag is consumed WITH the snapshot ✓ (the original
+            // semantics ✓): a delta folded DURING the paint stays dirty ✓
+            // and its queued post paints it ✓.
+            feed.dirty = false;
+          }
+          curTarget->live.reasoning = reasoning;  // the FULL segment ✓
+          paintLiveBlocks(reasoning, reply);
         });
         return;
       }
       default:
         break;
     }
-    app.post([&app, &appendLine, &recordTranscript, &setStatus, &feed, &thinkingPara,
-              &thinkHeaderPara, &thinkTailPara,
-              &liveReplyPara, &liveReplyRow, &liveConsumed, &replyParkArmed, &turnStart, &segmentStart,
-              &reasonSpansCache, &reasonRenderedUpTo, &reasonClosedDirty, &rearmFollow,
+    app.post([&app, &appendLine, &recordTranscript, &setStatus, &feed, &turnStart, &rearmFollow,
               &fitPara, &theme, &transcript,
-              &busyNow, &agent, &input, &cfg, &pendingAsk, &prettyCount,
-              &collapsedThink, &showThinking, &startTick, &stopTick,
-              &queuedPrompts, &renderToolEvent, &addAgentRow, &liveToolRows,
+              &busyNow, &agent, &input, &cfg, &pendingAsk,
+              &showThinking, &startTick, &stopTick,
+              &queuedPrompts, &renderToolEvent, &addAgentRow,
               &collapseThinking, &miniTheme,
               &reflectFocus, &lastFocused,
               &childPaint, &childLanes,
-              &jobRows, &expandableResults, &buildResultBody,
+              
               ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
-          if (!liveConsumed && liveReplyPara) {
+          if (!curTarget->live.liveConsumed && curTarget->live.liveReplyPara) {
             // The live-streamed row already painted; the first final chunk
             // overwrites its body (accurate final text), the rest append as
             // new "● " rows. This gives unbroken stream→final.
@@ -3293,21 +3142,21 @@ int main(int argc, char** argv) {
             nexus::appendSpans(finalBody,
                         nexus::renderMarkdown(ev.text, miniTheme(),
                                     theme.foreground, nullptr, 1.0));
-            liveReplyPara->set_styled(finalBody);
+            curTarget->live.liveReplyPara->set_styled(finalBody);
             // Measure at the row the PAINT uses: the reply body lives in
             // a "● " gutter row — the layout gives it width-2 while the
             // old full-width measure UNDERCOUNTED wrapped lines and the
             // render's `line_idx < height` clipped the reply tail
             // (operator: "we only saw to '+ NAVIGATOR'" — log had the
             // full envelope).
-            fitPara(liveReplyPara, transcript->width - 2);
-            if (liveReplyRow)
-              liveReplyRow->fixed_height = liveReplyPara->fixed_height;
+            fitPara(curTarget->live.liveReplyPara, transcript->width - 2);
+            if (curTarget->live.liveReplyRow)
+              curTarget->live.liveReplyRow->fixed_height = curTarget->live.liveReplyPara->fixed_height;
             // Buffer path: the settled final text must overwrite the
             // streamed body through the part (else the row keeps the
             // last streamed paint, missing the envelope's final text).
-            transcript->mbufMarkDirty(liveReplyRow);
-            liveConsumed = true;
+            curTarget->markDirty(curTarget->live.liveReplyRow);
+            curTarget->live.liveConsumed = true;
             /// Plan-C record: the streamed row settled to its final text.
             /// This overwrite branch BYPASSES addAgentRow (which records its
             /// own twin) — record here or native-stream replies never
@@ -3316,7 +3165,7 @@ int main(int argc, char** argv) {
               Json::Value payload;
               payload["who"] = "agent";
               payload["text"] = ev.text;
-              recordTranscript("line", payload);
+              curTarget->record("line", payload);
             }
           } else {
             addAgentRow(ev.text);
@@ -3334,10 +3183,10 @@ int main(int argc, char** argv) {
           // the pinned visual, so post-delivery appends land BELOW the
           // steer, chronologically true — then paint the echo row.
           if (ev.text.rfind("steered into the turn: ", 0) == 0 &&
-              transcript->mbuf_.hasPendingSteerPins()) {
-            if (thinkingPara) collapseThinking();
-            transcript->mbufRemapParts(
-                transcript->mbuf_.deliverPendingSteers());
+              curTarget->parts.hasPendingSteerPins()) {
+            if (curTarget->live.thinkingPara) collapseThinking();
+            curTarget->remapParts(
+                curTarget->parts.deliverPendingSteers());
           }
           // Event-driven order: the thinking header paints on the FIRST
           // reasoning delta (posted), so by the time any tool/Info row
@@ -3355,16 +3204,16 @@ int main(int argc, char** argv) {
           // read as an operator steer, detached from its row ✓).
           // THE LOOKUP IS BY ID ✓ (the job id the tool event carried ✓ —
           // never by matching the row's text ✓).
-          auto it = jobRows.find(ev.jobId);
-          if (it == jobRows.end()) break;  // the row is not on screen (a
+          auto it = curTarget->jobRows.find(ev.jobId);
+          if (it == curTarget->jobRows.end()) break;  // the row is not on screen (a
                                            // session switch dropped it ✓)
-          auto& r = expandableResults[it->second];
+          auto& r = curTarget->expandables[it->second];
           r.settledLine = nexus::jobSettledLine(ev.jobId, ev.jobStatus,
                                                 ev.jobDetail);
-          r.body->set_styled(buildResultBody(r.ev, r.expanded, r.settledLine));
+          r.body->set_styled(nexus::buildResultBody(r.ev.toolName, r.ev.toolResult, r.ev.isError, r.expanded, r.settledLine));
           fitPara(r.body, transcript->width - r.gutterWidth);
           if (r.row) r.row->fixed_height = r.body->fixed_height;
-          transcript->mbufMarkDirty(r.row);
+          curTarget->markDirty(r.row);
           // THE REPLAY TWIN: the flip is recorded so a resumed session
           // shows the completed row ✓ (not "started" ✓).
           {
@@ -3372,7 +3221,7 @@ int main(int argc, char** argv) {
             payload["id"] = ev.jobId;
             payload["status"] = ev.jobStatus;
             payload["detail"] = ev.jobDetail;
-            recordTranscript("job_settled", payload);
+            curTarget->record("job_settled", payload);
           }
           break;
         }
@@ -3384,13 +3233,19 @@ int main(int argc, char** argv) {
           // opencode port): the child's call is waiting for the
           // operator's verdict in the PARENT session.
           auto it = childLanes.find(ev.childSession);
-          if (it != childLanes.end() && it->second.lastToolBody) {
+          if (it != childLanes.end()) {
             auto& lane = it->second;
             const auto& th = Theme::current();
-            lane.lastToolBody->set_styled(
-                StyledText().colored_bold(lane.lastToolLabel, th.warning));
-            if (lane.lastToolPartId >= 0)
-              lane.parts.part(lane.lastToolPartId).markDirty();
+            // THE LANE'S BLOCKED CALL: the lane's last live tool row turns
+            // the warning color ✓ (the lane's own live rows ✓ — the parity
+            // task 2: the lane's tool rows are the main's rows ✓).
+            for (auto& tr : lane.target.liveRows) {
+              if (tr.resolved || !tr.body) continue;
+              tr.body->set_styled(
+                  StyledText().colored_bold(tr.label, th.warning));
+              lane.target.markDirty(tr.row);
+              break;
+            }
           }
           break;
         }
@@ -3398,13 +3253,16 @@ int main(int argc, char** argv) {
           // The verdict landed — the tint clears (the tool result row
           // follows).
           auto it = childLanes.find(ev.childSession);
-          if (it != childLanes.end() && it->second.lastToolBody) {
+          if (it != childLanes.end()) {
             auto& lane = it->second;
             const auto& th = Theme::current();
-            lane.lastToolBody->set_styled(
-                StyledText().colored_bold(lane.lastToolLabel, th.secondary));
-            if (lane.lastToolPartId >= 0)
-              lane.parts.part(lane.lastToolPartId).markDirty();
+            for (auto& tr : lane.target.liveRows) {
+              if (tr.resolved || !tr.body) continue;
+              tr.body->set_styled(
+                  StyledText().colored_bold(tr.label, th.secondary));
+              lane.target.markDirty(tr.row);
+              break;
+            }
           }
           break;
         }
@@ -3497,18 +3355,18 @@ int main(int argc, char** argv) {
             feed.reasoning.clear();
             feed.content.clear();
             feed.dirty = false;
-            thinkingPara.reset();
-            if (thinkHeaderPara) { thinkHeaderPara->visible = false; thinkHeaderPara.reset(); }
-            if (thinkTailPara) { thinkTailPara->visible = false; thinkTailPara.reset(); }
-            liveReplyPara.reset();
-            liveReplyRow.reset();
-            liveToolRows.clear();
-            liveConsumed = false;
-            replyParkArmed = true;  // new turn: re-arm the once-per-reply park
-            reasonSpansCache = StyledText();
-            reasonRenderedUpTo.clear();
+            curTarget->live.thinkingPara.reset();
+            if (curTarget->live.thinkHeaderPara) { curTarget->live.thinkHeaderPara->visible = false; curTarget->live.thinkHeaderPara.reset(); }
+            if (curTarget->live.thinkTailPara) { curTarget->live.thinkTailPara->visible = false; curTarget->live.thinkTailPara.reset(); }
+            curTarget->live.liveReplyPara.reset();
+            curTarget->live.liveReplyRow.reset();
+            curTarget->liveRows.clear();
+            curTarget->live.liveConsumed = false;
+            curTarget->live.replyParkArmed = true;  // new turn: re-arm the once-per-reply park
+            curTarget->live.reasonSpansCache = StyledText();
+            curTarget->live.reasonRenderedUpTo.clear();
             turnStart = std::chrono::steady_clock::now();
-            segmentStart = turnStart;
+            curTarget->live.segmentStart = turnStart;
           } else {
             // Turn complete: collapse the final reasoning segment (same
             // helper the tool-boundary path uses).
@@ -3517,9 +3375,9 @@ int main(int argc, char** argv) {
             // until the model answers, so pins reaching turn-end mean a
             // hard kill (second Esc) — reconcile the markers so storage
             // never disagrees with the painted order.
-            if (transcript->mbuf_.hasPendingSteerPins())
-              transcript->mbufRemapParts(
-                  transcript->mbuf_.deliverPendingSteers());
+            if (curTarget->parts.hasPendingSteerPins())
+              curTarget->remapParts(
+                  curTarget->parts.deliverPendingSteers());
             // Turn finished → disarm the busy-tick.
             stopTick();
             if (cpu_probe::enabled()) {
@@ -3560,7 +3418,11 @@ int main(int argc, char** argv) {
   // redoes the same paragraphs — call it so we land on a consistent state.
   auto toggleThinking = [&]() {
     showThinking = !showThinking;
-    for (auto& blk : collapsedThink) {
+    // EVERY TARGET'S PARKED BLOCKS (the parity ✓ — spec 4.3 ✓): the
+    // main's ✓ AND every lane's ✓ — a SETTLED lane's body IS its parked
+    // block ✓ (the review's I4 ✓: the lane's marker never flipped ✓).
+    auto flipParked = [&](PaintTarget& T) {
+    for (auto& blk : T.live.collapsedThink) {
       if (!blk.para) continue;
       // opencode disclosure marker: "+ Thought: …" collapsed, "- Thought:
       // …" expanded. Rebuild the parked header line with the flipped
@@ -3590,7 +3452,13 @@ int main(int argc, char** argv) {
       }
       blk.para->set_styled(st);
       fitPara(blk.para);
-      transcript->mbufMarkDirty(blk.para);
+      T.markDirty(blk.para);
+    }
+    };
+    flipParked(mainTarget);
+    for (auto& [laneSession, lane] : childLanes) {
+      (void)laneSession;
+      flipParked(lane.target);
     }
     // Scroll discipline (mirror of the tool-row toggle, ~L1320):
     // content_height is stale until the next layout, and pinTail()
@@ -3601,7 +3469,7 @@ int main(int argc, char** argv) {
     // the stale pin keeps re-arming). Clamp against the fresh child
     // sum; the layout-time pin then lands inside real content.
     {
-      const auto& kids = transcript->get_children();
+      const auto& kids = curTarget->rows;
       int content = 0;
       for (const auto& ch : kids)
         content += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
@@ -3616,7 +3484,7 @@ int main(int argc, char** argv) {
     // (dirty check + buffer read), so holding it across the call is a
     // self-deadlock on the UI thread that also wedges the worker's next
     // ReasonChunk in the event sink (both threads queue on feed.m forever).
-    if (thinkHeaderPara) {
+    if (curTarget->live.thinkHeaderPara) {
       {
         std::lock_guard<std::mutex> lk(feed.m);
         feed.dirty = true;
@@ -3629,26 +3497,51 @@ int main(int argc, char** argv) {
         // re-arms visible on the next delta. (The first attempt at this
         // fix "failed" only because the keystroke starved behind the
         // wake-pipe flood — fixed in the vendored readRawEvent.)
-        if (thinkTailPara) {
-          thinkTailPara->set_styled(StyledText());
-          thinkTailPara->visible = false;
+        if (curTarget->live.thinkTailPara) {
+          curTarget->live.thinkTailPara->set_styled(StyledText());
+          curTarget->live.thinkTailPara->visible = false;
         }
-        if (thinkingPara) {
-          thinkingPara->set_styled(StyledText());
-          thinkingPara->visible = false;
+        if (curTarget->live.thinkingPara) {
+          curTarget->live.thinkingPara->set_styled(StyledText());
+          curTarget->live.thinkingPara->visible = false;
         }
         // Reset the render cache: re-expanding mid-stream rebuilds the
         // closed blocks from the full liveBody (one-time O(body) pass
         // on a user-triggered event — the per-delta contract resumes
         // immediately after).
-        reasonSpansCache = StyledText();
-        reasonRenderedUpTo.clear();
-        reasonClosedDirty = false;
+        curTarget->live.reasonSpansCache = StyledText();
+        curTarget->live.reasonRenderedUpTo.clear();
+        curTarget->live.reasonClosedDirty = false;
       }
       {
         cpu_probe::ScopeProbe p("PLB_total");
-        paintLiveBlocks();
+        std::string reasoning, reply;
+        {
+          std::lock_guard<std::mutex> lk(feed.m);
+          reasoning = feed.reasoning;
+          reply = liveReplyText(feed.content);
+        }
+        {
+          std::lock_guard<std::mutex> lk(feed.m);
+          feed.dirty = false;
+        }
+        curTarget->live.reasoning = reasoning;  // the FULL segment ✓
+        paintLiveBlocks(reasoning, reply);
       }
+    }
+    // THE LANES FOLLOW THE TOGGLE (the parity task 3 — spec 4.3 ✓):
+    // /thinking is GLOBAL ✓, so every LANE's body must repaint too ✓
+    // (the lane's own text ✓ — 1:1 with the main ✓). NOT gated on the
+    // main's live header ✓ — the main can be idle while a child still
+    // streams ✓ (the review's I4 ✓).
+    for (auto& [laneSession, lane] : childLanes) {
+      (void)laneSession;
+      PaintTarget* savedLaneTarget = curTarget;
+      curTarget = &lane.target;
+      paintLiveBlocks(lane.reasonBuf,
+                      nexus::childSettledBody(std::string(),
+                                              lane.replyBuf));
+      curTarget = savedLaneTarget;
     }
   };
 
@@ -4202,11 +4095,11 @@ int main(int argc, char** argv) {
         merged += text;
         agent.steer(merged);
         traceScroll("steer: block pinned at the tail");
-        const int blockFirst = transcript->mbuf_.parts();
+        const int blockFirst = curTarget->parts.parts();
         appendLine("you", text);
         appendLine("·info", "steering the current turn…");
-        for (int id = blockFirst; id < transcript->mbuf_.parts(); ++id)
-          transcript->mbuf_.pinAsPendingSteer(id);
+        for (int id = blockFirst; id < curTarget->parts.parts(); ++id)
+          curTarget->parts.pinAsPendingSteer(id);
       } else if (!agent.submit(text)) {
         appendLine("!error", "agent is shutting down");
       }

@@ -4,6 +4,7 @@
 #include "tool_abi.h"
 #include "schema_helpers.h"
 #include "tools/job_registry.h"
+#include "tools/child_exit_fd.h"
 
 #include <json/json.h>
 
@@ -23,6 +24,9 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -45,6 +49,15 @@ std::shared_ptr<nexus::JobRegistry> g_jobs;
 using namespace nexus;  // schema helpers + policy types
 constexpr int kShellTimeoutSeconds = 60;
 constexpr int kShellTermGraceSeconds = 2;
+// Wait-loop pacing: the poll slice bounds how long the loop may sleep
+// before it re-checks the timeout / TERM->KILL deadlines. A child exit is
+// normally reported EVENT-DRIVEN (pidfd), so the slice only paces the
+// deadline checks.
+constexpr int kShellPollSliceMs = 1000;
+// Fallback slice for kernels without pidfd_open: with no notification fd
+// at all, the loop must poll waitpid() often enough to notice an exit
+// promptly. NEVER a sleep to the deadline.
+constexpr int kShellExitPollSliceMs = 25;
 constexpr std::size_t kShellStdoutCap = 256 * 1024;  // in-memory tail cap
 constexpr std::size_t kShellStderrCap = 64 * 1024;
 constexpr std::size_t kReadChunk = 16384;
@@ -93,6 +106,14 @@ std::string shellSignalName(int sig) {
     default: return "SIG" + std::to_string(sig);
   }
 }
+
+// Child-exit notification fd (Linux >= 5.3): a pidfd becomes readable the
+// moment the process exits, so the wait loop is EVENT-DRIVEN — it never has
+// to sleep to the timeout deadline to notice that a child is already gone.
+// Returns -1 when the kernel has no pidfd_open (or the pid is already
+// reaped); the caller then falls back to a bounded poll slice.
+//
+// Thread-safety: pure syscall wrapper, no shared state.
 
 // Tail-keeping stream capture with a complete-stream spill file. The spill
 // opens at the FIRST byte (so it holds the whole stream) and is unlinked at
@@ -172,17 +193,28 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
 
   std::vector<pid_t> children;
   children.reserve(n);
+  // THE STDIN CONTRACT (2026-11-15 — the operator's live report): stage
+  // ZERO gets an EMPTY stdin (/dev/null). A command that reads stdin must
+  // see EOF at once: `sed -n '40,300p'` with no filename reads stdin, and
+  // without this it inherited the agent's still-open TUI stdin — it waited
+  // for 60 s and was killed (the live tool row: exit -15, "timed out after
+  // 60000ms", "killed by signal: TERM"). Later stages keep the previous
+  // stage's pipe (the pipeline semantics are unchanged).
+  const int devNullFd = open("/dev/null", O_RDONLY);
   for (std::size_t i = 0; i < n; ++i) {
     pid_t pid = fork();
     if (pid < 0) {
       r.error = "fork() failed";
       closeAll();
+      if (devNullFd >= 0) close(devNullFd);
       for (pid_t ch : children) { kill(ch, SIGKILL); waitpid(ch, nullptr, 0); }
       return r;
     }
     if (pid == 0) {
       setpgid(0, 0);
       if (i > 0) dup2(inter[i - 1][0], STDIN_FILENO);
+      else if (devNullFd >= 0) dup2(devNullFd, STDIN_FILENO);
+      if (devNullFd >= 0) close(devNullFd);
       if (i + 1 < n) dup2(inter[i][1], STDOUT_FILENO);
       else dup2(cap[1], STDOUT_FILENO);
       dup2(errcap[1], STDERR_FILENO);
@@ -224,6 +256,7 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
     }
     children.push_back(pid);
   }
+  if (devNullFd >= 0) close(devNullFd);  // the parent's copy (the children have their own)
 
   for (auto& p : inter) { close(p[0]); close(p[1]); }
   close(cap[1]); close(errcap[1]);
@@ -249,38 +282,59 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
   bool timed_out = false, killed_hard = false, all_reaped = false;
   auto term_at = start;  // armed when the TERM wave fires
   int last_status = 0, last_signal = 0;
+
+  // CHILD-EXIT NOTIFICATION (2026-11-15). The wait loop used to treat
+  // "both capture pipes hit EOF" as "nothing left to watch" and then sleep
+  // until the TIMEOUT DEADLINE. A child whose stdout/stderr close before
+  // it becomes reapable (the fds close in exit_files(), the zombie appears
+  // a moment later) therefore parked the parent for the whole timeout: the
+  // operator's live `cat`/`sed` calls intermittently hung for the full 60 s
+  // even though the child had already exited.
+  //
+  // A pidfd (Linux >= 5.3) reports the exit as an EVENT: poll() returns the
+  // instant the child is gone and the reap follows immediately. The
+  // deadline waits become a backstop, never the primary path. Kernels
+  // without pidfd_open fall back to a bounded poll slice.
+  std::vector<int> pidfds(children.size(), -1);
+  for (std::size_t i = 0; i < children.size(); ++i) {
+    if (children[i] <= 0) continue;
+    int pfd = nexus::openChildExitFd(children[i]);
+    if (pfd >= 0) pidfds[i] = pfd;
+  }
+
   while (!all_reaped) {
     std::vector<struct pollfd> pfds;
     if (cap[0] >= 0) pfds.push_back({cap[0], POLLIN, 0});
     if (errcap[0] >= 0) pfds.push_back({errcap[0], POLLIN, 0});
-    if (!pfds.empty()) {
-      int pret = poll(pfds.data(), pfds.size(), 1000);
-      if (pret >= 0) {
-        for (const auto& pfd : pfds) {
-          if (pfd.revents == 0) continue;
-          if (pfd.fd == cap[0] && cap[0] >= 0 && drainFd(cap[0], outCap)) { close(cap[0]); cap[0] = -1; }
-          else if (pfd.fd == errcap[0] && errcap[0] >= 0 && drainFd(errcap[0], errCap)) { close(errcap[0]); errcap[0] = -1; }
-        }
-      }
-    } else {
-      // No fds left to watch (all pipes closed, children still running):
-      // a pure deadline wait — poll(NULL, 0, remaining) sleeps until the
-      // timeout/kill deadline. No slice-sleep polling.
-      auto now = std::chrono::steady_clock::now();
-      int remainMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::seconds(timed_out && !killed_hard
-                                                  ? kShellTermGraceSeconds
-                                                  : timeout_s) -
-                         (now - start)).count();
-      if (timed_out) {
-        // In the staged-kill window: wait out the remaining grace.
-        auto graceLeft = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             term_at + std::chrono::seconds(kShellTermGraceSeconds) - now);
-        remainMs = (int)graceLeft.count();
-      }
-      if (remainMs > 0) poll(nullptr, 0, remainMs);
+    for (int pfd : pidfds) if (pfd >= 0) pfds.push_back({pfd, POLLIN, 0});
+
+    // Wait for output, a child exit, or the next deadline check. The slice
+    // paces the deadline checks; the pidfd makes the exit prompt.
+    auto now = std::chrono::steady_clock::now();
+    auto next_deadline =
+        timed_out ? term_at + std::chrono::seconds(kShellTermGraceSeconds)
+                  : start + std::chrono::milliseconds(timeout_ms);
+    long long remain_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(next_deadline - now)
+            .count();
+    int wait_ms = kShellPollSliceMs;
+    if (remain_ms >= 0 && remain_ms < wait_ms) wait_ms = (int)remain_ms;
+    if (pfds.empty()) {
+      // No notification fd at all (old kernel, no pidfd): poll waitpid()
+      // on a bounded slice so an exit is noticed promptly. NEVER sleep to
+      // the deadline.
+      wait_ms = kShellExitPollSliceMs;
     }
-    bool progressed = false;
+    if (wait_ms < 1) wait_ms = 1;
+
+    int pret = poll(pfds.data(), pfds.size(), wait_ms);
+    if (pret > 0) {
+      for (const auto& pfd : pfds) {
+        if (pfd.revents == 0) continue;
+        if (pfd.fd == cap[0] && cap[0] >= 0 && drainFd(cap[0], outCap)) { close(cap[0]); cap[0] = -1; }
+        else if (pfd.fd == errcap[0] && errcap[0] >= 0 && drainFd(errcap[0], errCap)) { close(errcap[0]); errcap[0] = -1; }
+      }
+    }
     for (std::size_t i = 0; i < children.size(); ++i) {
       if (children[i] <= 0) continue;
       int status;
@@ -292,8 +346,12 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
           if (WIFEXITED(status)) { last_status = WEXITSTATUS(status); last_signal = 0; }
           else if (WIFSIGNALED(status)) { last_status = -WTERMSIG(status); last_signal = WTERMSIG(status); }
         }
-        children[i] = -1; progressed = true;
-      } else if (wr < 0 && errno == ECHILD) { children[i] = -1; progressed = true; }
+        children[i] = -1;
+        if (i < pidfds.size() && pidfds[i] >= 0) { close(pidfds[i]); pidfds[i] = -1; }
+      } else if (wr < 0 && errno == ECHILD) {
+        children[i] = -1;
+        if (i < pidfds.size() && pidfds[i] >= 0) { close(pidfds[i]); pidfds[i] = -1; }
+      }
     }
     all_reaped = true;
     for (pid_t cch : children) if (cch > 0) { all_reaped = false; break; }
@@ -318,6 +376,7 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
     }
     // fd-driven: poll() above owns the wait; no progress-fallback sleep.
   }
+  for (int pfd : pidfds) if (pfd >= 0) close(pfd);
   if (cap[0] >= 0) drainFd(cap[0], outCap);
   if (errcap[0] >= 0) drainFd(errcap[0], errCap);
   if (cap[0] >= 0) close(cap[0]);

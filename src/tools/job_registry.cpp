@@ -2,6 +2,7 @@
 // thread-only by design (actor rule); no locks anywhere in this file.
 
 #include "tools/job_registry.h"
+#include "tools/child_exit_fd.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -166,10 +167,18 @@ JobId JobRegistry::startShellJob(
   if (pipe(errcap.data()) != 0) { closeAll(); error = "stderr pipe failed"; return {}; }
 
   std::vector<pid_t> children;
+  // THE STDIN CONTRACT (2026-11-15 — the operator's live report): stage
+  // ZERO gets an EMPTY stdin (/dev/null), exactly like the foreground shell
+  // tool. A command that reads stdin must see EOF at once: without this it
+  // inherited the agent's still-open TUI stdin — `sed -n '40,300p'` with no
+  // filename waited 60 s and was killed. Later stages keep the previous
+  // stage's pipe.
+  const int devNullFd = open("/dev/null", O_RDONLY);
   for (std::size_t i = 0; i < n; ++i) {
     pid_t pid = fork();
     if (pid < 0) {
       closeAll();
+      if (devNullFd >= 0) close(devNullFd);
       for (pid_t ch : children) { kill(-ch, SIGKILL); waitpid(ch, nullptr, 0); }
       error = "fork() failed";
       return {};
@@ -177,6 +186,8 @@ JobId JobRegistry::startShellJob(
     if (pid == 0) {
       setpgid(0, 0);
       if (i > 0) dup2(inter[i - 1][0], STDIN_FILENO);
+      else if (devNullFd >= 0) dup2(devNullFd, STDIN_FILENO);
+      if (devNullFd >= 0) close(devNullFd);
       if (i + 1 < n) dup2(inter[i][1], STDOUT_FILENO);
       else dup2(cap[1], STDOUT_FILENO);
       dup2(errcap[1], STDERR_FILENO);
@@ -201,6 +212,7 @@ JobId JobRegistry::startShellJob(
     }
     children.push_back(pid);
   }
+  if (devNullFd >= 0) close(devNullFd);  // the parent's copy (the children have their own)
 
   for (auto& p : inter) { close(p[0]); close(p[1]); }
   close(cap[1]);
@@ -211,6 +223,17 @@ JobId JobRegistry::startShellJob(
   if (ef >= 0) fcntl(errcap[0], F_SETFL, ef | O_NONBLOCK);
 
   j->children = std::move(children);
+  // Child-exit notification (pidfd): the actor's single wait multiplexes
+  // these fds, so a child's exit wakes the wait the instant it happens.
+  // Without them the job's pipes EOF first and the job would have NO fd
+  // left to wake the wait on — the settle notice could be delayed by the
+  // whole wait budget (2026-11-15).
+  j->pidFds.assign(j->children.size(), -1);
+  for (std::size_t i = 0; i < j->children.size(); ++i) {
+    if (j->children[i] <= 0) continue;
+    int pfd = openChildExitFd(j->children[i]);
+    if (pfd >= 0) j->pidFds[i] = pfd;
+  }
   j->outFd = cap[0];
   j->errFd = errcap[0];
   j->id = "shell-" + std::to_string(nextShellId_++);
@@ -266,6 +289,10 @@ void JobRegistry::collectWaitFds(std::vector<int>& out) const {
       continue;
     if (j->outFd >= 0) out.push_back(j->outFd);
     if (j->errFd >= 0) out.push_back(j->errFd);
+    // Child-exit notifications: the pipes EOF a moment before the child is
+    // reapable, so these fds are what keeps the wait alive (and the settle
+    // prompt) until the exit is actually observed.
+    for (int pfd : j->pidFds) if (pfd >= 0) out.push_back(pfd);
   }
 }
 
@@ -303,6 +330,10 @@ int JobRegistry::pump() {
         pid_t wr = waitpid(j.children[i], &status, WNOHANG);
         if (wr == j.children[i]) {
           j.children[i] = -1;
+          if (i < j.pidFds.size() && j.pidFds[i] >= 0) {
+            close(j.pidFds[i]);
+            j.pidFds[i] = -1;
+          }
           if (i == j.children.size() - 1) {
             j.lastExitKnown = true;
             if (WIFEXITED(status)) {
@@ -315,6 +346,10 @@ int JobRegistry::pump() {
           }
         } else if (wr < 0 && errno == ECHILD) {
           j.children[i] = -1;
+          if (i < j.pidFds.size() && j.pidFds[i] >= 0) {
+            close(j.pidFds[i]);
+            j.pidFds[i] = -1;
+          }
         }
       }
       bool allReaped = true;
@@ -569,6 +604,9 @@ void JobRegistry::killAll() {
         any = true;
         if (j->outFd >= 0) fds.push_back(j->outFd);
         if (j->errFd >= 0) fds.push_back(j->errFd);
+        // Exit notifications: the wait must wake when a child dies, not
+        // only when bytes land (the pipes EOF before the exit is reapable).
+        for (int pfd : j->pidFds) if (pfd >= 0) fds.push_back(pfd);
       }
     }
     if (!any) return;
@@ -610,6 +648,13 @@ void JobRegistry::killAll() {
           }
         }
       }
+    }
+  }
+  // The blocking reap above bypassed the pump's per-child cleanup — close
+  // the exit-notification fds here so none leaks.
+  for (auto& j : jobs_) {
+    for (std::size_t i = 0; i < j->pidFds.size(); ++i) {
+      if (j->pidFds[i] >= 0) { close(j->pidFds[i]); j->pidFds[i] = -1; }
     }
   }
   auto settleDeadline = std::chrono::steady_clock::now() +

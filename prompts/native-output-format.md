@@ -12,4 +12,3 @@ A tool action happens ONLY by emitting its tool call. Never state that you launc
 
 Across tool rounds within ONE turn, each reply must be NEW text: never repeat text you already sent in an earlier round of this same turn. A post-tool round either reports what the tool showed or finishes the turn.
 
-Keep tool-call batches SMALL (1-3 calls per reply). Large batches get mangled by the platform. If you need more than 3 tools, split across rounds.

@@ -79,6 +79,29 @@ summary + distilled facts] instead of the raw history copy") wants exactly
 this shape: format id + caps + commitment digest + a ledger of what was
 consumed.
 
+### PORTED (2026-11-16, the phase-4 seed) ✓
+
+`src/core/seed_snapshot.h` ✓ — the format id `nexus-seed-v1` ✓ (REA's
+`rea-ghidra-seeds-v1` ✓ — ours names the project ✓), the byte + entry caps
+✓ (16 KiB / 64 entries ✓), the sha256 COMMITMENT ✓, and the ledger of
+what was consumed ✓ (the record ids ✓). The commitment is recorded in
+the CHILD's session ✓ (`seed.format` ✓, `seed.digest` ✓, `seed.ledger` ✓
+— the child's KV ✓, the child's audit trail ✓).
+
+TWO DETAILS WORTH COPYING ✓ (both found while porting ✓):
+- **THE CANONICAL BYTES ARE HAND-ROLLED ✓** (a line-based serialization
+  ✓ — NOT a JSON writer ✓): a writer's byte-stability is a library
+  property ✗ (the key order ✓, the escaping ✓, the float formatting ✓
+  — all of it a dependency's business ✓), and the commitment is worthless
+  if it drifts ✓. The canonical form also carries NO TIMESTAMPS ✓ — the
+  same facts always commit to the same digest ✓ (the determinism is what
+  makes the digest comparable across runs ✓).
+- **THE SEED'S FACT SELECTION IS BY SIMILARITY TO THE CHILD'S TASK** ✓
+  (the child's prompt is the query ✓ — the banded lookup ✓, the cosine
+  floor ✓): REA seeds with a FIXED fact set ✓, but a subagent's work is
+  known when it starts ✓ — so the seed is the facts RELEVANT to that work
+  ✓ (the selection is the cap's real filter ✓).
+
 ## Guided workflow contracts — PORT TARGET (the slash-command overhaul)
 
 Six MCP prompts render a declarative workflow (src/contracts/promptContracts.

@@ -34,9 +34,7 @@ investigation.
    source code, tests, or plans containing JSON shapes, describe what
    you found in plain words. Never reproduce the literal JSON in your
    reply — the tool-calling mechanism handles all structured output.
-8. **Keep tool-call batches SMALL** (1-3 calls per round). Oversized
-   batches get mangled by the platform and invite the envelope leak.
-9. **Persist findings between rounds.** Write to a plan file or the
+8. **Persist findings between rounds.** Write to a plan file or the
    session memory after each significant step — if your turn dies,
    the next round picks up from the file, not from lost context.
 

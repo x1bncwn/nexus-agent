@@ -79,6 +79,34 @@ design, in full:
   distilled state + lastDistilledId (MAX(h.id) distilled this pass) so
   only genuinely new turns re-enter the queue.
 
+### PORTED (2026-11-16, the phase-4 capture) ✓
+
+The WORKER SHAPE ✓ (a dedicated thread ✓ + the same provider rotation ✓
+— no separate client ✓ + the two-layer output gate ✓ + the all-or-nothing
+parse ✓ + the 2-alnum quality floor ✓ + "mark the session distilled even
+on zero facts" ✓ so it never re-pick-loops ✓). The ledger was NOT ported:
+the watermark is the LOG's own last `memory/distill` event ✓ (no second
+ledger to keep in sync ✓).
+
+### NOT PORTED — the IRC bot's DISTILL RULES (operator ruling 2026-11-16) ✗
+
+The bot's durable facts are the CHAT's facts (the nick, the channel, the
+social context ✓). A CODE AGENT's durable facts are the PROJECT's: the
+conventions ✓, the build/test commands ✓, the file layout ✓, the
+operator's preferences ✓, the decisions and their reasons ✓, and the
+gotchas ✓. The contract names those ✓ and forbids the transient ✓ (what
+you just did ✓, the current task's steps ✓, a file's contents ✓,
+anything the next commit changes ✓). Copying the bot's rule set would
+distill the conversation instead of the project ✓ — the operator's ruling
+✓.
+
+Also NOT ported: `classifyDistillFacts`'s DELETE-then-INSERT (the bot's
+partial UNIQUE index trap ✓ — nexus-agent's store is content-addressed ✓
+with a revision chain ✓ and a frozen payload ✓, so there is no
+collision to dodge ✓), and the condense pass ✓ (the delete/update/add
+action list ✓ — nexus-agent's store has no destructive action list ✓; a
+record's revision chain IS the history ✓).
+
 ## Compaction — LINEAGE ONLY, not an agent design (operator ruling 2026-11-11)
 
 qt-irc-test is the codebase our harness/planner shape was ported from, but

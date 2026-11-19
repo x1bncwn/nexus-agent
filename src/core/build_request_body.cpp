@@ -74,7 +74,18 @@ Json::Value buildRequestBody(const Provider& p,
   // Reasoning effort (free-form string pass-through; values differ per model:
   // "low"/"medium"/"high"/"xhigh"/"very high"/"max" — do NOT enum-validate,
   // some providers accept longer lists). Sent whenever non-empty.
-  if (!p.reasoningEffort.empty()) {
+  //
+  // THINKING OFF ⇒ NO REASONING KNOBS (2026-11-18 — the live distiller):
+  // "reason as hard as you can" and "do not think" contradict each other,
+  // and the distiller's provider block inherits the rotation-wide
+  // `reasoning_effort` unless the body drops it. LIVE EVIDENCE (NIM,
+  // 2026-11-18): the thinking model needs ~78s to answer "OK" even with
+  // enable_thinking=false — the distiller's 300s budget is barely enough,
+  // so the reason knobs must not survive a thinking-off provider. The bot's
+  // distill provider ships neither (qt-irc-test's body builder has no
+  // reasoning_effort at all).
+  const bool thinkingOff = p.disableThinking;
+  if (!thinkingOff && !p.reasoningEffort.empty()) {
     req["reasoning_effort"] = p.reasoningEffort;
   }
   // Reasoning budget: capability-gated (sendReasoningBudget — the
@@ -84,7 +95,8 @@ Json::Value buildRequestBody(const Provider& p,
   // (reasoningBudgetParam): bare name = flat top-level field; dotted =
   // nested (vLLM chat_template_kwargs pass-through). A wrong guess is an
   // instant HTTP 400 "Unsupported parameter" — verified live, NIM glm-5.3.
-  if (p.sendReasoningBudget && p.reasoningBudgetTokens > 0 &&
+  // A thinking-off provider never ships it (see above).
+  if (!thinkingOff && p.sendReasoningBudget && p.reasoningBudgetTokens > 0 &&
       !p.reasoningBudgetParam.empty()) {
     Json::Int64 budget = static_cast<Json::Int64>(p.reasoningBudgetTokens);
     Json::Value* dst = &req;

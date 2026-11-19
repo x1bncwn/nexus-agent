@@ -102,6 +102,48 @@ Portable rule for nexus-agent: **the budget check belongs on the per-request
 re-entry point of the request loop** — our in-turn tool/length-continue
 re-issues re-enter the loop and must re-evaluate the budget.
 
+## The subprocess wait contract (investigated 2026-11-15 — the shell hang)
+
+Source: `packages/subprocess/subprocess-local/src/spawn.ts` (+ its spec
+`tests/spawn.spec.ts`). dsh keeps process EXIT and pipe DRAIN as two
+INDEPENDENT promises and settles on **either** of them, with a **grace
+timer** as the backstop — never a sleep to the deadline:
+
+- `directChildResult(child)` → resolves on the child's `exit` event.
+- `observeOutputStream(...)` → resolves on the stream's `end`/`close`.
+- `outputStreamsClosed = Promise.all([stdoutClosed, stderrClosed])`.
+- The result settles on `launch.direct` OR `outputStreamsClosed`, whichever
+  comes first; `pipeDrainTimer = setTimeout(..., spec.graceMs)` bounds the
+  drain wait after the exit (spec: "bounds inherited-pipe draining after the
+  shell exits" expects `< 1_000` ms).
+
+**The stdin contract** (`spawn.ts:121`, `spec.stdio.stdin === 'ignore'`):
+no stdin ⇒ fd 0 is **`/dev/null`** ⇒ "a command that reads stdin sees EOF
+when none is supplied" (the spec asserts `cat` exits 0 with empty output,
+it does NOT block).
+
+**Our defect (fixed 2026-11-15)**: our foreground shell treated "both
+capture pipes hit EOF" as "nothing left to watch" and slept until the
+TIMEOUT DEADLINE. The pipes EOF a moment BEFORE the child becomes
+reapable (the child's fds close in `exit_files()`, the zombie appears
+later), so the parent parked for the whole timeout: **3 of 8 `cat` runs
+took 60.080 s** at the real 60 s timeout. The operator's symptom was
+"sed with no filename will just sit there forever".
+
+**Our port**: `src/tools/child_exit_fd.h` (`openChildExitFd` — a **pidfd**,
+Linux ≥ 5.3) is the event-driven form of dsh's exit promise: the pidfd
+becomes readable the moment the child exits, so the wait loop wakes
+immediately and reaps. The deadline waits become a backstop (the fallback
+for kernels without pidfd_open is a bounded 25 ms slice, NEVER a sleep to
+the deadline). The background path (`job_registry.cpp`) exposes the same
+exit-notification fds through `collectWaitFds`, so the actor's single wait
+always has something to wake on — otherwise a job whose pipes EOF'd could
+sit unsettled for the whole wait budget.
+
+Portable rule for nexus-agent: **never let "no fds left" mean "sleep to the
+deadline"** — the exit and the drain are separate facts, and one of them
+must be event-driven.
+
 ## Harness engineering worth stealing
 
 - `test:coverage` per-file 100% gate on packages/*/*/src; `test:snapshot`

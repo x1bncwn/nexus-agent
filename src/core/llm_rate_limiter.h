@@ -10,6 +10,31 @@
 
 namespace nexus {
 
+/// THE OUTPUT ALLOWANCE THE PRE-CHECK CHARGES ✓ (2026-11-19 ✓ — the live
+/// defect ✓): a `max_tokens` CAP is a CEILING ✓, not a reservation ✓ (the
+/// same rule the operator applied to the distiller's cap ✓). The old
+/// estimate charged the WHOLE cap ✓ as if it were always spent ✓ — with the
+/// operator's config (max_tokens = 262144 ✓) that was 262766 tokens against
+/// a 200000-token-per-minute budget ✓ → EVERY sync call was refused ✓ (the
+/// live NIM run: the subagent's child engine was dead ✓ — "Rate limit
+/// exceeded" ✓ ×3 ✓). The ACTUAL usage is recorded separately ✓
+/// (recordUsage ✓) — the bucket still guards the quota ✓ — so the pre-check
+/// charges the input ✓ plus this bounded allowance ✓.
+inline constexpr int kRateLimitOutputAllowance = 8192;
+
+/// THE REQUEST'S COST ESTIMATE ✓ (2026-11-19 ✓): the input tokens ✓ (chars/4
+/// ✓ — the house estimator ✓) + a fixed margin ✓ + the output allowance ✓
+/// (capped by the request's own max_tokens ✓ — a smaller cap costs less ✓).
+inline int estimateRequestTokens(const std::string& prompt, int maxTokens) {
+  const int input = static_cast<int>(prompt.size() / 4) + 500;
+  const int allowance =
+      maxTokens > 0 ? (maxTokens < kRateLimitOutputAllowance
+                           ? maxTokens
+                           : kRateLimitOutputAllowance)
+                    : kRateLimitOutputAllowance;
+  return input + allowance;
+}
+
 /**
  * Token bucket rate limiter for LLM API calls.
  * Tracks token usage from API responses and enforces rate limits

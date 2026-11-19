@@ -1,0 +1,422 @@
+#ifndef NEXUS_MEMORY_CAPTURE_H
+#define NEXUS_MEMORY_CAPTURE_H
+
+/** @file memory_capture.h
+ *  @brief The memory CAPTURE — the distiller over the finished turns.
+ *
+ *  The 2026-11-16 memory system redesign, phase 4, task 3 (the spec §5 ✓):
+ *  a dedicated thread ✓ — joined on shutdown ✓ (the jobs-registry contract ✓)
+ *  — runs a specialized fork over the finished turns of the running session ✓
+ *  and writes the memory records ✓.
+ *
+ *  THE FOUR PIECES (the pure ones live here ✓ — they are unit-testable
+ *  without a DB, a network or a thread ✓):
+ *
+ *   1. THE TRIGGER ✓ — claude-code's shape: every ≥5K tokens of growth AND 3
+ *      tool calls since the watermark ✓.
+ *   2. THE WATERMARK ✓ — THE LOG IS THE WATERMARK ✓: the last distill
+ *      event's covered seq ✓. There is NO second ledger to keep in sync ✓
+ *      (the spec's ruling ✓).
+ *   3. THE PROMPT ✓ — the code-agent WORK LOG (the operator's messages, the
+ *      assistant's replies, the tool calls, the tool results ✓) plus the
+ *      strict output contract ✓. The events before the watermark are never
+ *      re-read ✓ — a fact is distilled once, not every pass ✓.
+ *   4. THE OUTPUT GATE ✓ — the two-layer parse ✓ (qt-irc-test's contract ✓):
+ *      layer 1 is structural (a JSON array ✓), layer 2 is the schema (every
+ *      item carries exactly {fact, confidence, status} ✓). All-or-nothing ✓:
+ *      one bad item rejects the WHOLE body ✓ (a half-parsed body is worse
+ *      than none ✓). A quality gate (a fact with no alphanumerics ✓) skips
+ *      the ITEM without failing the body ✓.
+ *
+ *  THREAD SAFETY: the pure functions are pure ✓. The class owns one thread ✓
+ *  — it reads the log and writes the records through the SHARED
+ *  ContextManager ✓ (whose mutex serializes the SQLite writes ✓) and makes
+ *  its LLM call through the shared LlamaClient ✓ (the same nested-fork
+ *  facility the compaction summarizer uses ✓). The session id is guarded by
+ *  the class's own mutex ✓ (the UI thread can switch the session under the
+ *  capture ✓).
+ */
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <json/json.h>
+
+#include "core/context_compaction.h"
+#include "core/provider_pool.h"
+#include "core/session_fold.h"
+
+namespace nexus {
+
+class ContextManager;
+class LlamaClient;
+
+/// The distill event's type ✓ — LOG-ONLY ✓ (the fold skips it ✓ — it never
+/// reaches the model's surface ✓).
+inline constexpr const char* kDistillEventType = "memory/distill";
+
+/// One distilled record ✓ — the distiller's output item ✓.
+struct DistilledRecord {
+  std::string fact;            ///< the durable fact's text ✓
+  double confidence = 0.5;      ///< the model's confidence ✓
+  std::string status = "open";  ///< open / investigating / blocked / resolved ✓
+};
+
+/// The trigger ✓ — claude-code's shape ✓: every ≥5K tokens of growth AND 3
+/// tool calls ✓.
+struct CaptureTrigger {
+  long long minTokens = 5000;
+  int minToolCalls = 3;
+};
+
+/// The growth since the watermark ✓.
+struct CaptureGrowth {
+  long long tokens = 0;   ///< the estimated tokens of the new content ✓
+  int toolCalls = 0;      ///< the tool calls since the watermark ✓
+  long long lastSeq = 0;  ///< the newest event's seq ✓ (the next watermark ✓)
+};
+
+/// The watermark ✓ — the seq the last distill pass covered ✓. The LOG IS
+/// THE WATERMARK ✓: the last `memory/distill` event's `coversSeq` ✓. A
+/// corrupt event does not move it ✓ (a rewind to 0 would re-distill the
+/// whole session ✓).
+inline long long distillWatermark(const std::vector<SessionEvent>& events) {
+  long long watermark = 0;
+  for (const auto& ev : events) {
+    if (ev.type != kDistillEventType) continue;
+    long long covers = 0;
+    if (!jsonNumber(ev.data, "coversSeq", covers)) continue;
+    if (covers > watermark) watermark = covers;
+  }
+  return watermark;
+}
+
+/// The event's rendered text ✓ — the work log's line ✓.
+///
+/// This is the CAPTURE's rendering ✓ (the work log the distiller reads ✓),
+/// not the projection's ✓ (the messages the model sees ✓ — the two differ:
+/// the work log keeps the tool calls' names and arguments ✓, which the
+/// model's surface does not carry as text ✓).
+inline std::string captureEventText(const SessionEvent& ev) {
+  Json::CharReaderBuilder rb;
+  Json::Value root;
+  std::string errs;
+  std::istringstream is(ev.data);
+  if (!Json::parseFromStream(rb, is, &root, &errs) || !root.isObject())
+    return std::string();
+  if (ev.type == "tool/call") {
+    return root.get("name", "").asString() + "(" +
+           root.get("arguments", "").asString() + ")";
+  }
+  const Json::Value& msg = root.isMember("message") ? root["message"] : root;
+  if (ev.type == "tool/result") {
+    const std::string name = msg.get("name", "").asString();
+    const std::string content = msg.get("content", "").asString();
+    return name.empty() ? content : name + ": " + content;
+  }
+  const Json::Value& content = msg["content"];
+  if (content.isString()) return content.asString();
+  if (content.isArray()) {
+    std::string out;
+    for (const auto& block : content) {
+      if (!block.isObject()) continue;
+      if (block.isMember("text")) {
+        out += block["text"].asString();
+      } else if (block.isMember("toolCall")) {
+        const Json::Value& call = block["toolCall"];
+        const Json::Value& fn =
+            call.isMember("function") ? call["function"] : call;
+        out += "[tool " + fn.get("name", "").asString() + "]";
+      }
+    }
+    return out;
+  }
+  return std::string();
+}
+
+/// The growth since the watermark ✓ — the watermark is EXCLUSIVE ✓ (the
+/// events at or before it are already distilled ✓).
+inline CaptureGrowth captureGrowth(const std::vector<SessionEvent>& events,
+                                   long long watermark) {
+  CaptureGrowth growth;
+  for (const auto& ev : events) {
+    if (ev.seq <= watermark) continue;
+    if (ev.seq > growth.lastSeq) growth.lastSeq = ev.seq;
+    if (ev.type == "tool/call") ++growth.toolCalls;
+    if (ev.type != "user/message" && ev.type != "assistant/message" &&
+        ev.type != "tool/call" && ev.type != "tool/result")
+      continue;
+    growth.tokens += nexus::estimateTokens(captureEventText(ev));
+  }
+  return growth;
+}
+
+/// The trigger ✓ — BOTH conditions ✓ (5K tokens of growth AND 3 tool calls ✓).
+inline bool shouldDistill(const CaptureGrowth& growth,
+                          const CaptureTrigger& trigger) {
+  return growth.tokens >= trigger.minTokens &&
+         growth.toolCalls >= trigger.minToolCalls;
+}
+
+/// The per-event cap ✓ (the work log stays bounded ✓ — one huge tool result
+/// must not eat the prompt ✓).
+inline constexpr std::size_t kCaptureEventCharCap = 1200;
+/// The work log's cap ✓ (the prompt's whole budget ✓).
+inline constexpr std::size_t kCaptureLogCharCap = 24000;
+
+/// The distiller's contract ✓ — the code agent's durable facts ✓ (NOT the
+/// chat bot's trivia ✓ — the IRC bot's distill rules do not transfer ✓:
+/// a code agent's durable facts are the project's conventions ✓, the build
+/// and test commands ✓, the file layout ✓, the operator's preferences ✓,
+/// the decisions and their reasons ✓, and the gotchas ✓).
+inline const char* captureContract() {
+  return
+      "You are the memory distiller for a CODING AGENT. Read the work log "
+      "below and extract the DURABLE facts that will still be true next "
+      "week.\n"
+      "\n"
+      "A durable fact is one of:\n"
+      "- the project's conventions (how the code is structured, the naming, "
+      "the rules that hold),\n"
+      "- the build, test and lint commands, and how to run them,\n"
+      "- the layout: where the important files and modules live,\n"
+      "- the operator's preferences and constraints,\n"
+      "- a decision AND the reason behind it,\n"
+      "- a gotcha that cost time (a footgun, a provider quirk, a dead end).\n"
+      "\n"
+      "NOT durable: what you just did, the current task's steps, transient "
+      "state, the contents of a file you read, anything that changes with "
+      "the next commit.\n"
+      "\n"
+      "Return ONLY a JSON array. Each item is an object with exactly these "
+      "three keys:\n"
+      "{\"fact\": \"<one self-contained sentence>\", \"confidence\": <0..1>, "
+      "\"status\": \"open\" | \"investigating\" | \"blocked\" | \"resolved\"}\n"
+      "No prose, no markdown, no extra keys. An empty array [] is the right "
+      "answer when nothing is durable.\n"
+      "\n"
+      "--- work log ---\n";
+}
+
+/// THE DISTILLER'S SYSTEM PROMPT ✓ (2026-11-18 ✓ — the live run ✓): the
+/// system prompt outranks the user message ✓, so the shared raw fork's
+/// neutral "plain prose, no JSON" prompt made the LIVE model answer with
+/// PROSE ✓ and the schema gate dropped the span ✓ (the fake server ignores
+/// the system prompt ✓ — a false green ✓). This one AGREES with the
+/// contract ✓ — the JSON array ✓.
+inline const char* distillSystemPrompt() {
+  return
+      "You are the memory distiller for a CODING AGENT. You read a work log "
+      "and return ONLY a JSON array of the durable facts — no prose, no "
+      "markdown, no commentary, no code fences. Each array item is an object "
+      "with exactly three keys: \"fact\" (one self-contained sentence), "
+      "\"confidence\" (a number from 0 to 1) and \"status\" (one of open, "
+      "investigating, blocked, resolved). An empty array [] is the right "
+      "answer when nothing is durable.";
+}
+
+/// THE DISTILLER'S ONE-SHOT CALL SPEC ✓ (2026-11-18 ✓ — the live run ✓):
+/// the system prompt ✓ (the JSON contract must be authoritative ✓) AND the
+/// role ✓ ("distill" ✓ — the role-dispatched provider pool ✓ — the
+/// qt-irc-test port ✓: the bot's clients.json provider blocks carry a `role`
+/// tag ✓ and the MemorySeedWorker dispatches to its own ✓). The role is
+/// what lets the operator dedicate a fast, thinking-off endpoint to the
+/// distiller ✓ — LIVE: on the general pool the distiller inherited the
+/// rotation-wide `reasoning_effort: "max"` ✓, reasoned for MINUTES ✓ and the
+/// 300s raw-call budget expired before the first token ✓ (no record ever
+/// landed ✓).
+struct RawCallSpec {
+  std::string systemPrompt;  ///< the call's system message ✓
+  std::string role;          ///< the provider role the call dispatches to ✓
+};
+
+/// The distiller's call spec ✓ — the JSON system prompt ✓ + the distill role ✓.
+inline RawCallSpec distillRawCallSpec() {
+  return RawCallSpec{std::string(distillSystemPrompt()),
+                      std::string(kDistillRole)};
+}
+
+/// The prompt ✓ — the contract ✓ + the work log ✓.
+inline std::string buildDistillPrompt(const std::vector<SessionEvent>& events,
+                                      long long watermark) {
+  std::string log;
+  for (const auto& ev : events) {
+    if (ev.seq <= watermark) continue;
+    const char* kind = nullptr;
+    if (ev.type == "user/message")
+      kind = "operator";
+    else if (ev.type == "assistant/message")
+      kind = "assistant";
+    else if (ev.type == "tool/call")
+      kind = "tool call";
+    else if (ev.type == "tool/result")
+      kind = "tool result";
+    if (!kind) continue;
+    std::string text = captureEventText(ev);
+    if (text.empty()) continue;
+    if (text.size() > kCaptureEventCharCap)
+      text = text.substr(0, kCaptureEventCharCap) + "…";
+    log += std::string("[") + kind + "] " + text + "\n";
+    if (log.size() > kCaptureLogCharCap) {
+      log += "…(the log was truncated)\n";
+      break;
+    }
+  }
+  std::string prompt = captureContract();
+  prompt += log;
+  prompt += "--- end of work log ---\n";
+  return prompt;
+}
+
+/// The alphanumerics in a text ✓ (the quality gate's measure ✓).
+inline int captureAlnumCount(const std::string& s) {
+  int n = 0;
+  for (char ch : s)
+    if (std::isalnum(static_cast<unsigned char>(ch))) ++n;
+  return n;
+}
+
+/// Strip a markdown fence ✓ (a carrier, not a violation ✓) and the
+/// surrounding whitespace ✓.
+inline std::string captureTrim(const std::string& s) {
+  std::size_t b = 0, e = s.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+  return s.substr(b, e - b);
+}
+
+/// THE OUTPUT GATE ✓ — the two-layer parse ✓.
+///
+/// Layer 1 ✓: the body must be a JSON ARRAY ✓.
+/// Layer 2 ✓: every item must be an object with EXACTLY {fact, confidence,
+/// status} ✓ — the confidence in [0,1] ✓, the status one of the four ✓.
+/// All-or-nothing ✓: any violation rejects the WHOLE body ✓.
+///
+/// The quality gate ✓ (NOT a structural failure ✓): an item whose fact
+/// carries fewer than two alphanumerics is skipped ✓ and the body stays
+/// valid ✓.
+///
+/// Returns true when the body passed both layers ✓; `out` then holds the
+/// surviving records ✓ (possibly empty ✓ — a valid "[]" is a PASS ✓).
+inline bool parseDistillRecords(const std::string& raw,
+                                std::vector<DistilledRecord>& out) {
+  out.clear();
+  std::string body = captureTrim(raw);
+  const std::size_t first = body.find("```");
+  if (first != std::string::npos) {
+    const std::size_t last = body.rfind("```");
+    if (last > first) body = body.substr(first + 3, last - first - 3);
+    body = captureTrim(body);
+    if (body.size() >= 4 && body.compare(0, 4, "json") == 0)
+      body = captureTrim(body.substr(4));
+  }
+  Json::CharReaderBuilder rb;
+  Json::Value root;
+  std::string errs;
+  std::istringstream is(body);
+  if (!Json::parseFromStream(rb, is, &root, &errs)) return false;  // layer 1
+  if (!root.isArray()) return false;                              // layer 1
+  std::vector<DistilledRecord> recs;
+  for (const auto& item : root) {
+    if (!item.isObject()) return false;                           // layer 2
+    if (item.getMemberNames().size() != 3) return false;          // layer 2
+    if (!item.isMember("fact") || !item["fact"].isString()) return false;
+    if (!item.isMember("confidence") || !item["confidence"].isNumeric())
+      return false;
+    if (!item.isMember("status") || !item["status"].isString()) return false;
+    const double confidence = item["confidence"].asDouble();
+    if (confidence < 0.0 || confidence > 1.0) return false;
+    const std::string status = item["status"].asString();
+    if (status != "open" && status != "investigating" && status != "blocked" &&
+        status != "resolved")
+      return false;
+    DistilledRecord rec;
+    rec.fact = item["fact"].asString();
+    rec.confidence = confidence;
+    rec.status = status;
+    if (captureAlnumCount(rec.fact) < 2) continue;  // the quality gate ✓
+    recs.push_back(std::move(rec));
+  }
+  out = std::move(recs);
+  return true;
+}
+
+/**
+ * The capture thread ✓ — the distiller over the finished turns ✓.
+ *
+ * LIFETIME ✓: `start()` spawns the thread ✓; `stop()` signals it ✓ and
+ * JOINS it ✓ — it must run BEFORE the ContextManager and the LlamaClient
+ * are torn down ✓ (the raw pointers are borrowed ✓ — the join is the
+ * contract ✓, exactly like the jobs registry's ✓).
+ *
+ * The thread is NOT copyable or movable ✓ (it owns a std::thread ✓).
+ */
+class MemoryCapture {
+ public:
+  /// The capture's dependencies ✓ — borrowed ✓ (the join contract ✓).
+  MemoryCapture(ContextManager* ctx, LlamaClient* llama,
+                std::string sessionId, CaptureTrigger trigger = CaptureTrigger{});
+  ~MemoryCapture();
+
+  MemoryCapture(const MemoryCapture&) = delete;
+  MemoryCapture& operator=(const MemoryCapture&) = delete;
+
+  /// Spawn the thread ✓ (idempotent ✓).
+  void start();
+
+  /// Signal the thread ✓ and JOIN it ✓ (idempotent ✓). Must run before
+  /// the context manager and the llama client die ✓.
+  void stop();
+
+  /// Point the capture at another session ✓ (the UI thread's session
+  /// switch ✓ — the watermark is per session ✓ because the LOG is the
+  /// watermark ✓).
+  void setSession(const std::string& sessionId);
+
+  /// Is the thread running ✓?
+  bool running() const { return started_.load() && !stopRequested_.load(); }
+
+  /// The trigger's knobs ✓ (the config's seam ✓).
+  void setTrigger(const CaptureTrigger& trigger);
+
+ private:
+  /// The thread's body ✓.
+  void run();
+
+  /// One capture pass ✓: the trigger ✓ → the fork ✓ → the gate ✓ → the
+  /// records ✓ → the watermark ✓. Returns false on a TRANSPORT failure ✓
+  /// (the caller backs off ✓ and the span stays undistilled ✓).
+  bool pass();
+
+  /// Write the watermark event ✓ (the log IS the watermark ✓) and cache
+  /// the value ✓.
+  void appendWatermark(const std::string& sessionId, long long coversSeq,
+                       int records);
+
+  ContextManager* ctx_;
+  LlamaClient* llama_;
+  mutable std::mutex sessionMutex_;
+  std::string sessionId_;
+  /// The watermark's in-memory CACHE ✓ (not a ledger ✓ — the log is the
+  /// authority ✓ and the cache is re-read from it whenever it is cold ✓).
+  long long lastWatermark_ = 0;
+  /// Is the cache warm ✓? The seq space starts at 0 ✓, so "0" cannot mean
+  /// "cold" ✓ — the flag says it ✓.
+  bool haveWatermark_ = false;
+  std::mutex triggerMutex_;
+  CaptureTrigger trigger_;
+  std::atomic<bool> stopRequested_{false};
+  std::atomic<bool> started_{false};
+  std::mutex wakeMutex_;
+  std::condition_variable wakeCv_;
+  std::thread thread_;
+};
+
+}  // namespace nexus
+
+#endif  // NEXUS_MEMORY_CAPTURE_H

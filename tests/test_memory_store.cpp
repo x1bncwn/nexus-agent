@@ -1,0 +1,340 @@
+// The memory RECORD STORE + the banded index (the 2026-11-16 memory
+// system redesign, phase 4, task 2; the spec §4 + §4a ✓).
+//
+// The store is REA's shape ✓: a content-addressed record ✓, the revision
+// chain ✓, the FROZEN payload ✓ (a stored record is never mutated in
+// place ✓ — a change appends a revision ✓), and the LSH sketch as the
+// INDEX ✓ (the banded lookup ✓ — never a scan ✓).
+//
+// The two properties that matter:
+//   1. `remember` MERGES a near-duplicate ✓ (the revision chain ✓) instead
+//      of appending a near-duplicate ✓ — and a DISJOINT text never
+//      collapses ✓;
+//   2. the injection selects by SIMILARITY ✓ (not recency ✓) under a
+//      TOKEN budget ✓.
+//
+// Pure logic + a temporary SQLite file ✓ (never the production DB ✓).
+#include "../src/core/context_manager.h"
+#include "../src/core/memory_capture.h"
+
+#include <unistd.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(cond)                                                   \
+  do {                                                                \
+    if (!(cond)) {                                                    \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+      ++failures;                                                     \
+    }                                                                 \
+  } while (0)
+
+int main() {
+  const std::string db = (std::filesystem::temp_directory_path() /
+                          ("nexus-memory-store-" + std::to_string(::getpid()) +
+                           ".db"))
+                             .string();
+  std::filesystem::remove(db);
+  nexus::ContextManager cm(db);
+
+  const std::string scope = "s-test";
+
+  // 1. A NEW record ✓ — the content-addressed id ✓ ("ev_" + the sha256 ✓).
+  const std::string id1 = cm.rememberRecord(
+      scope,
+      "the deploy script lives in scripts/loadtest/deploy.sh", "operator",
+      "{\"note\":\"first\"}", 0.9, "open");
+  CHECK(id1.rfind("ev_", 0) == 0);
+  CHECK(id1.size() == 3 + 64);  // "ev_" + the sha256 hex ✓
+  {
+    auto recs = cm.listRecords(scope);
+    CHECK(recs.size() == 1);
+    if (!recs.empty()) {
+      CHECK(recs[0].id == id1);
+      CHECK(recs[0].provenance == "operator");
+      CHECK(recs[0].status == "open");
+      CHECK(recs[0].payload == "{\"note\":\"first\"}");
+    }
+  }
+
+  // 2. A NEAR-DUPLICATE MERGES ✓ — it becomes a REVISION ✓ (the chain ✓)
+  //    — NOT a second unrelated record ✓ (the store does not grow with
+  //    near-duplicates ✓).
+  const std::string id2 = cm.rememberRecord(
+      scope,
+      "the deploy script lives in scripts/loadtest/deploy.sh (updated)", "model",
+      "{\"note\":\"revised\"}", 0.95, "open");
+  CHECK(id2 != id1);                       // a new content → a new id ✓
+  {
+    auto recs = cm.listRecords(scope);
+    // Two rows: the original ✓ + the revision ✓ — but only ONE HEAD ✓
+    // (the chain ✓ — the original is superseded ✓).
+    CHECK(recs.size() == 2);
+    auto heads = cm.listRecordHeads(scope);
+    CHECK(heads.size() == 1);
+    if (!heads.empty()) {
+      CHECK(heads[0].id == id2);           // the newest ✓
+      CHECK(heads[0].prevDigest == id1);   // the chain ✓
+      CHECK(heads[0].payload == "{\"note\":\"revised\"}");
+    }
+    // The ORIGINAL is FROZEN ✓ — its payload never changed ✓.
+    for (const auto& r : recs)
+      if (r.id == id1) CHECK(r.payload == "{\"note\":\"first\"}");
+  }
+
+  // 3. A DISJOINT TEXT NEVER COLLAPSES ✓ — a new chain ✓ (no prev ✓).
+  const std::string id3 = cm.rememberRecord(
+      scope,
+      "the user prefers dark mode in the editor", "operator",
+      "{\"note\":\"theme\"}", 0.8, "open");
+  {
+    auto heads = cm.listRecordHeads(scope);
+    CHECK(heads.size() == 2);
+    for (const auto& h : heads)
+      if (h.id == id3) CHECK(h.prevDigest.empty());   // its own chain ✓
+  }
+
+  // 4. THE SELECTION IS BY SIMILARITY ✓ (not recency ✓) under a TOKEN
+  //    budget ✓ — the query picks the deploy record ✓ even though the
+  //    theme record is newer ✓.
+  {
+    auto picked = cm.selectRecords(scope, "where does the deploy script live?",
+                                   /*tokenBudget=*/200);
+    CHECK(!picked.empty());
+    if (!picked.empty())
+      CHECK(picked[0].id == id2);   // the similar head ✓ (the newest ✓)
+  }
+
+  // 5. THE TOKEN BUDGET BOUNDS THE INJECTION ✓ — a tiny budget takes at
+  //    most one record ✓.
+  {
+    auto picked = cm.selectRecords(scope, "deploy script", /*tokenBudget=*/4);
+    CHECK(picked.size() <= 1);
+  }
+
+  // 6. THE ID IS CONTENT-ADDRESSED ✓ — the same content yields the same
+  //    id ✓ (and the frozen record is NOT rewritten ✓).
+  const std::string again = cm.rememberRecord(
+      scope,
+      "the deploy script lives in scripts/loadtest/deploy.sh", "operator",
+      "{\"note\":\"changed\"}", 0.1, "resolved");
+  CHECK(again == id1);
+  {
+    auto recs = cm.listRecords(scope);
+    for (const auto& r : recs)
+      if (r.id == id1) {
+        CHECK(r.payload == "{\"note\":\"first\"}");   // frozen ✓
+        CHECK(r.status == "open");                   // frozen ✓
+      }
+  }
+
+  // 7. THE LOG IS THE WATERMARK ✓ — the distill event's covered seq is
+  //    read back from the REAL store ✓ (no second ledger ✓).
+  {
+    // The seq space starts at 0 ✓ (the first event's seq IS 0 ✓).
+    CHECK(cm.appendEvent(scope, "memory/distill", "{\"coversSeq\":41}") == 0);
+    CHECK(cm.appendEvent(scope, "memory/distill", "{\"coversSeq\":57}") == 1);
+    const auto events = cm.getEvents(scope);
+    CHECK(nexus::distillWatermark(events) == 57);
+    // The watermark is LOG-ONLY ✓ — it never reaches the model's surface ✓.
+    const auto fold = nexus::foldSession(events);
+    CHECK(fold.ok);
+    for (const auto& node : fold.nodes)
+      CHECK(node.type != "memory/distill");
+  }
+
+  // 8. THE BUDGETED INJECTION ✓ — the memory block ✓: the operator's
+  //    explicit facts (the legacy KV ✓) PLUS the similarity-selected
+  //    records ✓ — under ONE token budget ✓ (the 8192-byte cap became a
+  //    token budget ✓: the system prompt is outside the compacted span ✓,
+  //    so an unbounded memory block is a hole no compaction can close ✓).
+  {
+    cm.setMemory(scope, "build-command", "cmake --build build");
+    cm.setMemory("main", "editor", "the operator uses vim");
+    const std::string block = cm.buildMemoryBlock(
+        scope, "where does the deploy script live?", /*tokenBudget=*/256);
+    CHECK(block.find("build-command") != std::string::npos);
+    CHECK(block.find("cmake --build build") != std::string::npos);
+    CHECK(block.find("the operator uses vim") != std::string::npos);
+    // The SIMILAR record rides along ✓ (the deploy fact is in the scope's
+    // records ✓ — the query names it ✓). The DISTILLED records are the
+    // similarity channel ✓ — the operator's OWN records ride the EXPLICIT
+    // channel ✓ (section 9 ✓ — never twice ✓).
+    cm.rememberRecord("main", "the deploy script lives in scripts/loadtest/deploy.sh",
+                      "distill", "{}", 0.9, "open");
+    CHECK(block.find("the deploy script lives in") != std::string::npos);
+    // The budget HOLDS ✓ — the block's own tokens must fit ✓ (the chars/4
+    // estimate ✓ — the planner's ✓).
+    CHECK(nexus::estimateTokens(block) <= 256);
+    // A tiny budget DROPS the oversized rows ✓ (skipped, not fatal ✓) and
+    // the block stays bounded ✓.
+    const std::string tiny = cm.buildMemoryBlock(
+        scope, "where does the deploy script live?", /*tokenBudget=*/2);
+    CHECK(nexus::estimateTokens(tiny) <= 2);
+    // An empty scope ✓ → an empty block ✓ (no noise ✓).
+    nexus::ContextManager empty(
+        (std::filesystem::temp_directory_path() /
+         ("nexus-memory-empty-" + std::to_string(::getpid()) + ".db"))
+            .string());
+    CHECK(empty.buildMemoryBlock("s-nothing", "anything", 256).empty());
+  }
+
+  // 9. THE INJECTION'S HYGIENE ✓ — the operator's EXPLICIT facts ✓ (the KV
+  //    ✓) and the DISTILLED records ✓ (the similarity ✓) are DISJOINT
+  //    channels ✓ (the operator's fact is never injected TWICE ✓), and the
+  //    agent's INTERNAL bookkeeping ✓ (the usage counters ✓) never rides
+  //    the injection ✓ — it is not a fact ✓ (the live test's wart ✓).
+  {
+    cm.setMemory(scope, "deploy.path", "scripts/loadtest/deploy.sh");
+    cm.setMemory(scope, "usage.prompt_tokens", "29786");
+    // The operator's fact as a RECORD ✓ (the store ✓ — the `remember`
+    // tool's write path ✓) — the SAME text as the KV row ✓.
+    cm.rememberRecord(scope, "deploy.path: scripts/loadtest/deploy.sh",
+                      "operator", "{}", 1.0, "open");
+    // The query IS the fact ✓ → the record is a candidate ✓ → the filter is
+    // what keeps it out of the similarity section ✓.
+    const std::string block = cm.buildMemoryBlock(
+        scope, "deploy.path: scripts/loadtest/deploy.sh", 512);
+    CHECK(block.find("deploy.path") != std::string::npos);  // the explicit fact ✓
+    CHECK(block.find("usage.prompt_tokens") == std::string::npos);  // NOT a fact ✓
+    // ONCE ✓ — the operator's record is not injected a second time ✓.
+    std::size_t hits = 0;
+    for (std::size_t at = block.find("deploy.path");
+         at != std::string::npos; at = block.find("deploy.path", at + 1))
+      ++hits;
+    CHECK(hits == 1);
+  }
+
+  // 10. THE MIGRATION ✓ (the phase-4 task 2 step 5 ✓ — the operator's
+  //     instruction ✓): the legacy KV's FACT rows become records ✓ (the
+  //     store ✓ — with their sketches ✓). The agent's INTERNAL rows ✓ stay
+  //     bookkeeping ✓. The migration is ADDITIVE ✓ (the KV rows stay ✓ —
+  //     the operator's facts keep the always-live channel ✓) and IDEMPOTENT
+  //     ✓ (the content-addressed id ✓).
+  {
+    cm.setMemory("main-legacy", "legacy.convention", "the old convention was X");
+    cm.setMemory("main-legacy", "usage.prompt_tokens", "123");
+    const int created = cm.migrateLegacyMemories();
+    CHECK(created >= 1);  // the legacy fact row became a record ✓
+    const auto recs = cm.listRecords("main-legacy");
+    CHECK(recs.size() == 1);
+    if (!recs.empty()) {
+      CHECK(recs[0].provenance == "operator");
+      CHECK(recs[0].fact.find("legacy.convention") != std::string::npos);
+      CHECK(recs[0].fact.find("the old convention was X") != std::string::npos);
+      CHECK(!recs[0].sketch.empty());  // the sketch ✓ (the index ✓)
+    }
+    // The KV row STAYS ✓ (the migration is additive ✓).
+    nexus::ContextManager::MemoryEntry e;
+    CHECK(cm.getMemory("main-legacy", "legacy.convention", &e));
+    CHECK(e.value == "the old convention was X");
+    // The INTERNAL row is NOT a record ✓ (it is bookkeeping ✓).
+    CHECK(cm.listRecords("main-legacy").size() == 1);
+    // IDEMPOTENT ✓ — the second pass creates nothing ✓.
+    CHECK(cm.migrateLegacyMemories() == 0);
+    CHECK(cm.listRecords("main-legacy").size() == 1);
+  }
+
+  // 11. THE SCHEMA MIGRATION ✓ (2026-11-18 ✓ — the LIVE run ✓): a store
+  //     opened on a DB whose `memory_record` table PREDATES the sketch
+  //     column ✓ must still write its records ✓. THE LIVE DEFECT: the
+  //     sketch column was added to the CREATE TABLE ✓ but `CREATE TABLE IF
+  //     NOT EXISTS` never alters an EXISTING table ✓ — so the production
+  //     DB's memory_record had no sketch column ✓ and EVERY record write
+  //     failed with "no such column: sketch" ✓ — SILENTLY ✓ (the INSERT's
+  //     result was never checked ✓) — while the capture's counter still
+  //     logged "distilled 6 record(s)" ✓ and memory_band collected 296
+  //     ORPHAN band rows ✓. The fresh-DB tests could never see it ✓ (a
+  //     false green ✓ — the same class as the fake-server one ✓).
+  {
+    const std::string legacy =
+        (std::filesystem::temp_directory_path() /
+         ("nexus-memory-legacy-" + std::to_string(::getpid()) + ".db"))
+            .string();
+    std::filesystem::remove(legacy);
+    // The OLD table ✓ — exactly the production DB's shape ✓ (no sketch ✓).
+    {
+      sqlite3* raw = nullptr;
+      CHECK(sqlite3_open(legacy.c_str(), &raw) == SQLITE_OK);
+      const char* oldDdl =
+          "CREATE TABLE memory_record ("
+          " id TEXT PRIMARY KEY, scope TEXT NOT NULL, fact TEXT NOT NULL,"
+          " provenance TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 0,"
+          " status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL,"
+          " updated_at INTEGER NOT NULL, prev_digest TEXT,"
+          " payload TEXT NOT NULL DEFAULT '');";
+      char* err = nullptr;
+      CHECK(sqlite3_exec(raw, oldDdl, nullptr, nullptr, &err) == SQLITE_OK);
+      if (err) sqlite3_free(err);
+      sqlite3_close(raw);
+    }
+    {
+      nexus::ContextManager legacyCm(legacy);
+      const std::string id = legacyCm.rememberRecord(
+          "main", "the legacy store still writes its records", "distill",
+          "{\"source\":\"distill\"}", 0.9, "open");
+      // The WRITE MUST LAND ✓ (it did not before the migration ✓).
+      CHECK(!id.empty());
+      const auto recs = legacyCm.listRecords("main");
+      CHECK(recs.size() == 1);
+      if (!recs.empty()) {
+        CHECK(recs[0].fact == "the legacy store still writes its records");
+        // The SKETCH is stored ✓ (the banded index's input ✓) — a NULL
+        // sketch would silently disable the similarity lookup ✓.
+        CHECK(!recs[0].sketch.empty());
+      }
+      // The SIMILARITY LOOKUP WORKS ✓ on the migrated table ✓ (the band
+      // index is populated ✓).
+      auto picked = legacyCm.selectRecords("main", "where does the legacy store write?", 128);
+      CHECK(!picked.empty());
+    }
+    std::filesystem::remove(legacy);
+  }
+
+  // 12. THE SHARED INJECTION BUDGET ✓ (2026-11-18 ✓ — the operator's ruling
+  //     ✓ — the live defect ✓): the budget is the 65536-byte cap expressed
+  //     in TOKENS ✓ (16384 ✓ at the chars/4 estimate ✓) ✓ — and the LEARNED
+  //     channel ✓ (the similarity-selected distilled records ✓) must NOT be
+  //     starved by a large EXPLICIT channel ✓ (the operator's own KV rows ✓).
+  //     THE LIVE DEFECT: at 2048 tokens ✓ the operator's 17 KV rows (≈4300
+  //     tokens ✓) filled the budget ✓ and the "# Distilled project facts"
+  //     section NEVER rode a request ✓ (the live dump ✓).
+  {
+    CHECK(nexus::kMemoryInjectionTokenBudget == 16384);
+    // A large EXPLICIT channel ✓ — the operator's notes ✓ (each row is a
+    // paragraph ✓ — the live shape ✓).
+    std::string big;
+    for (int i = 0; i < 12; ++i) {
+      big += "the operator's note " + std::to_string(i) + " ";
+      for (int k = 0; k < 120; ++k) big += "keeps writing about the project layout and its rules ";
+      cm.setMemory("main", "note-" + std::to_string(i), big);
+    }
+    // The LEARNED fact ✓ — it must ride even though the explicit channel is
+    // huge ✓.
+    cm.rememberRecord("main",
+                      "the deploy script lives in scripts/loadtest/deploy.sh",
+                      "distill", "{}", 0.9, "open");
+    const std::string block = cm.buildMemoryBlock(
+        scope, "where does the deploy script live?",
+        nexus::kMemoryInjectionTokenBudget);
+    // The LEARNED CHANNEL RIDES ✓ (the starvation is gone ✓).
+    CHECK(block.find("# Distilled project facts") != std::string::npos);
+    CHECK(block.find("the deploy script lives in") != std::string::npos);
+    // The EXPLICIT CHANNEL STILL RIDES ✓ (the operator's facts are not
+    // sacrificed ✓ — which rows fit depends on the order ✓; the channel
+    // itself must be there ✓).
+    CHECK(block.find("# Memory") != std::string::npos);
+    CHECK(block.find("the operator's note") != std::string::npos);
+    // AND THE BLOCK STAYS BOUNDED ✓ (the spec §4 ✓ — the byte cap is the
+    // budget ✓ — no unbounded hole in the system prompt ✓).
+    CHECK(nexus::estimateTokens(block) <= nexus::kMemoryInjectionTokenBudget);
+  }
+
+  std::filesystem::remove(db);
+  if (failures == 0) std::printf("memory_store: all passed\n");
+  return failures == 0 ? 0 : 1;
+}

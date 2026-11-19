@@ -17,9 +17,25 @@
 
 #include <sqlite3.h>
 
-#include "core/session_fold.h"  // the typed event shape (dependency-free)
+#include "core/session_fold.h"
+#include "core/memory_sketch.h"  // the typed event shape (dependency-free)
 
 namespace nexus {
+
+/// THE INJECTION'S TOKEN BUDGET ✓ (2026-11-18 ✓ — the operator's ruling ✓):
+/// the memory block's byte cap (65536 ✓) expressed in TOKENS ✓ at the
+/// chars/4 estimate ✓ (16384 ✓) — the spec's estimator ✓ (estimateTokens ✓).
+///
+/// WHY IT MOVED (the live evidence ✓): the budget was 2048 tokens ✓ and the
+/// operator's OWN explicit facts (the KV rows ✓ — 17 rows ≈ 4300 tokens ✓)
+/// filled it ✓ — the learned channel ✓ (the similarity-selected distilled
+/// records ✓ — the whole point of the redesign ✓) was STARVED ✓ and never
+/// rode a request ✓ (the live dump ✓: the "# Distilled project facts"
+/// section was absent ✓). The block stays BOUNDED ✓ (the spec §4 ✓: the
+/// system prompt is outside the compacted span ✓, so an unbounded memory
+/// block is a hole no compaction can close ✓) — 16K tokens ≈ 64KB ✓ is
+/// ~6% of the operator's 262K window ✓.
+inline constexpr long long kMemoryInjectionTokenBudget = 16384;
 
 struct Message {
   long long id = -1;        // sqlite rowid; -1 when not loaded from db
@@ -72,22 +88,6 @@ public:
   // failed backup as veto against destructive follow-ups.
   bool backupDatabase(const std::string& outPath);
 
-  // === Subagent fork support (dsh subagent-fork-in-process port) ==========
-  // The boundary row id of `sessionId`'s CURRENT turn: the newest user row
-  // that is a real prompt (not a "Tool results:" row). Everything STRICTLY
-  // BELOW it is the balanced prefix of completed turns — the valid seed
-  // for a forked child (dsh: "the current tool-call turn is unbalanced and
-  // cannot be replayed"). Returns -1 when the session has no rows.
-  long long lastUserPromptRowId(const std::string& sessionId);
-
-  // Copy `from`'s history rows with id < `beforeExclusive` into `to`
-  // (INSERT ... SELECT — one statement, one implicit transaction). Child
-  // rows keep role/content/timestamp; tool_call_id is NOT copied (it is
-  // request-scoped). Returns the copied row count, or -1 on failure.
-  long long copyHistoryToSession(const std::string& from,
-                                 const std::string& to,
-                                 long long beforeExclusive);
-
   // === agent memory ==========================================================
   // Cross-session persistent memory for the coding agent: durable "remember"
   // notes the model saves explicitly and re-reads on session start. Keys are
@@ -114,6 +114,108 @@ public:
 
   // Remove one memory. Returns whether a row actually existed.
   bool deleteMemory(const std::string& sessionScope, const std::string& key);
+
+  // ===== THE MEMORY RECORD STORE (the 2026-11-16 phase 4, task 2 ✓) =====
+  //
+  // REA's shape ✓ (the spec §4 ✓): a CONTENT-ADDRESSED record ✓, the
+  // revision chain ✓, and a FROZEN payload ✓ (a stored record is never
+  // mutated in place ✓ — a change appends a REVISION ✓). The LSH sketch ✓
+  // is the INDEX ✓ (§4a ✓) and the band rows live in `memory_band` ✓.
+
+  /// One memory record ✓.
+  struct MemoryRecord {
+    std::string id;          ///< "ev_" + the sha256 of the content ✓
+    std::string fact;        ///< the fact text ✓ (the retrieval key ✓)
+    std::string provenance;  ///< operator / model / distill ✓
+    double confidence = 0.0; ///< ✓
+    std::string status;      ///< open / investigating / blocked / resolved ✓
+    long long createdAt = 0;
+    long long updatedAt = 0;
+    std::string prevDigest;  ///< the revision chain ✓ ("" = a chain head ✓)
+    std::string payload;     ///< the FROZEN payload ✓
+    std::vector<nexus::SketchEntry> sketch;  ///< the INDEX ✓ (the spec §4a ✓
+                                              ///< — the sketch column lives
+                                              ///< on the record ✓)
+  };
+
+  /// Set a record ✓ — MERGE a near-duplicate ✓ (the band probe ✓ → the
+  /// revision chain ✓) or append a NEW record ✓. Returns the record id ✓
+  /// (the existing one ✓ when the content is unchanged ✓ — the frozen
+  /// rule ✓).
+  std::string rememberRecord(const std::string& sessionScope,
+                             const std::string& fact,
+                             const std::string& provenance,
+                             const std::string& payload, double confidence,
+                             const std::string& status);
+
+  /// Every record in the scope ✓ (the history ✓ — the revisions ✓).
+  std::vector<MemoryRecord> listRecords(const std::string& sessionScope);
+
+  /// The chain HEADS ✓ (the records nothing supersedes ✓) — the live set ✓.
+  std::vector<MemoryRecord> listRecordHeads(const std::string& sessionScope);
+
+  /// The injection selection ✓ — by SIMILARITY ✓ (not recency ✓) under a
+  /// TOKEN budget ✓ (the bytes/4 estimate ✓ — the same one the planner
+  /// uses ✓). The records come from the BANDED lookup ✓ (never a scan ✓).
+  std::vector<MemoryRecord> selectRecords(const std::string& sessionScope,
+                                          const std::string& query,
+                                          long long tokenBudget);
+
+  /// The newest checkpoint's summary text ✓ — the fold-based compaction's
+  /// `compaction/summary` event ✓ (the legacy `compactions` table is a
+  /// Phase-1 artifact ✓ — its covers_id names legacy row ids ✗). Returns
+  /// false when the session has no checkpoint ✓.
+  bool latestCheckpointSummary(const std::string& sessionId, std::string& out);
+
+  /// The MIGRATION ✓ (the spec §4 ✓ — the phase-4 task 2 step 5 ✓ — the
+  /// operator's instruction ✓): the legacy KV's FACT rows ✓ (the operator's
+  /// explicit facts ✓) become records ✓ (the store ✓ — with their sketches
+  /// ✓ — so they merge ✓ instead of accumulating near-duplicates ✓).
+  ///
+  /// The agent's INTERNAL rows ✓ (the usage counters ✓, the subagent state
+  /// ✓, the seed's ledger ✓) stay bookkeeping ✓ — they are not facts ✓ and
+  /// they never ride the injection ✓.
+  ///
+  /// ADDITIVE ✓ (the spec §4 ✓ — "new columns + the ids + the sketches" ✓):
+  /// the KV rows are NOT deleted ✓ — the operator's facts keep the
+  /// always-live channel ✓ — and the migration is IDEMPOTENT ✓ (the
+  /// content-addressed id ✓).
+  ///
+  /// Returns the number of RECORDS CREATED ✓ (0 when there is nothing to
+  /// migrate ✓ — the steady state ✓).
+  int migrateLegacyMemories();
+
+  /// The memory block for the injection ✓ — the operator's EXPLICIT facts ✓
+  /// (the legacy KV ✓ — the session scope first ✓, then "main" ✓) plus the
+  /// DISTILLED RECORDS ✓ (selected by SIMILARITY ✓ to `query` ✓) — all
+  /// under ONE token budget ✓.
+  ///
+  /// The budget is in TOKENS ✓, not bytes ✓ (the 8192-byte cap became a
+  /// token budget ✓): the injected block lives in the SYSTEM PROMPT ✓ —
+  /// outside the compacted span ✓ — so an unbounded memory block is a hole
+  /// no compaction can close ✓.
+  ///
+  /// An oversized row is SKIPPED ✓, never fatal ✓ (one giant value must not
+  /// eat the prompt ✓ — nor erase the other rows ✓).
+  std::string buildMemoryBlock(const std::string& sessionScope,
+                                const std::string& query,
+                                long long tokenBudget);
+
+ private:
+  /// The banded lookup's candidates ✓ (the spec §4a ✓ — never a scan ✓):
+  /// the band rows point at the records ✓.
+  std::vector<MemoryRecord> bandCandidates(
+      const std::string& sessionScope,
+      const std::vector<std::pair<int, std::uint64_t>>& buckets);
+
+  /// Is the record a chain HEAD ✓ (nothing supersedes it ✓)?
+  bool isRecordHead(const std::string& sessionScope, const std::string& id);
+
+  /// Does the scope hold a record with this id ✓ (the content-addressed
+  /// id ✓ — the migration's idempotence check ✓)?
+  bool recordExists(const std::string& sessionScope, const std::string& id);
+
+ public:
 
   /// One registry row: the session's id, its human-readable TITLE ("" =
   /// untitled ✓) and its last-used time (epoch ms ✓).
