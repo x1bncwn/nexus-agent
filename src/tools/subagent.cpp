@@ -176,6 +176,26 @@ std::string SubagentRunner::prepChildSession(int childDepth,
   ctx_->touchSession(child);
   ctx_->setMemory(child, "subagent.depth", std::to_string(childDepth));
 
+  // THE SYSTEM NODE COMES FIRST (2026-11-19 — the single child path): the
+  // child's first SURFACE event is system/message ✓ — the compaction's
+  // node-0 invariant ✓ (the system prompt is the STABLE PREFIX ✓ — never
+  // inside a replaced range ✓ — the selector assumes it at index 0 ✓).
+  // The seed follows it ✓ (the seed is the child's first USER message ✓).
+  //
+  // The event records the session's system prompt ✓ (the wire still ships
+  // the request-time composed prompt ✓ — the same rule the engine's own
+  // session prep follows ✓).
+  if (!ctx_->hasEventType(child, "system/message")) {
+    Json::Value s;
+    s["role"] = "system";
+    s["message"]["content"] =
+        systemPromptProvider_ ? systemPromptProvider_() : std::string();
+    Json::StreamWriterBuilder swb;
+    swb["indentation"] = "";
+    ctx_->appendEvent(child, "system/message",
+                      nexus::surfacePayload(Json::writeString(swb, s)));
+  }
+
   const SeedHandoff seed = buildSeed(task);
   seeded = seed.entries;
   if (!seed.text.empty()) {

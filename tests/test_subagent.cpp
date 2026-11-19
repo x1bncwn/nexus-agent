@@ -24,6 +24,7 @@
 #include "core/context_manager.h"
 #include "core/llama_client.h"
 #include "core/build_request_body.h"
+#include "core/session_fold.h"
 #include "tools/subagent.h"
 #include "tools/tool_manager.h"
 
@@ -725,6 +726,24 @@ void test_run_parallel() {
     bool sawSeedText = false;
     bool sawCommitment = false;
     bool sawParentHistory = false;
+    // THE SYSTEM NODE COMES FIRST (2026-11-19 — the single child path): the
+    // child's first SURFACE event is system/message ✓ — the compaction's
+    // node-0 invariant ✓ (the system prompt is the stable prefix ✓ — never
+    // inside a replaced range ✓). The seed follows it ✓.
+    bool sawSystemFirst = false;
+    for (const std::string& sess :
+         {std::string("parent-sub-1"), std::string("parent-sub-2")}) {
+      bool first = true;
+      for (const auto& ev : ctx->getEvents(sess)) {
+        if (!nexus::isSurfaceEventType(ev.type)) continue;
+        if (first) {
+          CHECK(ev.type == "system/message");
+          first = false;
+        }
+      }
+      if (!first) sawSystemFirst = true;
+    }
+    CHECK(sawSystemFirst);
     for (const std::string& sess :
          {std::string("parent-sub-1"), std::string("parent-sub-2")}) {
       // THE SEED ENTERS THE CHILD'S CONTEXT ✓ (the child's typed log ✓ —
