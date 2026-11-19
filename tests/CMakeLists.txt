@@ -109,6 +109,16 @@ target_include_directories(test_envelope_text PRIVATE ${CMAKE_SOURCE_DIR}/src/co
 target_link_libraries(test_envelope_text PRIVATE jsoncpp_lib)
 add_test(NAME envelope_text COMMAND test_envelope_text)
 
+# The LENGTH-CUT exhaustion contract (2026-10-19 plan A.3): a
+# finish_reason=="length" cut past the continuation budget is surfaced
+# honestly, never silently accepted. Header-only, pinned standalone.
+# (The target was missing while the `tests` DEPENDS list still named it —
+# a fresh configure failed with "missing and no known rule to make it";
+# the main tree's stale build dir hid it.)
+add_executable(test_length_cut EXCLUDE_FROM_ALL test_length_cut.cpp)
+target_include_directories(test_length_cut PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+add_test(NAME length_cut COMMAND test_length_cut)
+
 # The typed session log's projection (Phase 2): the surface -> the
 # provider's messages (the system node first, the tool results folded).
 add_executable(test_session_projection EXCLUDE_FROM_ALL test_session_projection.cpp
