@@ -267,6 +267,7 @@ class SubagentRunner {
     std::string digest;    ///< the sha256 commitment ✓
     std::string ledger;    ///< what was consumed ✓ (the ids ✓)
     int entries = 0;       ///< the consumed record count ✓
+    bool hasCheckpoint = false;  ///< the parent's checkpoint rode along ✓
   };
 
   /// Build the child's seed ✓ — the parent's distilled records ✓ (the

@@ -155,6 +155,9 @@ SubagentRunner::SeedHandoff SubagentRunner::buildSeed(
   handoff.digest = snapshot.digest;
   handoff.ledger = nexus::seedLedgerJson(snapshot);
   handoff.entries = (int)snapshot.entries.size();
+  // The checkpoint's presence is part of the handoff's IDENTITY ✓ — it
+  // rides the seed event's descriptor ✓ (structured ✓).
+  handoff.hasCheckpoint = !checkpoint.empty();
   return handoff;
 }
 
@@ -182,6 +185,15 @@ std::string SubagentRunner::prepChildSession(int childDepth,
     Json::Value u;
     u["role"] = "user";
     u["message"]["content"] = seed.text;
+    // THE HANDOFF'S DESCRIPTOR (2026-11-19 — the single child path): the
+    // seed's identity rides the event as STRUCTURED data ✓ — the format
+    // id ✓, the fact count ✓, the checkpoint flag ✓, the digest ✓ — so
+    // the projection can lift it ✓ and the request-shape log can report
+    // it ✓ WITHOUT matching the message's text ✓.
+    u["seed"]["format"] = seed.formatId;
+    u["seed"]["facts"] = (Json::Int64)seed.entries;
+    u["seed"]["checkpoint"] = seed.hasCheckpoint;
+    u["seed"]["digest"] = seed.digest;
     Json::StreamWriterBuilder wb;
     wb["indentation"] = "";
     ctx_->appendEvent(child, "user/message",

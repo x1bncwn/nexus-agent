@@ -33,6 +33,17 @@ struct ProjectedMessage {
   std::string toolCallId; ///< the call this result answers (the pairing ✓)
   std::string name;       ///< the tool's name (the pairing ✓)
   std::string toolCalls;  ///< the assistant's tool-call entries (JSON)
+
+  /// The SEED HANDOFF's identity (2026-11-19 — the single child path): the
+  /// seed event's payload carries the handoff's descriptor ✓ — the format
+  /// id ✓, the fact count ✓, whether the parent's checkpoint rode along ✓,
+  /// and the digest ✓ — and the projection LIFTS it here ✓ (STRUCTURED ✓ —
+  /// never matched out of the message's text ✓). Empty on every message
+  /// that is not the seed ✓.
+  std::string seedFormat;
+  long long seedFacts = 0;
+  bool seedHasCheckpoint = false;
+  std::string seedDigest;
 };
 
 /// The surface's nodes -> the provider's messages, in order.

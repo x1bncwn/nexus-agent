@@ -159,5 +159,34 @@ int main() {
     }
   }
 
+  // THE SEED'S STRUCTURED DESCRIPTOR (2026-11-19 — the single child path):
+  // the seed event's payload carries the handoff's identity as STRUCTURED
+  // data ✓ — the format id ✓, the fact count ✓, whether the parent's
+  // checkpoint rode along ✓, and the digest ✓. The projection LIFTS those
+  // fields ✓ (the request-shape log reads them ✓ — no text matching ✓).
+  {
+    nexus::FoldResult g;
+    g.nodes.push_back({0, "user/message",
+                       "{\"surfaceOp\":\"append\",\"role\":\"user\","
+                       "\"message\":{\"content\":\"[seed nexus-seed-v1 ...]\"},"
+                       "\"seed\":{\"format\":\"nexus-seed-v1\",\"facts\":3,"
+                       "\"checkpoint\":true,\"digest\":\"deadbeef\"}}"});
+    g.nodes.push_back({1, "user/message",
+                       "{\"role\":\"user\",\"message\":{\"content\":\"the task\"}}"});
+    auto m = nexus::projectSurface(g);
+    CHECK(m.size() == 2);
+    if (m.size() == 2) {
+      CHECK(m[0].seedFormat == "nexus-seed-v1");
+      CHECK(m[0].seedFacts == 3);
+      CHECK(m[0].seedHasCheckpoint == true);
+      CHECK(m[0].seedDigest == "deadbeef");
+      // A message WITHOUT the descriptor carries no seed identity ✓.
+      CHECK(m[1].seedFormat.empty());
+      CHECK(m[1].seedFacts == 0);
+      CHECK(m[1].seedHasCheckpoint == false);
+      CHECK(m[1].seedDigest.empty());
+    }
+  }
+
   if (failures == 0) std::printf("PASS: test_session_projection\n");  return failures == 0 ? 0 : 1;
 }

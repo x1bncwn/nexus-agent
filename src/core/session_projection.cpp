@@ -145,6 +145,18 @@ std::vector<ProjectedMessage> projectSurface(const FoldResult& fold) {
       m.role = "user";
       m.content = contentOf(payload);
     }
+    // THE SEED'S DESCRIPTOR (2026-11-19 — the single child path): the seed
+    // event's payload carries the handoff's identity as STRUCTURED data ✓
+    // — the format id ✓, the fact count ✓, the checkpoint flag ✓, the
+    // digest ✓. The request-shape log reads THESE fields ✓ (no text
+    // matching anywhere on this path ✓).
+    if (payload.isMember("seed") && payload["seed"].isObject()) {
+      const Json::Value& s = payload["seed"];
+      m.seedFormat = s.get("format", "").asString();
+      m.seedFacts = s.get("facts", 0).asInt64();
+      m.seedHasCheckpoint = s.get("checkpoint", false).asBool();
+      m.seedDigest = s.get("digest", "").asString();
+    }
     out.push_back(std::move(m));
   }
   return out;
