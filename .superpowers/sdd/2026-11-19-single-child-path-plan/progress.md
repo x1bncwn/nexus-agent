@@ -54,3 +54,8 @@ adds only jsoncpp's ProjectedMessage) — the new test target needs jsoncpp only
   testApiUrl, so the test points the provider block's apiUrl at a fake server that answers
   HTTP 500 — the wave's failure body is then the bare "HTTP error ..." text, which the
   plugin prefixes exactly once.
+
+Task 1: complete (commits 8f29603..045d303, tests: ./build/tests/test_session_projection -> PASS; the clean gate -> 49/49 passed)
+  - RED: "no member named 'seedFormat' in 'nexus::ProjectedMessage'" (the API was missing ✓).
+  - GREEN: the projection lifts payload["seed"] ✓; the seed event carries the descriptor ✓.
+  - Ruling: the missing test_length_cut target (a pre-existing defect: the DEPENDS list named it, no add_executable defined it — the operator's stale build dir hid it; a fresh configure failed) was restored as its own commit ✓ — a tracked test file must run ✓. Cost if wrong: one extra dormant test now runs (it passes ✓).

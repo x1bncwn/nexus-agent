@@ -13,6 +13,7 @@
 #include "context_compaction.h"
 #include "context_window.h"
 #include "provider_pool.h"
+#include "request_shape.h"
 #include "session_projection.h"
 #include "http_retry.h"
 #include "sse_adapter.h"
@@ -2212,17 +2213,6 @@ std::string LlamaClient::generate(const std::string& prompt) {
   userMsg["content"] = prompt;
   messages.append(userMsg);
 
-  // THE REQUEST'S SHAPE, OBSERVABLE ✓ (2026-11-18 ✓ — the operator's ask
-  // ✓) — the SYNC path ✓ (the async path logs it at its request-build seam
-  // ✓). The SUBAGENT'S CHILD rides this path ✓ — and the child's shape is
-  // exactly what the operator wants to SEE ✓: the SEED ✓ (its marker ✓ +
-  // its fact count ✓) and the ABSENCE of a copied history ✓ (the child's
-  // context is the seed + the task ✓ — a copied history would show a large
-  // message count ✓).
-  Logger::log("[request-shape] session=" + currentSessionId_ + " " +
-                  requestShapeSummary(messages) + " memory=none",
-              Logger::DEBUG, "llama_client");
-
   // NOTE: the request body is no longer built here. performWithRotation asks
   // the rotator for the current Provider on each attempt and calls
   // buildRequestBody() with that provider — so top_k on/off, max_tokens_param,
@@ -3182,53 +3172,6 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
 // system + user -> raw response body. Bypasses the session-id guard from
 // generate() (compaction has no single ongoing turn), so we don't take the
 // early-return that generate()'s `currentSessionId_.empty()` check would fire.
-/// THE REQUEST'S SHAPE, IN ONE LINE ✓ (2026-11-18 ✓ — the operator's ask
-/// ✓): the message count ✓ + the roles ✓, whether the SEED reached this
-/// request ✓ (the subagent handoff ✓ — the marker ✓ — with its fact count
-/// ✓ and whether the parent's checkpoint rode along ✓), and nothing else.
-/// The child's context is the SEED + the task ✓ — a copied history would
-/// show a large message count ✓ (the raw copy was removed ✓).
-std::string requestShapeSummary(const Json::Value& messages) {
-  std::string roles;
-  bool seed = false;
-  std::string seedFormat;
-  std::size_t seedFacts = 0;
-  bool checkpoint = false;
-  for (Json::ArrayIndex i = 0; i < messages.size(); ++i) {
-    const Json::Value& m = messages[i];
-    if (m.isMember("role")) {
-      if (!roles.empty()) roles += ",";
-      roles += m["role"].asString();
-    }
-    if (!m.isMember("content")) continue;
-    const std::string c = m["content"].asString();
-    const std::size_t p = c.find("[seed ");
-    if (p == std::string::npos || seed) continue;
-    seed = true;
-    const std::size_t q = c.find(' ', p + 6);
-    seedFormat = c.substr(
-        p + 6, (q == std::string::npos ? c.size() : q) - (p + 6));
-    const std::size_t f = c.find("## The parent's durable facts");
-    if (f != std::string::npos) {
-      std::size_t at = c.find('\n', f);
-      while (at != std::string::npos && at + 1 < c.size() && c[at + 1] == '-') {
-        ++seedFacts;
-        at = c.find('\n', at + 1);
-      }
-    }
-    checkpoint = c.find("## The parent's checkpoint") != std::string::npos;
-  }
-  std::string out = "msgs=" + std::to_string(messages.size()) +
-                    " roles=[" + roles + "] seed=";
-  if (!seed) {
-    out += "absent";
-  } else {
-    out += seedFormat + " facts=" + std::to_string(seedFacts);
-    if (checkpoint) out += " checkpoint=yes";
-  }
-  return out;
-}
-
 std::string LlamaClient::doRawGenerate(const std::string& prompt,
                                        const std::string& systemPrompt,
                                        const ApiKeyRotator* altRotator) {
@@ -4670,8 +4613,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // record ✓. The legacy history path is the FALLBACK (a session with
       // no events yet ✓ — the first turn of a fresh session ✓).
       bool shipped = false;
+      // THE PROJECTION (hoisted ✓ — the request-shape log reads the seed's
+      // STRUCTURED descriptor from it ✓ — the seed event's payload ✓ — never
+      // matched out of the message's text ✓).
+      std::vector<nexus::ProjectedMessage> projected;
       {
-        std::vector<nexus::ProjectedMessage> projected;
         cpu_probe::ScopeProbe probeSurface("surface_build");
         const auto events = ctxManager_->getEvents(req.sessionIdSnap);
         if (!events.empty()) {
@@ -4768,8 +4714,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
       // THE REQUEST'S SHAPE, OBSERVABLE ✓ (2026-11-18 ✓ — the operator's
       // ask ✓): the message count ✓ + the roles ✓, whether the SEED
-      // reached this request ✓ (the subagent handoff ✓ — the marker ✓ —
-      // with its fact count ✓), and whether the memory block rode it ✓.
+      // reached this request ✓ (the subagent handoff ✓ — its STRUCTURED
+      // descriptor ✓ — the format id ✓ + the fact count ✓ + the digest ✓),
+      // and whether the memory block rode it ✓.
       // The child's context is the SEED + the task ✓ — a copied history
       // would show a large message count ✓ (the raw copy was removed ✓).
       //
@@ -4778,7 +4725,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // — exactly the request the operator wants to SEE ✓).
       Logger::log("[request-shape] req=" + std::to_string(req.reqId) +
                       " session=" + req.sessionIdSnap + " " +
-                      requestShapeSummary(req.messages) + " memory=" +
+                      requestShapeSummary(req.messages, projected) + " memory=" +
                       (memoryBlock.empty()
                            ? std::string("none")
                            : std::to_string(memoryBlock.size()) + "B"),

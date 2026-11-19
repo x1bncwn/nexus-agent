@@ -119,6 +119,14 @@ add_executable(test_length_cut EXCLUDE_FROM_ALL test_length_cut.cpp)
 target_include_directories(test_length_cut PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME length_cut COMMAND test_length_cut)
 
+# The REQUEST-SHAPE line (2026-11-19 — the single child path): the message
+# count, the roles, and the seed's STRUCTURED identity. Pure logic
+# (header-only) — no DB, no network.
+add_executable(test_request_shape EXCLUDE_FROM_ALL test_request_shape.cpp)
+target_include_directories(test_request_shape PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_request_shape PRIVATE jsoncpp_lib)
+add_test(NAME request_shape COMMAND test_request_shape)
+
 # The typed session log's projection (Phase 2): the surface -> the
 # provider's messages (the system node first, the tool results folded).
 add_executable(test_session_projection EXCLUDE_FROM_ALL test_session_projection.cpp
@@ -452,6 +460,7 @@ add_test(NAME rate_limit_estimate COMMAND test_rate_limit_estimate)
 
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
+  test_request_shape
   test_compaction_store
   test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
