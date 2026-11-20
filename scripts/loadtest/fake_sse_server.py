@@ -38,6 +38,9 @@ _subbg_pass = {}    # subbg mode: PER-REQUESTER request counters
 _subbg2_pass = {}   # subbg2 mode: the PARALLEL background children's
                      # per-requester counters ({"parent": n, "alpha": n,
                      # "beta": n}) — two concurrent lanes to navigate
+_sublanenative_pass = {}  # sublanenative mode: the per-requester counters
+                          # ({"parent": n, "child": n}) — the lane's 1:1
+                          # parity proof (the long child reply ✓)
 _dialect_pass = 0    # dialect mode: 0 = the .content-dialect envelope leak, 1 = prose final
 _compact_pass = 0
 _toolgate_pass = 0   # toolgate mode: the tool-round counter
@@ -545,6 +548,89 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(sse_chunk(content=body[i:i + frag]).encode())
                 self._send(sse_chunk(content=tailfrag, finish='stop',
                                      usage=usage_payload(self._raw_req)).encode())
+                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if mode == 'sublanenative':
+            # THE LANE'S 1:1 PARITY PROOF (2026-11-19): the child's lane
+            # renders EXACTLY like the parent ✓ — the parent NEVER shows the
+            # "…[earlier text hidden]" marker ✓ (the live window's marker ✓).
+            # This mode streams a CHILD reply that EXCEEDS the window's caps
+            # (60 lines / 16 KiB ✓) so the BEFORE build shows the marker ✓
+            # and the AFTER build shows the FULL body ✓.
+            #
+            # NATIVE transport (config.native.json ✓ — send_native_tools ✓):
+            # the child's reply is PROSE ✓ — the manual envelope's raw shape
+            # is SUPPRESSED by childSettledBody ✓ (the lane would have
+            # nothing to compare ✓).
+            #
+            # PER-REQUESTER scripting (the subbg rule ✓): the PARENT's
+            # request carries the launch prompt ✓ — that is the
+            # discriminator ✓ (the child inherits only the history up to the
+            # last COMPLETE turn ✓, so the child's request never carries the
+            # launch prompt ✓).
+            global _sublanenative_pass
+            if b'launch a native child' in raw:
+                key = 'parent'
+            elif b'do the native child work' in raw:
+                key = 'child'
+            else:
+                key = 'unknown'
+            with _pass_lock:
+                which = _sublanenative_pass.get(key, 0)
+                _sublanenative_pass[key] = which + 1
+            # THE LONG CHILD REPLY ✓ — 120 SHORT lines (one screen row each ✓
+            # so the window's cut head is VISIBLE in a tall pane ✓) over the
+            # window's LINE cap (60 ✓); the byte cap (16 KiB ✓) stays out of
+            # the way ✓ (the short lines keep the body under it ✓).
+            reply_lines = []
+            for i in range(120):
+                reply_lines.append('Child parity line %03d: full body, no cut'
+                                   % i)
+            long_reply = ('\n'.join(reply_lines) +
+                          '\nCHILD-PARITY-TAIL-END')
+            tool_call = None
+            prose = None
+            if key == 'parent':
+                if which == 0:
+                    tool_call = (
+                        'call_subnative', 'subagent',
+                        json.dumps({'description': 'native lane',
+                                    'prompt': 'do the native child work'}))
+                else:
+                    prose = 'parent saw the native child settle'
+            elif key == 'child':
+                prose = long_reply
+            else:
+                prose = 'unknown requester reply'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            try:
+                if tool_call is not None:
+                    call_id, name, args = tool_call
+                    self._send(sse_chunk(tool_calls=[
+                        {'index': 0, 'id': call_id, 'type': 'function',
+                         'function': {'name': name,
+                                      'arguments': args}}]).encode())
+                    self._send(sse_chunk(finish='tool_calls',
+                                         usage=usage_payload(
+                                             self._raw_req)).encode())
+                else:
+                    self._send(sse_chunk(content='').encode())
+                    frag = 24
+                    for i in range(0, len(prose), frag):
+                        self._send(sse_chunk(
+                            content=prose[i:i + frag]).encode())
+                        # SLOW on purpose ✓ — the child stays LIVE ✓ while the
+                        # operator navigates into the lane ✓ and captures it ✓.
+                        time.sleep(0.15)
+                    self._send(sse_chunk(content='', finish='stop',
+                                         usage=usage_payload(
+                                             self._raw_req)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
