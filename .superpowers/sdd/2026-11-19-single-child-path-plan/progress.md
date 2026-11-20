@@ -67,3 +67,10 @@ Task 2: complete (commits 045d303..2defd7d, tests: ./build/tests/test_request_sh
 Task 3: complete (commits 2defd7d..de0c621, tests: ./build/tests/test_subagent -> "subagent: all passed"; the clean gate -> 50/50 passed)
   - RED: "ev.type == \"system/message\"" failed for both children (the seed was first ✓).
   - GREEN: prepChildSession writes the system/message event before the seed ✓.
+
+Task 4: complete (commits de0c621..f519aa2, tests: ./build/tests/test_subagent -> "subagent: all passed"; the clean gate -> 50/50 passed)
+  - RED: exactly one failure — "sawSeed" (the seed was absent from the sequential child's request ✓ — the live defect ✓).
+  - GREEN: run() delegates to runParallel (a wave of one ✓); the child's memory injection is off ✓; the Settled event carries the description ✓; the failure text keeps exactly one "Error: " ✓.
+  - Ruling: run() drops its OWN depth gate — runParallel owns it ✓ (one gate, one path ✓; the refusal text is unchanged ✓). Cost if wrong: none visible; the text is identical.
+  - Ruling: an engine fault's visible text loses the old "child engine failed: " prefix — the wave's body is the single contract now ✓ ("Error: HTTP error: 400" ✓). Cost if wrong: the model sees four fewer words on a failure; the failure is still clearly marked ✓.
+  - Ruling: the bare-fault case uses a TEST-LOCAL HTTP-400 server ✓ (scripts/loadtest/* is off limits per the test file's own note ✓; a dead port would burn the engine's 10 transport retries with backoff ✓). Cost if wrong: none — the server answers one 4xx ✓.

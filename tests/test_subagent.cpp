@@ -465,31 +465,33 @@ pid_t spawnScriptedServer(int port) {
 
     std::string response;
     if (round == 1) {
-      // THE RECOVERY: the nudge's answer — a real native tool call.
+      // THE RECOVERY: the nudge's answer — a real native tool call ✓
+      // STREAMED ✓ (the async engine's nudge request streams ✓ — the
+      // engine's SSE adapter folds the tool-call delta ✓).
       Json::Value args;
       args["thought"] = "recovered from the nudge";
       Json::Value fn;
       fn["name"] = "think";
       fn["arguments"] = Json::writeString(wb, args);
       Json::Value tc;
+      tc["index"] = 0;
       tc["id"] = "call_nr1";
       tc["type"] = "function";
       tc["function"] = fn;
-      Json::Value msg;
-      msg["role"] = "assistant";
-      msg["content"] = "";
-      msg["tool_calls"].append(tc);
+      Json::Value delta;
+      delta["tool_calls"].append(tc);
       Json::Value choice;
       choice["index"] = 0;
-      choice["message"] = msg;
+      choice["delta"] = delta;
       choice["finish_reason"] = "tool_calls";
-      Json::Value body;
-      body["id"] = "chatcmpl-test";
-      body["object"] = "chat.completion";
-      body["created"] = 1;
-      body["model"] = "loadtest/fake";
-      body["choices"].append(choice);
-      response = httpResponse("application/json", Json::writeString(wb, body));
+      Json::Value chunk;
+      chunk["id"] = "chatcmpl-test";
+      chunk["object"] = "chat.completion.chunk";
+      chunk["created"] = 1;
+      chunk["model"] = "loadtest/fake";
+      chunk["choices"].append(choice);
+      response = httpResponse("text/event-stream",
+                              "data: " + Json::writeString(wb, chunk) + "\n\n");
     } else if (round == 0) {
       // THE LEAK: the tool call written as brace-rooted text (the nudge
       // trigger on the native transport).
@@ -582,7 +584,11 @@ void test_nudge_recovery_executes_the_tool_call() {
     });
 
     std::filesystem::current_path(NEXUS_SOURCE_DIR);  // schema paths
-    const std::string out = client.generate("do the thing");
+    // THE ASYNC ENGINE (2026-11-19 — the single child path): the legacy
+    // sync engine is gone ✓ — the nudge's coverage rides the engine the
+    // parent uses ✓ (beginTurn + the union pump ✓).
+    CHECK(client.beginTurn("do the thing"));
+    const std::string out = driveTurn(client);
     unsetenv("NEXUS_RECOVER_REQ_DIR");
     CHECK(toolNames.size() == 1 && "the recovered tool call must run");
     if (!toolNames.empty())
@@ -617,9 +623,8 @@ void test_external_drive() {
   const std::string pre = std::filesystem::current_path().string();
   std::filesystem::current_path(NEXUS_SOURCE_DIR);  // schema paths
 
-  // 1/2. parity + multi-iteration vs the sync path, one server each.
+  // 1/2. the external drive: one server, the async engine.
   pid_t srvA = spawnFakeServer(8091, "tool");
-  pid_t srvB = spawnFakeServer(8092, "tool");
   waitServerReady(8092);
   {
     const std::string db = (std::filesystem::temp_directory_path() /
@@ -632,14 +637,9 @@ void test_external_drive() {
     const std::string ext = driveTurn(h.client);
     CHECK(ext.find("Tool ran.") != std::string::npos);
     CHECK(!h.client.turnActive());
-
-    ChildHarness h2(db, 8092);
-    const std::string sync = h2.client.generate("hello sync");
-    CHECK(sync.find("Tool ran.") != std::string::npos);
     std::filesystem::remove(db);
   }
   killServer(srvA);
-  killServer(srvB);
 
   // 3. iteration cap: never-final envelopes surface the bound error.
   pid_t srvC = spawnFakeServer(8093, "toolloop");

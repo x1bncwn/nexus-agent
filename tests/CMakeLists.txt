@@ -449,14 +449,11 @@ add_executable(test_provider_pool EXCLUDE_FROM_ALL test_provider_pool.cpp)
 target_include_directories(test_provider_pool PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME provider_pool COMMAND test_provider_pool)
 
-# The RATE-LIMITER's request-cost estimate (2026-11-19 — the live defect):
-# a max_tokens CAP is not a reservation ✓ (the live NIM run: the subagent's
-# child engine was refused because the estimate charged the whole cap ✓).
-# Pure logic — the limiter + the estimate ✓ (no network ✓).
-add_executable(test_rate_limit_estimate EXCLUDE_FROM_ALL test_rate_limit_estimate.cpp
-  ../src/core/llm_rate_limiter.cpp)
-target_include_directories(test_rate_limit_estimate PRIVATE ${CMAKE_SOURCE_DIR}/src)
-add_test(NAME rate_limit_estimate COMMAND test_rate_limit_estimate)
+# The RATE-LIMITER's request-cost estimate is GONE (2026-11-19 — the single
+# child path): the pre-flight estimate belonged to the legacy sync engine
+# ✓ (its only caller ✓) — the async engine records the ACTUAL usage ✓
+# (recordUsage ✓) and handles the 429s ✓, and a pre-flight sleep would stall
+# the whole curl-multi dispatch loop ✓.
 
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
@@ -471,5 +468,5 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_session_export test_tool_output test_context_window
   test_steer_coalesce test_paint_target test_transcript_layout test_job_owner
   test_memory_sketch test_memory_store test_memory_capture
-  test_seed_snapshot test_provider_pool test_rate_limit_estimate
+  test_seed_snapshot test_provider_pool
   test_session_projection)

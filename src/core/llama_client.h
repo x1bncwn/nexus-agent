@@ -130,12 +130,11 @@ public:
   /// that includes this header, but SseState is deliberately .cpp-opaque.
   ~LlamaClient();
   bool init(const LlamaConfig& config);
-  std::string generate(const std::string& prompt);
   // Raw one-shot LLM call through the main provider pool. Bypasses the
   // strict-envelope builder + tool-call loop, ships no response_format, and
   // returns the raw assistant content. Used by context compaction to produce
   // a plain-prose summary of overflowing history. Reuses performWithRotation
-  // so 429/5xx + provider rotation apply. Kept off the sync generate() path.
+  // so 429/5xx + provider rotation apply. Kept off the async engine path.
   //
   // THE SYSTEM PROMPT IS THE CALLER'S ✓ (2026-11-18 ✓ — the live run ✓):
   // the default is the compaction's neutral "plain prose, no JSON" prompt ✓
