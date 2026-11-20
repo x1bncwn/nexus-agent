@@ -63,3 +63,7 @@ Task 1: complete (commits 8f29603..045d303, tests: ./build/tests/test_session_pr
 Task 2: complete (commits 045d303..2defd7d, tests: ./build/tests/test_request_shape -> PASS; the clean gate -> 50/50 passed)
   - RED: "fatal error: 'core/request_shape.h' file not found" ✓.
   - GREEN: the header-only summary ✓; the old text-scraping helper is deleted ✓; the sync path's shape block is gone ✓; the async site passes the hoisted projection ✓.
+
+Task 3: complete (commits 2defd7d..de0c621, tests: ./build/tests/test_subagent -> "subagent: all passed"; the clean gate -> 50/50 passed)
+  - RED: "ev.type == \"system/message\"" failed for both children (the seed was first ✓).
+  - GREEN: prepChildSession writes the system/message event before the seed ✓.

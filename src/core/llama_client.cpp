@@ -4701,7 +4701,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // explicit facts (the legacy KV ✓) come first ✓ (they are the
       // explicit instruction ✓); the distilled records fill what is left ✓.
       std::string memoryBlock;
-      if (ctxManager_ && !req.sessionIdSnap.empty()) {
+      if (memoryInjection_ && ctxManager_ && !req.sessionIdSnap.empty()) {
         memoryBlock = ctxManager_->buildMemoryBlock(
             req.sessionIdSnap, req.fullPrompt,
             nexus::kMemoryInjectionTokenBudget);

@@ -163,6 +163,18 @@ public:
   void setContextManager(std::shared_ptr<ContextManager> mgr) { ctxManager_ = mgr; }
   void setToolManager(std::shared_ptr<ToolManager> toolManager);
 
+  /// THE MEMORY-BLOCK INJECTION (2026-11-19 — the single child path): on
+  /// by default ✓ (a session's context carries the operator's facts ✓ + the
+  /// learned records ✓). A SUBAGENT CHILD turns it OFF ✓ — the child's
+  /// context is the SEED + the task ✓ (the spec §6 ✓): the seed already
+  /// selects the same learned records ✓, so a second copy would duplicate
+  /// them ✓ and spend the child's window ✓.
+  ///
+  /// A structured flag ✓ — no session-name heuristic ✓, no DB lookup ✓.
+  /// Set before the turn begins ✓ (the request build reads it ✓).
+  void setMemoryInjection(bool enabled) { memoryInjection_ = enabled; }
+  bool memoryInjectionEnabled() const { return memoryInjection_; }
+
   /// P3: same-round subagent GROUPING. When one envelope carries >= 2
   /// subagent tool_calls, the engine executes them via ONE
   /// SubagentRunner::runParallel (union pump, waves) instead of the
@@ -550,6 +562,9 @@ private:
   std::shared_ptr<ContextManager> ctxManager_;
   std::string currentSessionId_;
   std::shared_ptr<ToolManager> toolManager_;
+  /// The memory-block injection rides the system prompt ✓ — off for a
+  /// subagent child ✓ (the seed is its handoff ✓ — see setMemoryInjection).
+  bool memoryInjection_ = true;
   std::string systemPrompt_;
   std::string currentSchema_;
   Json::Value responseFormat_;

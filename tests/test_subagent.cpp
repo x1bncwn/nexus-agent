@@ -219,7 +219,7 @@ void waitServerReady(int port) {
 }
 
 /// Fork+exec a fake SSE server on `port`; returns the pid (0 = failed).
-pid_t spawnFakeServer(int port, const char* mode) {
+pid_t spawnFakeServer(int port, const char* mode, const char* dumpDir = nullptr) {
   const pid_t pid = fork();
   if (pid != 0) return pid;  // parent (or -1)
   std::string p = std::to_string(port);
@@ -229,8 +229,75 @@ pid_t spawnFakeServer(int port, const char* mode) {
   const char* argv[] = {"/usr/bin/python3", script.c_str(), nullptr};
   setenv("PORT", p.c_str(), 1);
   setenv("MODE", m.c_str(), 1);
+  // The request dump (the server side): what the engine SENT ✓.
+  if (dumpDir && *dumpDir) setenv("DUMP_REQ", dumpDir, 1);
+  else unsetenv("DUMP_REQ");
   execvp(argv[0], const_cast<char* const*>(argv));
   _exit(127);
+}
+
+/// A server that answers EVERY request with an HTTP error — the bare
+/// engine-fault case ✓ (the engine hard-bails a 4xx ✓ — one attempt ✓ —
+/// and the child's outcome is the bare "HTTP error: NNN" text ✓).
+/// Test-local (scripts/loadtest/* is off limits ✓).
+pid_t spawnErrorServer(int port, int status) {
+  const pid_t pid = fork();
+  if (pid != 0) return pid;  // parent (or -1)
+  const int srv = socket(AF_INET, SOCK_STREAM, 0);
+  if (srv < 0) _exit(1);
+  int one = 1;
+  setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0) _exit(1);
+  if (listen(srv, 8) != 0) _exit(1);
+  const std::string body = "{\"error\":\"boom\"}";
+  for (int conn = 0; conn < 8; ++conn) {
+    const int c = accept(srv, nullptr, nullptr);
+    if (c < 0) break;
+    std::string req;
+    char buf[8192];
+    size_t headerEnd = std::string::npos;
+    size_t contentLength = 0;
+    ssize_t n;
+    while ((n = read(c, buf, sizeof(buf))) > 0) {
+      req.append(buf, (size_t)n);
+      if (headerEnd == std::string::npos) {
+        headerEnd = req.find("\r\n\r\n");
+        if (headerEnd != std::string::npos) {
+          std::string lower = req.substr(0, headerEnd);
+          for (auto& ch : lower) ch = (char)tolower((unsigned char)ch);
+          const auto pos = lower.find("content-length:");
+          if (pos != std::string::npos)
+            contentLength = (size_t)strtoul(lower.c_str() + pos + 15, nullptr, 10);
+          // curl waits for the interim response before sending a big body.
+          if (lower.find("expect: 100-continue") != std::string::npos) {
+            const std::string cont = "HTTP/1.1 100 Continue\r\n\r\n";
+            if (write(c, cont.data(), cont.size()) < 0) break;
+          }
+        }
+      }
+      if (headerEnd != std::string::npos &&
+          req.size() >= headerEnd + 4 + contentLength)
+        break;
+    }
+    const std::string resp =
+        "HTTP/1.1 " + std::to_string(status) + " Bad Request\r\nContent-Type: " +
+        "application/json\r\nContent-Length: " + std::to_string(body.size()) +
+        "\r\nConnection: close\r\n\r\n" + body;
+    size_t off = 0;
+    while (off < resp.size()) {
+      const ssize_t w = write(c, resp.data() + off, resp.size() - off);
+      if (w <= 0) break;
+      off += (size_t)w;
+    }
+    shutdown(c, SHUT_WR);
+    close(c);
+  }
+  close(srv);
+  _exit(0);
 }
 
 void killServer(pid_t pid) {
@@ -1407,6 +1474,242 @@ void test_model_override_reaches_the_wire() {
   CHECK(keep.providers[0].model == "moonshotai/kimi-k3");
 }
 
+// --- THE SINGLE CHILD PATH (2026-11-19 — the unified child engine) -------
+//
+// The sequential child is a WAVE OF ONE ✓ — the async engine ✓ (the typed
+// log's fold ✓) — so the seed rides ✓ (the sync engine never saw it ✓)
+// and the deprecated conversation_history table leaves the child path ✓.
+//
+// Four contracts:
+//   (a) the seed rides the single child's request ✓;
+//   (b) an EMPTY parent ships no seed ✓ (and writes no seed event ✓);
+//   (c) a failed child reaches the model with EXACTLY ONE "Error: " ✓;
+//   (d) the settled lane carries the child's description ✓.
+
+/// The dumped requests' contents (the server side ✓).
+std::vector<std::string> dumpedRequests(const std::string& dir) {
+  std::vector<std::string> out;
+  if (!std::filesystem::exists(dir)) return out;
+  std::vector<std::filesystem::path> files;
+  for (const auto& f : std::filesystem::directory_iterator(dir))
+    files.push_back(f.path());
+  std::sort(files.begin(), files.end());
+  for (const auto& f : files) {
+    std::ifstream in(f, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    out.push_back(ss.str());
+  }
+  return out;
+}
+
+void test_single_child_path() {
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+  const std::string fact = "the deploy script lives in scripts/loadtest/deploy.sh";
+
+  // (a) THE SEED RIDES ✓ + (d) THE SETTLED LABEL ✓.
+  {
+    const std::string dumpDir =
+        (std::filesystem::temp_directory_path() /
+         ("nx-single-req-" + std::to_string(::getpid()))).string();
+    std::filesystem::remove_all(dumpDir);
+    const int port = 8102;
+    pid_t srv = spawnFakeServer(port, "subparallel", dumpDir.c_str());
+    waitServerReady(port);
+    const std::string db = (std::filesystem::temp_directory_path() /
+                            ("nx-single-a-" + std::to_string(::getpid()) + ".db"))
+                               .string();
+    std::filesystem::remove(db);
+    auto ctx = std::make_shared<ContextManager>(db);
+    ctx->touchSession("parent");
+    ctx->rememberRecord("main", fact, "distill", "{\"source\":\"distill\"}", 0.9,
+                        "open");
+    LlamaConfig cfg;
+    cfg.apiUrl = "http://127.0.0.1:" + std::to_string(port) +
+                 "/v1/chat/completions";
+    cfg.apiKey = "test";
+    cfg.model = "loadtest/fake";
+    cfg.stream = true;
+    SubagentRunner runner(ctx, nullptr, cfg);
+    runner.setSession("parent");
+    runner.setMaxDepth(1);
+    runner.setSystemPromptProvider([] { return std::string("sys"); });
+    // (d) THE SETTLED EVENT carries the description ✓ (never the session
+    // id ✓ — the lane's label ✓).
+    std::vector<SubagentRunner::ChildEvent> events;
+    runner.setChildEventSink(
+        [&events](const SubagentRunner::ChildEvent& ev) {
+          events.push_back(ev);
+        });
+    std::string err;
+    const std::string body =
+        runner.run("seed-check", "where does the deploy script live?", "", err);
+    CHECK(body.find("completed") != std::string::npos);
+    CHECK(err.empty());
+    bool sawSettled = false;
+    for (const auto& ev : events) {
+      if (ev.kind != SubagentRunner::ChildEvent::Kind::Settled) continue;
+      sawSettled = true;
+      CHECK(ev.description == "seed-check");
+    }
+    CHECK(sawSettled);
+    // THE SEED RIDES THE REQUEST ✓ (the child's user message carries the
+    // parent's durable fact ✓).
+    bool sawSeed = false;
+    bool sawMemoryBlock = false;
+    for (const auto& bodyText : dumpedRequests(dumpDir)) {
+      Json::CharReaderBuilder rb;
+      Json::Value req;
+      std::string errs;
+      std::istringstream ss(bodyText);
+      if (!Json::parseFromStream(rb, ss, &req, &errs)) continue;
+      if (!req.isMember("messages") || !req["messages"].isArray()) continue;
+      for (const auto& m : req["messages"]) {
+        const std::string content = m["content"].asString();
+        if (content.find("the deploy script lives in") != std::string::npos)
+          sawSeed = true;
+        // THE CHILD GETS THE SEED ONLY ✓ — no memory block ✓ (the seed
+        // already carries the selected records ✓ — a second copy would
+        // duplicate them ✓ and spend the child's window ✓).
+        if (m["role"].asString() == "system" &&
+            (content.find("# Memory") != std::string::npos ||
+             content.find("# Distilled") != std::string::npos))
+          sawMemoryBlock = true;
+      }
+    }
+    CHECK(sawSeed);
+    CHECK(!sawMemoryBlock);
+    killServer(srv);
+    std::filesystem::remove_all(dumpDir);
+    std::filesystem::remove(db);
+  }
+
+  // (b) AN EMPTY PARENT SHIPS NO SEED ✓.
+  {
+    const std::string dumpDir =
+        (std::filesystem::temp_directory_path() /
+         ("nx-single-empty-" + std::to_string(::getpid()))).string();
+    std::filesystem::remove_all(dumpDir);
+    const int port = 8103;
+    pid_t srv = spawnFakeServer(port, "subparallel", dumpDir.c_str());
+    waitServerReady(port);
+    const std::string db = (std::filesystem::temp_directory_path() /
+                            ("nx-single-b-" + std::to_string(::getpid()) + ".db"))
+                               .string();
+    std::filesystem::remove(db);
+    auto ctx = std::make_shared<ContextManager>(db);
+    ctx->touchSession("parent");  // no records ✓, no checkpoint ✓
+    LlamaConfig cfg;
+    cfg.apiUrl = "http://127.0.0.1:" + std::to_string(port) +
+                 "/v1/chat/completions";
+    cfg.apiKey = "test";
+    cfg.model = "loadtest/fake";
+    cfg.stream = true;
+    SubagentRunner runner(ctx, nullptr, cfg);
+    runner.setSession("parent");
+    runner.setMaxDepth(1);
+    runner.setSystemPromptProvider([] { return std::string("sys"); });
+    std::string err;
+    const std::string body = runner.run("empty-check", "say something", "", err);
+    CHECK(body.find("completed") != std::string::npos);
+    CHECK(err.empty());
+    // NO SEED IN THE REQUEST ✓ (the seed text is empty by contract ✓).
+    bool sawSeedText = false;
+    for (const auto& bodyText : dumpedRequests(dumpDir)) {
+      Json::CharReaderBuilder rb;
+      Json::Value req;
+      std::string errs;
+      std::istringstream ss(bodyText);
+      if (!Json::parseFromStream(rb, ss, &req, &errs)) continue;
+      if (!req.isMember("messages") || !req["messages"].isArray()) continue;
+      for (const auto& m : req["messages"])
+        if (m["content"].asString().find("[seed nexus-seed-v1") !=
+            std::string::npos)
+          sawSeedText = true;
+    }
+    CHECK(!sawSeedText);
+    // AND NO SEED EVENT ✓ (the event is absent ✓ — never empty ✓).
+    bool sawSeedEvent = false;
+    for (const auto& ev : ctx->getEvents("parent-sub-1")) {
+      Json::CharReaderBuilder rb;
+      Json::Value payload;
+      std::string errs;
+      std::istringstream ss(ev.data);
+      if (!Json::parseFromStream(rb, ss, &payload, &errs)) continue;
+      if (payload.isMember("seed")) sawSeedEvent = true;
+    }
+    CHECK(!sawSeedEvent);
+    killServer(srv);
+    std::filesystem::remove_all(dumpDir);
+    std::filesystem::remove(db);
+  }
+
+  // (c) A FAILED CHILD: EXACTLY ONE "Error: " ✓.
+  {
+    // (c1) The depth refusal — the wave's body already carries the prefix
+    // ✓ — run() must STRIP it ✓ (the plugin re-adds it ✓).
+    const std::string db = (std::filesystem::temp_directory_path() /
+                            ("nx-single-c1-" + std::to_string(::getpid()) + ".db"))
+                               .string();
+    std::filesystem::remove(db);
+    auto ctx = std::make_shared<ContextManager>(db);
+    ctx->touchSession("parent");
+    ctx->setMemory("parent", "subagent.depth", "1");
+    LlamaConfig cfg;
+    cfg.apiUrl = "http://127.0.0.1:8199/v1/chat/completions";  // never used
+    cfg.apiKey = "test";
+    cfg.model = "loadtest/fake";
+    SubagentRunner runner(ctx, nullptr, cfg);
+    runner.setSession("parent");
+    runner.setMaxDepth(1);
+    std::string err;
+    const std::string body = runner.run("depth-check", "go", "", err);
+    CHECK(body.empty());
+    CHECK(!err.empty());
+    CHECK(err.find("depth exceeded") != std::string::npos);
+    // The plugin composes "Error: " + err ✓ — exactly one ✓.
+    const std::string modelVisible = "Error: " + err;
+    CHECK(modelVisible.find("Error: Error:") == std::string::npos);
+    CHECK(modelVisible.rfind("Error: ", 0) == 0);
+    std::filesystem::remove(db);
+
+    // (c2) A bare engine fault (the HTTP error ✓ — no prefix ✓) — the
+    // plugin's prefix is the ONLY one ✓.
+    const int port = 8104;
+    pid_t srv = spawnErrorServer(port, 400);
+    waitServerReady(port);
+    const std::string db2 = (std::filesystem::temp_directory_path() /
+                             ("nx-single-c2-" + std::to_string(::getpid()) + ".db"))
+                                .string();
+    std::filesystem::remove(db2);
+    auto ctx2 = std::make_shared<ContextManager>(db2);
+    ctx2->touchSession("parent");
+    LlamaConfig cfg2;
+    cfg2.apiUrl = "http://127.0.0.1:" + std::to_string(port) +
+                  "/v1/chat/completions";
+    cfg2.apiKey = "test";
+    cfg2.model = "loadtest/fake";
+    cfg2.stream = true;
+    SubagentRunner runner2(ctx2, nullptr, cfg2);
+    runner2.setSession("parent");
+    runner2.setMaxDepth(1);
+    std::string err2;
+    const std::string body2 = runner2.run("fault-check", "go", "", err2);
+    CHECK(body2.empty());
+    CHECK(!err2.empty());
+    CHECK(err2.find("HTTP error") != std::string::npos);
+    CHECK(err2.rfind("Error: ", 0) != 0);  // the wave's body was bare ✓
+    const std::string modelVisible2 = "Error: " + err2;
+    CHECK(modelVisible2.find("Error: Error:") == std::string::npos);
+    CHECK(modelVisible2.rfind("Error: ", 0) == 0);
+    killServer(srv);
+    std::filesystem::remove(db2);
+  }
+
+  std::filesystem::current_path(pre);
+}
+
 }  // namespace
 
 int main() {
@@ -1430,6 +1733,7 @@ int main() {
   RUN(test_run_background);
   RUN(test_nudge_recovery_executes_the_tool_call);
   RUN(test_model_override_reaches_the_wire);
+  RUN(test_single_child_path);
   if (failures > 0) {
     std::printf("subagent: %d failure(s)\n", failures);
     return 1;

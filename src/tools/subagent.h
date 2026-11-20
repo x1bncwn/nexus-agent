@@ -190,6 +190,11 @@ class SubagentRunner {
     std::string model;       ///< optional model override (empty = parent's)
     bool background = false; ///< true: register + return immediately
     std::string testApiUrl;
+    /// The dispatch that created this child ✓ ("run" ✓ — the sequential
+    /// path ✓ — "parallel" ✓ — the wave ✓; empty = "parallel" ✓). It names
+    /// the child session's log tag ✓ (the diagnostics keep telling the
+    /// truth about which path ran ✓).
+    std::string origin;
   };
   /// Per-child outcome. `body` is the child's final envelope text (the
   /// takeTurnResult contract) or the refusal/error text when !ok.

@@ -412,119 +412,35 @@ std::string SubagentRunner::run(const std::string& description,
     return {};
   }
 
-  // --- depth gate (dsh assertSubagentMaxDepth / resolveChildDepth) ------
-  const int childDepth = parentDepth() + 1;
-  if (childDepth > maxDepth_) {
-    error = "subagent delegation depth exceeded (max " +
-            std::to_string(maxDepth_) + ")";
-    return {};
-  }
-
-  // --- child session + history seed (fork provider parity) --------------
-  long long seeded = 0;
-  const std::string child =
-      prepChildSession(childDepth, seeded, "run", prompt, error);
-  if (child.empty()) return {};
-  Logger::log("[subagent] child session " + child + " (depth " +
-              std::to_string(childDepth) + ", seeded " +
-              std::to_string(seeded) + " rows, model '" +
-              (modelOverride.empty() ? parentConfig_.model : modelOverride) +
-              "')", Logger::INFO, "subagent");
-
-  // --- child tool set: builtins minus the tools that would entangle the
-  //     child with the parent's actor state (see subagent.h).
-  // Child registry loads the CHILD manifest (tools/child-tools.json — the
-  // single-path rule holds for children): the built-in set minus the
-  // parent-entangling tools (see subagent.h).
-  auto childTools = std::make_shared<ToolManager>();
-  childTools->setContextManager(ctx_);
-  childTools->setSkillManager(skills_);
-  childTools->setJobRegistry(nullptr);
-  childTools->setPluginLibDir(pluginLibDir_);
-  /// The child's gate: the SAME gated tools as the parent's, but the
-  /// VERDICT comes from the parent's channel (the operator is asked in
-  /// the parent session — opencode's contract).
-  if (!gatedTools_.empty()) childTools->setGatedTools(gatedTools_);
-  if (permissionForwarder_) {
-    childTools->setPermissionHandler(
-        [fn = permissionForwarder_, child, description](
-            const std::string& toolName, const Json::Value& args) {
-          return fn(toolName, args, child, description);
-        });
-  }
-  {
-    const std::string childManifest = pluginLibDir_ + "/../child-tools.json";
-    auto rep = childTools->loadFromFile(childManifest, /*force=*/true);
-    Logger::log("[subagent] child tools: " +
-                    std::to_string(rep.loadedNames.size()) +
-                    "/" + std::to_string(rep.totalAttempted) +
-                    " from " + childManifest,
-                Logger::INFO, "subagent");
-  }
-
-  // --- child engine: synchronous generate() drives the bounded tool loop
-  //     (MAX_TOOL_ITERATIONS inside generate()); no mailbox, no threads.
-  LlamaClient childClient;
-  LlamaConfig cfg = parentConfig_;
-  // The override must reach the PROVIDER POOL — the wire takes the model
-  // from the picked provider, not from the flat config field (2026-11-15).
-  applySubagentModelOverride(cfg, modelOverride);
-  childClient.init(cfg);
-  childClient.loadSchema("schemas/default.json");
-  childClient.applySchema("default");
-  childClient.setContextManager(ctx_);
-  childClient.setToolManager(childTools);
-  childClient.setSessionId(child);
-  if (systemPromptProvider_)
-    childClient.setSystemPrompt(systemPromptProvider_());
-  // The child's tool events go to the CHILD'S LANE ONLY ✓ (one rule ✓ —
-  // wireChildToolEvents ✓ — the lane is the child's own view ✓; the
-  // parent's transcript shows the parent's own "● subagent(desc)" row ✓
-  // and the background child's "↳ subagent(desc) — running" affordance
-  // row ✓).
-  wireChildToolEvents(childClient, child, description,
-                      /*background=*/false, childEventSink_,
-                      toolEventForwarder_);
-  // The reply sink stays unset: the final body returns through the tool
-  // result; the lane carries the streaming half.
-
-  std::string result = childClient.generate(prompt);
-  if (result.empty()) {
+  // ONE ENGINE (2026-11-19 — the single child path): the sequential child
+  // is a WAVE OF ONE ✓ — the async engine ✓ (the typed log's fold ✓ — the
+  // SEED rides ✓) — the same construction path ✓ (beginChild ✓) — the same
+  // result shape ✓. The legacy sync engine (the deprecated
+  // conversation_history ✓) leaves the child path ✓ — the seed was
+  // invisible to it ✓ (the live defect ✓).
+  ChildRequest req;
+  req.description = description;
+  req.prompt = prompt;
+  req.model = modelOverride;
+  req.origin = "run";
+  std::atomic<bool> never{false};
+  const auto results = runParallel({req}, never);
+  if (results.empty()) {
     error = "child produced no output";
     return {};
   }
-  {
-    std::string msg;
-    if (!childOutcomeOk(result, &msg)) {
-      // I3 parity with runParallel: wrapped envelopes (HTTP/cap errors)
-      // surface as failures here too — the raw-prefix check missed them.
-      error = msg.empty() ? std::string("child produced no output")
-                          : "child engine failed: " + msg;
-      return {};
-    }
+  const ChildResult& r = results.front();
+  if (!r.ok) {
+    // THE FAILURE TEXT: the plugin composes "Error: " + err ✓ — so `err`
+    // must NOT carry the prefix itself ✓. The wave's body MAY already
+    // carry it ✓ (the refusals ✓) — strip exactly one ✓ so the model sees
+    // exactly one ✓ (the UI's error paint keys on it ✓).
+    error = r.body;
+    const std::string prefix = "Error: ";
+    if (error.rfind(prefix, 0) == 0) error = error.substr(prefix.size());
+    return {};
   }
-  Logger::log("[subagent] child " + child + " finished (" +
-              std::to_string(result.size()) + " chars)",
-              Logger::INFO, "subagent");
-
-  // Tool result: the DECODED message text (raw envelope JSON never
-  // reaches the model — it echoes it and the operator can't read it),
-  // bounded 64KiB head+tail with an in-band spill path on truncation,
-  // and the explicit empty-output guard when the child said nothing.
-  const std::string decoded = decodeChildResult(result);
-  std::string spill;
-  std::string body = boundedReplyWithSpill(decoded, &spill);
-  if (decodedReplyIsEmpty(decoded))
-    body = "(subagent returned no output)";
-  if (childEventSink_) {
-    ChildEvent settled;
-    settled.kind = ChildEvent::Kind::Settled;
-    settled.childSession = child;
-    settled.description = description;
-    settled.text = body;
-    childEventSink_(settled);
-  }
-  return "Subagent '" + description + "' completed.\n\n" + body;
+  return r.body;
 }
 
 
@@ -585,6 +501,10 @@ std::unique_ptr<LlamaClient> beginChild(
   client->setContextManager(ctx);
   client->setToolManager(childTools);
   client->setSessionId(childSession);
+  // THE CHILD GETS THE SEED ONLY ✓ (2026-11-19 — the single child path):
+  // no memory block ✓ — the seed IS the handoff ✓ (the same learned records
+  // would otherwise ride twice ✓).
+  client->setMemoryInjection(false);
   if (systemPromptProvider) client->setSystemPrompt(systemPromptProvider());
   if (forwarder || childSink) {
     // ONE WIRING ✓ (2026-11-14): the child's tool events go to the lane ✓
@@ -665,7 +585,10 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
       // boundary history copy (parallel children inherit the parent's
       // completed turns like sequential ones always did).
       const std::string childSession =
-          prepChildSession(childDepth, seeded, "parallel", children[i].prompt, err);
+          prepChildSession(childDepth, seeded,
+                           children[i].origin.empty() ? "parallel"
+                                                      : children[i].origin,
+                           children[i].prompt, err);
       if (childSession.empty()) {
         ChildResult r;
         r.callId = children[i].callId;
@@ -779,6 +702,10 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
             ChildEvent settled;
             settled.kind = ChildEvent::Kind::Settled;
             settled.childSession = lc.childSession;
+            // THE LANE'S LABEL (the parity with run() ✓ and runBackground ✓):
+            // the child's DESCRIPTION ✓ — never the session id ✓.
+            settled.description = lc.req.description;
+            settled.background = lc.req.background;
             settled.text = payload;
             childEventSink_(settled);
           }
