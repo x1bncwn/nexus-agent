@@ -35,6 +35,7 @@
 using nexus::PaintLiveState;
 using nexus::ThinkBlock;
 #include "tui/lane_nav.h"
+#include "tui/lane_keys.h"
 #include "tui/child_lane_text.h"
 #include "tui/status_fit.h"
 
@@ -129,8 +130,11 @@ class PickerDialog : public Dialog {
         return true;
       }
       if (e.is_escape()) { dismiss(); return true; }
-      if (e.is_nav_up()) { select(selected - 1); return true; }
-      if (e.is_nav_down()) { select(selected + 1); return true; }
+      // THE ARROWS ARE NOT HANDLED HERE ✓ (2026-11-20): the app's
+      // registered keys OWN the picker's navigation ✓ (they route through
+      // g_activePicker ✓). The app's registrations run with consume=false
+      // ✓ (so the plain arrows reach the Input ✓), so a branch here would
+      // move the selection a SECOND time ✓ — one press, TWO rows ✓.
       if (e.is_enter() && selected < (int)actions.size()) {
         actions[selected]();
         return true;
@@ -4202,8 +4206,6 @@ int main(int argc, char** argv) {
       transcript->activeOffset() = maxScroll;
     if (transcript->activeOffset() < 0) transcript->activeOffset() = 0;
   };
-  app.register_key(1001, [&] { scrollBy(-transcript->height); }, /*ctrl=*/false);
-  app.register_key(1002, [&] { scrollBy(+transcript->height); }, /*ctrl=*/false);
   /// THE ARROW NAVIGATION (opencode parity, 2026-11-14 — the operator's
   /// ruling):
   ///   ↑   = the PARENT (the main transcript) ✓ — opencode's
@@ -4215,15 +4217,12 @@ int main(int argc, char** argv) {
   ///
   /// The arrows NAVIGATE only while a CHILD lane is focused ✓ — the main
   /// transcript keeps its scrollback ✓ (opencode's parent view ✓).
-  auto focusParent = [&]() {
-    if (focusedSession.empty()) return false;
-    focusedSession.clear();
-    applyFocus();
-    // THE SPINNER FOLLOWS THE FOCUS ✓ (2026-11-14): the lane-aware
-    // spinner ✓ repaints on every focus change ✓.
-    setStatus(busyNow.load(), /*tickSpinner=*/false);
-    return true;
-  };
+  ///
+  /// 2026-11-20 (the operator's new ruling): the PLAIN arrows belong to
+  /// the INPUT line ✓ — they are not scrollback keys anymore ✓ — and the
+  /// ALT+arrows own the lanes ✓ (the key map: src/tui/lane_keys.h ✓).
+  /// Esc returns to the parent ✓ (the `cancel` handler above ✓ — the
+  /// plain-↑ parent shortcut is gone ✓).
   /// The sibling walk (the lanes in the nav order ✓ — the live first, the
   /// settled after ✓).
   auto cycleSibling = [&](int dir) {
@@ -4290,66 +4289,113 @@ int main(int argc, char** argv) {
     dlg->select(0);
   };
 
-  // Up/Down arrows scroll line-wise (nexustui key 1065/1066). consume=true so
-  // the Input (which would otherwise swallow every key while focused) never
-  // sees them — arrows are scrollback keys here, not editing keys.
-  //
-  // THE UP ARROW IS THE PARENT NAVIGATION when a child lane is focused ✓
-  // (opencode's `session.parent` ✓ — the operator's ask ✓: "up arrow to
-  // return to main agent" ✓).
-  // THE DOWN ARROW OPENS THE SUBAGENT PICKER ✓ (opencode's
-  // `session.child.first` ✓).
-  app.register_key(1065, [&] {
-    // An open picker owns the arrows (its row selection ✓).
-    if (g_activePicker && g_activePicker->is_open) {
-      g_activePicker->routeUp();
-      return;
+  // THE VIEW ACTIONS (the lane view's key map — src/tui/lane_keys.h ✓).
+  // The map is DATA ✓ (unit-pinned ✓); this is the DISPATCHER ✓. The
+  // FOCUSED VIEW is the main or the focused lane ✓ — each carries its own
+  // follow flag ✓ and its own scroll offset ✓ (the transcript routes the
+  // offset through activeOffset() ✓).
+  auto applyViewAction = [&](nexus::ViewAction action) {
+    switch (action) {
+      case nexus::ViewAction::None:
+        break;
+      case nexus::ViewAction::ScrollUp:
+        scrollBy(-3);
+        break;
+      case nexus::ViewAction::ScrollDown:
+        scrollBy(+3);
+        break;
+      case nexus::ViewAction::PageUp:
+        scrollBy(-transcript->height);
+        break;
+      case nexus::ViewAction::PageDown:
+        scrollBy(+transcript->height);
+        break;
+      case nexus::ViewAction::JumpTop: {
+        // The focused view's top + break ITS follow.
+        if (focusedSession.empty()) {
+          followTail = false;
+        } else {
+          auto it = childLanes.find(focusedSession);
+          if (it != childLanes.end()) it->second.follow = false;
+        }
+        transcript->activeOffset() = 0;
+        break;
+      }
+      case nexus::ViewAction::JumpBottom:
+        // The focused view's tail + re-arm ITS follow.
+        traceScroll("end-key: follow re-armed (explicit gesture)");
+        if (focusedSession.empty()) {
+          rearmFollow();
+        } else {
+          auto it = childLanes.find(focusedSession);
+          if (it != childLanes.end()) it->second.follow = true;
+        }
+        scrollTail();
+        break;
+      case nexus::ViewAction::PrevLane:
+        cycleSibling(-1);
+        break;
+      case nexus::ViewAction::NextLane:
+        cycleSibling(+1);
+        break;
+      case nexus::ViewAction::OpenSubagentPicker:
+        openSubagentPicker();
+        break;
     }
-    if (focusParent()) return;
-    scrollBy(-3);
+  };
+  /// Is a child lane focused? (the map's lane-focused column ✓).
+  auto laneFocused = [&]() { return !focusedSession.empty(); };
+
+  // THE PLAIN PAGE/HOME/END KEYS STILL SCROLL THE FOCUSED VIEW ✓ (the
+  // behavior is unchanged ✓ — they route through the same dispatcher ✓).
+  app.register_key(1001, [&] {
+    applyViewAction(nexus::mapViewKey(1001, false, false, laneFocused()));
   }, /*ctrl=*/false);
-  app.register_key(1066, [&] {
-    if (g_activePicker && g_activePicker->is_open) {
-      g_activePicker->routeDown();
-      return;
-    }
-    if (!focusedSession.empty()) {
-      scrollBy(+3);
-      return;
-    }
-    openSubagentPicker();
+  app.register_key(1002, [&] {
+    applyViewAction(nexus::mapViewKey(1002, false, false, laneFocused()));
   }, /*ctrl=*/false);
-  // LEFT/RIGHT: the sibling lanes ✓ (opencode's declared child
-  // navigation ✓). The main transcript keeps them unbound ✓ (they were
-  // never scroll keys here ✓).
-  app.register_key(1068, [&] {
-    if (focusedSession.empty()) return;
-    cycleSibling(-1);
-  }, /*ctrl=*/false);
-  app.register_key(1067, [&] {
-    if (focusedSession.empty()) return;
-    cycleSibling(+1);
-  }, /*ctrl=*/false);
-  // Home/End: jump to the top / re-pin to the tail (End re-arms followTail).
   app.register_key(1003, [&] {
-    if (focusedSession.empty()) {
-      followTail = false;
-    } else {
-      auto it = childLanes.find(focusedSession);
-      if (it != childLanes.end()) it->second.follow = false;
-    }
-    transcript->activeOffset() = 0;
+    applyViewAction(nexus::mapViewKey(1003, false, false, laneFocused()));
   }, /*ctrl=*/false);
   app.register_key(1004, [&] {
-    traceScroll("end-key: follow re-armed (explicit gesture)");
-    if (focusedSession.empty()) {
-      rearmFollow();
-    } else {
-      auto it = childLanes.find(focusedSession);
-      if (it != childLanes.end()) it->second.follow = true;
-    }
-    scrollTail();
+    applyViewAction(nexus::mapViewKey(1004, false, false, laneFocused()));
   }, /*ctrl=*/false);
+
+  // THE PLAIN ARROWS BELONG TO THE INPUT LINE ✓ (the operator's ruling,
+  // 2026-11-20): they are NOT scrollback keys anymore ✓. consume=false ✓
+  // so the event falls through to the focused Input ✓ (the caret moves
+  // with ←/→ ✓ — the Input owns the plain arrows ✓).
+  // An open PICKER still owns ↑/↓ ✓ — it routes them to its row selection
+  // ✓. ONE owner, ONE move ✓: the dialog's own arrow branches are gone ✓
+  // (PickerDialog::on_event ✓ — otherwise one press moved TWO rows ✓).
+  app.register_key(1065, [&] {
+    if (g_activePicker && g_activePicker->is_open) g_activePicker->routeUp();
+  }, /*ctrl=*/false, /*alt=*/false, /*shift=*/false, /*consume=*/false);
+  app.register_key(1066, [&] {
+    if (g_activePicker && g_activePicker->is_open) g_activePicker->routeDown();
+  }, /*ctrl=*/false, /*alt=*/false, /*shift=*/false, /*consume=*/false);
+  // ←/→ are NOT app keys anymore ✓ (the Input's caret ✓ — the lane
+  // navigation moved to Alt+←/→ ✓ below ✓).
+
+  // THE ALT FAMILY OWNS THE LANES ✓ (the operator's ruling, 2026-11-20):
+  // Alt+Up/Down/PgUp/PgDn/Home/End scroll the FOCUSED VIEW ✓ (the main or
+  // the lane ✓), Alt+Left/Right walk the sibling lanes ✓, and Alt+Right
+  // from the MAIN opens the subagent picker ✓.
+  // consume=true ✓ (the default): the Input must NOT also move its caret
+  // on an Alt+Left ✓.
+  auto registerAltViewKey = [&](int code) {
+    app.register_key(code, [&, code]() {
+      applyViewAction(nexus::mapViewKey(code, false, true, laneFocused()));
+    }, /*ctrl=*/false, /*alt=*/true);
+  };
+  registerAltViewKey(1065);  // up
+  registerAltViewKey(1066);  // down
+  registerAltViewKey(1067);  // right
+  registerAltViewKey(1068);  // left
+  registerAltViewKey(1001);  // page-up
+  registerAltViewKey(1002);  // page-down
+  registerAltViewKey(1003);  // home
+  registerAltViewKey(1004);  // end
 
   // NO ctrl+x LEADER (opencode parity, 2026-11-14): the ↑/↓/←/→ arrows
   // ARE the navigation ✓ (the parent ✓, the subagent picker ✓, the
