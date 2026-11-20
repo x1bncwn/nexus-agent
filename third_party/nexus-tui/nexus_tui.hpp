@@ -1612,12 +1612,31 @@ class VTParser {
   /// the parser waits for the rest of a possible escape sequence, the
   /// reader's grace period expires, and the ESC never becomes an event
   /// (the app's Esc handlers never fire).
+  ///
+  /// The pending ESC bytes are COUNTED (pending_escapes_), not implied by
+  /// the state: the meta-prefix decision is deferred until the sequence is
+  /// known, so an Escape can be pending while the parser is back in the
+  /// Start state (a meta-prefixed mouse report leaves the user's own
+  /// Escape pending). One Escape is emitted per call — "ESC ESC" is TWO
+  /// Escapes, one per flush, which is what keeps the double-Esc interrupt
+  /// (Esc, Esc kills a running turn) alive.
   bool flushEscape(Event& event) {
-    if (state_ != State::Escape) return false;
-    state_ = State::Start;
+    if (pending_escapes_ <= 0) return false;
     event = Event();
     event.type = EventType::Key;
     event.key = 27;
+    --pending_escapes_;
+    if (pending_escapes_ == 0) {
+      state_ = State::Start;
+      meta_ = false;
+      buffer_.clear();
+    } else {
+      // One Escape is STILL held (the sequence prefix continues): the
+      // buffer must keep exactly ONE ESC — the parsers strip a fixed
+      // prefix length, so a stale second ESC would corrupt the parse of
+      // the sequence that follows the flush.
+      normalizeMetaBuffer_();
+    }
     return true;
   }
 
@@ -1632,6 +1651,8 @@ class VTParser {
     if (state_ == State::Start) {
       if (c == 27) {  // ESC
         state_ = State::Escape;
+        pending_escapes_ = 1;
+        meta_ = false;
         buffer_.clear();
         buffer_.push_back(c);
       } else {
@@ -1653,13 +1674,27 @@ class VTParser {
       }
     } else if (state_ == State::Escape) {
       buffer_.push_back(c);
-      if (c == '[') {
-        state_ = State::CSI;
-      } else if (c == 'O') {
-        state_ = State::SS3;
+      if (c == 27) {
+        // The SECOND Escape: DEFER the decision. It is either the meta
+        // prefix ("ESC ESC [ A" -> ONE Alt+Up) or a second Escape keypress
+        // (the double-Esc interrupt). We cannot tell until the next byte
+        // arrives, so nothing is emitted here.
+        pending_escapes_ = pending_escapes_ < 2 ? pending_escapes_ + 1 : 2;
+        return event;
+      }
+      if (c == '[' || c == 'O') {
+        // A sequence start: the held Escs were the META PREFIX when there
+        // were two of them. The buffer is normalized so the sequence
+        // parsers (which strip a fixed prefix length) see the canonical
+        // single-ESC form.
+        meta_ = pending_escapes_ >= 2;
+        if (meta_) normalizeMetaBuffer_();
+        state_ = (c == '[') ? State::CSI : State::SS3;
       } else {
         // Alt + Key
         state_ = State::Start;
+        pending_escapes_ = 0;
+        meta_ = false;
         event.type = EventType::Key;
         event.key = c;
         event.alt = true;
@@ -1679,6 +1714,8 @@ class VTParser {
         event.key = 1013;  // F3
       else if (c == 'S')
         event.key = 1014;  // F4
+      applyMeta_(event);
+      return event;
     } else if (state_ == State::CSI) {
       buffer_.push_back(c);
       if (c == 'M') {
@@ -1702,22 +1739,29 @@ class VTParser {
           Event ev;
           ev.type = EventType::Key;
           ev.key = (c == 'I') ? 1090 : 1091;
+          applyMeta_(ev);
           return ev;
         }
-        return parseCSI(buffer_);
+        Event ev = parseCSI(buffer_);
+        applyMeta_(ev);
+        return ev;
       }
     } else if (state_ == State::MouseX10) {
       buffer_.push_back(c);
       byte_counter_++;
       if (byte_counter_ == 3) {
         state_ = State::Start;
-        return parseX10(buffer_);
+        Event ev = parseX10(buffer_);
+        applyMeta_(ev);
+        return ev;
       }
     } else if (state_ == State::MouseSGR) {
       buffer_.push_back(c);
       if (c == 'M' || c == 'm') {
         state_ = State::Start;
-        return parseSGR(buffer_);
+        Event ev = parseSGR(buffer_);
+        applyMeta_(ev);
+        return ev;
       }
     } else if (state_ == State::BracketedPaste) {
       // Collect paste content until we see ESC
@@ -1777,6 +1821,42 @@ class VTParser {
       paste_escape_buffer_;     ///< Buffer for detecting paste end sequence
   int paste_escape_state_ = 0;  ///< State for detecting \e[201~ end sequence
   int byte_counter_ = 0;
+  /// The ESC bytes held back (0, 1 or 2). The meta-prefix decision is
+  /// DEFERRED until the sequence is known: a held Escape is flushed as a
+  /// standalone Escape key, one per flush.
+  int pending_escapes_ = 0;
+  /// The current sequence carries the META prefix (the second ESC).
+  bool meta_ = false;
+
+  /// @brief Strip the extra ESC bytes from the buffer so the sequence
+  /// parsers see the canonical single-ESC form.
+  ///
+  /// The parsers strip a FIXED prefix length (parseCSI: "ESC [", parseSGR:
+  /// "ESC [ <"), so a meta-prefixed buffer ("ESC ESC [ A") must lose its
+  /// extra ESC — otherwise the parameters are parsed from garbage.
+  void normalizeMetaBuffer_() {
+    std::size_t i = 1;
+    while (i < buffer_.size() && buffer_[i] == 27) ++i;
+    if (i > 1) buffer_.erase(1, i - 1);
+  }
+
+  /// @brief Apply the meta policy to a FINISHED sequence event.
+  ///
+  /// A meta-prefixed sequence that decodes to a known KEY is an Alt+key —
+  /// the held Escs were the prefix and are consumed (no Escape event). Any
+  /// other sequence (a mouse report) leaves the FIRST Escape pending: it
+  /// was the user's own Escape keypress (upstream's #8 rule), so the
+  /// report must not swallow it.
+  void applyMeta_(Event& event) {
+    if (!meta_) return;
+    meta_ = false;
+    if (event.type == EventType::Key && event.key != 0) {
+      event.alt = true;
+      pending_escapes_ = 0;
+    } else if (pending_escapes_ > 0) {
+      --pending_escapes_;
+    }
+  }
 
   Event parseCSI(const std::string &seq) {
     Event event;

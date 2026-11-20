@@ -140,3 +140,45 @@ an operator ruling (it would be a new patch (8), not a restoration).
     INCREMENTAL WRAP half, which stays.
     Pinned by tests/test_wrap_spans.cpp (the layout equality ✓) and
     tests/test_clickable_paragraph.cpp ✓.
+
+12. (2026-11-20) VTParser: the Alt/meta PREFIX form. Terminals send
+    Alt+arrow in two shapes — the CSI form ("ESC [ 1;3 A", the modifier is
+    IN the sequence) and the meta form ("ESC ESC [ A", a second ESC
+    prefixes the sequence). The CSI form always decoded; the meta form did
+    not: this base emitted "Alt+ESC", "[", "A" as three keys, so Alt+arrow
+    was UNBINDABLE on the terminals that send it.
+    - the Escape state DEFERS the decision: a second ESC is held (not
+      emitted), because the pair is either the meta prefix or a second
+      Escape keypress, and only the next byte can tell them apart.
+    - a meta-prefixed sequence that decodes to a known KEY is an Alt+key
+      and the held Escs are consumed: "ESC ESC [ A" is EXACTLY ONE
+      Alt+Up — NO standalone Escape before it. A stray Escape would
+      cancel the running turn (or leave the focused lane) before the
+      arrow arrives, so the gesture would be eaten.
+    - a meta-prefixed sequence that is NOT a key (a mouse report) leaves
+      the FIRST Escape pending — it was the user's own Escape keypress
+      (upstream's #8 rule: the report must not swallow it) — and it
+      flushes as a standalone Escape.
+    - the held Escs are COUNTED, not implied by the parser state: one
+      Escape is emitted per flush, so "ESC ESC" is still TWO Escapes (the
+      double-Esc interrupt — Esc, Esc kills a running turn — survives).
+    - the sequence buffer is NORMALIZED before it is parsed: the parsers
+      strip a fixed prefix length ("ESC [", "ESC [ <"), so the extra ESC
+      would otherwise be parsed as garbage (the key code is lost: "ESC ESC
+      [ 5 ~" must be Alt+PageUp, not an unknown key).
+    WHY IT DEVIATES FROM UPSTREAM: upstream's #8 (3ab1f31, 2026-10-17)
+    emits the first Escape IMMEDIATELY when the second arrives, so the
+    meta prefix yields a PLAIN arrow (alt = false) — the Escape is
+    delivered, then the arrow. The deferred form is what makes
+    Alt+arrow bindable; it keeps upstream's #8 outcome for the
+    mouse-report case (the user's Escape is preserved).
+    UPSTREAM INTENT: the same change, as a PR to jonoton/cpp-tui. We
+    cannot push — SSH authenticates as x1bncwn and the push is denied;
+    there is no x1bncwn/cpp-tui fork and no HTTPS credentials. The
+    upstream-ready commit is staged in the local clone (~/claude/cpp-tui,
+    branch feature/meta-alt-keys) and NOT pushed; this fork entry is
+    marked upstream-superseded once upstream lands it.
+    Pinned by tests/test_vt_parser_alt.cpp (9 cases: the meta form, the
+    other arrows, the CSI form, the lone Escape, the double Escape, the
+    classic Alt+key, the meta-prefixed mouse report, the parameterized
+    meta form, and the no-leak-into-the-next-sequence rule).

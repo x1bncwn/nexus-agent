@@ -307,6 +307,14 @@ target_include_directories(test_clickable_paragraph PRIVATE ${CMAKE_SOURCE_DIR}/
 target_link_libraries(test_clickable_paragraph PRIVATE nexustui::nexustui)
 add_test(NAME clickable_paragraph COMMAND test_clickable_paragraph)
 
+# The vendored TUI's Alt/meta decoding: ESC ESC [ A is exactly one
+# Alt+Up (no stray Escape), the lone Escape still flushes, and the
+# double-Esc interrupt survives. Synthetic bytes only — no terminal.
+add_executable(test_vt_parser_alt EXCLUDE_FROM_ALL test_vt_parser_alt.cpp)
+target_include_directories(test_vt_parser_alt PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_vt_parser_alt PRIVATE nexustui::nexustui)
+add_test(NAME vt_parser_alt COMMAND test_vt_parser_alt)
+
 # Skill registry (qt-irc-test port): frontmatter parsing, normalization,
 # autoload gating, catalog/body two-phase. Temp-dir scratch files only.
 add_executable(test_skill_manager EXCLUDE_FROM_ALL test_skill_manager.cpp
@@ -462,6 +470,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
+  test_vt_parser_alt
   test_job_registry test_subagent test_mb_part test_transcript_buffer
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe
   test_settle_route test_session_fold test_job_notice test_session_registry
