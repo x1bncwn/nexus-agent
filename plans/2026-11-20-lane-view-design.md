@@ -1,10 +1,18 @@
 # The lane view — design (2026-11-20)
 
-Status: **proposed** — awaiting the operator's approval. Direction ruled by
-the operator (2026-11-20): **plain arrows belong to the input line; Alt+arrows
-own the lanes**. Approach **A** ("one lane view, one key map, one usage
-channel") chosen by the operator; the picker opens with **Alt+Right** from the
-main view.
+Status: **approved** (operator, 2026-11-20). Direction ruled by the
+operator: **plain arrows belong to the input line; Alt+arrows own the
+lanes**. Approach **A** ("one lane view, one key map, one usage channel")
+chosen by the operator; the picker opens with **Alt+Right** from the main
+view. The builder check's ten questions are dispositioned in *The builder
+check* below.
+
+**The operator's two rulings (2026-11-20):**
+- The **re-vendor** (upstream HEAD's 5 commits + re-landing our 11 fork
+  patches) happens **after this bundle and after the operator's live test**
+  of it.
+- The `Input`'s **prompt history / vertical caret** is the **next bundle**,
+  not this one.
 
 Location note: this repo keeps its design documents under `plans/` (the
 established convention — `plans/2026-11-19-single-child-path-design.md`,
@@ -99,11 +107,11 @@ cannot be *read* like the parent.
   `third_party/nexus-tui/README` with its reason and its upstream intent.
   A re-vendor must be able to drop the entry (upstream landed it) or
   re-apply it (upstream did not) **without changing the app**.
-- **The re-vendor is not in this bundle.** Upstream is 5 commits ahead of
-  our base (`d7a4d0b`) — including a 549-line parser rewrite — and
-  re-vendoring means re-landing our 11 fork patches on top. That is its
-  own project (recommended: right after this bundle, while the new parser
-  behavior is fresh); this bundle only makes the Alt patch upstreamable.
+- **The re-vendor is not in this bundle — the operator ruled: after this
+  bundle, and after the operator's live test of it.** Upstream is 5 commits
+  ahead of our base (`d7a4d0b`) — including a 549-line parser rewrite —
+  and re-vendoring means re-landing our 11 fork patches on top. That is
+  its own project; this bundle only makes the Alt patch upstreamable.
 
 ## Approaches
 
@@ -200,11 +208,10 @@ arrows**: the two arrow branches in `PickerDialog::on_event` are **removed**
 app's job is to stop eating the arrows; what the `Input` then does with
 them is the Input's contract. Today the vendored `Input` handles
 ←/→/Home/End (the caret) and **ignores** ↑/↓ — there is no prompt history
-and no vertical caret movement. This bundle does **not** add either: a
-prompt-history or multi-line-caret feature is a **separate library change**
-(if the operator wants it), and by the standing rule it would land in the
-library (upstream first, mirrored into the fork), never as app-side input
-handling.
+and no vertical caret movement. This bundle does **not** add either: the
+operator ruled it the **next bundle**, and by the standing rule it would
+land in the library (upstream first, mirrored into the fork), never as
+app-side input handling.
 
 **Registration sketch** (`src/main.cpp`):
 
@@ -626,9 +633,11 @@ questions. Their disposition:
 helpers' names and placement, the `applyViewAction` dispatcher's home, the
 status-bar string, the implementation order.
 
-**Still the operator's (asked in one round):** the re-vendor's scope (§
-Constraints) and whether the `Input` should gain prompt history / vertical
-caret movement (a library-first feature, outside this bundle).
+**Still the operator's — RESOLVED (2026-11-20):**
+- The **re-vendor's scope**: after this bundle **and** after the operator's
+  live test of it.
+- The `Input`'s **prompt history / vertical caret**: the **next bundle**
+  (a library-first change when it happens).
 
 ## My calls (the builder need not ask)
 
