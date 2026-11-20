@@ -74,3 +74,33 @@ Task 4: complete (commits de0c621..f519aa2, tests: ./build/tests/test_subagent -
   - Ruling: run() drops its OWN depth gate — runParallel owns it ✓ (one gate, one path ✓; the refusal text is unchanged ✓). Cost if wrong: none visible; the text is identical.
   - Ruling: an engine fault's visible text loses the old "child engine failed: " prefix — the wave's body is the single contract now ✓ ("Error: HTTP error: 400" ✓). Cost if wrong: the model sees four fewer words on a failure; the failure is still clearly marked ✓.
   - Ruling: the bare-fault case uses a TEST-LOCAL HTTP-400 server ✓ (scripts/loadtest/* is off limits per the test file's own note ✓; a dead port would burn the engine's 10 transport retries with backoff ✓). Cost if wrong: none — the server answers one 4xx ✓.
+
+Task 5: complete (commits f519aa2..cc7ed65, tests: ./build/tests/test_subagent + test_session_projection + test_request_shape + test_context_compaction -> PASS; the clean gate -> 49/49 passed)
+  - The nudge coverage rides the async engine ✓ (it passed on the re-point ✓ — the async path already had the nudge recovery ✓; the server's nudge round now streams the native tool call ✓).
+  - The sync engine (~1170 lines) is deleted ✓; the build named no orphan helper ✓.
+  - The rate-limit pre-flight (estimateRequestTokens + kRateLimitOutputAllowance + its test) is deleted ✓; the limiter stays as bookkeeping ✓.
+
+Task 6: complete (the clean gate -> 49/49 passed; the LIVE proof ✓)
+  - The live run: the worktree's binary against the live NIM endpoint ✓ (a
+    config.json copy ✓ — gitignored ✓ — and a CONSISTENT DB SNAPSHOT of the
+    live store ✓ (sqlite3 .backup ✓ — 29 records ✓ — the production DB was
+    only READ ✓)).
+  - THE EVIDENCE:
+    * the child's shape line ✓:
+      "[request-shape] req=2 session=live-seedcheck-sub-1 msgs=3
+       roles=[system,user,user] seed=nexus-seed-v1 facts=3
+       digest=4c8c31457430 memory=none" ✓ — the seed rides ✓ — the memory
+       block does NOT ✓ (the child gets the seed only ✓);
+    * the dumped child request ✓ (req-2-1.json ✓): role=system ✓,
+      role=user "[seed nexus-seed-v1 — the parent's durable context] ## The
+      parent's durable facts - The cpp-tui library is vendored ..." ✓,
+      role=user = the task ✓, tools=11 ✓ (the child kept its tools ✓);
+    * the child's typed log ✓: seq 0 = system/message ✓ (the node-0
+      invariant ✓), seq 1 = the seed's user/message ✓ (with the structured
+      descriptor ✓: "seed":{"checkpoint":false,"digest":"4c8c...","facts":3} ✓);
+    * the child answered ✓: "The cpp-tui TUI framework is vendored at
+      third_party/nexus-tui/" ✓ and the parent relayed it ✓ — the wave's
+      result shape ✓ ("Subagent 'seed-check' completed. seed-check · 2346 tok
+      in / 92 tok out" ✓).
+  - The live app is left running for the operator ✓ (tmux socket "nexuswt",
+    session "live" ✓ — the worktree's own binary + its own DB snapshot ✓).
