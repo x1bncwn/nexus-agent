@@ -170,7 +170,13 @@ public:
   /// them ✓ and spend the child's window ✓.
   ///
   /// A structured flag ✓ — no session-name heuristic ✓, no DB lookup ✓.
-  /// Set before the turn begins ✓ (the request build reads it ✓).
+  ///
+  /// THREAD-SAFETY: worker-thread-only ✓ — set it on the SAME worker that
+  /// runs the turn ✓ (the tools run there ✓ — the child's client is
+  /// configured there ✓) and BEFORE the turn begins ✓ (the request build
+  /// reads it ✓ — once per request ✓). It is a plain flag, NOT atomic ✓:
+  /// a cross-thread write would be a data race ✓ — make it atomic if
+  /// another writer ever appears ✓.
   void setMemoryInjection(bool enabled) { memoryInjection_ = enabled; }
   bool memoryInjectionEnabled() const { return memoryInjection_; }
 
@@ -563,6 +569,8 @@ private:
   std::shared_ptr<ToolManager> toolManager_;
   /// The memory-block injection rides the system prompt ✓ — off for a
   /// subagent child ✓ (the seed is its handoff ✓ — see setMemoryInjection).
+  /// WORKER-THREAD-ONLY ✓ — written before the turn ✓, read once per
+  /// request build ✓ (no synchronization needed ✓ — same thread ✓).
   bool memoryInjection_ = true;
   std::string systemPrompt_;
   std::string currentSchema_;

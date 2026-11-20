@@ -104,3 +104,81 @@ Task 6: complete (the clean gate -> 49/49 passed; the LIVE proof ✓)
       in / 92 tok out" ✓).
   - The live app is left running for the operator ✓ (tmux socket "nexuswt",
     session "live" ✓ — the worktree's own binary + its own DB snapshot ✓).
+
+## FINAL REVIEW (the whole branch: 8f29603..765650b)
+
+Reviewer: a fresh `general` subagent (the strongest available model ✓ —
+nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b ✓), read-only ✓, against the
+review package `.superpowers/sdd/2026-11-19-single-child-path-plan/review-8f29603..765650b.diff`
+(151,967 bytes ✓ — 7 commits ✓) + the plan ✓ + the spec ✓ + the Review Focus
+✓ + these Rulings ✓.
+
+Verdict: **Ready to merge: YES** ✓ — Critical: NONE ✓ — Important: NONE ✓
+— Minor: 2 ✓ (both handled below ✓).
+
+### Minor 1 — the memoryInjection_ flag's thread contract (FIXED ✓)
+
+- Finding: `memoryInjection_` is a plain `bool` on a public setter ✓ with no
+  stated thread constraint ✓ (the header's doc said "set before the turn
+  begins" ✓ — it did not pin the THREAD ✓).
+- Verified: the write is `subagent.cpp:507` (beginChild ✓ — the worker ✓);
+  the read is `llama_client.cpp:3537` (the request build ✓ — the worker's
+  dispatch loop ✓). Same thread ✓ — no race ✓.
+- FIX: the setter's and the member's doc now state the contract ✓ (the
+  repo's convention ✓ — "most public methods carry a contract comment
+  (thread-safety, ownership, units)" ✓): worker-thread-only ✓, written
+  before the turn ✓, read once per request build ✓, no synchronization
+  needed ✓, and NOT atomic ✓ (make it atomic if another writer appears ✓).
+- Cost: a comment only ✓ — no behavior change ✓ — no test needed ✓.
+
+### Minor 2 — the "lost" child-session log line (DEFERRED ✓ — the premise is wrong ✓)
+
+- Finding: "the old run() logged `[subagent] child session <id> (depth N,
+  seeded M rows, model '...')` ✓ and the delegated run() no longer emits
+  this log ✓, and runParallel has no equivalent child-session/seeded log
+  line ✓."
+- VERIFIED AND CORRECTED: the log line was NOT lost ✓ — it lives in
+  `prepChildSession` ✓ (subagent.cpp:228 ✓), which EVERY dispatch calls ✓
+  (the sequential ✓ via the delegated wave ✓, the parallel ✓, the
+  background ✓). It carries MORE than the old line ✓: the session id ✓,
+  the dispatch tag ✓ ("run" ✓ / "parallel" ✓ / "bg" ✓ — the origin ✓),
+  the depth ✓, the seed's record count ✓, and the digest's head ✓.
+- The ONE field genuinely not in that line is the model ✓ — and the child's
+  model is recorded STRUCTURALLY ✓ in the child's typed log's
+  `request/header` event ✓ (the live run ✓:
+  `{"config":"minimaxai/minimax-m3.1-flash|0|1.000000",...}` ✓) — a
+  better home for it than a log line ✓ (the durable record ✓).
+- The model OVERRIDE still reaches the child ✓ — verified:
+  `beginChild` applies `applySubagentModelOverride(cfg, req.model)` ✓
+  (subagent.cpp:496 ✓) — the delegated path passes the override through
+  `ChildRequest.model` ✓ (subagent.cpp:424 ✓).
+- Ruling: DEFERRED ✓ (the diagnostic is preserved ✓ — the only delta is
+  the model's home ✓ — which is now a durable structured field ✓). Cost if
+  wrong: an operator grepping the INFO log for the child's model finds it
+  in the child's `request/header` event instead ✓ — one extra hop ✓.
+
+### The reviewer's "declined to judge" lines — the executor's rulings ✓
+
+1. **The background child's memory injection** — VERIFIED by the executor ✓:
+   the background path builds its client through `beginChild` ✓
+   (subagent.cpp:782 ✓ — the same call the parallel path makes ✓ at :599 ✓),
+   so it inherits `setMemoryInjection(false)` ✓ (subagent.cpp:507 ✓). The
+   background child gets the seed only ✓ — no finding ✓.
+2. **`childOutcomeOk`'s prefix set's inconsistent punctuation** ("Error: "
+   with a colon-space ✓, "CURL error" ✓ / "HTTP error" ✓ without) —
+   ACCEPTED as pre-existing and harmless ✓ (no legitimate model reply
+   begins with those two strings ✓; the failure classification is the
+   point ✓, not the punctuation ✓). Deferred ✓ (a cosmetic change to a
+   failure classifier ✓ — a regression risk for no user-visible gain ✓).
+3. **The child-session log line** — see Minor 2 ✓ (the premise was wrong ✓;
+   the diagnostic is preserved ✓).
+4. **The P3 same-round subagent grouping** (`setSubagentRunner` ✓ / the
+   union pump ✓) — orthogonal ✓ and unmodified by this branch ✓; it rides
+   `runParallel` ✓, the path this branch unified ✓ — so it inherits the
+   unification ✓ automatically ✓. No finding ✓.
+
+### Final
+
+Final: minor (deferred) — 1 minor FIXED ✓ (the doc contract ✓), 1 minor
+DEFERRED ✓ (the log line ✓ — the premise was wrong ✓), 0 critical ✓,
+0 important ✓. The branch is clean ✓ — the operator's merge step ✓.
