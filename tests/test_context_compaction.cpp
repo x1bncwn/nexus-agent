@@ -417,7 +417,10 @@ void test_span_comes_from_the_surface() {
   // caller reads it out of the payload ✓): "old question" is 3 tokens,
   // "old answer" 2, "recent question" 3.
   const std::vector<long long> tokens = {0, 3, 2, 3};
-  auto span = nexus::selectCompactionSpan(surface, tokens, /*keepTokens=*/3);
+  const std::vector<std::string> roles = {"system", "user", "assistant",
+                                          "user"};
+  auto span =
+      nexus::selectCompactionSpan(surface, tokens, roles, /*keepTokens=*/3);
   CHECK(span.size() == 2);   // the tail is the newest message (3 tokens ✓)
   CHECK(span[0].seq == 1);
   CHECK(span[1].seq == 2);
@@ -432,7 +435,9 @@ void test_span_is_empty_when_everything_fits() {
   surface.push_back(
       {1, "user/message", "{\"message\":{\"content\":\"hi\"}}"});
   const std::vector<long long> tokens = {0, 0};
-  CHECK(nexus::selectCompactionSpan(surface, tokens, /*keepTokens=*/1000)
+  const std::vector<std::string> roles = {"system", "user"};
+  CHECK(nexus::selectCompactionSpan(surface, tokens, roles,
+                                    /*keepTokens=*/1000)
             .empty());
 }
 
@@ -445,10 +450,75 @@ void test_span_reports_its_range() {
   surface.push_back({2, "assistant/message", "{\"message\":{\"content\":\"two\"}}"});
   surface.push_back({3, "user/message", "{\"message\":{\"content\":\"three\"}}"});
   const std::vector<long long> tokens = {0, 1, 1, 2};
-  auto span = nexus::selectCompactionSpan(surface, tokens, /*keepTokens=*/1);
+  const std::vector<std::string> roles = {"system", "user", "assistant",
+                                          "user"};
+  auto span =
+      nexus::selectCompactionSpan(surface, tokens, roles, /*keepTokens=*/1);
   CHECK(span.size() == 2);
   CHECK(!span.empty() && span.front().seq == 1);
   CHECK(!span.empty() && span.back().seq == 2);
+}
+
+/// THE PAIR-SAFETY RULE (the 2026-11-20 audit): the span must never end
+/// between an assistant's tool call and its tool result. The projection
+/// pairs a tool result with the nearest preceding assistant; a split would
+/// demote the result to an orphan user row — the model would see the
+/// answer without the call that produced it.
+void test_span_never_splits_a_tool_pair() {
+  // The newest node is the tool result: the naive token cut would start
+  // the tail ON the result. It must walk back to the assistant that
+  // issued the call, leaving the pair in the tail (the span is the user).
+  std::vector<nexus::SurfaceNode> surface = {
+      {0, "system/message", "{}"},
+      {1, "user/message", "{}"},
+      {2, "assistant/message", "{}"},
+      {3, "tool/result", "{}"},
+  };
+  const std::vector<long long> tokens = {0, 10, 10, 10};
+  const std::vector<std::string> roles = {"system", "user", "assistant",
+                                          "tool"};
+  auto span =
+      nexus::selectCompactionSpan(surface, tokens, roles, /*keepTokens=*/1);
+  CHECK(span.size() == 1);
+  CHECK(!span.empty() && span.back().seq == 1);  // the user only
+  // No user boundary exists before the pair: the pair is summarized WHOLE
+  // (the span ends after the result) instead of being split.
+  std::vector<nexus::SurfaceNode> noUser = {
+      {0, "system/message", "{}"},
+      {1, "assistant/message", "{}"},
+      {2, "tool/result", "{}"},
+      {3, "assistant/message", "{}"},
+  };
+  const std::vector<long long> noUserTokens = {0, 10, 10, 10};
+  const std::vector<std::string> noUserRoles = {"system", "assistant", "tool",
+                                                "assistant"};
+  auto whole = nexus::selectCompactionSpan(noUser, noUserTokens, noUserRoles,
+                                           /*keepTokens=*/1);
+  CHECK(whole.size() == 2);
+  CHECK(!whole.empty() && whole.back().seq == 2);  // assistant + its result
+  // The pathological shape (system, tool call, result): walking back to the
+  // assistant would empty the span — refuse the compaction instead of
+  // shipping a split pair.
+  std::vector<nexus::SurfaceNode> pathological = {
+      {0, "system/message", "{}"},
+      {1, "assistant/message", "{}"},
+      {2, "tool/result", "{}"},
+  };
+  const std::vector<long long> pathTokens = {0, 10, 10};
+  const std::vector<std::string> pathRoles = {"system", "assistant", "tool"};
+  CHECK(nexus::selectCompactionSpan(pathological, pathTokens, pathRoles,
+                                    /*keepTokens=*/1)
+            .empty());
+}
+
+/// The minimum-summarize economy rule is SHARED by both planners: a tiny
+/// overflow is not worth a blocking LLM round-trip unless forced.
+void test_summarize_worthwhile() {
+  CHECK(!nexus::summarizeWorthwhile(0, false));
+  CHECK(!nexus::summarizeWorthwhile(999, false));
+  CHECK(nexus::summarizeWorthwhile(1000, false));
+  CHECK(nexus::summarizeWorthwhile(5000, false));
+  CHECK(nexus::summarizeWorthwhile(1, true));  // /compact always pays it
 }
 
 }  // namespace
@@ -577,6 +647,8 @@ int main() {
   test_anchor_zero_is_not_a_measurement_anchor();
   test_keep_budget_is_never_zero();
   test_compaction_attempt_budget();
+  test_span_never_splits_a_tool_pair();
+  test_summarize_worthwhile();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "FAILED: %d assertion(s) in test_context_compaction\n",

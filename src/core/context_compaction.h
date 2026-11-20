@@ -191,6 +191,19 @@ inline long long measuredOccupancy(long long measuredTokens,
   return total;
 }
 
+/// The minimum overflow worth a BLOCKING summarizer round-trip: a couple of
+/// short lines cost more latency than the context they free (the Soul.pmod
+/// economy rule). Shared by BOTH planners (the legacy one and the surface
+/// one — the 2026-11-20 audit found the surface path paid the call for any
+/// overflow). `/compact` always pays it (the operator asked explicitly).
+inline constexpr int kMinSummarizeTokens = 1000;
+
+/// TRUE when the overflow is worth a summarizer call: forced passes always
+/// are; otherwise the overflow must clear the economy threshold.
+inline bool summarizeWorthwhile(long long overflowTokens, bool force) {
+  return force || overflowTokens >= kMinSummarizeTokens;
+}
+
 // Decide how to assemble this turn's history.
 //
 //   history               — full candidate set, OLDEST-FIRST (getHistory order)
@@ -292,8 +305,7 @@ inline CompactionPlan planCompaction(const std::vector<CompactionMsg>& history,
   // Not worth an LLM round-trip for a couple of short lines — unless the
   // pass was FORCED (/compact): the operator pays the round-trip on
   // purpose (flushing polluted/bloated history is worth it).
-  constexpr int kMinSummarizeTokens = 1000;
-  if (!force && overflowTokens < kMinSummarizeTokens) return plan;
+  if (!summarizeWorthwhile(overflowTokens, force)) return plan;
 
   plan.toSummarize.assign(history.begin(), history.begin() + cut);
   plan.recent.assign(history.begin() + cut, history.end());
@@ -367,17 +379,34 @@ inline bool compactedShapeFits(long long summaryTokens, long long tailTokens,
 /// The compaction's span over the SURFACE (Phase 3): the oldest
 /// conversation nodes, leaving the newest `keepTokens` worth verbatim.
 ///
-/// `nodeTokens` holds each node's estimated size (index-aligned with
-/// `surface` ✓ — the caller reads the content out of the payload ✓, so the
-/// estimate is the CONTENT's, not the JSON's ✓).
+/// `nodeTokens` holds each node's estimated size, and `nodeRoles` its
+/// MODEL-VISIBLE role (index-aligned with `surface` ✓ — the caller reads
+/// both out of the projection ✓).
+///
+/// TWO BOUNDARY RULES, both learned from the 2026-11-20 audit:
+///   1. the tail starts at a USER message (the planner's rule): a cut that
+///      lands mid-exchange moves back to the nearest preceding user row, so
+///      the tail reads as a whole exchange;
+///   2. the tail NEVER starts on a tool result whose assistant is in the
+///      span: the projection pairs a result with its assistant, and a split
+///      demotes the result to an orphan user row — the model would see the
+///      answer without the call. When the user move cannot apply (no user
+///      row after the system node), the cut walks back only as far as the
+///      assistant. A cut that would empty the span is REFUSED (empty span):
+///      an incoherent shape is worse than a deferred compaction.
 ///
 /// The system node (the surface's first) is NEVER in the span: the
 /// replacement must not shadow the stable prefix ✓.
 inline std::vector<SurfaceNode> selectCompactionSpan(
     const std::vector<SurfaceNode>& surface,
-    const std::vector<long long>& nodeTokens, long long keepTokens) {
+    const std::vector<long long>& nodeTokens,
+    const std::vector<std::string>& nodeRoles, long long keepTokens) {
   std::vector<SurfaceNode> span;
   if (surface.size() < 2) return span;  // the system node alone
+  auto roleAt = [&](std::size_t i) -> const std::string& {
+    static const std::string kEmpty;
+    return i < nodeRoles.size() ? nodeRoles[i] : kEmpty;
+  };
   // The tail: the newest nodes within the budget (the newest node is
   // always kept ✓ — the same rule the planner's tail follows ✓).
   std::size_t tailStart = surface.size();
@@ -389,6 +418,18 @@ inline std::vector<SurfaceNode> selectCompactionSpan(
     tailTokens += cost;
     --tailStart;
   }
+  // RULE 1: the tail starts at a user message. `back > 2` keeps the span
+  // non-empty (index 1 is the first summarizable node); a user at the very
+  // front cannot be reached without eating the span, so the precise pair
+  // rule below handles that shape.
+  if (tailStart < surface.size() && roleAt(tailStart) != "user") {
+    std::size_t back = tailStart;
+    while (back > 1 && roleAt(back - 1) != "user") --back;
+    if (back > 2) tailStart = back - 1;
+  }
+  // RULE 2: never split an assistant from its tool results.
+  while (tailStart > 1 && roleAt(tailStart) == "tool") --tailStart;
+  if (tailStart <= 1) return span;  // no safe boundary — refuse the pass
   // The span: everything between the system node and the tail.
   for (std::size_t i = 1; i < tailStart; ++i) span.push_back(surface[i]);
   return span;

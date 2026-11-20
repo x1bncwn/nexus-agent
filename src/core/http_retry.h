@@ -61,6 +61,24 @@ std::chrono::milliseconds backoffFor429(std::size_t attemptIndex);
 // engine's transient-transport backoff passes (single source of truth).
 std::chrono::milliseconds backoffFor5xx(std::size_t attemptIndex);
 
+// THE ASYNC ENGINE'S RETRY BUDGET (2026-11-20). The async engine does not
+// run driveHttpRetry (that driver owns the sync path): once its provider
+// pool is exhausted it parks the request on backoffFor429 and retries
+// forever. The live 2026-11-19 run proved the cost — one child request
+// retried the same reqId for 93 minutes (19 retryable responses) and the
+// parent's turn waited on it. A retry budget is a WALL CLOCK (the failure
+// was time, not attempts) plus an attempt backstop (a fast origin cannot
+// spin the pool). Exhaustion is an honest error envelope, never silence.
+inline constexpr std::chrono::seconds kAsyncRetryBudget{300};
+inline constexpr int kAsyncRetryAttempts = 16;
+
+/// TRUE when the request's 429/5xx retries must stop: the wall clock has
+/// spent the budget or the attempt backstop is reached.
+inline bool asyncRetryBudgetExhausted(
+    int attempts, std::chrono::steady_clock::duration elapsed) {
+  return attempts >= kAsyncRetryAttempts || elapsed >= kAsyncRetryBudget;
+}
+
 // Drives the retry policy for an HTTP request against an API that may rate
 // limit (429) and where we have a pool of interchangeable providers. Pure
 // logic — the caller supplies the `perform` callable (which actually issues

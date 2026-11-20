@@ -1705,6 +1705,37 @@ void test_single_child_path() {
     CHECK(modelVisible2.rfind("Error: ", 0) == 0);
     killServer(srv);
     std::filesystem::remove(db2);
+
+    // (c3) A bare TRANSPORT fault (`CURL error …` — the async engine's
+    // envelope ✓, no prefix ✓): the plugin's prefix is the ONLY one ✓.
+    // An unsupported URL scheme makes curl fail locally with
+    // CURLE_UNSUPPORTED_PROTOCOL — a NON-transient result, so the engine
+    // ships the honest envelope immediately (no ten-attempt transport
+    // backoff), keeping this case deterministic and fast.
+    const std::string db3 = (std::filesystem::temp_directory_path() /
+                             ("nx-single-c3-" + std::to_string(::getpid()) + ".db"))
+                                .string();
+    std::filesystem::remove(db3);
+    auto ctx3 = std::make_shared<ContextManager>(db3);
+    ctx3->touchSession("parent");
+    LlamaConfig cfg3;
+    cfg3.apiUrl = "foo://127.0.0.1/v1/chat/completions";
+    cfg3.apiKey = "test";
+    cfg3.model = "loadtest/fake";
+    cfg3.stream = true;
+    SubagentRunner runner3(ctx3, nullptr, cfg3);
+    runner3.setSession("parent");
+    runner3.setMaxDepth(1);
+    std::string err3;
+    const std::string body3 = runner3.run("transport-check", "go", "", err3);
+    CHECK(body3.empty());
+    CHECK(!err3.empty());
+    CHECK(err3.find("CURL error") != std::string::npos);
+    CHECK(err3.rfind("Error: ", 0) != 0);  // bare — the plugin adds the prefix
+    const std::string modelVisible3 = "Error: " + err3;
+    CHECK(modelVisible3.find("Error: Error:") == std::string::npos);
+    CHECK(modelVisible3.rfind("Error: ", 0) == 0);
+    std::filesystem::remove(db3);
   }
 
   std::filesystem::current_path(pre);

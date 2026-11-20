@@ -30,22 +30,6 @@ void LLMRateLimiter::refillRequestBucket(RequestBucket& bucket) const {
   bucket.lastRefill = now;
 }
 
-bool LLMRateLimiter::tryConsumeTokenBucket(TokenBucket& bucket, double tokens) const {
-  if (bucket.tokens >= tokens) {
-    bucket.tokens -= tokens;
-    return true;
-  }
-  return false;
-}
-
-bool LLMRateLimiter::tryConsumeRequestBucket(RequestBucket& bucket) const {
-  if (bucket.tokens >= 1.0) {
-    bucket.tokens -= 1.0;
-    return true;
-  }
-  return false;
-}
-
 LLMRateLimiter::RateLimitStatus LLMRateLimiter::makeStatus(bool allowed, bool warning, const std::string& limitType,
                                                            double tokensAvail, double tokensUsed,
                                                            std::chrono::seconds retryAfter,
@@ -63,62 +47,13 @@ LLMRateLimiter::RateLimitStatus LLMRateLimiter::makeStatus(bool allowed, bool wa
   return status;
 }
 
-LLMRateLimiter::RateLimitStatus LLMRateLimiter::checkRateLimit(int estimatedTokens) {
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  refillTokenBucket(tokenBucket_);
-  refillRequestBucket(requestBucket_);
-
-  double tokensAvailable = tokenBucket_.tokens;
-  double tokensUsed = config_.maxTokensPerMinute - tokensAvailable;
-  double utilization = (config_.maxTokensPerMinute > 0) ? (tokensUsed / config_.maxTokensPerMinute) : 0.0;
-
-  // Check token bucket
-  if (!tryConsumeTokenBucket(tokenBucket_, estimatedTokens)) {
-    totalRateLimited_++;
-
-    // Calculate retry-after based on refill rate
-    double tokensNeeded = estimatedTokens - tokenBucket_.tokens;
-    double secondsToRefill = tokensNeeded / tokenBucket_.refillRatePerSecond;
-    std::chrono::seconds retryAfter(static_cast<long>(std::ceil(secondsToRefill)));
-
-    return makeStatus(false, true, "tokens", tokensAvailable, tokensUsed, retryAfter,
-                      "Token rate limit exceeded. Estimated " + std::to_string(estimatedTokens) + " tokens needed, " +
-                          std::to_string(static_cast<long>(tokensAvailable)) + " available.");
-  }
-
-  // Check request bucket
-  if (!tryConsumeRequestBucket(requestBucket_)) {
-    totalRateLimited_++;
-
-    // Calculate retry-after based on request refill rate
-    double secondsToRefill = (1.0 - requestBucket_.tokens) / requestBucket_.refillRatePerSecond;
-    std::chrono::seconds retryAfter(static_cast<long>(std::ceil(secondsToRefill)));
-
-    return makeStatus(false, true, "requests", tokensAvailable, tokensUsed, retryAfter, "Request rate limit exceeded.");
-  }
-
-  totalRequests_++;
-
-  // Check warning threshold
-  bool warning = utilization >= config_.warningThreshold;
-
-  return makeStatus(true, warning, "none", tokensAvailable - estimatedTokens, tokensUsed + estimatedTokens,
-                    std::chrono::seconds(0), "");
-}
-
 void LLMRateLimiter::recordUsage(const TokenUsage& usage) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  // Add tokens back to bucket (refund unused estimated tokens)
-  // This is a simplification - ideally we'd track estimated vs actual
-  // For now, we just ensure the bucket reflects actual usage
+  // BOOKKEEPING only (the pre-flight was deleted with the sync engine):
+  // refill so the status reflects elapsed time, then track what the
+  // provider reported. No estimate is consumed or refunded here.
   refillTokenBucket(tokenBucket_);
-
-  // If we consumed more than estimated, we need to account for it
-  // If we consumed less, the bucket already has the extra tokens
-  // The checkRateLimit consumed estimatedTokens, so we adjust:
-  // We don't know the exact estimate here, so we just track cumulative usage
 
   totalInputTokens_ += usage.inputTokens;
   totalOutputTokens_ += usage.outputTokens;
@@ -256,7 +191,6 @@ void LLMRateLimiter::reset() {
   totalOutputTokens_ = 0;
   totalCacheReadTokens_ = 0;
   totalCacheWriteTokens_ = 0;
-  totalRequests_ = 0;
   totalRateLimited_ = 0;
 }
 

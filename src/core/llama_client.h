@@ -1006,6 +1006,20 @@ private:
     // step 0; rotator's currentIndex_ rotation is independent.
     std::size_t rateLimitedAttempts = 0;
 
+    // THE 429/5xx RETRY BUDGET (2026-11-20). The async engine has no retry
+    // driver above it: before this budget a rate-limited request was parked
+    // on backoff and retried FOREVER. The live 2026-11-19 run held one child
+    // request for 93 minutes (19 retryable responses, the same reqId) while
+    // the parent's turn waited on it. The wall clock starts at the FIRST
+    // retryable response (time spent building the request is not the
+    // provider's fault) and the counter backstops a fast origin that can
+    // spin the pool. Exhaustion ships an honest error envelope — never
+    // silence, never an infinite wait. Guarded by http_retry.h's
+    // asyncRetryBudgetExhausted (the single source of truth for the limits).
+    std::chrono::steady_clock::time_point retryBudgetStart{};
+    bool retryBudgetStarted = false;
+    int retryableResponses = 0;
+
     // Zombie-stream rotations used (LOW_SPEED abort recovery): caps the
     // mid-stream-stall rotation at exactly ONE fresh provider so a provider
     // whose LB reliably idle-kills long streams can't bounce the request

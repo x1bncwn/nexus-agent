@@ -57,7 +57,7 @@ adds only jsoncpp's ProjectedMessage) — the new test target needs jsoncpp only
   leading Error: ") was wrong; corrected here and in the brief.
 - Task 4 (c): the bare-engine-fault case needs the child's endpoint to fail. run() has no
   testApiUrl, so the test points the provider block's apiUrl at a fake server that answers
-  HTTP 500 — the wave's failure body is then the bare "HTTP error ..." text, which the
+  HTTP 400 — the wave's failure body is then the bare "HTTP error ..." text, which the
   plugin prefixes exactly once.
 
 Task 1: complete (commits 8f29603..045d303, tests: ./build/tests/test_session_projection -> PASS; the clean gate -> 49/49 passed)
@@ -251,3 +251,103 @@ and the lane's live row shows it ✓; the child's reply is 120 short lines ✓
   PageUp does not move the view ✓ — `scrollBy` clamps against the MAIN's
   `content_height` ✓ (not the lane's ✓) → the lane's offset is clamped to 0 ✓.
   That is one of the operator's reported bugs ✓ (the bundle ✓).
+
+## The 2026-11-20 audit fixes (the live run's defects)
+
+The live 2026-11-19 run (nexus-agent-1795143255.log, 9982 lines) plus the
+verification findings (plans/2026-11-19-verification-findings.md) named
+eight defects. All are fixed on this branch; the tests are GREEN in
+`build-fix/` (49/49) while the operator's live `build/` app runs (its
+mapped plugin .so files must not be rewritten under it).
+
+### Compaction correctness
+
+- **The span never splits a tool pair** (`context_compaction.h`): the
+  selector takes the projection's per-node ROLES (aligned by seq — never by
+  array position, since the projection skips non-object payloads) and
+  applies two boundary rules: the tail starts at a user message when one
+  is reachable, and the tail never starts on a tool result whose assistant
+  is in the span. A cut that would empty the span is refused (empty span)
+  — a deferred compaction beats an incoherent shape. RED pinned by
+  `test_span_never_splits_a_tool_pair` (3 shapes: user-reachable,
+  no-user, pathological).
+- **The minimum-summarize economy rule is shared** (`kMinSummarizeTokens`
+  + `summarizeWorthwhile`): the surface path used to pay a blocking
+  summarizer round-trip for ANY overflow; `/compact` still forces it. RED
+  pinned by `test_summarize_worthwhile`.
+- **The compacted shape must fit under the ceiling**:
+  `compactedShapeFits` (dead since it was written) is now the production
+  fitness gate — the SHIPPED replacement (summary + checkpoint framing) +
+  the verbatim tail must fit, else the pass refuses and the previous shape
+  ships.
+- **The gauge's calibration basis is the WHOLE shape** (both sides): the
+  denominator is the raw whole-shape estimate (`rawTotal`), not the
+  shadowed span; the numerator is the shipped new shape (framed
+  replacement + role overhead + tail). The old factor was whole/span and
+  inflated the gauge by the span's share.
+- The `prev` summary being empty is CORRECT on the surface path: the prior
+  checkpoint node is inside the span and gets consolidated by the
+  summarizer (no code change; recorded so it is not "fixed" later).
+
+### The 429/5xx retry budget
+
+The async engine has no retry driver above it: once the pool parked on
+`backoffFor429` it retried FOREVER — the live log shows ONE child request
+retrying the same reqId for 93 minutes (19 retryable responses) while the
+parent's turn waited. `http_retry.h` now owns the limits
+(`kAsyncRetryBudget = 300s`, `kAsyncRetryAttempts = 16`,
+`asyncRetryBudgetExhausted`); the clock starts at the FIRST retryable
+response (build time is not the provider's fault), a 200 resets the storm
+(the budget bounds continuous effort, not request lifetime), a Retry-After
+wait is clamped so it cannot sleep past the deadline, and exhaustion ships
+an honest error envelope. RED pinned by `test_async_retry_budget`.
+
+### Diagnostics + hygiene
+
+- **The 429 diagnostic's body is per-attempt**: `responseBody` is cleared
+  for BOTH attempt branches (the streaming branch never writes it, so a
+  stale success body from an earlier non-stream attempt was printed as if
+  it were the 429 payload).
+- **A bare transport fault is prefixed exactly once**: test (c3) points a
+  child at an unsupported URL scheme (a NON-transient curl result → the
+  engine's honest envelope immediately, no 10-attempt backoff) and asserts
+  `Error: CURL error …` carries one prefix.
+- **Dead code removed**: the one-arg `requestShapeSummary` TU-local
+  declaration (the header-only two-arg shape is the only one) and
+  `LLMRateLimiter::checkRateLimit` + its `tryConsume*` helpers +
+  `totalRequests_` (the limiter is BOOKKEEPING per Task 5's ruling; the
+  rotator/retry driver own enforcement). The class banner now says so.
+
+### Evidence + gate status
+
+- `build-fix` configure (Ninja) → `cmake --build build-fix --target tests
+  nexus-agent` → `ctest --test-dir build-fix` → **49/49 passed** (the
+  second run after the final edits; the first run also pinned the RED
+  failures before the API existed).
+- The canonical `build/` gate + the commit happen when the operator closes
+  the live app (PID-level evidence: `build/nexus-agent --resume` holds
+  `build/`'s binary + plugin .so files).
+
+### The live proof (the retry budget, 2026-11-20 11:08)
+
+Rig: `MODE=429 PORT=8088` fake server (Retry-After: 1s) + `build-fix/nexus-agent`
+with a temp config (/tmp/opencode/retry-live/config.json — its OWN db + catalog
+copy; the production DB was never touched). One prompt.
+
+- 16 `[async-http] retryable … retry_after=1s` lines, one per second, same reqId,
+  every `body[0..300]=(empty)` — the per-attempt body clear works (the old
+  diagnostic printed a stale success body here).
+- Then `[async-http] retry budget exhausted (attempts=16 over 15s)` and the TUI
+  row `● Error: the provider kept answering 429/5xx past the retry budget
+  (16 attempts over 15s); the request was abandoned — try again in a moment`.
+- The previous behavior was the live child's 93-minute endless retry (19
+  responses) — the budget ends it at the attempt backstop / wall clock.
+- Capture: /tmp/opencode/retry-live/PROOF.txt.
+
+**Harness defect found by the rig** (`scripts/loadtest/fake_sse_server.py`):
+the `MODE=429` branch replied WITHOUT draining the request body, so the next
+keep-alive request on that socket was parsed with the previous body prefixed
+and the server itself returned "Bad request syntax" (HTTP 400) — the app
+correctly hard-bailed on it. The branch now drains Content-Length before the
+429 reply. This is a harness bug, not an app bug (the log's 400 body was the
+server's own HTML error page).

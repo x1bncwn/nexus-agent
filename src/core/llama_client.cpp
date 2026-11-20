@@ -45,15 +45,9 @@
 
 namespace nexus {
 
-/// THE REQUEST'S SHAPE, IN ONE LINE ✓ (2026-11-18 ✓ — the operator's ask
-/// ✓): the message count ✓ + the roles ✓, whether the SEED reached this
-/// request ✓ (the subagent handoff ✓ — the marker ✓ — with its fact count ✓
-/// and whether the parent's checkpoint rode along ✓), and nothing else.
-/// The child's context is the SEED + the task ✓ — a copied history would
-/// show a large message count ✓ (the raw copy was removed ✓).
-/// Defined below ✓ (next to the raw-call seam ✓) — declared here ✓ so the
-/// SYNC path ✓ (the subagent's child ✓) can log it too ✓.
-std::string requestShapeSummary(const Json::Value& messages);
+// (The request-shape summary lives in core/request_shape.h — header-only,
+// shared by every path; the old one-arg TU-local declaration died with the
+// sync child engine.)
 
 static size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::string* userp) {
   size_t totalSize = size * nmemb;
@@ -1402,6 +1396,12 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
 
   // Capture Retry-After for THIS attempt only.
   req.retryAfterThisAttempt.clear();
+  // The response accumulator is per-ATTEMPT (2026-11-20): the streaming
+  // branch never writes it, so a stale success body from an earlier
+  // non-streaming attempt surfaced in 429 diagnostics (`body[...]` showed a
+  // valid completion instead of the 429 payload). Clearing here covers BOTH
+  // branches — the diagnostic must describe THIS attempt.
+  req.responseBody.clear();
   curl_easy_setopt(req.easy, CURLOPT_HEADERDATA, &req.retryAfterThisAttempt);
 
   // Per-attempt response accumulator. We reset + bind fresh on every
@@ -1445,7 +1445,8 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   } else {
     curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_LIMIT, 0L);
     curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_TIME, 0L);
-    req.responseBody.clear();
+    // (responseBody was cleared above for BOTH branches — the per-attempt
+    // invariant covers streaming attempts too.)
     curl_easy_setopt(req.easy, CURLOPT_WRITEFUNCTION, WriteCallback);
     curl_easy_setopt(req.easy, CURLOPT_WRITEDATA, &req.responseBody);
   }
@@ -2940,11 +2941,21 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   // — it is never in a replaced range ✓).
   std::vector<nexus::CompactionMsg> view;
   std::vector<long long> nodeTokens(fold.nodes.size(), 0);
-  for (std::size_t i = 0; i < projected.size() && i < fold.nodes.size(); ++i) {
-    const auto& m = projected[i];
+  std::vector<std::string> nodeRoles(fold.nodes.size());
+  std::map<long long, std::size_t> indexBySeq;
+  for (std::size_t i = 0; i < fold.nodes.size(); ++i)
+    indexBySeq[fold.nodes[i].seq] = i;
+  for (const auto& m : projected) {
     if (m.role == "system") continue;
-    view.push_back(nexus::CompactionMsg{m.seq, m.role, messageText(m)});
-    nodeTokens[i] = nexus::estimateTokens(messageText(m));
+    const std::string text = messageText(m);
+    view.push_back(nexus::CompactionMsg{m.seq, m.role, text});
+    // Align the selector's per-node data by SEQ, never by array position:
+    // the projection skips a node whose payload is not an object, so a
+    // positional walk can shift every role/token after it.
+    auto it = indexBySeq.find(m.seq);
+    if (it == indexBySeq.end()) continue;
+    nodeTokens[it->second] = nexus::estimateTokens(text);
+    nodeRoles[it->second] = m.role;
   }
   if (view.empty()) return false;
 
@@ -2960,6 +2971,11 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   for (const auto& cm : view)
     total += nexus::estimateTokens(cm.content) +
              static_cast<int>(cm.role.size()) / 4 + 1;
+  // THE CALIBRATION BASIS: the provider's measured count describes the
+  // WHOLE shape, so the factor's denominator must be this raw whole-shape
+  // estimate — never the shadowed span (mixing bases inflated the factor by
+  // whole/span; the 2026-11-20 audit).
+  const long long rawTotal = total;
   if (occupancyFloor > total) total = occupancyFloor;
   const long long ceiling = nexus::compactionCeiling(window, reserved);
   // THE FORCED PASS (/compact ✓): the ceiling check is bypassed ✓ — the
@@ -2967,36 +2983,15 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   if (!force && total < ceiling) return false;  // under the ceiling — ship as is
 
   // THE SPAN: the oldest conversation nodes, leaving the newest
-  // keepTokens worth verbatim ✓.
+  // keepTokens worth verbatim ✓. The roles let the selector keep an
+  // assistant and its tool results on the same side of the cut ✓.
   const auto span = nexus::selectCompactionSpan(
-      fold.nodes, nodeTokens, nexus::compactionKeepTokens(window, reserved));
+      fold.nodes, nodeTokens, nodeRoles,
+      nexus::compactionKeepTokens(window, reserved));
   if (span.empty()) return false;
 
-  // THE ATTEMPT CAP (the review's finding): a refused or failed
-  // compaction must not cost a blocking summarizer round-trip on EVERY
-  // request of the turn ✓.
-  if (!nexus::compactionAttemptAllowed(attempts, kCompactionAttemptBudget)) {
-    Logger::log("[compaction] skipped: the turn already spent its "
-                "compaction attempts (" + std::to_string(attempts) + ")",
-                Logger::INFO, "llama_client");
-    return false;
-  }
-  ++attempts;
-
-  if (auto info = infoSinkSnapshot())
-    info(force
-             ? ("/compact: summarizing " + std::to_string(span.size()) +
-                " older message(s)…")
-             : ("compacting: context crossed the " +
-                std::to_string(window / 1000) + "K token budget — " +
-                "summarizing " + std::to_string(span.size()) +
-                " older message(s)…"));
-
-  // THE SUMMARY (an LLM call, nested in the same curl-multi batch). The
-  // span's CONTENT is summarized ✓; the consolidating update embeds the
-  // previous checkpoint ✓ (the durable table still holds it ✓).
-  // The span's CONTENT (the projected messages carry the text ✓ — the
-  // nodes carry the JSON payload ✗).
+  // THE SPAN'S TEXT (+ its cost): built BEFORE spending an attempt or a
+  // blocking summarizer call.
   std::vector<nexus::CompactionMsg> spanMsgs;
   std::vector<Message> overflowMsgs;
   spanMsgs.reserve(span.size());
@@ -3026,14 +3021,54 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   // row ids ✗) — reading it here would double-count the checkpoint in the
   // baseline (the span holds it too ✓).
   const std::string prev;
+  long long before = nexus::checkpointTokensEstimate(prev);
+  for (const auto& cm : spanMsgs) before += nexus::estimateTokens(cm.content);
+
+  // THE MINIMUM-SUMMARIZE ECONOMY RULE (shared with the planner): a
+  // couple of short lines cost more latency than the context they free.
+  // /compact bypasses it (force), and a skipped pass spends no attempt.
+  if (!nexus::summarizeWorthwhile(before, force)) {
+    Logger::log("[compaction] skipped: the overflow is below the summarize "
+                "threshold (" + std::to_string(before) + " < " +
+                std::to_string(nexus::kMinSummarizeTokens) + " tokens)",
+                Logger::INFO, "llama_client");
+    return false;
+  }
+
+  // THE ATTEMPT CAP (the review's finding): a refused or failed
+  // compaction must not cost a blocking summarizer round-trip on EVERY
+  // request of the turn ✓.
+  if (!nexus::compactionAttemptAllowed(attempts, kCompactionAttemptBudget)) {
+    Logger::log("[compaction] skipped: the turn already spent its "
+                "compaction attempts (" + std::to_string(attempts) + ")",
+                Logger::INFO, "llama_client");
+    return false;
+  }
+  ++attempts;
+
+  if (auto info = infoSinkSnapshot())
+    info(force
+             ? ("/compact: summarizing " + std::to_string(span.size()) +
+                " older message(s)…")
+             : ("compacting: context crossed the " +
+                std::to_string(window / 1000) + "K token budget — " +
+                "summarizing " + std::to_string(span.size()) +
+                " older message(s)…"));
+
+  // THE SUMMARY (an LLM call, nested in the same curl-multi batch). The
+  // span's CONTENT is summarized ✓; the consolidating update embeds the
+  // previous checkpoint ✓ (the durable table still holds it ✓).
   std::string summary;
   {
     cpu_probe::ScopeProbe probeSumm("compaction_gate_summarize");
     summary = compactedHistorySummary(sessionId, overflowMsgs, prev);
   }
-  long long before = nexus::checkpointTokensEstimate(prev);
-  for (const auto& cm : spanMsgs) before += nexus::estimateTokens(cm.content);
   const long long after = nexus::checkpointTokensEstimate(summary);
+  // The SHIPPED replacement carries the checkpoint framing (the preamble +
+  // the <summary> wrapper) — the fits check and the gauge below must count
+  // what actually ships, not the bare summary text.
+  const long long replacementTokens =
+      nexus::estimateTokens(nexus::checkpointMessage(summary));
 
   // THE SMALLER-THAN-SHADOW GUARD: a summary that would GROW the context
   // is refused ✓ (the previous shape ships ✓).
@@ -3048,12 +3083,34 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     return false;
   }
 
+  // THE COMPACTED SHAPE MUST FIT UNDER THE CEILING (the 2026-11-20
+  // audit): a summary smaller than its span can still be too big beside
+  // the verbatim tail. `compactedShapeFits` was dead code — this is its
+  // production call. Refuse the pass and keep the previous shape.
+  const long long startSeq = span.front().seq;
+  const long long endSeq = span.back().seq;
+  long long tailTokens = 0;
+  for (const auto& cm : view)
+    if (cm.id > endSeq)
+      tailTokens += nexus::estimateTokens(cm.content) +
+                    static_cast<int>(cm.role.size()) / 4 + 1;
+  if (!nexus::compactedShapeFits(replacementTokens, tailTokens, ceiling)) {
+    Logger::log("[compaction] refused: the summary (" +
+                    std::to_string(replacementTokens) + ") + the verbatim tail (" +
+                    std::to_string(tailTokens) +
+                    ") would still exceed the ceiling (" +
+                    std::to_string(ceiling) + "); shipping the previous shape",
+                Logger::WARN, "llama_client");
+    if (auto info = infoSinkSnapshot())
+      info("compaction skipped: the compacted shape would still exceed the "
+           "context ceiling (keeping the previous context)");
+    return false;
+  }
+
   // THE COMMIT (Phase 3): the bracket + the REPLACEMENT. The replacement
   // is a user/message carrying the framed checkpoint and the range it
   // shadows ✓ — the fold splices that range out of the surface and the
   // log keeps the shadowed rows forever ✓.
-  const long long startSeq = span.front().seq;
-  const long long endSeq = span.back().seq;
   {
     Json::Value start;
     start["compactionId"] = Json::Int64(compactionId);
@@ -3092,15 +3149,22 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   }
 
   // THE GAUGE: the new shape's occupancy, scaled by the session's
-  // calibration factor ✓ (the provider's count ÷ our estimate ✓).
+  // calibration factor ✓ (the provider's count ÷ our estimate of the shape
+  // it counted ✓).
+  //
+  // BOTH SIDES OF THE RATIO DESCRIBE THE WHOLE SHAPE (the 2026-11-20
+  // audit): the old denominator was the SPAN's estimate, so the factor was
+  // whole/span and the gauge inflated by the span's share. The numerator
+  // is the SHIPPED new shape — the framed replacement's content + its role
+  // overhead + the verbatim tail (the same row accounting the fits check
+  // used) — never the bare summary, which omits the framing.
   {
     std::lock_guard<std::mutex> lock(mutex_);
     promptMeasurement_ = PromptMeasurement();
-    long long rawNew = nexus::estimateTokens(summary);
-    for (const auto& m : view)
-      if (m.id > endSeq) rawNew += nexus::estimateTokens(m.content);
+    const long long rawNew = replacementTokens + tailTokens +
+                             static_cast<int>(std::string("user").size()) / 4 + 1;
     usageTotals_.peakWindowTokens = std::max(
-        nexus::calibratedOccupancy(rawNew, before, occupancyFloor), 1LL);
+        nexus::calibratedOccupancy(rawNew, rawTotal, occupancyFloor), 1LL);
     // THE SNAPSHOT FOLLOWS THE GAUGE ✓ (2026-11-14): the compaction
     // lowered the peak ✓ — the durable snapshot must lower with it ✓ (a
     // restart seeded the PRE-compaction peak ✓ — the operator's live
@@ -3861,6 +3925,42 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                                            req.responseBody) +
                       " retry_after=" + retryAfterStr + "s" +
                       " disposition=" + (tryNext ? "rotate" : "cooldown"));
+
+      // THE RETRY BUDGET (2026-11-20): bound the wall clock + attempts
+      // BEFORE spending another rotation or cooldown. Without it a provider
+      // answering 429/5xx forever parks this request forever (the live
+      // 2026-11-19 run: 19 retryable responses over 93 minutes, the same
+      // reqId, the parent's turn blocked on it). The clock starts at the
+      // FIRST retryable response; `onRateLimited` above still ran, so the
+      // key's cooldown bookkeeping stays correct for the next request.
+      const auto retryNow = std::chrono::steady_clock::now();
+      if (!req.retryBudgetStarted) {
+        req.retryBudgetStarted = true;
+        req.retryBudgetStart = retryNow;
+      }
+      ++req.retryableResponses;
+      const auto retryElapsed = retryNow - req.retryBudgetStart;
+      if (nexus::asyncRetryBudgetExhausted(req.retryableResponses,
+                                           retryElapsed)) {
+        const auto elapsedSecs = std::chrono::duration_cast<std::chrono::seconds>(
+                                     retryElapsed)
+                                     .count();
+        Logger::log("[async-http] retry budget exhausted (attempts=" +
+                        std::to_string(req.retryableResponses) + " over " +
+                        std::to_string(elapsedSecs) + "s): " +
+                        httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
+                                             req.lastCurlRes, req.easy,
+                                             req.responseBody),
+                    Logger::WARN, "llama_client");
+        req.phase = InflightPhase::Done;
+        req.finalContent = makeErrorEnvelope(
+            "Error: the provider kept answering 429/5xx past the retry budget "
+            "(" + std::to_string(req.retryableResponses) + " attempts over " +
+            std::to_string(elapsedSecs) +
+            "s); the request was abandoned — try again in a moment");
+        return false;  // completion-pull drains Done
+      }
+
       if (tryNext) {
         // Pool not exhausted — rotate + re-arm immediately on the next
         // provider. We stay in the BuildingBody family: re-enter BuildingBody
@@ -3889,6 +3989,20 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(waitSecs);
       } else {
         waitMs = backoffFor429(req.rateLimitedAttempts++);
+      }
+      // A wait that would CROSS the budget deadline must not be slept: the
+      // request would wake up only to fail, burning the operator's time for
+      // nothing. Clamp to the remaining budget (the check on wake-up then
+      // fires with the honest envelope).
+      const auto remaining = (req.retryBudgetStart +
+                              nexus::kAsyncRetryBudget) -
+                             std::chrono::steady_clock::now();
+      if (remaining <= std::chrono::steady_clock::duration::zero()) {
+        waitMs = std::chrono::milliseconds(0);
+      } else {
+        const auto remainingMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+        if (waitMs > remainingMs) waitMs = remainingMs;
       }
       req.retryReadyAt = std::chrono::steady_clock::now() + waitMs;
       req.phase = InflightPhase::AwaitingRetryBackoff;
@@ -3930,6 +4044,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       req.finalContent = makeErrorEnvelope("HTTP error: " + std::to_string(code));
       return false;
     }
+
+    // A 200 ends the retry STORM: the budget bounds CONTINUOUS 429/5xx
+    // effort, not the request's total lifetime (a long tool loop with
+    // occasional rate limits must not add up to a false abandonment).
+    req.retryBudgetStarted = false;
+    req.retryableResponses = 0;
 
     // 200 OK — if this attempt streamed over SSE, fold the adapter's
     // trailing frame and synthesize the non-streaming-shaped body so the

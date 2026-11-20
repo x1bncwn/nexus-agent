@@ -124,6 +124,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         mode = self._mode()
         if mode == '429':
+            # DRAIN the request body BEFORE replying: the connection is
+            # keep-alive (HTTP/1.1), and an unread body makes the NEXT
+            # request on this socket parse as "Bad request syntax" — the
+            # client then sees a self-inflicted 400 instead of the 429
+            # storm this mode exists to simulate.
+            length = int(self.headers.get('Content-Length', '0'))
+            if length:
+                self.rfile.read(length)
             body = json.dumps({'error': {
                 'message': 'rate limited (loadtest)',
                 'type': 'rate_limit_error'}}).encode()

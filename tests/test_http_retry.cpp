@@ -307,6 +307,26 @@ static void test_no_retry_after_backoff_grows_across_exhaustions() {
   CHECK(clk.sleeps[2] > clk.sleeps[1]);
 }
 
+// THE ASYNC RETRY BUDGET (2026-11-20): the async engine has no retry driver
+// around it, so a 429/5xx that outlives the pool's rotation must fail the
+// request honestly. The live 2026-11-19 run retried one child request for
+// 93 minutes (19 retryable responses, the same reqId) and blocked the
+// parent's turn. The budget is a wall clock (the failure was time) plus an
+// attempt backstop (a fast origin cannot spin).
+static void test_async_retry_budget() {
+  using namespace std::chrono;
+  CHECK(!nexus::asyncRetryBudgetExhausted(0, seconds(0)));
+  CHECK(!nexus::asyncRetryBudgetExhausted(1, seconds(299)));
+  CHECK(nexus::asyncRetryBudgetExhausted(1, nexus::kAsyncRetryBudget));
+  CHECK(nexus::asyncRetryBudgetExhausted(1, seconds(301)));
+  CHECK(nexus::asyncRetryBudgetExhausted(nexus::kAsyncRetryAttempts, seconds(0)));
+  CHECK(!nexus::asyncRetryBudgetExhausted(nexus::kAsyncRetryAttempts - 1,
+                                          seconds(0)));
+  // A retry that would sleep PAST the deadline must fail now, not wake up
+  // after it (the caller compares the wait against the remaining budget).
+  CHECK(nexus::kAsyncRetryBudget > seconds(0));
+}
+
 int main() {
   test_success_no_rotation_no_sleep();
   test_rotates_on_429_without_sleeping();
@@ -319,6 +339,7 @@ int main() {
   test_retry_after_header_honored_when_exhausted();
   test_no_retry_after_uses_stepped_backoff();
   test_no_retry_after_backoff_grows_across_exhaustions();
+  test_async_retry_budget();
 
   if (g_failures == 0) {
     std::printf("ALL HTTP-RETRY TESTS PASSED\n");

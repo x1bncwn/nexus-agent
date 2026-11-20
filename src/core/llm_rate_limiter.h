@@ -11,9 +11,11 @@
 namespace nexus {
 
 /**
- * Token bucket rate limiter for LLM API calls.
- * Tracks token usage from API responses and enforces rate limits
- * based on token consumption rather than just request count.
+ * Rate-limit BOOKKEEPING for LLM API calls (2026-11-20): it tracks the
+ * token usage the provider reports and surfaces a status/warning. It does
+ * NOT gate requests — the ApiKeyRotator + the retry driver own enforcement
+ * (the pre-flight was deleted with the sync engine; a dead `checkRateLimit`
+ * was the last remnant). One enforcement path, one bookkeeper.
  */
 class LLMRateLimiter {
 public:
@@ -70,12 +72,6 @@ public:
     LLMRateLimiter& operator=(const LLMRateLimiter&) = delete;
     LLMRateLimiter(LLMRateLimiter&&) = delete;
     LLMRateLimiter& operator=(LLMRateLimiter&&) = delete;
-
-    /**
-     * Check if a request with estimated tokens can proceed.
-     * Returns status with retry-after if rate limited.
-     */
-    RateLimitStatus checkRateLimit(int estimatedTokens = 1000);
 
     /**
      * Record actual token usage from API response.
@@ -154,13 +150,10 @@ private:
     std::atomic<long long> totalOutputTokens_{0};
     std::atomic<long long> totalCacheReadTokens_{0};
     std::atomic<long long> totalCacheWriteTokens_{0};
-    std::atomic<long long> totalRequests_{0};
     std::atomic<long long> totalRateLimited_{0};
 
     void refillTokenBucket(TokenBucket& bucket) const;
     void refillRequestBucket(RequestBucket& bucket) const;
-    bool tryConsumeTokenBucket(TokenBucket& bucket, double tokens) const;
-    bool tryConsumeRequestBucket(RequestBucket& bucket) const;
 
     RateLimitStatus makeStatus(bool allowed, bool warning, const std::string& limitType,
                                double tokensAvail, double tokensUsed,
