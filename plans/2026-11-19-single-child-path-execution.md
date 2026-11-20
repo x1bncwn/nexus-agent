@@ -1,4 +1,9 @@
-# SDD ledger — plan: plans/2026-11-19-single-child-path-plan.md
+# The execution record — plan: plans/2026-11-19-single-child-path-plan.md
+
+<!-- The durable copy of the SDD ledger. The scratch workspace
+     (.superpowers/sdd/2026-11-19-single-child-path-plan/) is deleted once the
+     final review is clean; this file keeps the rulings, the RED/GREEN evidence
+     and the live proof in the repo (the durable-markdown convention). -->
 
 Spec: plans/2026-11-19-single-child-path-design.md (approved by the operator 2026-11-19).
 Executor: native (executing-plans) — the operator switched from subagent-driven to native
@@ -109,7 +114,7 @@ Task 6: complete (the clean gate -> 49/49 passed; the LIVE proof ✓)
 
 Reviewer: a fresh `general` subagent (the strongest available model ✓ —
 nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b ✓), read-only ✓, against the
-review package `.superpowers/sdd/2026-11-19-single-child-path-plan/review-8f29603..765650b.diff`
+review package `(the review package — scratch, deleted with the workspace)`
 (151,967 bytes ✓ — 7 commits ✓) + the plan ✓ + the spec ✓ + the Review Focus
 ✓ + these Rulings ✓.
 
