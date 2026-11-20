@@ -324,9 +324,11 @@ an honest error envelope. RED pinned by `test_async_retry_budget`.
   nexus-agent` → `ctest --test-dir build-fix` → **49/49 passed** (the
   second run after the final edits; the first run also pinned the RED
   failures before the API existed).
-- The canonical `build/` gate + the commit happen when the operator closes
-  the live app (PID-level evidence: `build/nexus-agent --resume` holds
-  `build/`'s binary + plugin .so files).
+- The CANONICAL gate ran once the operator closed the live app:
+  `cmake --build build --clean-first --target tests && cmake --build
+  build && ctest --test-dir build` → **49/49 passed**. Committed as
+  `e8b11fb` (the live proof of the retry budget: 16 × 429 then the honest
+  TUI row — /tmp/opencode/retry-live/PROOF.txt).
 
 ### The live proof (the retry budget, 2026-11-20 11:08)
 
