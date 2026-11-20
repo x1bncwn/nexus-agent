@@ -111,26 +111,31 @@ int main() {
     CHECK(err.error);
   }
 
-  // 6. THE LANE'S LIVE WINDOW (the phase 6 optimization ✓): a rendering
-  //    WINDOW over the shared painter ✓ (the spec §5 ✓ — never a second
-  //    renderer ✓). Bounded in rows and bytes ✓, the earlier text is
-  //    marked ✓, and the cut lands on a UTF-8 boundary ✓.
+  // 6. THE LANE'S LIVE BODY — THE MAIN'S INPUT (the 2026-11-19 parity fix ✓).
+  //
+  // The lane's live body is the FULL buffer ✓ — byte-identical to the main's
+  // input ✓ (the main's body is uncapped ✓ — AGENTS.md: "FULL live markdown
+  // (no tail cap)" ✓). The lane used to WINDOW it (the last 60 lines / 16 KiB
+  // + the "…[earlier text hidden]" marker ✓) — that broke the 1:1 parity ✓
+  // (the parent's body NEVER carries the marker ✓) AND the shared painter's
+  // amortization cache ✓ (it keys on a byte OFFSET into the body ✓ and
+  // assumes append-only growth ✓ — a moving cut point shifts the content
+  // under a constant length ✓ → the lane's body freezes or garbles ✓ once
+  // the cut engages ✓).
   {
-    const std::string text = "l1\nl2\nl3\nl4\nl5\n";
-    const std::string win = nexus::laneLiveWindow(text, 1024, 2);
-    CHECK(win.rfind("…[earlier text hidden]\n", 0) == 0);
-    CHECK(win.find("l5") != std::string::npos);
-    CHECK(win.size() < text.size() + 32);
-    // A short text passes through UNTOUCHED ✓ (no marker ✓).
-    CHECK(nexus::laneLiveWindow("short", 1024, 5) == "short");
-    // The byte bound ✓.
-    const std::string byBytes = nexus::laneLiveWindow("abcdefghij", 4, 0);
-    CHECK(byBytes.find("…[earlier text hidden]") != std::string::npos);
-    CHECK(byBytes.find("hij") != std::string::npos);
-    // The UTF-8 boundary ✓: a multi-byte glyph is never split ✓.
-    const std::string utf8 = "éé\n";
-    const std::string cut = nexus::laneLiveWindow(utf8, 3, 0);
-    CHECK((static_cast<unsigned char>(cut[cut.size() - 3]) & 0xC0) != 0x80);
+    std::string big;
+    for (int i = 0; i < 200; ++i)
+      big += "lane line " + std::to_string(i) + "\n";
+    // The FULL buffer passes through UNTOUCHED ✓ (no marker ✓ — no cut ✓).
+    CHECK(nexus::laneLiveBody(big) == big);
+    // NO MARKER ✓ — the parent never shows one ✓.
+    CHECK(nexus::laneLiveBody(big).find("earlier text hidden") ==
+          std::string::npos);
+    // APPEND-ONLY ✓: the painter reads the body as "the cached prefix + the
+    // new bytes" ✓ — a window would break that ✓.
+    const std::string grown = big + "one more line\n";
+    CHECK(nexus::laneLiveBody(grown).size() == grown.size());
+    CHECK(nexus::laneLiveBody(grown).compare(0, big.size(), big) == 0);
   }
 
   if (failures == 0) std::printf("transcript_layout: all passed\n");

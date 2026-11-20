@@ -2477,13 +2477,20 @@ int main(int argc, char** argv) {
       ~TargetRestore() { *slot = saved; }
     } targetRestore{&curTarget, savedTarget};
     const auto& th = Theme::current();
-    // THE LANE'S LIVE WINDOW (the parity phase 6 ✓ — the operator's probe:
-    // the lane's live body re-wraps per layout ✓ — 16 KiB is ~400 lines ✓
-    // → 7.9 ms per layout ✓ → 427 s over 54191 layouts ✓). The window
-    // is in the DATA ✓ (the text handed to the shared painter ✓) — the
-    // full text stays in the buffer ✓ (the settle renders it in full ✓).
-    constexpr std::size_t kLaneLiveTailBytes = 16 * 1024;
-    constexpr int kLaneLiveTailLines = 60;
+    // THE LANE'S LIVE BODY IS THE MAIN'S BODY (the 2026-11-19 parity fix ✓):
+    // the FULL buffer ✓ — no window ✓ — no "…[earlier text hidden]" marker ✓
+    // (the main's body never carries one ✓).
+    //
+    // WHY THE WINDOW IS GONE: it was added in the child-lane plan's Task 6
+    // optimization phase ✓ (the operator's probe: the lane's live body
+    // re-wrapped per layout ✓ — 16 KiB is ~400 lines ✓ → 7.9 ms per layout
+    // ✓ → 427 s over 54191 layouts ✓). But ONE renderer, MANY targets means
+    // the same INPUT ✓ — a window on the INPUT is a DIFFERENT input ✓ → a
+    // different OUTPUT ✓ (not 1:1 with the main ✓). It also broke the
+    // shared painter's amortization cache ✓ (the cut point moves ✓ → the
+    // body freezes or garbles ✓). The amortization is the PAINTER's job ✓
+    // (the lane's target carries its own cache ✓) → the full body costs
+    // O(new bytes) per delta ✓ — exactly like the main's ✓.
     // The lane's label: the delegated task's description (the events
     // carry it; the session id is the fallback).
     if (!ev.childDescription.empty()) lane.description = ev.childDescription;
@@ -2513,24 +2520,19 @@ int main(int argc, char** argv) {
     switch (ev.childKind) {
       case 0: {  // Reason: the child's thinking block — the MAIN's trio
         lane.reasonBuf += ev.text;
-        // THE LANE'S LIVE WINDOW (the parity phase 6 ✓): the lane's live
-        // body renders the TAIL of its stream ✓ — a rendering window over
-        // the SHARED painter ✓ (never a second renderer ✓). The full text
-        // stays in the buffer ✓ (the settle renders it in full ✓).
         // THE LANE'S THINKING IS THE MAIN'S THINKING (the parity task 3):
         // the live header, the closed blocks, the active tail, the
         // amortization cache and the segment clock ✓ — painted into the
         // LANE's target ✓ (the main's paintLiveBlocks ✓, the lane's text ✓).
+        // THE BODY IS THE MAIN'S BODY ✓ — the FULL buffer ✓ (the 2026-11-19
+        // parity fix ✓ — the window is gone ✓: the marker ✓ and the cut ✓
+        // were the lane's divergence ✓).
         if (!curTarget->live.thinkingPara)
           curTarget->live.segmentStart = std::chrono::steady_clock::now();
         {
           cpu_probe::ScopeProbe p("lane_think_render");
-          // THE FULL SEGMENT ✓ (the park settles it ✓) — the live paint
-          // gets the WINDOW ✓ (the render window ✓).
           curTarget->live.reasoning = lane.reasonBuf;
-          paintLiveBlocks(nexus::laneLiveWindow(lane.reasonBuf,
-                                                kLaneLiveTailBytes,
-                                                kLaneLiveTailLines),
+          paintLiveBlocks(nexus::laneLiveBody(lane.reasonBuf),
                           std::string());
         }
         break;
@@ -2543,18 +2545,14 @@ int main(int argc, char** argv) {
         // LANE's target ✓ (the live row is created on the first delta ✓
         // and re-rendered per delta ✓).
         // THE DECODED TEXT WINS (child_lane_text.h): the manual-envelope
-        // transport's RAW envelope never reaches the pane ✓.
+        // transport's RAW envelope never reaches the pane ✓ — and the
+        // envelope-shape check now sees the FULL stream ✓ (a windowed tail
+        // could start mid-envelope ✓ and let a raw envelope through ✓).
         {
           cpu_probe::ScopeProbe p("lane_reply_render");
           curTarget->live.reasoning = lane.reasonBuf;  // the FULL segment ✓
-          paintLiveBlocks(nexus::laneLiveWindow(lane.reasonBuf,
-                                                kLaneLiveTailBytes,
-                                                kLaneLiveTailLines),
-                          nexus::childSettledBody(
-                              std::string(),
-                              nexus::laneLiveWindow(lane.replyBuf,
-                                                    kLaneLiveTailBytes,
-                                                    kLaneLiveTailLines)));
+          paintLiveBlocks(nexus::laneLiveBody(lane.reasonBuf),
+                          nexus::childSettledBody(std::string(), lane.replyBuf));
         }
         break;
       }

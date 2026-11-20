@@ -318,42 +318,36 @@ inline StyledText buildResultBody(const std::string& toolName,
   return st;
 }
 
-/// THE LANE'S LIVE WINDOW (the 2026-11-16 parity phase 6 ✓): the lane
-/// renders the TAIL of its stream ✓ — a RENDERING WINDOW over the SHARED
-/// painter ✓ (never a second renderer ✓ — the spec §5 ✓). The window lives
-/// in the DATA ✓ (the text handed to the shared painter ✓), so the main's
-/// and the lane's rendering stay ONE code path ✓.
+/// THE LANE'S LIVE BODY — THE MAIN'S INPUT (the 2026-11-19 parity fix ✓).
 ///
-/// WHY (the operator's probe ✓): the lane's live body re-wraps per layout ✓
-/// — a 16 KiB tail is ~400 lines ✓ → 7.9 ms per layout ✓ → 427 s over
-/// 54191 layouts ✓ (the two-subagents → 45%-CPU report ✓). The window is
-/// bounded in ROWS and BYTES ✓ so a delta's render is O(window) ✓ ✓.
+/// THE CONTRACT: the lane's live body is the FULL buffer ✓ — byte-identical
+/// to the main's input ✓ (the main's body is uncapped ✓ — AGENTS.md: "FULL
+/// live markdown (no tail cap)" ✓). ONE renderer, MANY targets ✓ means the
+/// same INPUT ✓ — a window on the input is a DIFFERENT input ✓, so the
+/// output differs ✓ and the lane is no longer 1:1 with the main ✓.
 ///
-/// The cut lands on a UTF-8 boundary ✓ (a split glyph would render as
-/// garbage ✓ — the shell tool's rule ✓).
-inline std::string laneLiveWindow(const std::string& buf, std::size_t maxBytes,
-                                  int maxLines) {
-  // THE ROW BOUND ✓ (the last `maxLines` lines ✓ — the newest text ✓).
-  std::size_t start = 0;
-  if (maxLines > 0) {
-    int lines = 1;
-    for (std::size_t i = buf.size(); i > 0; --i) {
-      if (buf[i - 1] != '\n') continue;
-      if (++lines > maxLines) {
-        start = i;
-        break;
-      }
-    }
-  }
-  // THE BYTE BOUND ✓ (the last resort ✓).
-  if (buf.size() - start > maxBytes) start = buf.size() - maxBytes;
-  // NOTHING WAS CUT ✓ → the text passes through untouched ✓ (no marker ✓).
-  if (start == 0) return buf;
-  // UTF-8: back up to a lead byte ✓ (a continuation byte is 10xxxxxx ✓).
-  while (start < buf.size() &&
-         (static_cast<unsigned char>(buf[start]) & 0xC0) == 0x80)
-    ++start;
-  return "…[earlier text hidden]\n" + buf.substr(start);
+/// WHY IT WAS WINDOWED (2026-11-14, the child-lane plan's phase 6 ✓): the
+/// lane's live body re-wrapped per layout ✓ — a 16 KiB tail is ~400 lines ✓
+/// → 7.9 ms per layout ✓ → the two-subagents → 45%-CPU report ✓. The
+/// window's premise was "the window is in the DATA ✓, so the main's and the
+/// lane's rendering stay ONE code path ✓" — TRUE of the PAINTER ✓, FALSE of
+/// the OUTPUT ✓ (the painter received different bytes ✓). It also broke the
+/// shared painter's amortization cache ✓: the cache keys on a byte OFFSET
+/// into the body ✓ and assumes append-only growth ✓ ("a SHRINK is the
+/// non-append signature" ✓), so a moving cut point shifts the content under
+/// a constant length ✓ → the lane's body FREEZES (nothing re-renders ✓) or
+/// GARBLES (the delta is taken from a shifted string ✓) once the cut
+/// engages ✓.
+///
+/// The amortization is not the window's job ✓ — it is the painter's ✓ (the
+/// lane's target carries its own cache ✓ — the child-lane plan's task 6 ✓:
+/// "the lane's live state carries its own amortization cache ✓" ✓) — so the
+/// full body costs O(new bytes) per delta ✓, exactly like the main's ✓.
+///
+/// A REFERENCE, not a copy ✓ — the full body is handed over per delta ✓
+/// (a copy would be O(n) per delta ✓ — the O(n²) the window avoided ✓).
+inline const std::string& laneLiveBody(const std::string& buf) {
+  return buf;
 }
 
 }  // namespace nexus

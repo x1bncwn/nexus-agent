@@ -187,3 +187,67 @@ Verdict: **Ready to merge: YES** ✓ — Critical: NONE ✓ — Important: NONE 
 Final: minor (deferred) — 1 minor FIXED ✓ (the doc contract ✓), 1 minor
 DEFERRED ✓ (the log line ✓ — the premise was wrong ✓), 0 critical ✓,
 0 important ✓. The branch is clean ✓ — the operator's merge step ✓.
+
+## FOLLOW-UP — the lane's live body is the main's body (the 1:1 parity fix, 2026-11-19)
+
+The operator's report: "child render same as fucking parent, parent has no
+[earlier text hidden]". The lane's live body carried a
+"…[earlier text hidden]" marker ✓ — the parent NEVER does ✓.
+
+### Root cause (traced, not guessed)
+
+- `nexus::laneLiveWindow` (src/tui/transcript_layout.h) windowed the lane's
+  live body to the last 60 lines / 16 KiB ✓ and prefixed the cut with the
+  marker ✓.
+- The window was REMOVED for parity by the child-lane plan's Task 3 ✓
+  ("the lane renders the FULL body ✓ — the tail was the lane's divergence ✓")
+  and RE-ADDED by its Task 6 optimization phase ✓ ("the window is in the
+  DATA ✓, so the main's and the lane's rendering stay ONE code path ✓").
+- The premise was wrong ✓: ONE renderer, MANY targets means the same INPUT ✓ —
+  a window on the INPUT is a DIFFERENT input ✓ → a different OUTPUT ✓ → the
+  lane is NOT 1:1 with the main ✓.
+- Second defect: the shared painter's amortization cache is keyed on a byte
+  OFFSET into the body ✓ and assumes APPEND-ONLY growth ✓ ("a SHRINK is the
+  non-append signature" ✓). The window's cut point MOVES ✓ → the body
+  FREEZES (nothing re-renders ✓) or GARBLES (the delta is taken from a
+  shifted string ✓) once the cut engages ✓.
+- Third: the window broke the envelope-shape hygiene check ✓ — a windowed
+  tail can start mid-envelope ✓ and let a raw envelope through ✓
+  (src/tui/child_lane_text.h ✓).
+
+### Ruling
+
+- The window is DELETED ✓ — the lane hands the painter the FULL buffers ✓
+  (a REFERENCE ✓, not a copy ✓ — the copy would be O(n) per delta ✓ — the
+  O(n²) the window avoided ✓). The amortization is the PAINTER's job ✓ (the
+  lane's target carries its own cache ✓) → the full body costs O(new bytes)
+  per delta ✓ — exactly like the main's ✓.
+- The lane's live reasoning body and its live reply body BOTH go through the
+  seam ✓ (`nexus::laneLiveBody` ✓ — the parity contract ✓, pinned by a unit
+  test ✓).
+
+### TDD evidence
+
+- RED ✓: `nexus::laneLiveBody` did not exist ✓ → 4 compile errors ✓ ("no
+  member named 'laneLiveBody' in namespace 'nexus'" ✓).
+- GREEN ✓: tests/test_transcript_layout.cpp section 6 now pins the contract
+  ✓ — the FULL buffer passes through untouched ✓, no marker ✓, append-only ✓.
+
+### The live before/after proof (the fake server's `sublanenative` mode ✓)
+
+The rig: scripts/loadtest/fake_sse_server.py's new `sublanenative` mode ✓
+(native transport ✓ — config.native.json ✓ — so the child's reply is PROSE ✓
+and the lane's live row shows it ✓; the child's reply is 120 short lines ✓
+→ over the window's 60-line cap ✓).
+
+- BEFORE (the windowed build ✓): the lane's live body starts with
+  `● …[earlier text hidden]` ✓ and line 000 is CUT ✓ (capture:
+  /tmp/opencode/parity-BEFORE-proof.txt ✓).
+- AFTER (the fix ✓): 120 captures over the live stream ✓ — the marker NEVER
+  appears ✓; the body's head is `Child parity line 000: full body, no cut` ✓
+  and its tail is `CHILD-PARITY-TAIL-END` ✓ (capture:
+  /tmp/opencode/parity-AFTER-proof.txt ✓).
+- The same rig surfaced the SECOND bundle's scroll defect ✓: the lane's
+  PageUp does not move the view ✓ — `scrollBy` clamps against the MAIN's
+  `content_height` ✓ (not the lane's ✓) → the lane's offset is clamped to 0 ✓.
+  That is one of the operator's reported bugs ✓ (the bundle ✓).
