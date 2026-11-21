@@ -322,6 +322,13 @@ add_executable(test_lane_keys EXCLUDE_FROM_ALL test_lane_keys.cpp)
 target_include_directories(test_lane_keys PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME lane_keys COMMAND test_lane_keys)
 
+# The context gauge's text + percentage (the focused view's occupancy — the
+# main's own numbers or the focused child lane's). Pure formatting — no
+# terminal.
+add_executable(test_child_usage EXCLUDE_FROM_ALL test_child_usage.cpp)
+target_include_directories(test_child_usage PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME child_usage COMMAND test_child_usage)
+
 # Skill registry (qt-irc-test port): frontmatter parsing, normalization,
 # autoload gating, catalog/body two-phase. Temp-dir scratch files only.
 add_executable(test_skill_manager EXCLUDE_FROM_ALL test_skill_manager.cpp
@@ -477,7 +484,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
-  test_vt_parser_alt test_lane_keys
+  test_vt_parser_alt test_lane_keys test_child_usage
   test_job_registry test_subagent test_mb_part test_transcript_buffer
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe
   test_settle_route test_session_fold test_job_notice test_session_registry

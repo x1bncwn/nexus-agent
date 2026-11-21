@@ -36,6 +36,7 @@ using nexus::PaintLiveState;
 using nexus::ThinkBlock;
 #include "tui/lane_nav.h"
 #include "tui/lane_keys.h"
+#include "tui/context_gauge.h"
 #include "tui/child_lane_text.h"
 #include "tui/status_fit.h"
 
@@ -1010,8 +1011,18 @@ int main(int argc, char** argv) {
     std::shared_ptr<Paragraph> mainRowBody;
     bool hasMainRow = false;
     bool settled = false;
+    /// THE LANE'S OWN USAGE (the per-child gauge ✓ — the 2026-11-20 lane
+    /// view): the child's counters + its resolved window ✓ (TYPED ✓ — they
+    /// ride the structured usage channel ✓ — never parsed out of prose ✓).
+    /// The FOCUSED lane's numbers are what the status bar paints ✓.
+    nexus::LlamaClient::UsageTotals usage;
   };
   std::map<std::string, ChildLane> childLanes;
+  /// The usage snapshots that arrived BEFORE their lane existed (a child
+  /// that speaks only through tool calls can report usage first ✓). The
+  /// snapshot is applied when the lane is CREATED ✓ — no phantom lane in
+  /// the picker ✓ and no dropped usage ✓.
+  std::map<std::string, nexus::LlamaClient::UsageTotals> pendingUsage;
   /// The active lane's follow flag: the main lane's followTail, or the
   /// focused child's own flag (each lane follows its OWN tail — a focus
   /// swap never moves the other lane's cursor).
@@ -1577,7 +1588,8 @@ int main(int argc, char** argv) {
   };
 
     auto setStatus = [&status, &cfg, &spinPos, &kBrailleFrames, &busyNow,
-                    &agent, &liveTitle, &laneBusyState](bool busy, bool tickSpinner) {
+                    &agent, &liveTitle, &laneBusyState, &focusedSession,
+                    &childLanes](bool busy, bool tickSpinner) {
     auto& th = Theme::current();
     busyNow.store(busy);
     // THE LANE-AWARE SPINNER ✓ (2026-11-14): a focused lane's OWN state
@@ -1626,42 +1638,31 @@ int main(int argc, char** argv) {
     // real window occupancy: grows monotonically within a turn, DROPS on
     // compaction. Compact form only: "44.5K/1M 22%" — in/out breakdown lives
     // in logs, not chrome. Window unresolved (0) shows "?" instead of a fake %.
-    auto u = agent.usageTotals();
-    // Compact token counter: one decimal, no trailing ".0", no fp garbage
-    // (21.500000K → 21.5K). Rounds to nearest 0.1K. 1M+ → "1.5M".
-    auto pretty = [](long long n) {
-      if (n >= 1000000) {
-        char buf[24];
-        std::snprintf(buf, sizeof(buf), "%.1fM", n / 1000000.0);
-        std::string s = buf;
-        auto dot = s.find('.');
-        if (s.substr(dot) == ".0M") s = s.substr(0, dot) + "M";
-        return s;
+    //
+    // THE FOCUSED VIEW'S OWN NUMBERS (the 2026-11-20 lane view): a focused
+    // CHILD LANE shows ITS occupancy + ITS window ✓ (the lane's structured
+    // usage snapshot ✓ — never the parent's ✓).
+    long long used = 0;
+    long long maxTok = 0;
+    if (!focusedSession.empty()) {
+      auto laneIt = childLanes.find(focusedSession);
+      if (laneIt != childLanes.end()) {
+        used = laneIt->second.usage.peakWindowTokens;
+        maxTok = laneIt->second.usage.maxContextTokens;
       }
-      if (n < 1000) return std::to_string(n);
-      double k = n / 1000.0;
-      char buf[24];
-      std::snprintf(buf, sizeof(buf), "%.1fK", k);
-      std::string s = buf;
-      auto dot = s.find('.');
-      if (s.substr(dot) == ".0K") s = s.substr(0, dot) + "K";
-      return s;
-    };
+    } else {
+      auto u = agent.usageTotals();
+      used = u.peakWindowTokens;
+      maxTok = agent.maxContextTokens();
+    }
     // Monotonic occupancy: providers re-tokenize the same history
     // differently (glm vs kimi vs deepseek), so the raw per-request count
     // could DROP after a model switch and read like lost context. The
     // gauge shows the session PEAK and only ever falls at compaction /
     // model change / session switch (which reset the peak).
-    const long long used = u.peakWindowTokens;
-    long long maxTok = agent.maxContextTokens();
-    int pct = maxTok > 0 ? (int)(used * 100 / maxTok) : 0;
-    if (pct > 99) pct = 99;
-    char ctx[96];
-    if (maxTok > 0)
-      std::snprintf(ctx, sizeof(ctx), " %s/%s %d%% ", pretty(used).c_str(),
-                    pretty(maxTok).c_str(), pct);
-    else
-      std::snprintf(ctx, sizeof(ctx), " %s/? ", pretty(used).c_str());
+    const nexus::ContextGauge gaugeText =
+        nexus::formatContextGauge(used, maxTok);
+    const int pct = gaugeText.percent;
     // Context gauge color-codes the pressure level: green (roomy) → amber
     // (creeping up) → red (near the window). The gradient is the one
     // non-accent use of color in the bar, reserved for genuine risk signal.
@@ -1673,7 +1674,7 @@ int main(int argc, char** argv) {
     if (pct < 80) gauge = Color((gauge.r + th.foreground.r) / 2,
                                 (gauge.g + th.foreground.g) / 2,
                                 (gauge.b + th.foreground.b) / 2);
-    status->sections[3].styled_content = StyledText().colored(ctx, gauge);
+    status->sections[3].styled_content = StyledText().colored(gaugeText.text, gauge);
 
     // [5] is owned by beforeRender: the hint teaches ctrl+x ONLY while child
     // lanes exist (the plan's "hint beside the ↓ N subagents segment"), and
@@ -2454,6 +2455,14 @@ int main(int argc, char** argv) {
         };
     auto ins = childLanes.emplace(session, std::move(lane));
     ChildLane& created = ins.first->second;
+    // THE BUFFERED USAGE (the snapshot that arrived before the lane ✓):
+    // apply it now ✓ — the gauge fills in from the child's FIRST request ✓
+    // (no phantom lane was created for it ✓).
+    auto pending = pendingUsage.find(session);
+    if (pending != pendingUsage.end()) {
+      created.usage = pending->second;
+      pendingUsage.erase(pending);
+    }
     // THE LANE'S VIEW STORES (the lane's own offset + follow ✓ — the
     // result toggle anchors against the OWNER's ✓).
     created.target.scrollOffset = &created.scrollOffset;
@@ -3131,8 +3140,7 @@ int main(int argc, char** argv) {
               &queuedPrompts, &renderToolEvent, &addAgentRow,
               &collapseThinking, &miniTheme,
               &reflectFocus, &lastFocused,
-              &childPaint, &childLanes,
-              
+              &childPaint, &childLanes, &pendingUsage,
               ev]() {
       switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
@@ -3230,6 +3238,32 @@ int main(int argc, char** argv) {
         case agent::AgentEvent::ChildActivity:
           childPaint(ev);
           break;
+        case agent::AgentEvent::ChildUsage: {
+          // THE PER-CHILD USAGE (the lane's own gauge ✓ — the 2026-11-20
+          // lane view).
+          //
+          // THE UI THREAD ✓: this case lives INSIDE the sink's
+          // `app.post(...)` (the sink fires on the WORKER thread ✓ and
+          // this switch runs on the UI thread ✓ — AGENTS.md's marshal
+          // contract ✓), so the lane map and the gauge are touched on the
+          // UI thread ✓ — no second post is needed ✓ (and a second post
+          // would only add a frame of lag ✓).
+          auto it = childLanes.find(ev.childSession);
+          if (it != childLanes.end()) {
+            it->second.usage = ev.childUsage;
+            // THE GAUGE REFRESHES ✓: the focused lane's occupancy changed ✓
+            // — the 250 ms tick only refreshes the bar while something is
+            // RUNNING ✓, so a settled child's last snapshot would sit
+            // unpainted until the next unrelated event ✓.
+            setStatus(busyNow.load(), /*tickSpinner=*/false);
+            break;
+          }
+          // NO LANE YET ✓: buffer the snapshot ✓ (the lane is created by
+          // the child's first ACTIVITY ✓ — a usage event must not create
+          // a phantom lane in the picker ✓).
+          pendingUsage[ev.childSession] = ev.childUsage;
+          break;
+        }
         case agent::AgentEvent::ChildPermissionPending: {
           // The blocked command turns the WARNING color (the 2026-10-28
           // opencode port): the child's call is waiting for the

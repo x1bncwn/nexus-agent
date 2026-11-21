@@ -606,6 +606,33 @@ void LlamaClient::setInfoSink(InfoSink sink) {
   infoSink_ = std::move(sink);
 }
 
+void LlamaClient::setUsageSink(UsageSink sink) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  usageSink_ = std::move(sink);
+}
+
+/// Publish the counters to the usage sink (the per-child usage channel).
+///
+/// The snapshot is taken UNDER the lock ✓ and the sink is called AFTER the
+/// lock is released ✓ — a callback under `mutex_` would deadlock ✓ (the
+/// sink's path calls back into the client).
+///
+/// The window rides with the counters ✓ (the member read, INSIDE the lock
+/// scope ✓ — `getMaxContextTokens()` takes `mutex_` itself and would
+/// deadlock here ✓).
+void LlamaClient::publishUsage_() {
+  UsageSink sink;
+  UsageTotals snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sink = usageSink_;
+    if (!sink) return;
+    snapshot = usageTotals_;
+    snapshot.maxContextTokens = config_.maxContextTokens;
+  }
+  sink(snapshot);
+}
+
 void LlamaClient::steer(const std::string& text) {
   steer(text, /*notice=*/false);
 }
@@ -1845,42 +1872,48 @@ void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
   // per-turn growth; subtracting the cache hit keeps the status-bar context
   // gauge from running away as the model re-reads a growing history.
   const TokenAccounting acct = accountUsage(usage);
-  std::lock_guard<std::mutex> lock(mutex_);
-  // THE MEASURED PROMPT BASELINE (2026-10-31): the provider's own prompt
-  // count, anchored to the newest history row this request shipped. The
-  // next turn's compaction floor is this count + the rows appended since
-  // (the chars/4 estimate alone under-counts dense text by ~28%).
-  // The anchor must be a REAL row (row ids start at 1): an anchor of 0
-  // stored a measurement whose floor counted the whole history on top of
-  // the provider's count (the audit's finding, 2026-11-12).
-  if (in > 0 && anchorRowId > 0 && !sessionId.empty()) {
-    promptMeasurement_.promptTokens = in;
-    promptMeasurement_.anchorRowId = anchorRowId;
-    promptMeasurement_.sessionId = sessionId;
-    promptMeasurement_.model = model;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // THE MEASURED PROMPT BASELINE (2026-10-31): the provider's own prompt
+    // count, anchored to the newest history row this request shipped. The
+    // next turn's compaction floor is this count + the rows appended since
+    // (the chars/4 estimate alone under-counts dense text by ~28%).
+    // The anchor must be a REAL row (row ids start at 1): an anchor of 0
+    // stored a measurement whose floor counted the whole history on top of
+    // the provider's count (the audit's finding, 2026-11-12).
+    if (in > 0 && anchorRowId > 0 && !sessionId.empty()) {
+      promptMeasurement_.promptTokens = in;
+      promptMeasurement_.anchorRowId = anchorRowId;
+      promptMeasurement_.sessionId = sessionId;
+      promptMeasurement_.model = model;
+    }
+    usageTotals_.lastInputTokens = acct.uncachedInput;
+    usageTotals_.lastOutputTokens = out;
+    usageTotals_.lastCacheReadTokens = acct.cacheRead;
+    usageTotals_.inputTokens += acct.uncachedInput;
+    usageTotals_.outputTokens += out;
+    const long long window = usageTotals_.lastInputTokens +
+                             usageTotals_.lastCacheReadTokens;
+    if (window > usageTotals_.peakWindowTokens)
+      usageTotals_.peakWindowTokens = window;
+    if (rateLimiter_) {
+      LLMRateLimiter::TokenUsage tokenUsage;
+      tokenUsage.inputTokens = in;  // rate limiter still bills the full prompt
+      tokenUsage.outputTokens = out;
+      tokenUsage.cacheReadTokens = acct.cacheRead;
+      rateLimiter_->recordUsage(tokenUsage);
+    }
+    // Persist a per-session snapshot (agent_memory KV, session-scoped) so a
+    // restarted/resumed session's gauge shows the last-known real occupancy
+    // instead of 0 — see seedUsageTotals() and agent.cpp setSession().
+    // NOTE: we hold mutex_ here, but ContextManager has its own lock and never
+    // calls back into LlamaClient, so no deadlock cycle.
+    persistUsageSnapshot(currentSessionId_);
   }
-  usageTotals_.lastInputTokens = acct.uncachedInput;
-  usageTotals_.lastOutputTokens = out;
-  usageTotals_.lastCacheReadTokens = acct.cacheRead;
-  usageTotals_.inputTokens += acct.uncachedInput;
-  usageTotals_.outputTokens += out;
-  const long long window = usageTotals_.lastInputTokens +
-                           usageTotals_.lastCacheReadTokens;
-  if (window > usageTotals_.peakWindowTokens)
-    usageTotals_.peakWindowTokens = window;
-  if (rateLimiter_) {
-    LLMRateLimiter::TokenUsage tokenUsage;
-    tokenUsage.inputTokens = in;  // rate limiter still bills the full prompt
-    tokenUsage.outputTokens = out;
-    tokenUsage.cacheReadTokens = acct.cacheRead;
-    rateLimiter_->recordUsage(tokenUsage);
-  }
-  // Persist a per-session snapshot (agent_memory KV, session-scoped) so a
-  // restarted/resumed session's gauge shows the last-known real occupancy
-  // instead of 0 — see seedUsageTotals() and agent.cpp setSession().
-  // NOTE: we hold mutex_ here, but ContextManager has its own lock and never
-  // calls back into LlamaClient, so no deadlock cycle.
-  persistUsageSnapshot(currentSessionId_);
+  // THE USAGE PUBLISH (outside the lock scope ✓ — the sink's callback
+  // must never run under mutex_ ✓): the per-child usage channel ✓ (the
+  // lane's gauge reads its own snapshot ✓).
+  publishUsage_();
 }
 
 /// THE USAGE SNAPSHOT PERSISTENCE (the gauge's durable twin ✓).
@@ -3172,7 +3205,10 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     // ✓).
     persistUsageSnapshot(sessionId);
   }
-
+  // THE USAGE PUBLISH (outside the lock scope ✓): the compaction LOWERED
+  // the peak ✓ — the lane's gauge must drop with it ✓ (otherwise the lane
+  // would keep showing the pre-compaction occupancy ✓).
+  publishUsage_();
   // THE REBUILD lives in the REQUEST path ✓ (compactIfNeeded ✓): the
   // forced path (/compact ✓) has no request to rebuild ✓ — the next
   // request reads the new surface from the log ✓ ✓.

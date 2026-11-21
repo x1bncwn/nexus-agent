@@ -512,6 +512,25 @@ std::unique_ptr<LlamaClient> beginChild(
     wireChildToolEvents(*client, childSession, req.description,
                         req.background, childSink, forwarder);
   }
+  // THE PER-CHILD USAGE CHANNEL ✓ (2026-11-20): the child's own counters
+  // ride the lane's event stream ✓ (TYPED ✓ — never parsed out of prose ✓)
+  // so the focused lane's gauge shows the CHILD's occupancy ✓.
+  //
+  // The sink fires on the child's worker thread ✓ — the same thread as the
+  // child's tool events ✓ — and the UI marshals it onto the UI thread ✓.
+  if (childSink) {
+    client->setUsageSink(
+        [childSink, childSession, description = req.description,
+         background = req.background](const LlamaClient::UsageTotals& usage) {
+          SubagentRunner::ChildEvent ce;
+          ce.kind = SubagentRunner::ChildEvent::Kind::Usage;
+          ce.childSession = childSession;
+          ce.description = description;
+          ce.background = background;
+          ce.usage = usage;
+          childSink(ce);
+        });
+  }
   if (!client->beginTurn(req.prompt)) {
     if (error) *error = "child turn could not begin";
     return nullptr;

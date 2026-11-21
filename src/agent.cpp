@@ -641,6 +641,19 @@ void Agent::forwardToolEvent(const nexus::LlamaClient::ToolEvent& te) {
 void Agent::forwardChildEvent(
     const nexus::SubagentRunner::ChildEvent& ce) {
   if (!sink_) return;
+  // THE USAGE EVENT (the per-child gauge's channel ✓): its OWN event type
+  // ✓ (not an overloaded ChildActivity kind ✓ — the contract stays
+  // explicit ✓) and TYPED payload ✓ (never parsed out of prose ✓).
+  if (ce.kind == nexus::SubagentRunner::ChildEvent::Kind::Usage) {
+    AgentEvent ev;
+    ev.type = AgentEvent::ChildUsage;
+    ev.childSession = ce.childSession;
+    ev.childDescription = ce.description;
+    ev.childBackground = ce.background;
+    ev.childUsage = ce.usage;
+    sink_(ev);
+    return;
+  }
   AgentEvent ev;
   ev.type = AgentEvent::ChildActivity;
   ev.childSession = ce.childSession;

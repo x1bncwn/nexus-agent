@@ -65,6 +65,11 @@ struct AgentEvent {
     /// The pending child permission resolved (allowed/denied/cancelled) —
     /// the lane clears the tint.
     ChildPermissionResolved,
+    /// A CHILD's usage counters (the per-child gauge's data ✓ — the
+    /// 2026-11-20 lane view): the child's OWN occupancy + its resolved
+    /// window ✓. TYPED ✓ (never parsed out of prose ✓). The child's
+    /// session rides `childSession` ✓.
+    ChildUsage,
     /// A BACKGROUND JOB settled (the job registry's settle sink ✓): the
     /// transcript flips the launch row to "background job <id> — <status>"
     /// ✓ (the completion stays attached to its own job ✓ — the live report:
@@ -92,6 +97,9 @@ struct AgentEvent {
   /// "↳ subagent(desc) — running" affordance row for those.
   bool childBackground = false;
   int childKind = -1;
+  /// ChildUsage: the child's own usage counters (the per-child gauge's
+  /// data ✓ — the focused lane's occupancy + its resolved window ✓).
+  nexus::LlamaClient::UsageTotals childUsage;
   /// JobSettled: the job's id ("shell-1") + its status ("completed") + the
   /// reason ("exit code: 0") ✓ — the EVENT's data ✓ (never parsed out of
   /// prose ✓).

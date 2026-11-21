@@ -400,7 +400,22 @@ public:
     // explicit resets) — providers re-tokenize the same history
     // differently, and a raw per-request drop reads as lost context.
     long long peakWindowTokens = 0;
+    // The RESOLVED context window (the provider pool's floor, the config's
+    // explicit value, or the catalog's — 0 = unresolved). The gauge's
+    // denominator; the window rides with the counters so a CHILD's usage
+    // snapshot carries its own denominator (a lane's gauge must not borrow
+    // the parent's window).
+    long long maxContextTokens = 0;
   };
+  /// The usage sink: called with a SNAPSHOT of the counters after every
+  /// request that reported usage (and after every compaction, so the gauge
+  /// drops with it).
+  ///
+  /// It fires on the WORKER thread, OUTSIDE `mutex_` — a callback under the
+  /// lock would deadlock (the sink's own path may call back into the
+  /// client).
+  using UsageSink = std::function<void(const UsageTotals&)>;
+  void setUsageSink(UsageSink sink);
   UsageTotals usageTotals() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return usageTotals_;
@@ -596,6 +611,7 @@ private:
   StreamSink streamSink_;
   ToolEventSink toolEventSink_;
   InfoSink infoSink_;
+  UsageSink usageSink_;
   JobPumpHook jobPump_;
   JobFdsHook jobFdsHook_;
   JobDeadlineHook jobDeadlineHook_;
@@ -676,6 +692,17 @@ private:
   ///
   /// THE CALLER HOLDS mutex_ ✓ (a nested lock would deadlock ✓).
   void persistUsageSnapshot(const std::string& sessionId);
+
+  /// Publish the counters to the usage sink (the per-child usage channel).
+  ///
+  /// The snapshot is taken UNDER the lock ✓ (the counters and the resolved
+  /// window are consistent ✓) and the sink is called AFTER the lock is
+  /// released ✓ — a callback under `mutex_` would deadlock ✓.
+  ///
+  /// The window is read as the member `config_.maxContextTokens` INSIDE the
+  /// lock scope ✓ — NOT through `getMaxContextTokens()` ✓ (that accessor
+  /// takes `mutex_` itself and `std::mutex` is not recursive ✓).
+  void publishUsage_();
 
   // The compaction trigger's occupancy floor for this session: the
   // provider's measured prompt count + the rows appended since the

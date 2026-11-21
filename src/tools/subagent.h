@@ -118,7 +118,7 @@ class SubagentRunner {
   /// thread inside the parent's subagent tool call — the UI marshals
   /// via App::post.
   struct ChildEvent {
-    enum class Kind { Reason, Text, ToolStart, ToolEnd, Settled };
+    enum class Kind { Reason, Text, ToolStart, ToolEnd, Settled, Usage };
     Kind kind = Kind::Reason;
     std::string childSession;  ///< the "<parent>-sub-<seq>" session id
     std::string description;   ///< the delegated task's description
@@ -126,6 +126,10 @@ class SubagentRunner {
                                ///< turn closed; it settles as a notice)
     std::string text;          ///< Reason/Text deltas; the settle body
     LlamaClient::ToolEvent tool;  ///< ToolStart/ToolEnd payloads
+    /// The child's own usage counters (Kind::Usage only) — the per-child
+    /// gauge's data. TYPED (never parsed out of prose ✓): the child's
+    /// `LlamaClient` publishes them through its usage sink ✓.
+    LlamaClient::UsageTotals usage;
   };
   /// The child's PERMISSION requests ride the PARENT's channel (opencode's
   /// contract, the operator's ruling 2026-10-28): the operator is asked in

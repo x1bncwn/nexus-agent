@@ -83,12 +83,16 @@ an explicit live check in Task 6):
    move, and the lane's block must not toggle the parent's). (Task 5: the
    owner-resolution contract; Task 6: the live check.)
 6. **A usage event arriving on the worker thread** — the child's snapshot
-   and the lane map are **UI-thread state**: the handler marshals through
-   `app.post` (capturing the snapshot **by value**), so the gauge is never
-   read while the UI thread mutates the lane. The pre-existing
-   off-thread cases (`ChildActivity`, `ToolCallStart/End`, `JobSettled`,
-   `AskQuestion`) are a **known follow-up**, recorded in the ledger.
-   (Task 3: the marshalling step; Task 6: the ledger entry.)
+   and the lane map are **UI-thread state**. The sink's event switch runs
+   **inside the sink's own `app.post`** (`src/main.cpp` ~3136), so the
+   `ChildUsage` case is already on the UI thread — the gauge is never read
+   while the UI thread mutates the lane. **CORRECTION (verified during
+   Task 3, 2026-11-20): this plan originally claimed a pre-existing
+   off-thread defect in `ChildActivity` / `ToolCallStart` / `ToolCallEnd` /
+   `JobSettled` / `AskQuestion` — that reading was WRONG: those cases sit
+   in the same posted switch and are on the UI thread too.** There is no
+   defect to report. (Task 3: the marshal verification; Task 6: the
+   ledger correction.)
 
 ---
 
@@ -558,25 +562,20 @@ struct, not two). The spec's shape and every field are preserved.
     `agent.maxContextTokens()`). Paint it through
     `formatContextGauge(...)` (the text and the percent) and keep today's
     color rule.
-  - **The handler must run on the UI thread — marshal it with
-    `app.post`.** The `AgentEvent` sink fires on the **worker** thread
-    (AGENTS.md: "the sink is invoked on the worker thread — recipients
-    must marshal onto the UI thread (`cpptui::App::post`)"). The new
-    `ChildUsage` case therefore wraps its body in `app.post([...]{ ... })`
-    — the same shape as the `ReasonChunk`/`TextChunk` case (~3100). The
-    captured state is **by value** (the `UsageTotals` snapshot + the
-    child's session id) so the posted closure owns its data; the lane map
-    and the gauge are touched **only** on the UI thread.
-  - **A PRE-EXISTING off-thread defect (found while planning, 2026-11-20)
-    — REPORT it, do NOT silently widen this bundle:** the `ChildActivity`
-    (→ `childPaint`, ~2465), `ToolCallStart`/`ToolCallEnd`,
-    `JobSettled` and `AskQuestion` cases mutate widgets **directly** from
-    the worker thread (no `app.post`) — a violation of the documented
-    "UI-thread only" contract for `ChildLane`/`PaintLiveState`. The new
-    code must not copy that pattern; the pre-existing cases are recorded
-    in the ledger (Task 6) as a **follow-up for the operator** (fixing
-    them touches the parent's live paint paths and needs its own
-    RED-first pass).
+  - **The handler must run on the UI thread — and it ALREADY does.** The
+    `AgentEvent` sink fires on the **worker** thread (AGENTS.md: "the sink
+    is invoked on the worker thread — recipients must marshal onto the UI
+    thread (`cpptui::App::post`)"), and the sink's event switch lives
+    **inside the sink's own `app.post`** (`src/main.cpp` ~3136): the outer
+    sink lambda posts the whole switch, so every case — `ReplyChunk`,
+    `ToolCallStart`/`ToolCallEnd`, `JobSettled`, `ChildActivity`,
+    `AskQuestion`, `BusyChanged` — runs on the **UI thread**. The new
+    `ChildUsage` case therefore touches the lane map **directly**, inside
+    that switch: a SECOND `app.post` would be redundant (and would add a
+    frame of lag). **CORRECTION (verified during Task 3, 2026-11-20):
+    this step originally required a nested `app.post` and reported a
+    pre-existing off-thread defect in the sibling cases — both readings
+    were WRONG; there is no off-thread defect to report.**
 
 - [ ] **Step 9: Build the app** — `cmake --build build-fix --target nexus-agent`
   Expected: compiles clean.
@@ -911,14 +910,15 @@ struct, not two). The spec's shape and every field are preserved.
   and the operator's two rulings (the re-vendor after the live test; the
   `Input`'s history next bundle).
 
-  It also records the **pre-existing off-thread defect** this bundle found
-  but did not fix: the `ChildActivity` (→ `childPaint`), `ToolCallStart`/
-  `ToolCallEnd`, `JobSettled` and `AskQuestion` cases mutate widgets from
-  the **worker** thread (no `app.post`) — a violation of the documented
-  "UI-thread only" contract for `ChildLane`/`PaintLiveState`. The bundle's
-  own new code (`ChildUsage`) marshals correctly; the older cases are a
-  **follow-up for the operator** (they touch the parent's live paint paths
-  and need their own RED-first pass).
+  It also records the **CORRECTION** of this plan's planning-time finding:
+  the plan claimed a pre-existing off-thread widget mutation (the
+  `ChildActivity` → `childPaint`, `ToolCallStart`/`ToolCallEnd`,
+  `JobSettled` and `AskQuestion` cases mutating widgets from the worker
+  thread without `app.post`). **Verified during Task 3: that reading was
+  WRONG** — the sink's event switch is posted as a whole
+  (`src/main.cpp` ~3136), so every one of those cases runs on the **UI
+  thread**. There is no defect to report and nothing to defer: the
+  operator's "report, do not fix" ruling has no subject.
 
 - [ ] **Step 5: Run the canonical gate and commit**
 
