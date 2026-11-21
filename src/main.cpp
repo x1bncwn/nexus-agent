@@ -37,6 +37,7 @@ using nexus::ThinkBlock;
 #include "tui/lane_nav.h"
 #include "tui/lane_keys.h"
 #include "tui/context_gauge.h"
+#include "tui/viewport_geometry.h"
 #include "tui/child_lane_text.h"
 #include "tui/status_fit.h"
 
@@ -665,19 +666,47 @@ class TailScroll : public ScrollableVertical {
       // the tree's geometry is stale under the buffer path (a stale-
       // positioned child could consume presses meant for empty space).
       if (!e.mouse_wheel()) return mbufConsumed;
-      // WHEEL = manual scroll: break tail-follow on ANY wheel-up (the
-      // live report: "have to PageUp before wheel works after turn
-      // close" — the position re-derivation in paintLiveBlocks is
-      // delta-driven and dead after BusyChanged "0"). Wheel-down within
-      // 1 row of the tail = explicit re-arm (the bottom-release gesture).
-      if (e.mouse_wheel()) {
-        if (e.mouse_wheel_up()) {
+      // THE WHEEL MOVES THE ACTIVE VIEW (the 2026-11-20 lane view).
+      //
+      // THE BUG THIS FIXES: the wheel used to fall through to
+      // `ScrollableVertical::on_event`, which writes the BASE class's own
+      // `scroll_offset` — the MAIN's offset. With a child lane focused the
+      // wheel scrolled the main's HIDDEN offset and the lane did not move
+      // at all (the lane's own offset was untouched).
+      //
+      // The new offset is computed from the ACTIVE view's own offset and
+      // clamped to the PIN target (the same target the pin uses — the
+      // library's own clamp stopped one row short, which showed up as a
+      // one-row snap when the user scrolled to the bottom).
+      //
+      // The base class must NEVER see a wheel event here (it would write
+      // its own offset behind our back) — so the wheel is handled here and
+      // never delegated.
+      const bool wheelUp = e.mouse_wheel_up();
+      const bool overTranscript = (e.x >= x && e.x < x + width &&
+                                   e.y >= y && e.y < y + height);
+      if (overTranscript) {
+        const int next = nexus::wheelOffset(activeOffset(), wheelUp ? -1 : 1,
+                                            content_height, height);
+        if (next != activeOffset()) {
+          activeOffset() = next;
+          // WHEEL = manual scroll: break tail-follow (the live report:
+          // "have to PageUp before wheel works after turn close" — the
+          // position re-derivation is delta-driven and dead after
+          // BusyChanged "0").
           on_manual_scroll();
-        } else if (e.mouse_wheel_down() &&
-                   activeOffset() >= tailOffset() - 1) {
-          on_rearm();
+          return true;  // consumed here — the base must not touch its offset
         }
       }
+      // NO MOVEMENT (already at the top / at the tail): today's side
+      // effects survive — a wheel-up breaks the follow, and a wheel-down
+      // within 1 row of the tail is the explicit bottom-release gesture.
+      if (wheelUp) {
+        on_manual_scroll();
+      } else if (activeOffset() >= tailOffset() - 1) {
+        on_rearm();
+      }
+      return false;
     }
     return ScrollableVertical::on_event(e);
   }
@@ -688,11 +717,10 @@ class TailScroll : public ScrollableVertical {
   // the callback-time pin can never disagree (two different formulas
   // toggling the offset by ±1 every frame was the scroll bounce).
   int tailOffset() const {
-    if (height <= 0 || content_height <= height) return 0;
-    // +1: the content's last row sits ONE row above the input line (the
-    // operator's 2026-10-18 ruling — the legacy +2 read as too much
-    // padding under the reply).
-    return content_height - height + 1;
+    // THE ONE PIN TARGET (the pure arithmetic: src/tui/viewport_geometry.h
+    // ✓ — unit-pinned ✓): the pin, the clamp, the drag and the wheel all
+    // read it, so they can never disagree by a row (the scroll bounce).
+    return nexus::tailOffsetFor(content_height, height);
   }
   void pinTail() {
     if (follow() && height > 0) {
@@ -3504,14 +3532,25 @@ int main(int argc, char** argv) {
     // empty bottom": everything vanishes, resize can't save it while
     // the stale pin keeps re-arming). Clamp against the fresh child
     // sum; the layout-time pin then lands inside real content.
+    //
+    // THE VIEW'S OWN STORE (the 2026-11-20 lane view): the toggle rebuilds
+    // EVERY target's parked blocks, so EVERY view's content shrank — each
+    // view's offset must be clamped against ITS OWN rows. The old code
+    // clamped the MAIN's offset even when a lane was focused (the lane's
+    // viewport stranded past its own content end).
     {
-      const auto& kids = curTarget->rows;
-      int content = 0;
-      for (const auto& ch : kids)
-        content += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
-      const int maxScroll = std::max(0, content - transcript->height);
-      if (transcript->scroll_offset > maxScroll)
-        transcript->scroll_offset = maxScroll;
+      auto clampView = [&](PaintTarget* T, int& offset) {
+        if (!T) return;
+        int content = 0;
+        for (const auto& ch : T->rows)
+          content += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
+        // THE PIN TARGET (the pure arithmetic ✓): the same target the pin
+        // uses — the old clamp stopped one row short (a visible snap).
+        offset = nexus::clampOffset(offset, content, transcript->height);
+      };
+      clampView(&mainTarget, transcript->scroll_offset);
+      for (auto& [laneSession, lane] : childLanes)
+        clampView(&lane.target, lane.scrollOffset);
     }
     // The LIVE segment follows the new mode immediately (header-only vs
     // header+tail) instead of waiting for the next reasoning delta. Mark
@@ -4226,8 +4265,6 @@ int main(int argc, char** argv) {
       return;
     }
     if (delta == 0) return;
-    int maxScroll =
-        std::max(0, transcript->content_height - transcript->height);
     // The ACTIVE lane's follow breaks (each lane follows its own tail).
     if (focusedSession.empty()) {
       followTail = false;
@@ -4235,10 +4272,12 @@ int main(int argc, char** argv) {
       auto it = childLanes.find(focusedSession);
       if (it != childLanes.end()) it->second.follow = false;
     }
-    transcript->activeOffset() += delta;
-    if (transcript->activeOffset() > maxScroll)
-      transcript->activeOffset() = maxScroll;
-    if (transcript->activeOffset() < 0) transcript->activeOffset() = 0;
+    // THE CLAMP IS THE PIN TARGET (the pure arithmetic ✓): the old clamp
+    // (`content_height - height`) stopped ONE row short of the pin — the
+    // user scrolled to the bottom and the viewport snapped back a row.
+    transcript->activeOffset() = nexus::clampOffset(
+        transcript->activeOffset() + delta, transcript->content_height,
+        transcript->height);
   };
   /// THE ARROW NAVIGATION (opencode parity, 2026-11-14 — the operator's
   /// ruling):
