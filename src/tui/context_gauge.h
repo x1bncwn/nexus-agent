@@ -37,6 +37,13 @@ inline std::string prettyTokens(long long n) {
   return s;
 }
 
+/// The gauge's numbers for one view: its occupancy (the peak prompt
+/// tokens) and its resolved window (0 = unresolved).
+struct GaugeNumbers {
+  long long used = 0;
+  long long maxContextTokens = 0;
+};
+
 /// The context gauge's text + percentage.
 ///
 /// `used` is the FOCUSED VIEW's occupancy (the main's peak, or the focused
@@ -48,14 +55,35 @@ inline ContextGauge formatContextGauge(long long used,
   int pct = maxContextTokens > 0 ? (int)(used * 100 / maxContextTokens) : 0;
   if (pct > 99) pct = 99;
   char ctx[96];
+  // The LEADING space keeps the gauge one cell off its "│" separator; the
+  // TRAILING space is GONE (the operator's 2026-11-21 ruling: the gauge
+  // sits as far right as it can go — flush against its separator — and the
+  // dead pad cell pushed the whole right cluster one cell left).
   if (maxContextTokens > 0)
-    std::snprintf(ctx, sizeof(ctx), " %s/%s %d%% ", prettyTokens(used).c_str(),
+    std::snprintf(ctx, sizeof(ctx), " %s/%s %d%%", prettyTokens(used).c_str(),
                   prettyTokens(maxContextTokens).c_str(), pct);
   else
-    std::snprintf(ctx, sizeof(ctx), " %s/? ", prettyTokens(used).c_str());
+    std::snprintf(ctx, sizeof(ctx), " %s/?", prettyTokens(used).c_str());
   gauge.text = ctx;
   gauge.percent = pct;
   return gauge;
+}
+
+/// The gauge for the FOCUSED VIEW (the 2026-11-20 lane view): the focused
+/// lane's own numbers when a lane is focused, the parent's otherwise.
+///
+/// The rule is PURE so it can be pinned without a terminal: a focused lane
+/// NEVER shows the parent's occupancy (the live proof caught the stale
+/// bar — the gauge is repainted on the focus change ✓ — and this helper
+/// pins WHICH numbers the repaint reads ✓).
+///
+/// A focused lane with no usage yet reads "0/?" (honest — the lane's
+/// occupancy is unknown), never the parent's.
+inline ContextGauge formatFocusedGauge(bool laneFocused,
+                                        const GaugeNumbers& parent,
+                                        const GaugeNumbers& lane) {
+  const GaugeNumbers& n = laneFocused ? lane : parent;
+  return formatContextGauge(n.used, n.maxContextTokens);
 }
 
 }  // namespace nexus

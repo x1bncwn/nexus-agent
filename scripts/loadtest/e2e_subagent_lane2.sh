@@ -110,14 +110,17 @@ done
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-main.txt"
 
-# THE ARROW NAVIGATION (opencode parity, 2026-11-14): the DOWN arrow opens
-# the SUBAGENT PICKER ✓ (opencode's `session.child.first` ✓ — a picker ✓,
-# not a direct lane focus ✓ — and there is NO ctrl+x leader upstream ✓).
+# THE ALT NAVIGATION (the operator's 2026-11-20 ruling): Alt+Right from
+# the MAIN opens the SUBAGENT PICKER ✓ (opencode's `session.child.first` ✓
+# — a picker ✓, not a direct lane focus ✓ — and there is NO ctrl+x leader
+# upstream ✓). The PLAIN arrows are the INPUT's (the caret ✓) — the plain
+# Down does NOT open the picker anymore ✓.
 #
 # The picker lists both lanes ✓ (live first ✓); Enter focuses the selected
-# one ✓; the UP arrow returns to the parent ✓ (opencode's `session.parent`
-# ✓); LEFT/RIGHT walk the siblings ✓.
-$T send-keys -t nexus-lane2 Down
+# one ✓; the picker's own ↑/↓ move its selection ✓; Esc returns to the
+# parent ✓ (the lane's "Esc to return" marker ✓); Alt+←/→ walk the
+# siblings ✓.
+$T send-keys -t nexus-lane2 M-Right
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-tree.txt"
 
@@ -128,8 +131,9 @@ $T send-keys -t nexus-lane2 Enter
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-beta.txt"
 
-# The UP arrow: back to the parent (opencode's `session.parent` ✓).
-$T send-keys -t nexus-lane2 Up
+# Esc: back to the parent (opencode's `session.parent` ✓ — the lane view's
+# "Esc to return" ✓; the plain Up is the input's now ✓).
+$T send-keys -t nexus-lane2 Escape
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-back.txt"
 

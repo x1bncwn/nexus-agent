@@ -2,6 +2,7 @@
 // No TUI, no terminal — widths are display cells.
 
 #include <cstdio>
+#include <string>
 
 #include "tui/status_fit.h"
 
@@ -17,20 +18,40 @@ static int g_failures = 0;
 
 // The operator's 72-column terminal: the static left section (3), the
 // context gauge (17), five separators (15), the title (22 — "Minimax M3.1
-// Flash · max"), the hint (15 — " ctrl+p commands ") and the filler.
+// Flash · max"), the hint (16 — " ctrl+p commands") and the filler.
+//
+// The hint carries NO trailing pad (the operator's 2026-11-21 ruling: the
+// binding sits as far right as it can go, flush against the bar's edge).
 static constexpr int kWidth = 71;
 static constexpr int kFixed = 3 + 17;   // static section + gauge
 static constexpr int kSep = 15;         // 5 gaps x " │ "
 static constexpr int kTitle = 22;
-static constexpr int kHintFull = 15;
-static constexpr int kHintCompact = 8;
+static constexpr int kHintFull = 16;
+static constexpr int kHintCompact = 7;
+
+// THE HINT'S TEXT (the operator's 2026-11-21 ruling): the trailing space
+// is GONE — the binding sits flush against the bar's right edge, as far
+// right as it can be without being obstructed. The leading space keeps it
+// off the "│" separator.
+static void test_the_hint_has_no_trailing_space() {
+  const std::string full = nexus::tui::statusHintFull();
+  const std::string compact = nexus::tui::statusHintCompact();
+  CHECK(!full.empty());
+  CHECK(!compact.empty());
+  CHECK(full.back() != ' ');
+  CHECK(compact.back() != ' ');
+  CHECK(full == " ctrl+p commands");
+  CHECK(compact == " ctrl+p");
+  CHECK((int)full.size() == kHintFull);
+  CHECK((int)compact.size() == kHintCompact);
+}
 
 // The regression (2026-10-30): the hint was chopped to "ctrl+p" even though
 // the title could lose a single cell and keep "ctrl+p commands" whole.
 static void test_hint_survives_when_the_title_can_yield_one_cell() {
-  // avail = 71 - (15 + 20) = 36; the full hint (15) + the title (22) = 37,
+  // avail = 72 - (15 + 20) = 37; the full hint (16) + the title (22) = 38,
   // one cell over -> the title truncates, the hint stays whole.
-  const auto fit = nexus::tui::fitStatusBar(kWidth, kFixed, 0, kTitle,
+  const auto fit = nexus::tui::fitStatusBar(72, kFixed, 0, kTitle,
                                              kHintFull, kHintCompact, kSep);
   CHECK(fit.hintWidth == kHintFull);
   CHECK(!fit.hintDegraded);
@@ -49,13 +70,13 @@ static void test_wide_bar_keeps_everything() {
 // A narrow bar: the title truncates first, the hint only degrades when the
 // title is already at its minimum.
 static void test_narrow_bar_degrades_the_hint_last() {
-  // avail = 53 - 35 = 18; the full hint would leave the title 3 cells
+  // avail = 53 - 35 = 18; the full hint would leave the title 2 cells
   // (< 6), so the hint degrades to the bindings-only form.
   const auto fit = nexus::tui::fitStatusBar(53, kFixed, 0, kTitle,
                                              kHintFull, kHintCompact, kSep);
   CHECK(fit.hintDegraded);               // the full hint no longer fits
   CHECK(fit.hintWidth == kHintCompact);  // the bindings-only form
-  CHECK(fit.titleAllow == 10);           // the title keeps the remainder
+  CHECK(fit.titleAllow == 11);           // the title keeps the remainder
 }
 
 // A very narrow bar: no hint at all, the title keeps what is left.
@@ -92,6 +113,7 @@ static void test_fit_is_stable_across_repeated_calls() {
 }
 
 int main() {
+  test_the_hint_has_no_trailing_space();
   test_hint_survives_when_the_title_can_yield_one_cell();
   test_wide_bar_keeps_everything();
   test_narrow_bar_degrades_the_hint_last();

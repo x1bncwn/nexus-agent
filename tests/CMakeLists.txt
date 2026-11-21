@@ -299,6 +299,12 @@ add_executable(test_status_fit EXCLUDE_FROM_ALL test_status_fit.cpp)
 target_include_directories(test_status_fit PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME status_fit COMMAND test_status_fit)
 
+# The Ctrl+P palette's advertised text (the help must not lie about the
+# key map: the plain arrows are the input's, the Alt family owns the views).
+add_executable(test_help_text EXCLUDE_FROM_ALL test_help_text.cpp)
+target_include_directories(test_help_text PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME help_text COMMAND test_help_text)
+
 # ClickableParagraph: the transcript tool-result click-to-expand state
 # machine (press/release tolerance, widget-local anchoring, wheel
 # pass-through). Synthetic Mouse events only — no terminal.
@@ -500,7 +506,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_vt_parser_alt test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
   test_job_registry test_subagent test_mb_part test_transcript_buffer
-  test_lane_nav test_status_fit test_child_lane_text test_cpu_probe
+  test_lane_nav test_status_fit test_child_lane_text test_cpu_probe test_help_text
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window
   test_steer_coalesce test_paint_target test_transcript_layout test_job_owner

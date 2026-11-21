@@ -41,6 +41,7 @@ using nexus::ThinkBlock;
 #include "tui/think_block.h"
 #include "tui/child_lane_text.h"
 #include "tui/status_fit.h"
+#include "tui/help_text.h"
 
 using namespace nexustui;
 
@@ -1112,21 +1113,43 @@ int main(int argc, char** argv) {
       if (order[i] == focusedSession) return (int)i + 1;
     return 0;
   };
+  /// THE TICK'S ARMING HOOK (the 2026-11-20 lane view): the 250 ms tick
+  /// drives the SPINNER's frame ✓ — so it must be armed while the
+  /// FOCUSED view is running ✓: the parent's turn ✓ OR any lane's turn ✓
+  /// (the background-child case ✓: the parent's turn ends while the child
+  /// keeps working ✓ — the live report: the lane's spinner froze ✓).
+  ///
+  /// The hook is a `std::function` because the tick helpers are defined
+  /// LATER in this scope ✓ (the assignment follows them ✓).
+  std::function<void()> syncTick;
+  /// THE STATUS BAR'S REFRESH HOOK (the 2026-11-20 lane view): the gauge
+  /// reads the FOCUSED view's occupancy ✓ — so a FOCUS CHANGE must repaint
+  /// the bar ✓ (the live proof caught this: focusing a settled lane left
+  /// the PREVIOUS view's numbers on the bar until the next unrelated
+  /// event ✓).
+  ///
+  /// The hook is a `std::function` because `setStatus` is defined LATER in
+  /// this scope ✓ (the gauge's reader) — the assignment follows it ✓.
+  std::function<void()> refreshStatus;
   /// Point the transcript at the focused lane (the swap keeps every lane's
   /// own scroll offset — the main view returns EXACTLY as it was).
   auto applyFocus = [&]() {
     if (focusedSession.empty()) {
       transcript->setActiveLane(nullptr, nullptr);
-      return;
+    } else {
+      auto it = childLanes.find(focusedSession);
+      if (it == childLanes.end()) {
+        focusedSession.clear();
+        transcript->setActiveLane(nullptr, nullptr);
+      } else {
+        transcript->setActiveLane(&it->second.target.parts,
+                                  &it->second.scrollOffset);
+      }
     }
-    auto it = childLanes.find(focusedSession);
-    if (it == childLanes.end()) {
-      focusedSession.clear();
-      transcript->setActiveLane(nullptr, nullptr);
-      return;
-    }
-    transcript->setActiveLane(&it->second.target.parts,
-                              &it->second.scrollOffset);
+    // THE GAUGE FOLLOWS THE FOCUS ✓ (the one repaint point ✓): every focus
+    // change (the picker ✓, Esc → parent ✓, the sibling walk ✓) lands here
+    // ✓ — the status bar now shows the NEW view's numbers ✓.
+    if (refreshStatus) refreshStatus();
   };
   /// Move the focus one lane (dir +1 = down, -1 = up). Clamped: up at the
   /// main stays on the main, down at the last lane stays there.
@@ -1680,18 +1703,22 @@ int main(int argc, char** argv) {
     // THE FOCUSED VIEW'S OWN NUMBERS (the 2026-11-20 lane view): a focused
     // CHILD LANE shows ITS occupancy + ITS window ✓ (the lane's structured
     // usage snapshot ✓ — never the parent's ✓).
-    long long used = 0;
-    long long maxTok = 0;
+    //
+    // The SELECTION is the pure helper `formatFocusedGauge` ✓ — unit-pinned
+    // ✓ (tests/test_child_usage.cpp): a focused lane NEVER shows the
+    // parent's occupancy ✓.
+    nexus::GaugeNumbers parentN;
+    parentN.used = agent.usageTotals().peakWindowTokens;
+    parentN.maxContextTokens = agent.maxContextTokens();
+    nexus::GaugeNumbers laneN;
+    bool laneFocused = false;
     if (!focusedSession.empty()) {
       auto laneIt = childLanes.find(focusedSession);
       if (laneIt != childLanes.end()) {
-        used = laneIt->second.usage.peakWindowTokens;
-        maxTok = laneIt->second.usage.maxContextTokens;
+        laneFocused = true;
+        laneN.used = laneIt->second.usage.peakWindowTokens;
+        laneN.maxContextTokens = laneIt->second.usage.maxContextTokens;
       }
-    } else {
-      auto u = agent.usageTotals();
-      used = u.peakWindowTokens;
-      maxTok = agent.maxContextTokens();
     }
     // Monotonic occupancy: providers re-tokenize the same history
     // differently (glm vs kimi vs deepseek), so the raw per-request count
@@ -1699,7 +1726,7 @@ int main(int argc, char** argv) {
     // gauge shows the session PEAK and only ever falls at compaction /
     // model change / session switch (which reset the peak).
     const nexus::ContextGauge gaugeText =
-        nexus::formatContextGauge(used, maxTok);
+        nexus::formatFocusedGauge(laneFocused, parentN, laneN);
     const int pct = gaugeText.percent;
     // Context gauge color-codes the pressure level: green (roomy) → amber
     // (creeping up) → red (near the window). The gradient is the one
@@ -1719,6 +1746,11 @@ int main(int argc, char** argv) {
     // is width-fitted there. (The [2] filler width self-syncs at render
     // time — PinnedStatusBar.)
   };
+  // WIRE THE REFRESH HOOK (the 2026-11-20 lane view): `applyFocus` calls it
+  // on every focus change ✓ — the gauge then shows the NEW view's numbers
+  // ✓ (the live proof's finding: a focused lane kept the parent's
+  // occupancy until an unrelated event repainted the bar ✓).
+  refreshStatus = [&]() { setStatus(busyNow.load(), /*tickSpinner=*/false); };
   /// The nav segment (the 2026-10-26 plan, Task 4): the focused lane's
   /// identity, or the running-children count. ONLY event-driven state
   /// lives here: the leader tree was removed because a TIME-based segment
@@ -1782,8 +1814,8 @@ int main(int argc, char** argv) {
     // The bar teaches ONE binding (the opencode contract: the bar carries
     // "ctrl+p commands"; the lane navigation hint lives in the TRANSCRIPT,
     // right under the subagent launch — see the child affordance row).
-    const std::string hintFull = " ctrl+p commands ";
-    const std::string hintCompact = " ctrl+p ";
+    const std::string hintFull = nexus::tui::statusHintFull();
+    const std::string hintCompact = nexus::tui::statusHintCompact();
     const int w5Full = dispText(hintFull);
     const int w5Compact = dispText(hintCompact);
     const int titleW = dispText(liveTitle);
@@ -1812,6 +1844,17 @@ int main(int argc, char** argv) {
   status_row->add(status_rail);
   status_row->add(status);
   root->add(status_row);
+  // THE BOTTOM PAD (the operator's 2026-11-21 ruling): the status bar must
+  // NOT hug the terminal's last row — when the soft keyboard hides, the
+  // BOTTOM row is the one the IME inset obscures ✓ (the gauge and the key
+  // hint would be unreadable exactly when the operator needs them ✓).
+  // One blank row under the bar ✓ (transparent: the terminal's own bg ✓ —
+  // the pad is air, not a band ✓).
+  auto bottom_pad = std::make_shared<Label>(StyledText(" "));
+  bottom_pad->fixed_height = 1;
+  bottom_pad->selectable = false;
+  bottom_pad->focusable = false;
+  root->add(bottom_pad);
   setStatus(false, /*tickSpinner=*/false);
 
   // === per-turn live widgets + stream buffers ================================
@@ -2538,6 +2581,10 @@ int main(int argc, char** argv) {
     // so the clear is a no-op ✓; the live events paint on top ✓.
     // (The replay runs on the lane's FINAL home ✓ — the map's entry ✓.)
     replayInto(session, /*clearFirst=*/true, &created.target);
+    // A NEW LANE IS A RUNNING LANE (the 2026-11-20 lane view): the tick
+    // must be ARMED ✓ — the lane's spinner has frames to advance ✓ (the
+    // parent's turn may already be over ✓ — the background child ✓).
+    if (syncTick) syncTick();
     return created;
   };
   auto childPaint = [&](const agent::AgentEvent& ev) {
@@ -2609,7 +2656,19 @@ int main(int argc, char** argv) {
           curTarget->live.segmentStart = std::chrono::steady_clock::now();
         {
           cpu_probe::ScopeProbe p("lane_think_render");
-          curTarget->live.reasoning = lane.reasonBuf;
+          // THE SEGMENT TEXT (the park settles IT ✓ — the live proof's
+          // finding: the lane ASSIGNED the FULL reasoning buffer here ✓,
+          // so every park after the first re-parked the WHOLE reasoning ✓
+          // — three thought rows for two reasoning segments ✓, each with
+          // the FIRST title ✓ ("Lane thought" instead of "Lane thought 2"
+          // ✓) and the earlier segment's body glued on ✓.
+          //
+          // THE MAIN'S RULE (the parity ✓): the segment text accumulates
+          // the DELTAS ✓ and the park takes + clears it ✓ (the main's feed
+          // is cleared at its park ✓ — the lane's segment must mirror that
+          // ✓). The FULL buffer stays in `lane.reasonBuf` ✓ (the live BODY
+          // is the full buffer ✓ — the parity's rule ✓).
+          curTarget->live.reasoning += ev.text;
           paintLiveBlocks(nexus::laneLiveBody(lane.reasonBuf),
                           std::string());
         }
@@ -2628,7 +2687,10 @@ int main(int argc, char** argv) {
         // could start mid-envelope ✓ and let a raw envelope through ✓).
         {
           cpu_probe::ScopeProbe p("lane_reply_render");
-          curTarget->live.reasoning = lane.reasonBuf;  // the FULL segment ✓
+          // THE SEGMENT TEXT IS NOT TOUCHED HERE ✓ (the reasoning deltas
+          // already accumulated it ✓ — the main's rule ✓: the reply row
+          // does not feed the thinking segment ✓). Assigning the FULL
+          // buffer here re-armed the duplicate-park defect ✓.
           paintLiveBlocks(nexus::laneLiveBody(lane.reasonBuf),
                           nexus::childSettledBody(std::string(), lane.replyBuf));
         }
@@ -2662,6 +2724,10 @@ int main(int argc, char** argv) {
       }
       case 4: {  // Settled: park the reply + the reasoning as settled
         lane.settled = true;
+        // THE LANE STOPPED RUNNING (the 2026-11-20 lane view): the tick
+        // re-syncs ✓ — the last running lane's end disarms it ✓ (the
+        // parent's turn may be over already ✓).
+        if (syncTick) syncTick();
         // THE LANE-AWARE SPINNER ✓ (2026-11-14): the focused lane just
         // settled ✓ — the spinner flips from the live frame to the calm
         // dot ✓ (the lane's state drives it ✓).
@@ -3161,6 +3227,26 @@ int main(int argc, char** argv) {
     if (!tickAlive.exchange(false)) return;
     app.remove_timer(tickTimer);
   };
+  // THE TICK'S ARMING (the 2026-11-20 lane view): the tick advances the
+  // SPINNER's frame ✓ — so it stays armed while ANY lane is still running
+  // ✓ (the background-child case ✓: the parent's turn ended ✓, the child
+  // works on ✓ → the focused lane's spinner must keep spinning ✓).
+  //
+  // WITHOUT THIS the spinner froze in a running lane ✓ (the live report:
+  // "the spinner is not spinning in the child lane" ✓ — the tick was
+  // disarmed by the parent's BusyChanged "0" ✓).
+  auto anyLaneBusy = [&]() {
+    for (const auto& [laneSession, lane] : childLanes) {
+      (void)laneSession;
+      if (!lane.settled) return true;
+    }
+    return false;
+  };
+  auto doSyncTick = [&]() {
+    if (busyNow.load() || anyLaneBusy()) startTick();
+    else stopTick();
+  };
+  syncTick = doSyncTick;
 
   // --- agent event wiring -----------------------------------------------------
   agent.setEventSink([&](const agent::AgentEvent& ev) {
@@ -3206,7 +3292,7 @@ int main(int argc, char** argv) {
     app.post([&app, &appendLine, &recordTranscript, &setStatus, &feed, &turnStart, &rearmFollow,
               &fitPara, &theme, &transcript,
               &busyNow, &agent, &input, &cfg, &pendingAsk,
-              &showThinking, &startTick, &stopTick,
+              &showThinking, &startTick, &stopTick, &syncTick,
               &queuedPrompts, &renderToolEvent, &addAgentRow,
               &collapseThinking, &miniTheme,
               &reflectFocus, &lastFocused,
@@ -3455,7 +3541,7 @@ int main(int argc, char** argv) {
             // submitted something — "take me to the new turn".
             rearmFollow();
             // Arm the busy-tick (spinner + thinking-header seconds).
-            startTick();
+            syncTick();
             // New turn: reset live state.
             std::lock_guard<std::mutex> lk(feed.m);
             feed.reasoning.clear();
@@ -3484,8 +3570,10 @@ int main(int argc, char** argv) {
             if (curTarget->parts.hasPendingSteerPins())
               curTarget->remapParts(
                   curTarget->parts.deliverPendingSteers());
-            // Turn finished → disarm the busy-tick.
-            stopTick();
+            // Turn finished -> disarm the busy-tick (unless a lane still
+            // runs - the background-child case: the child's spinner must
+            // keep spinning after the parent's turn ended).
+            syncTick();
             if (cpu_probe::enabled()) {
               cpu_probe::setGauge("parts", transcript->activeBuf().parts());
               cpu_probe::flushProbes();  // final per-turn probe summary
@@ -4330,7 +4418,8 @@ int main(int argc, char** argv) {
                              : ((cur + dir) % n + n) % n;
     focusedSession = order[(std::size_t)next];
     applyFocus();
-    setStatus(busyNow.load(), /*tickSpinner=*/false);
+    // THE STATUS BAR REFRESHES THROUGH applyFocus ✓ (the one repaint
+    // point ✓ — the gauge follows the focus ✓).
   };
 
   // THE DOWN ARROW OPENS THE SUBAGENT PICKER (opencode parity,
@@ -4491,10 +4580,14 @@ int main(int argc, char** argv) {
   registerAltViewKey(1003);  // home
   registerAltViewKey(1004);  // end
 
-  // NO ctrl+x LEADER (opencode parity, 2026-11-14): the ↑/↓/←/→ arrows
-  // ARE the navigation ✓ (the parent ✓, the subagent picker ✓, the
-  // siblings ✓) — opencode has no leader ✓ (`config/keybind.ts:138-141`
-  // ✓).
+  // NO ctrl+x LEADER (opencode parity, 2026-11-14): there is no leader key
+  // upstream ✓ (`config/keybind.ts:138-141` ✓).
+  //
+  // THE ARROWS ARE NOT THE NAVIGATION (the operator's 2026-11-20 ruling —
+  // this comment used to claim the opposite ✓): the PLAIN arrows are the
+  // INPUT's (the caret ✓), and the ALT family owns the views ✓ (the Alt
+  // registrations above ✓). The picker's ↑/↓ still move its selection ✓
+  // (the picker is a modal that owns its own keys ✓).
   // Ctrl+D: interrupt the FOCUSED child (the picker's kill). The request
   // rides the control channel to the worker (the registry lives there).
   app.register_key('d', [&] {
@@ -4511,16 +4604,9 @@ int main(int argc, char** argv) {
   app.register_key('t', toggleThinking, /*ctrl=*/true);
   // Ctrl+P opens the command palette (/help) — the "ctrl+p commands" hint.
   auto openCommands = [&]() {
-    appendChromeLine("·help",
-                "/init | /compact | /models | /model <name> | /session <name> "
-                "| /sessions | /theme | /quit");
-    appendChromeLine("·help",
-                "tools: shell read_file write_file edit_file glob grep "
-                "web_search todo think remember ask_user");
-    appendChromeLine("·help",
-                "keys: Up/Dn/PgUp/PgDn scroll · Home/End jump · Ctrl+T think · "
-                "Enter send/queue · Ctrl+S steer · Esc/Ctrl+G interrupt · "
-                "Ctrl+P commands");
+    appendChromeLine("·help", nexus::tui::helpCommandsLine());
+    appendChromeLine("·help", nexus::tui::helpToolsLine());
+    appendChromeLine("·help", nexus::tui::helpKeysLine());
   };
   app.register_key('p', openCommands, /*ctrl=*/true);
 

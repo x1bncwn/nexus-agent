@@ -15,6 +15,17 @@
 namespace nexus {
 namespace tui {
 
+/// The bar's ONE key hint — the full form.
+///
+/// The LEADING space keeps the text off the "│" separator; the TRAILING
+/// space is GONE (the operator's 2026-11-21 ruling: the binding sits as
+/// far right as it can go — flush against the bar's right edge — without
+/// being obstructed; the pad left a dead cell at the edge).
+inline const char* statusHintFull() { return " ctrl+p commands"; }
+
+/// The bar's ONE key hint — the compact form (the narrow-bar ladder).
+inline const char* statusHintCompact() { return " ctrl+p"; }
+
 /// The hint ladder: the full binding, the bindings-only form, then none.
 struct StatusFit {
   int hintWidth = 0;    // the chosen hint's display width (0 = no hint)

@@ -90,12 +90,13 @@ done
 sleep 4
 $T capture-pane -p -t nexus-lane > "$OUT/lane-pane-main.txt"
 
-# The ctrl+x LEADER + Down: focus the child's lane. The leader window is
-# 2s; the "· viewing …" marker is EVENT-driven (it paints when the focus
-# changes), so no timeout wait is needed for it to appear.
-$T send-keys -t nexus-lane C-x
+# Alt+Right (the operator's 2026-11-20 ruling): from the MAIN it opens the
+# SUBAGENT PICKER ✓; Enter focuses the selected lane ✓. (The ctrl+x leader
+# is GONE ✓ and the plain arrows belong to the input's caret ✓ — they do
+# NOT open the picker ✓.)
+$T send-keys -t nexus-lane M-Right
 sleep 1
-$T send-keys -t nexus-lane Down
+$T send-keys -t nexus-lane Enter
 sleep 3
 $T capture-pane -p -t nexus-lane > "$OUT/lane-pane-child.txt"
 

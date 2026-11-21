@@ -583,11 +583,31 @@ class Handler(BaseHTTPRequestHandler):
                 key = 'parent'
             elif b'do the native child work' in raw:
                 key = 'child'
+            elif b'do the background child work' in raw:
+                key = 'bgchild'
             else:
                 key = 'unknown'
             with _pass_lock:
                 which = _sublanenative_pass.get(key, 0)
                 _sublanenative_pass[key] = which + 1
+            # THE LANE-VIEW RIG'S DISTINCT USAGE (2026-11-20): each CHILD
+            # reports a DIFFERENT occupancy than the parent (45000 / 60000
+            # prompt tokens vs the parent's honest bytes/4 estimate ~17K), so
+            # the live gauge proof is UNAMBIGUOUS: a focused lane must read
+            # ITS own number ("45K/128K 35%" / "60K/128K 46%") while the
+            # main reads the parent's number. The number is a rig constant,
+            # not a measurement (the fake server's usage is an estimate
+            # anyway).
+            def lane_usage(raw_body, requester):
+                if requester == 'child':
+                    return {'prompt_tokens': 45000, 'completion_tokens': 600,
+                            'total_tokens': 45600,
+                            'prompt_tokens_details': {'cached_tokens': 0}}
+                if requester == 'bgchild':
+                    return {'prompt_tokens': 60000, 'completion_tokens': 900,
+                            'total_tokens': 60900,
+                            'prompt_tokens_details': {'cached_tokens': 0}}
+                return usage_payload(raw_body)
             # THE LONG CHILD REPLY ✓ — 120 SHORT lines (one screen row each ✓
             # so the window's cut head is VISIBLE in a tall pane ✓) over the
             # window's LINE cap (60 ✓); the byte cap (16 KiB ✓) stays out of
@@ -598,18 +618,63 @@ class Handler(BaseHTTPRequestHandler):
                                    % i)
             long_reply = ('\n'.join(reply_lines) +
                           '\nCHILD-PARITY-TAIL-END')
-            tool_call = None
+            tool_calls = None
             prose = None
+            reason = None
             if key == 'parent':
                 if which == 0:
-                    tool_call = (
-                        'call_subnative', 'subagent',
-                        json.dumps({'description': 'native lane',
-                                    'prompt': 'do the native child work'}))
+                    # THE PARENT'S THOUGHT (the 2026-11-20 lane-view rig):
+                    # a titled reasoning block BEFORE the tool call, so the
+                    # MAIN parks a "∴ + Thought: <title>" row too (the
+                    # /thinking master must flip the main's blocks AND the
+                    # lane's).
+                    reason = ('**Parent thought**\n\nThe parent decides to '
+                              'launch a native child lane and then waits '
+                              'for the child to settle.')
+                    # TWO CHILDREN IN ONE ROUND (the lane-view rig): a
+                    # FOREGROUND child ✓ (the parent's turn waits for it ✓)
+                    # and a BACKGROUND child ✓ (the call returns at once ✓
+                    # → the parent's turn ENDS while the child still works ✓
+                    # → the lane's SPINNER must keep spinning ✓ — the live
+                    # report's case ✓).
+                    tool_calls = [
+                        ('call_subnative', 'subagent',
+                         json.dumps({'description': 'native lane',
+                                     'prompt': 'do the native child work'})),
+                        ('call_subbg', 'subagent',
+                         json.dumps({'description': 'background lane',
+                                     'prompt': 'do the background child work',
+                                     'background': True})),
+                    ]
                 else:
                     prose = 'parent saw the native child settle'
-            elif key == 'child':
-                prose = long_reply
+            elif key in ('child', 'bgchild'):
+                label = 'Lane thought' if key == 'child' else 'BG thought'
+                label2 = 'Lane thought 2' if key == 'child' else 'BG thought 2'
+                tag = 'the foreground child' if key == 'child' else \
+                    'the background child'
+                if which == 0:
+                    # THE CHILD'S FIRST ROUND: a titled thought + a NATIVE
+                    # tool call (the lane-view rig): the lane gets its own
+                    # parked thought row (the per-block disclosure proof)
+                    # and its own tool row + result (the click-to-expand
+                    # proof).
+                    reason = ('**%s**\n\n%s thinks inside its lane: it runs '
+                              'one shell command, then streams the long '
+                              'parity body.' % (label, tag))
+                    tool_calls = [
+                        ('call_lanetool', 'shell',
+                         json.dumps({'bin': 'echo',
+                                     'args': ['lane-tool-ok']})),
+                    ]
+                else:
+                    # THE CHILD'S SECOND ROUND: a second thought + the long
+                    # body (the lane's SECOND parked row — the two blocks
+                    # must toggle INDEPENDENTLY).
+                    reason = ('**%s**\n\n%s now streams the long body so the '
+                              'lane scrolls and pins exactly.'
+                              % (label2, tag))
+                    prose = long_reply
             else:
                 prose = 'unknown requester reply'
             self.send_response(200)
@@ -618,15 +683,29 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Transfer-Encoding', 'chunked')
             self.end_headers()
             try:
-                if tool_call is not None:
-                    call_id, name, args = tool_call
-                    self._send(sse_chunk(tool_calls=[
-                        {'index': 0, 'id': call_id, 'type': 'function',
-                         'function': {'name': name,
-                                      'arguments': args}}]).encode())
+                # THE THINKING FIRST (the lane-view rig): the reasoning
+                # deltas precede the tool call / the prose, so the app
+                # opens a live thinking block and parks it at the segment
+                # boundary (the tool boundary for the first round, the
+                # turn end for the second).
+                if reason is not None:
+                    for i in range(0, len(reason), 24):
+                        self._send(sse_chunk(
+                            reasoning=reason[i:i + 24]).encode())
+                        time.sleep(0.05)
+                if tool_calls is not None:
+                    # THE TOOL-CALL DELTAS (the native shape): the FIRST
+                    # fragment of each call carries its id + name ✓; every
+                    # call gets its own index ✓ (the engine groups the
+                    # same-round calls into ONE parallel run ✓).
+                    for idx, (call_id, name, args) in enumerate(tool_calls):
+                        self._send(sse_chunk(tool_calls=[
+                            {'index': idx, 'id': call_id, 'type': 'function',
+                             'function': {'name': name,
+                                          'arguments': args}}]).encode())
                     self._send(sse_chunk(finish='tool_calls',
-                                         usage=usage_payload(
-                                             self._raw_req)).encode())
+                                         usage=lane_usage(
+                                             self._raw_req, key)).encode())
                 else:
                     self._send(sse_chunk(content='').encode())
                     frag = 24
@@ -635,10 +714,10 @@ class Handler(BaseHTTPRequestHandler):
                             content=prose[i:i + frag]).encode())
                         # SLOW on purpose ✓ — the child stays LIVE ✓ while the
                         # operator navigates into the lane ✓ and captures it ✓.
-                        time.sleep(0.15)
+                        time.sleep(0.25)
                     self._send(sse_chunk(content='', finish='stop',
-                                         usage=usage_payload(
-                                             self._raw_req)).encode())
+                                         usage=lane_usage(
+                                             self._raw_req, key)).encode())
                 self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
             except (BrokenPipeError, ConnectionResetError):
                 pass
