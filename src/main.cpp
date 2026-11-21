@@ -38,6 +38,7 @@ using nexus::ThinkBlock;
 #include "tui/lane_keys.h"
 #include "tui/context_gauge.h"
 #include "tui/viewport_geometry.h"
+#include "tui/think_block.h"
 #include "tui/child_lane_text.h"
 #include "tui/status_fit.h"
 
@@ -1271,9 +1272,18 @@ int main(int argc, char** argv) {
     scrollTail();
   };
 
-  auto appendPara = [&](const StyledText& st) -> std::shared_ptr<Paragraph> {
+  auto appendPara = [&](const StyledText& st,
+                        bool clickable = false) -> std::shared_ptr<Paragraph> {
     refitOnResize();  // rows added before first layout / after a resize
-    auto p = std::make_shared<Paragraph>(st);
+    // THE CLICKABLE VARIANT (the parked thought rows ✓): a
+    // ClickableParagraph fires `on_activate` on a tap ✓ and handles the
+    // mouse events entirely (no focus steal, no IME — the tool-result
+    // rows' contract ✓).
+    std::shared_ptr<Paragraph> p;
+    if (clickable)
+      p = std::make_shared<ClickableParagraph>(st);
+    else
+      p = std::make_shared<Paragraph>(st);
     p->tab_stop = false;
     p->focusable = false;  // never steals App-level focus
     p->selectable = false;  // never steals WIDGET-level focus either:
@@ -1861,35 +1871,79 @@ int main(int argc, char** argv) {
   // bolded title block "**Title**\n\n" is disclosure metadata styled in
   // the header; the rest is the markdown body.
   auto reasoningSummary = [](const std::string& text) {
-    std::string content = text;
-    // trim leading ws
-    size_t b = content.find_first_not_of(" \t\r\n");
-    if (b != std::string::npos) content = content.substr(b);
-    std::string title;
-    if (content.rfind("**", 0) == 0) {
-      size_t close = content.find("**", 2);
-      if (close != std::string::npos && close > 2) {
-        std::string t = content.substr(2, close - 2);
-        if (t.find_first_of("*\n") == std::string::npos) {
-          size_t after = close + 2;
-          // must be followed by blank line or end-of-text
-          if (after >= content.size() ||
-              content.compare(after, 2, "\n\n") == 0 ||
-              content.substr(after).find_first_not_of(" \t\r\n") ==
-                  std::string::npos) {
-            title = t;
-            size_t bodyStart = content.find("\n\n", after);
-            content = bodyStart == std::string::npos
-                          ? ""
-                          : content.substr(bodyStart + 2);
-          }
-        }
-      }
+    // THE SPLIT IS PURE (src/tui/think_block.h ✓ — unit-pinned ✓): the
+    // title/body split of the reasoning text (opencode's reasoning-summary
+    // split, context/thinking.ts): a leading bolded title block
+    // "**Title**\n\n" is disclosure metadata; the rest is the body.
+    return nexus::splitThinkTitle(text);
+  };
+
+  // REBUILD a parked thought block's row (the settled header + the body
+  // when the block is expanded) — the ONE builder (the park ✓, the replay
+  // ✓, the per-block click ✓ and the /thinking master ✓ all use it ✓).
+  //
+  // The BODY is the title-stripped split of the raw text (the canonical
+  // form ✓): the header carries the title, the body carries the rest — the
+  // title is never painted twice ✓.
+  auto rebuildThinkBlock = [&](PaintTarget& T, nexus::ThinkBlock& blk) {
+    if (!blk.para) return;
+    const auto split = nexus::splitThinkTitle(blk.full);
+    const std::string title = blk.title.empty() ? split.first : blk.title;
+    const std::string body = split.second;
+    blk.summary = nexus::buildThinkHeaderDone(title, blk.dur, blk.expanded);
+    StyledText st = nexus::buildThinkBlockText(
+        title, blk.dur, body, blk.expanded, miniTheme(),
+        theme.input_placeholder, &theme.background);
+    blk.para->set_styled(st);
+    // The parked block is NEVER empty (the header always carries the
+    // "∴ ± Thought" line) — force visible. The creation-time
+    // visible=false would otherwise swallow the parked header AND body
+    // at settle: the whole block vanished from the transcript.
+    blk.para->visible = true;
+    // Parked para line 0 = the "∴ ± Thought" HEADER: indent resets to
+    // flush (the live header's position). The BODY lines below it carry
+    // the same 2-cell indent as the agent reply beneath (operator ruling
+    // 2026-10-24: reasoning body/tail padded and wrapped identically to
+    // the reply; header stays flush).
+    blk.para->first_line_indent = 0;
+    blk.para->hanging_indent = 2;
+    fitPara(blk.para);
+    // Buffer path: the settled header+body must re-render through the part
+    // (without this the ∴ ± Thought row never painted — the live-session
+    // "no thinking header" report, 2026-10-16).
+    T.markDirty(blk.para);
+  };
+
+  // THE BLOCK'S OWN TOGGLE (the 2026-11-20 lane view): clicking a parked
+  // row opens/closes THAT block's body.
+  //
+  // THE OWNING TARGET (the lane's rows are clicked long after the lane's
+  // event, when `curTarget` is the MAIN): the handler carries the owner's
+  // pointer ✓ (the lane map is node-based and lanes are never erased, so
+  // the address is stable ✓) and resolves the block by its PARAGRAPH
+  // pointer ✓ (the row's identity ✓).
+  auto toggleThinkBlock = [&](PaintTarget* owner,
+                              const std::shared_ptr<Paragraph>& para) {
+    if (!owner || !para) return;
+    for (auto& blk : owner->live.collapsedThink) {
+      if (blk.para != para) continue;
+      blk.expanded = !blk.expanded;
+      rebuildThinkBlock(*owner, blk);
+      return;
     }
-    // trim trailing ws (trimEnd parity)
-    size_t e = content.find_last_not_of(" \t\r\n");
-    content = e == std::string::npos ? "" : content.substr(0, e + 1);
-    return std::make_pair(title, content);
+  };
+
+  // Attach the per-block toggle to a parked row (the click handler is
+  // attached AT THE PARK — the live body paragraph is clickable from birth
+  // (it becomes the parked row), but it has no block to toggle until the
+  // park ✓).
+  auto attachThinkToggle = [&](PaintTarget* owner,
+                               const std::shared_ptr<Paragraph>& para) {
+    auto cp = std::dynamic_pointer_cast<ClickableParagraph>(para);
+    if (!cp) return;
+    cp->on_activate = [owner, para, &toggleThinkBlock]() {
+      toggleThinkBlock(owner, para);
+    };
   };
 
   // opencode duration (util/locale.ts): 999ms -> "999ms", 61_000 ->
@@ -1948,50 +2002,35 @@ int main(int argc, char** argv) {
     // opencode done-header: "+ Thought: <title> · <duration>" (collapsed)
     // / "- Thought: ..." (expanded). Title from the leading bold block;
     // duration via the locale formatter. No token count, no binding hint.
-    const auto [title, body] = reasoningSummary(rt);
-    const std::string summary =
-        nexus::buildThinkHeaderDone(title, sec, showThinking);
+    // The BODY is the title-stripped split of the raw text (the builder
+    // computes it — the canonical form, the title is never painted twice).
+    const std::string title = reasoningSummary(rt).first;
     // Park: header settles; the body STAYS rendered in show mode (opencode
     // renders a finalized part's body whenever the mode isn't hide). Hide
     // mode folds to the header line only.
-    StyledText st;
-    // Header + body share ONE paragraph: the separator newline must ride
-    // with the header span, exactly like the live paint's `header + "\n"`.
-    // Without it the done-header and the first body line merge into one
-    // row ("\u2202 - Thought: 1m 51sThe user is\u2026") at segment close.
-    const std::string doneHdr =
-        (showThinking && !body.empty()) ? summary + "\n" : summary;
-    st.colored(doneHdr, theme.input_placeholder);
-    if (showThinking && !body.empty())
-      nexus::appendSpans(st, nexus::renderMarkdown(body, miniTheme(),
-                                      theme.input_placeholder,
-                                      &theme.background, 0.6));
+    //
+    // THE BLOCK IS THE ROW'S OWN STATE (the 2026-11-20 lane view): the
+    // title, the duration and the EXPANDED flag live in the block - the
+    // row's click toggles THAT block (not the global mode).
+    nexus::ThinkBlock blk;
+    blk.para = curTarget->live.thinkingPara;
+    blk.full = rt;          // the RAW text (the body is its split)
+    blk.title = title;
+    blk.dur = sec;
+    blk.expanded = showThinking;  // the master mode at park time
+    // THE ONE BUILDER (the header + the body + the geometry + the dirty
+    // flag): the park, the replay, the per-block click and the /thinking
+    // master all paint through it.
+    rebuildThinkBlock(*curTarget, blk);
     // The live trio merges into the settled single para; the aux paras
-    // (header + active tail) hide — layout skips invisible children.
-    curTarget->live.thinkingPara->set_styled(st);
-    // The parked block is NEVER empty (summary always carries the
-    // "∴ ± Thought" line) — force visible. The creation-time
-    // visible=false would otherwise swallow the parked header AND body
-    // at settle: the whole block vanished from the transcript.
-    curTarget->live.thinkingPara->visible = true;
-    // Parked para line 0 = the "∴ ± Thought" HEADER: indent resets to
-    // flush (the live header's position). The BODY lines below it
-    // carry the same 2-cell indent as the agent reply beneath
-    // (operator ruling 2026-10-24: reasoning body/tail padded and
-    // wrapped identically to the reply; header stays flush). At the
-    // FULL fit width the indent yields the reply body's exact content
-    // width and right edge — the wrap cache keys on the indent, so
-    // this re-wraps rather than shifting paint.
-    curTarget->live.thinkingPara->first_line_indent = 0;
-    curTarget->live.thinkingPara->hanging_indent = 2;
-    fitPara(curTarget->live.thinkingPara);
-    // Buffer path: the settled header+body must re-render through the
-    // part (without this the ∴ ± Thought row never painted — the
-    // live-session "no thinking header" report, 2026-10-16).
-    curTarget->markDirty(curTarget->live.thinkingPara);
+    // (header + active tail) hide - layout skips invisible children.
     if (curTarget->live.thinkHeaderPara) { curTarget->live.thinkHeaderPara->visible = false; curTarget->live.thinkHeaderPara.reset(); }
     if (curTarget->live.thinkTailPara) { curTarget->live.thinkTailPara->visible = false; curTarget->live.thinkTailPara.reset(); }
-    curTarget->live.collapsedThink.push_back({curTarget->live.thinkingPara, rt, summary});
+    curTarget->live.collapsedThink.push_back(blk);
+    // THE ROW'S OWN TOGGLE (the click handler): the OWNER is this target
+    // (the lane's target address is stable - the lane map is node-based
+    // and lanes are never erased).
+    attachThinkToggle(curTarget, blk.para);
     curTarget->live.thinkingPara.reset();
     /// Plan-C record (see recordTranscript): the settled thought block is
     /// painted — persist its twin. Body = the FULL raw reasoning, capped
@@ -2375,20 +2414,24 @@ int main(int argc, char** argv) {
         /// settle never arrived (crash mid-thought) paints nothing —
         /// the body was never recorded.
         gapBeforeBlockRow();
-        auto para = appendPara(StyledText());
+        auto para = appendPara(StyledText(), /*clickable=*/true);
         para->visible = false;  // hidden until the settle fills it
         replayOpenThought = para;
       } else if (e.kind == "thought_settled") {
         // Rebuild the parked block exactly like collapseThinking's settle:
-        // done-header + body markdown in ONE paragraph, forced visible.
-        // dur: absent in rows recorded before the hook persisted it —
+        // the done-header + the body markdown in ONE paragraph, forced
+        // visible, through the SAME builder (the park and the replay paint
+        // identically).
+        // dur: absent in rows recorded before the hook persisted it -
         // pass the UNKNOWN sentinel so the header omits the timer
         // instead of painting a fake 0ms.
         const std::string title = payload.get("title", "").asString();
         const float dur = payload.isMember("dur")
                               ? payload.get("dur", 0.0).asFloat()
                               : -1.0f;
-        const std::string body = payload.get("body", "").asString();
+        // The recorded body is the RAW reasoning text (capped) - the
+        // builder splits it (the title is never painted twice).
+        const std::string rawBody = payload.get("body", "").asString();
         std::shared_ptr<Paragraph> para;
         if (replayOpenThought) {
           // Fill the anchored block at its live position.
@@ -2396,33 +2439,27 @@ int main(int argc, char** argv) {
           replayOpenThought.reset();
         } else {
           // Legacy rows (recorded before the two-event protocol): the
-          // block paints at the settle event's position — with the
+          // block paints at the settle event's position - with the
           // same single-blank segment gap every live block row gets
           // ("consistent single space between segments", operator
           // ruling 2026-10-23; the live open's gapBeforeBlockRow).
           gapBeforeBlockRow();
-          para = appendPara(StyledText());
+          para = appendPara(StyledText(), /*clickable=*/true);
         }
-        const std::string summary =
-            nexus::buildThinkHeaderDone(title, dur, showThinking);
-        StyledText st;
-        const std::string doneHdr =
-            (showThinking && !body.empty()) ? summary + "\n" : summary;
-        st.colored(doneHdr, theme.input_placeholder);
-        if (showThinking && !body.empty())
-          nexus::appendSpans(st, nexus::renderMarkdown(body, miniTheme(),
-                                          theme.input_placeholder,
-                                          &theme.background, 0.6));
-        para->set_styled(st);
-        para->visible = true;  // the parked block always paints
-        // Same geometry as the live settle (see collapseThinking):
-        // line 0 = the flush header, body lines indent 2 like the
-        // agent reply beneath (operator ruling 2026-10-24).
-        para->first_line_indent = 0;
-        para->hanging_indent = 2;
-        fitPara(para);
-        curTarget->markDirty(para);
-        curTarget->live.collapsedThink.push_back({para, body, summary});
+        nexus::ThinkBlock blk;
+        blk.para = para;
+        blk.full = rawBody;
+        blk.title = title;
+        blk.dur = dur;
+        // THE MASTER MODE AT REPLAY TIME (the per-block state is UI state -
+        // it is not persisted: a replayed block starts expanded iff the
+        // master is on).
+        blk.expanded = showThinking;
+        rebuildThinkBlock(*curTarget, blk);
+        curTarget->live.collapsedThink.push_back(blk);
+        // THE ROW'S OWN TOGGLE (the click handler - the owner is this
+        // target; the lane's target address is stable).
+        attachThinkToggle(curTarget, blk.para);
       }
     }
     // The replayed tool rows are settled history — drop the live per-turn
@@ -2786,7 +2823,12 @@ int main(int argc, char** argv) {
         // active tail (per delta). Contiguous paragraphs read as ONE
         // block visually.
         curTarget->live.thinkHeaderPara = appendPara(StyledText());
-        curTarget->live.thinkingPara = appendPara(StyledText());
+        // THE LIVE BODY IS THE PARKED ROW (the park reuses this very
+        // paragraph - the live trio merges into the settled single para),
+        // so it is born CLICKABLE: the tap handler is attached at the park
+        // (there is no block to toggle before it) and the row then opens
+        // ITS OWN body (the 2026-11-20 lane view).
+        curTarget->live.thinkingPara = appendPara(StyledText(), /*clickable=*/true);
         curTarget->live.thinkTailPara = appendPara(StyledText());
         // Empty body/tail paras are INVISIBLE until they hold content —
         // an eagerly-created empty paragraph paints a BLANK ROW inside
@@ -3482,42 +3524,21 @@ int main(int argc, char** argv) {
   // redoes the same paragraphs — call it so we land on a consistent state.
   auto toggleThinking = [&]() {
     showThinking = !showThinking;
-    // EVERY TARGET'S PARKED BLOCKS (the parity ✓ — spec 4.3 ✓): the
-    // main's ✓ AND every lane's ✓ — a SETTLED lane's body IS its parked
-    // block ✓ (the review's I4 ✓: the lane's marker never flipped ✓).
+    // EVERY TARGET'S PARKED BLOCKS (the parity - spec 4.3): the
+    // main's AND every lane's - a SETTLED lane's body IS its parked
+    // block (the review's I4: the lane's marker never flipped).
+    //
+    // /thinking IS THE MASTER (the 2026-11-20 lane view): it re-syncs
+    // EVERY block in EVERY target to the mode - the blocks may diverge
+    // afterwards (each row toggles only itself). The byte-flip hack (the
+    // "hdr[4] = ..." line) is gone: the header is rebuilt from the
+    // block's title + duration + expanded flag.
     auto flipParked = [&](PaintTarget& T) {
-    for (auto& blk : T.live.collapsedThink) {
-      if (!blk.para) continue;
-      // opencode disclosure marker: "+ Thought: …" collapsed, "- Thought:
-      // …" expanded. Rebuild the parked header line with the flipped
-      // marker; the body renders below it when open.
-      StyledText st;
-      {
-        // "∴" is 3 UTF-8 bytes; the disclosure marker is the byte at
-        // index 4 ('+' collapsed / '-' expanded) — flip just that byte.
-        std::string hdr = blk.summary;
-        if (hdr.size() > 4 && hdr[0] == (char)0xE2) {
-          hdr[4] = showThinking ? '-' : '+';
-        }
-        blk.summary = hdr;
-        // Same one-paragraph contract as the live paint: the separator
-        // newline rides with the header span when the body renders below.
-        st.colored(showThinking ? hdr + "\n" : hdr,
-                   theme.input_placeholder);
+      for (auto& blk : T.live.collapsedThink) {
+        if (!blk.para) continue;
+        blk.expanded = showThinking;
+        rebuildThinkBlock(T, blk);
       }
-      if (showThinking) {
-        // Expanded: subtle markdown (0.6-alpha mix toward the background —
-        // opencode's thinkingOpacity). No italics anywhere.
-        nexus::appendSpans(st, nexus::renderMarkdown(blk.full, miniTheme(),
-                                       theme.input_placeholder,
-                                       &theme.background, 0.6));
-      } else {
-        // Collapsed: header only.
-      }
-      blk.para->set_styled(st);
-      fitPara(blk.para);
-      T.markDirty(blk.para);
-    }
     };
     flipParked(mainTarget);
     for (auto& [laneSession, lane] : childLanes) {

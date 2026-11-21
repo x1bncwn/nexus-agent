@@ -1,0 +1,109 @@
+// ThinkBlock: the parked thought block's disclosure — the header, the
+// title/body split, and the per-block expanded state.
+//
+// The helpers are PURE so they can be pinned without a terminal: the
+// parked row's text (the "∴ + / - Thought" header + the body when
+// expanded) and the reasoning title/body split.
+#include <cstdio>
+#include <string>
+
+#include "tui/think_block.h"
+
+static int failures = 0;
+#define CHECK(cond)                                                    \
+  do {                                                                 \
+    if (!(cond)) {                                                     \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+      ++failures;                                                      \
+    }                                                                  \
+  } while (0)
+
+using nexus::MiniTheme;
+using nexus::StyledText;
+
+/// Does the styled text contain the substring (across its spans)?
+static bool contains(const StyledText& st, const std::string& needle) {
+  std::string all;
+  for (const auto& sp : st.spans()) all += sp.text;
+  return all.find(needle) != std::string::npos;
+}
+
+int main() {
+  MiniTheme mini;
+  nexus::Color dim{120, 120, 120};
+  nexus::Color bg{0, 0, 0};
+
+  // --- Collapsed: the "+" marker and NO body. ---------------------------
+  {
+    auto st = nexus::buildThinkBlockText("the title", 4.0f, "the body text",
+                                         false, mini, dim, &bg);
+    CHECK(contains(st, "∴ + Thought"));
+    CHECK(contains(st, "the title"));
+    CHECK(!contains(st, "the body text"));
+  }
+
+  // --- Expanded: the "-" marker and the body. ---------------------------
+  {
+    auto st = nexus::buildThinkBlockText("the title", 4.0f, "the body text",
+                                         true, mini, dim, &bg);
+    CHECK(contains(st, "∴ - Thought"));
+    CHECK(contains(st, "the title"));
+    CHECK(contains(st, "the body text"));
+  }
+
+  // --- The duration rides the header. -----------------------------------
+  {
+    auto st = nexus::buildThinkBlockText("t", 61.0f, "", true, mini, dim, &bg);
+    CHECK(contains(st, "1m 1s"));
+  }
+  // --- An UNKNOWN duration omits the timer (no fake 0ms). ---------------
+  {
+    auto st = nexus::buildThinkBlockText("t", -1.0f, "", false, mini, dim,
+                                         &bg);
+    CHECK(contains(st, "∴ + Thought"));
+    CHECK(!contains(st, "0ms"));
+  }
+
+  // --- The title/body split: a leading "**Title**\n\n" is the title. ----
+  {
+    auto [title, body] = nexus::splitThinkTitle("**My title**\n\nthe body");
+    CHECK(title == "My title");
+    CHECK(body == "the body");
+  }
+  // --- No title -> the whole text is the body. --------------------------
+  {
+    auto [title, body] = nexus::splitThinkTitle("just text");
+    CHECK(title.empty());
+    CHECK(body == "just text");
+  }
+  // --- A title alone (no body) -> the title, an empty body. -------------
+  {
+    auto [title, body] = nexus::splitThinkTitle("**Only title**");
+    CHECK(title == "Only title");
+    CHECK(body.empty());
+  }
+  // --- A bold block that is NOT followed by a blank line stays body. ---
+  {
+    auto [title, body] = nexus::splitThinkTitle("**Not a title**\nbody");
+    CHECK(title.empty());
+    CHECK(body == "**Not a title**\nbody");
+  }
+  // --- The leading whitespace is trimmed; the body's TRAILING whitespace
+  //     is trimmed too (the body's LEADING whitespace is NOT — verbatim
+  //     parity with the historical split: a body's own indentation is the
+  //     model's, not ours).
+  {
+    auto [title, body] = nexus::splitThinkTitle("\n\n  **T**\n\n  body  ");
+    CHECK(title == "T");
+    CHECK(body == "  body");
+  }
+  {
+    auto [title, body] = nexus::splitThinkTitle("\n\n  **T**\n\nbody");
+    CHECK(title == "T");
+    CHECK(body == "body");
+  }
+
+  if (failures) std::printf("think_disclosure: %d failure(s)\n", failures);
+  else std::printf("think_disclosure: OK\n");
+  return failures ? 1 : 0;
+}

@@ -1,0 +1,82 @@
+#ifndef NEXUS_TUI_THINK_BLOCK_H
+#define NEXUS_TUI_THINK_BLOCK_H
+
+#include <string>
+#include <utility>
+
+#include "mini_highlight.h"
+#include "transcript_layout.h"
+
+namespace nexus {
+
+/// The reasoning title/body split (opencode's reasoning-summary split,
+/// `context/thinking.ts`): a leading bolded title block ("**Title**"
+/// followed by a blank line) is the disclosure metadata; the rest is the
+/// markdown body.
+///
+/// A bold block that is NOT followed by a blank line stays BODY (the model
+/// wrote bold prose, not a title) — and a title with no body yields an
+/// empty body. The text is trimmed at both ends.
+inline std::pair<std::string, std::string> splitThinkTitle(
+    const std::string& text) {
+  std::string content = text;
+  // trim leading ws
+  size_t b = content.find_first_not_of(" \t\r\n");
+  if (b != std::string::npos) content = content.substr(b);
+  std::string title;
+  if (content.rfind("**", 0) == 0) {
+    size_t close = content.find("**", 2);
+    if (close != std::string::npos && close > 2) {
+      std::string t = content.substr(2, close - 2);
+      if (t.find_first_of("*\n") == std::string::npos) {
+        size_t after = close + 2;
+        // must be followed by blank line or end-of-text
+        if (after >= content.size() ||
+            content.compare(after, 2, "\n\n") == 0 ||
+            content.substr(after).find_first_not_of(" \t\r\n") ==
+                std::string::npos) {
+          title = t;
+          size_t bodyStart = content.find("\n\n", after);
+          content = bodyStart == std::string::npos
+                        ? ""
+                        : content.substr(bodyStart + 2);
+        }
+      }
+    }
+  }
+  // trim trailing ws (trimEnd parity)
+  size_t e = content.find_last_not_of(" \t\r\n");
+  content = e == std::string::npos ? "" : content.substr(0, e + 1);
+  return std::make_pair(title, content);
+}
+
+/// The parked thought block's text: the settled header ("∴ + Thought:
+/// <title> · <duration>" collapsed / "∴ - Thought: …" expanded) plus the
+/// body when the block is expanded.
+///
+/// The header and the body share ONE paragraph and the separator newline
+/// rides with the header span — without it the header and the first body
+/// line merge into one row ("∴ - Thought: 1m 51sThe user is…") at settle.
+///
+/// `body` is the TITLE-STRIPPED body (the canonical split — `splitThinkTitle`
+/// on the raw text); `sec` < 0 means the duration is UNKNOWN (the header
+/// omits the timer rather than painting a fake 0ms).
+inline StyledText buildThinkBlockText(const std::string& title, float sec,
+                                      const std::string& body, bool expanded,
+                                      const MiniTheme& mini, Color dim,
+                                      const Color* background) {
+  const std::string header = buildThinkHeaderDone(title, sec, expanded);
+  StyledText st;
+  const bool withBody = expanded && !body.empty();
+  st.colored(withBody ? header + "\n" : header, dim);
+  if (withBody) {
+    // Expanded: subtle markdown (0.6-alpha mix toward the background —
+    // opencode's thinkingOpacity). No italics anywhere.
+    appendSpans(st, renderMarkdown(body, mini, dim, background, 0.6));
+  }
+  return st;
+}
+
+}  // namespace nexus
+
+#endif  // NEXUS_TUI_THINK_BLOCK_H

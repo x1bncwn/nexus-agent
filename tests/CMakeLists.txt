@@ -336,6 +336,13 @@ add_executable(test_viewport_geometry EXCLUDE_FROM_ALL test_viewport_geometry.cp
 target_include_directories(test_viewport_geometry PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME viewport_geometry COMMAND test_viewport_geometry)
 
+# The parked thought block's disclosure: the header + body text and the
+# reasoning title/body split. Pure text — no terminal.
+add_executable(test_think_disclosure EXCLUDE_FROM_ALL test_think_disclosure.cpp)
+target_include_directories(test_think_disclosure PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_think_disclosure PRIVATE nexustui::nexustui jsoncpp_lib)
+add_test(NAME think_disclosure COMMAND test_think_disclosure)
+
 # Skill registry (qt-irc-test port): frontmatter parsing, normalization,
 # autoload gating, catalog/body two-phase. Temp-dir scratch files only.
 add_executable(test_skill_manager EXCLUDE_FROM_ALL test_skill_manager.cpp
@@ -491,7 +498,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
-  test_vt_parser_alt test_lane_keys test_child_usage test_viewport_geometry
+  test_vt_parser_alt test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
   test_job_registry test_subagent test_mb_part test_transcript_buffer
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe
   test_settle_route test_session_fold test_job_notice test_session_registry

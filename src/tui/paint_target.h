@@ -36,8 +36,22 @@ using nexustui::StyledText;
 /// ONE paint target ✓ (the main's or a lane's ✓).
 struct ThinkBlock {
   std::shared_ptr<Paragraph> para;
-  std::string full;     ///< full reasoning text (for the expanded view)
-  std::string summary;  ///< the settled summary line (timing preserved)
+  /// The FULL raw reasoning text (the model's own bytes — the rendered
+  /// BODY is its title-stripped split, see `nexus::splitThinkTitle`).
+  std::string full;
+  /// The block's current header line (the settled "∴ ± Thought: …" text).
+  std::string summary;
+  /// The reasoning title (the header's title part; empty when the model
+  /// wrote no title block).
+  std::string title;
+  /// The settled duration in seconds (-1 = unknown — the header omits the
+  /// timer rather than painting a fake 0ms).
+  float dur = -1;
+  /// The block's OWN disclosure state (the "+ / -" marker and the body).
+  /// `/thinking` is the MASTER: it re-syncs every block; after that the
+  /// blocks may diverge (each row toggles only itself). UI state — never
+  /// persisted (a replayed block starts expanded iff the master is on).
+  bool expanded = false;
 };
 
 /// The live state one transcript target owns.
