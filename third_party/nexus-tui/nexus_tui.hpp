@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <iomanip>
@@ -1613,30 +1614,90 @@ class VTParser {
   /// reader's grace period expires, and the ESC never becomes an event
   /// (the app's Esc handlers never fire).
   ///
-  /// The pending ESC bytes are COUNTED (pending_escapes_), not implied by
-  /// the state: the meta-prefix decision is deferred until the sequence is
-  /// known, so an Escape can be pending while the parser is back in the
-  /// Start state (a meta-prefixed mouse report leaves the user's own
-  /// Escape pending). One Escape is emitted per call — "ESC ESC" is TWO
-  /// Escapes, one per flush, which is what keeps the double-Esc interrupt
-  /// (Esc, Esc kills a running turn) alive.
+  /// The flush speaks for THREE different things, in this order:
+  ///   1. a QUEUED event (the parser delivers ONE event per call: the
+  ///      Alt+key that follows a delivered Escape, the second Escape of a
+  ///      pair);
+  ///   2. an Escape OWED by a meta-prefixed mouse report (upstream #8:
+  ///      the report must not swallow the user's own Escape);
+  ///   3. an Escape still WAITING for its sequence (the user pressed ESC
+  ///      and nothing followed).
+  ///
+  /// A COMPLETED sequence owes NOTHING: after "ESC [ A" (or after a mouse
+  /// report) the flush delivers no event — upstream's rule, and the reason
+  /// a stray Escape never cancels a turn the user did not cancel.
+  ///
+  /// The bracketed-paste mode SURVIVES the flush (upstream's rule): the
+  /// pasted bytes must arrive as ONE Paste event, not as key events.
+  ///
+  /// "ESC ESC" is TWO Escapes: the first is delivered here, the second is
+  /// queued — the double-Esc interrupt (Esc, Esc kills a running turn)
+  /// survives.
   bool flushEscape(Event& event) {
-    if (pending_escapes_ <= 0) return false;
-    event = Event();
-    event.type = EventType::Key;
-    event.key = 27;
-    --pending_escapes_;
-    if (pending_escapes_ == 0) {
-      state_ = State::Start;
-      meta_ = false;
-      buffer_.clear();
-    } else {
-      // One Escape is STILL held (the sequence prefix continues): the
-      // buffer must keep exactly ONE ESC — the parsers strip a fixed
-      // prefix length, so a stale second ESC would corrupt the parse of
-      // the sequence that follows the flush.
-      normalizeMetaBuffer_();
+    // 1. A queued event comes first (the parser delivers one per call).
+    if (!queued_events_.empty()) {
+      event = queued_events_.front();
+      queued_events_.pop_front();
+      return true;
     }
+    // The bracketed-paste mode SURVIVES the flush: the pasted bytes must
+    // arrive as ONE Paste event, not as key events.
+    if (state_ == State::BracketedPaste) return false;
+    // 2. An Escape owed by a meta-prefixed mouse report: the report must
+    //    not swallow the user's own Escape (upstream #8's rule).
+    if (owed_escapes_ > 0) {
+      event = Event();
+      event.type = EventType::Key;
+      event.key = 27;
+      event.alt = false;
+      --owed_escapes_;
+      return true;
+    }
+    // 3. The user pressed ESC (once, or twice) and NO sequence followed:
+    //    the Escape is delivered now.
+    if (state_ == State::Escape && pending_user_escapes_ > 0) {
+      event = Event();
+      event.type = EventType::Key;
+      event.key = 27;
+      event.alt = false;
+      if (pending_user_escapes_ >= 2) {
+        // The PAIR: the second Escape is queued so the two land in two
+        // consecutive calls (the double-Esc interrupt). Both user Escapes
+        // are accounted for now — the held ESC stays in the buffer only as
+        // the SEQUENCE INTRODUCER (a continuation may still follow).
+        queued_events_.push_back(event);
+        pending_user_escapes_ = 0;
+        esc_bytes_ = 1;
+        // One Escape is STILL held (the sequence may still follow): the
+        // buffer must keep exactly ONE ESC — the parsers strip a fixed
+        // prefix length, so a stale second ESC would corrupt the parse of
+        // the sequence that follows the flush.
+        normalizeMetaBuffer_();
+      } else {
+        pending_user_escapes_ = 0;
+        esc_bytes_ = 0;
+        state_ = State::Start;
+        meta_ = false;
+        buffer_.clear();
+      }
+      return true;
+    }
+    // Nothing pending: the parser keeps its state (a fragmented sequence
+    // must still decode — the sequence's own bytes may follow).
+    return false;
+  }
+
+  /// @brief Pop an event that was produced but not yet delivered.
+  ///
+  /// The parser delivers ONE event per call, so an event that follows
+  /// another (the Alt+key after a delivered Escape, the second Escape of
+  /// a pair) is QUEUED. The reader must take a queued event BEFORE it
+  /// reads new input: otherwise the queued event would arrive after the
+  /// next keystroke (the wrong order) or wait for the next poll timeout.
+  bool popPending(Event& event) {
+    if (queued_events_.empty()) return false;
+    event = queued_events_.front();
+    queued_events_.pop_front();
     return true;
   }
 
@@ -1651,7 +1712,8 @@ class VTParser {
     if (state_ == State::Start) {
       if (c == 27) {  // ESC
         state_ = State::Escape;
-        pending_escapes_ = 1;
+        esc_bytes_ = 1;
+        pending_user_escapes_ = 1;
         meta_ = false;
         buffer_.clear();
         buffer_.push_back(c);
@@ -1679,25 +1741,48 @@ class VTParser {
         // prefix ("ESC ESC [ A" -> ONE Alt+Up) or a second Escape keypress
         // (the double-Esc interrupt). We cannot tell until the next byte
         // arrives, so nothing is emitted here.
-        pending_escapes_ = pending_escapes_ < 2 ? pending_escapes_ + 1 : 2;
+        esc_bytes_ = esc_bytes_ < 2 ? esc_bytes_ + 1 : 2;
+        pending_user_escapes_ =
+            pending_user_escapes_ < 2 ? pending_user_escapes_ + 1 : 2;
         return event;
       }
       if (c == '[' || c == 'O') {
         // A sequence start: the held Escs were the META PREFIX when there
         // were two of them. The buffer is normalized so the sequence
         // parsers (which strip a fixed prefix length) see the canonical
-        // single-ESC form.
-        meta_ = pending_escapes_ >= 2;
+        // single-ESC form. The sequence CLAIMS the held Escs — they are no
+        // longer the user's pending keypresses.
+        meta_ = pending_user_escapes_ >= 2;
         if (meta_) normalizeMetaBuffer_();
+        pending_user_escapes_ = 0;
         state_ = (c == '[') ? State::CSI : State::SS3;
       } else {
-        // Alt + Key
+        // Alt + Key. With TWO held Escs the FIRST one was the user's own
+        // Escape keypress: the pair is NOT a meta prefix when the byte
+        // that follows does not start a sequence. The approved design
+        // (§5): the standalone Escape is delivered FIRST, then the byte
+        // is parsed with the classic Alt+key semantics — "ESC ESC x" is
+        // Escape, then Alt+x. The parser delivers ONE event per call, so
+        // the Alt+key is queued.
+        if (pending_user_escapes_ >= 2) {
+          event.type = EventType::Key;
+          event.key = 27;
+          event.alt = false;
+          Event alt_event;
+          alt_event.type = EventType::Key;
+          alt_event.key = c;
+          alt_event.alt = true;
+          queued_events_.push_back(alt_event);
+        } else {
+          event.type = EventType::Key;
+          event.key = c;
+          event.alt = true;
+        }
         state_ = State::Start;
-        pending_escapes_ = 0;
+        esc_bytes_ = 0;
+        pending_user_escapes_ = 0;
         meta_ = false;
-        event.type = EventType::Key;
-        event.key = c;
-        event.alt = true;
+        buffer_.clear();
       }
     } else if (state_ == State::SS3) {
       // SS3 sequences like \033OP (F1)
@@ -1821,10 +1906,21 @@ class VTParser {
       paste_escape_buffer_;     ///< Buffer for detecting paste end sequence
   int paste_escape_state_ = 0;  ///< State for detecting \e[201~ end sequence
   int byte_counter_ = 0;
-  /// The ESC bytes held back (0, 1 or 2). The meta-prefix decision is
-  /// DEFERRED until the sequence is known: a held Escape is flushed as a
-  /// standalone Escape key, one per flush.
-  int pending_escapes_ = 0;
+  /// The ESC bytes currently in the BUFFER (1 or 2): the introducer of the
+  /// sequence being parsed (the meta form carries two).
+  int esc_bytes_ = 0;
+  /// User Escape presses HELD (not yet delivered): 0, 1 or 2. The
+  /// meta-prefix decision is DEFERRED until the sequence is known — the
+  /// held Escs are either the meta prefix (a sequence follows) or the
+  /// user's own keypresses (a flush delivers them).
+  int pending_user_escapes_ = 0;
+  /// Standalone Escape events OWED to the app (delivered by a flush): the
+  /// user's own Escape that a meta-prefixed mouse report did not swallow.
+  int owed_escapes_ = 0;
+  /// Events produced but not yet delivered (the parser delivers ONE event
+  /// per call): the Alt+key that follows a delivered Escape, the second
+  /// Escape of a pair.
+  std::deque<Event> queued_events_;
   /// The current sequence carries the META prefix (the second ESC).
   bool meta_ = false;
 
@@ -1842,20 +1938,32 @@ class VTParser {
 
   /// @brief Apply the meta policy to a FINISHED sequence event.
   ///
+  /// The accounting rule: a sequence CONSUMES the Escape bytes that
+  /// introduced it, so a completed sequence owes NOTHING — a later flush
+  /// delivers no event (upstream's rule; a stray Escape would cancel the
+  /// running turn or leave the focused lane).
+  ///
   /// A meta-prefixed sequence that decodes to a known KEY is an Alt+key —
   /// the held Escs were the prefix and are consumed (no Escape event). Any
-  /// other sequence (a mouse report) leaves the FIRST Escape pending: it
-  /// was the user's own Escape keypress (upstream's #8 rule), so the
-  /// report must not swallow it.
+  /// other sequence (a mouse report) leaves the FIRST Escape owed: it was
+  /// the user's own Escape keypress (upstream's #8 rule), so the report
+  /// must not swallow it.
   void applyMeta_(Event& event) {
-    if (!meta_) return;
-    meta_ = false;
-    if (event.type == EventType::Key && event.key != 0) {
-      event.alt = true;
-      pending_escapes_ = 0;
-    } else if (pending_escapes_ > 0) {
-      --pending_escapes_;
+    if (!meta_) {
+      // An ORDINARY sequence: its introducer is consumed, nothing is owed.
+      esc_bytes_ = 0;
+      return;
     }
+    meta_ = false;
+    esc_bytes_ = 0;
+    if (event.type == EventType::Key && event.key != 0) {
+      // A KEY: both Escs were the meta prefix — the event is the Alt+key.
+      event.alt = true;
+      return;
+    }
+    // NOT a key (a mouse report): the FIRST Escape was the user's own
+    // keypress — the report must not swallow it (upstream #8's rule).
+    ++owed_escapes_;
   }
 
   Event parseCSI(const std::string &seq) {
@@ -2425,6 +2533,12 @@ class Terminal {
   Event readRawEvent(int timeout_ms = -1) {
     Event event;
     event.type = EventType::None;
+
+    // A QUEUED event (the parser delivers ONE event per call: the Alt+key
+    // after a delivered Escape, the second Escape of a pair) comes FIRST —
+    // before any new input. It was typed before whatever is still in the
+    // pipe, so delivering it later would put the events out of order.
+    if (parser_.popPending(event)) return event;
 
 #ifdef _WIN32
     HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);

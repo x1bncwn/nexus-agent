@@ -31,6 +31,19 @@ static void test_the_keys_line_advertises_the_alt_family() {
   CHECK(keys.find("picker") != std::string::npos);
 }
 
+// EVERY Alt binding the app owns must be advertised (the operator's
+// finding: the Alt bindings were advertised nowhere — half of them being
+// advertised is the same defect). The app registers Alt+Up/Down/Left/Right
+// AND Alt+PgUp/PgDn/Home/End (src/main.cpp): the page and home keys are
+// lane-scroll bindings too.
+static void test_the_keys_line_advertises_every_alt_binding() {
+  const std::string keys = nexus::tui::helpKeysLine();
+  CHECK(keys.find("Alt+PgUp") != std::string::npos);
+  CHECK(keys.find("Alt+PgDn") != std::string::npos);
+  CHECK(keys.find("Alt+Home") != std::string::npos);
+  CHECK(keys.find("Alt+End") != std::string::npos);
+}
+
 // The keys line must NOT claim the PLAIN arrows scroll the view — they are
 // the INPUT's (the caret). The plain PgUp/PgDn/Home/End still scroll, so
 // those stay advertised.
@@ -63,6 +76,7 @@ static void test_the_palette_lists_the_commands_and_the_tools() {
 
 int main() {
   test_the_keys_line_advertises_the_alt_family();
+  test_the_keys_line_advertises_every_alt_binding();
   test_the_keys_line_does_not_claim_the_plain_arrows_scroll();
   test_the_keys_line_documents_the_alt_left_no_op();
   test_the_palette_lists_the_commands_and_the_tools();

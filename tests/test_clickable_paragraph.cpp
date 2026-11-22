@@ -146,6 +146,35 @@ int main() {
     assert(activations == 2);
   }
 
-  std::printf("test_clickable_paragraph: all 9 cases passed\n");
+  // 10. THE SELF-REFERENCING CLICK HANDLER (the thought rows): the handler
+  //     resolves its OWN paragraph at click time, so it must NOT capture it
+  //     by shared_ptr — the paragraph holds the callback and the callback
+  //     holds the paragraph: a CYCLE that keeps the row (and its expanded
+  //     body) alive after the transcript drops it. The handler holds a
+  //     weak_ptr instead, so the row dies with its owner.
+  {
+    std::weak_ptr<ClickableParagraph> weak;
+    int fired = 0;
+    {
+      auto p = std::make_shared<ClickableParagraph>(StyledText("thought row"));
+      p->x = 10;
+      p->y = 5;
+      p->width = 80;
+      p->height = 1;
+      weak = p;
+      attachSelfClick(p, [&](const std::shared_ptr<ClickableParagraph>& self) {
+        assert(self != nullptr);
+        ++fired;
+      });
+      // The click still works (the handler resolves the row).
+      assert(p->on_event(pressEv(20, 5)));
+      assert(p->on_event(releaseEv(20, 5)));
+      assert(fired == 1);
+    }
+    // The row is GONE: no cycle kept it alive.
+    assert(weak.expired());
+  }
+
+  std::printf("test_clickable_paragraph: all 10 cases passed\n");
   return 0;
 }

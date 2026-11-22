@@ -321,6 +321,15 @@ target_include_directories(test_vt_parser_alt PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_vt_parser_alt PRIVATE nexustui::nexustui)
 add_test(NAME vt_parser_alt COMMAND test_vt_parser_alt)
 
+# The vendored TUI's READER contract: a completed sequence owes no
+# phantom Escape, the bracketed paste survives the grace flush, and the
+# design's Escape semantics hold (ESC ESC x = Escape then Alt+x).
+# Synthetic bytes only — no terminal.
+add_executable(test_vt_parser_reader EXCLUDE_FROM_ALL test_vt_parser_reader.cpp)
+target_include_directories(test_vt_parser_reader PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_vt_parser_reader PRIVATE nexustui::nexustui)
+add_test(NAME vt_parser_reader COMMAND test_vt_parser_reader)
+
 # The lane view's key map: the plain arrows belong to the input line, the
 # Alt+arrows own the lanes (Alt+Right from the main opens the subagent
 # picker). Pure table — no terminal.
@@ -504,7 +513,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_context_compaction test_api_key_rotator test_http_retry
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
-  test_vt_parser_alt test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
+  test_vt_parser_alt test_vt_parser_reader test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
   test_job_registry test_subagent test_mb_part test_transcript_buffer
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe test_help_text
   test_settle_route test_session_fold test_job_notice test_session_registry

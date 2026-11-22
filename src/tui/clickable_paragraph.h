@@ -25,6 +25,7 @@
 #include <nexus_tui.hpp>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 
 namespace nexustui {
 
@@ -70,6 +71,28 @@ class ClickableParagraph : public Paragraph {
   bool pressed_ = false;
   int px_ = -32768, py_ = 0;  // press anchor, widget-local cells
 };
+
+/// Attach a click handler that resolves ITS OWN paragraph at click time
+/// WITHOUT retaining it.
+///
+/// The handler is called with the paragraph (the caller usually needs the
+/// paragraph's identity to resolve the row it owns). The paragraph holds
+/// the callback, so a callback that captured the paragraph by shared_ptr
+/// would form a CYCLE: the paragraph keeps itself alive — and so does its
+/// expanded body — after the transcript drops the row. The callback holds
+/// a weak_ptr instead: the row dies with its owner, and the handler is a
+/// no-op once the row is gone.
+///
+/// @param para The row to attach to.
+/// @param fn The handler; called with the (locked) paragraph.
+template <typename Fn>
+void attachSelfClick(const std::shared_ptr<ClickableParagraph>& para, Fn fn) {
+  if (!para) return;
+  std::weak_ptr<ClickableParagraph> weak = para;
+  para->on_activate = [weak, fn]() {
+    if (auto self = weak.lock()) fn(self);
+  };
+}
 
 }  // namespace nexustui
 

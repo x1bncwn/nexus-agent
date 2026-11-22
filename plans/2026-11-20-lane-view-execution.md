@@ -23,10 +23,10 @@ Branch: `feature/single-child-path` (the merge stays with the operator:
 | 5 | the thought blocks — each parked row opens its own body | `0b65e96` | 54/54 |
 | 6 | the live proof + the ledger + the operator's 2026-11-21 fixes | (this commit) | 55/55 |
 
-The upstream-ready library commit: `bb92953` on `~/claude/cpp-tui`
+The upstream-ready library commit: `55bc3a4` on `~/claude/cpp-tui`
 (branch `feature/meta-alt-keys`) — **staged, NOT pushed** (verified: the branch has no
-upstream tracking). The vendored fork's delta contract: `third_party/nexus-tui/README`
-entry 12.
+upstream tracking; no remote branch contains it). The vendored fork's delta contract:
+`third_party/nexus-tui/README` entry 12.
 
 ## Workspace / isolation
 
@@ -181,6 +181,64 @@ entry 12.
   bundle — the operator's phrasing was "consider", and the spacing/pad rulings (done
   now) deliver the immediate part.*
 
+## The final review (the whole branch) and its fix pass
+
+A fresh-context reviewer (a subagent, the one fresh seat this inline run buys) read the
+package `review-36d6174..cef4974.diff` — the bundle's 7 commits — against the plan, the
+approved design (the binding authority), this record and the ledger. Verdict: **not
+ready to merge** — two IMPORTANT defects (both in the vendored parser patch) and three
+MINOR findings.
+
+The reviewer's Strengths: the UI-thread discipline (every agent event is marshalled
+through the sink's own `app.post`), the usage publishing's lock discipline (the snapshot
+and the sink are copied under the mutex, the sink runs after the lock is released), the
+thought-block ownership (the handler carries the owning target and resolves the block by
+paragraph identity), the active-lane wheel fix (the base class's own `scroll_offset` is
+never touched), the pure helpers' coverage, and the buffered usage before any activity.
+
+### The two IMPORTANT findings — both CONFIRMED, both regressions this bundle introduced
+
+1. **The pending-Escape accounting conflated a sequence introducer with a standalone
+   Escape.** The first cut counted the ESC bytes (`pending_escapes_`) and flushed on the
+   COUNT. Upstream's rule is the opposite: the flush only ever speaks for an Escape that
+   is still WAITING for its sequence, and it returns early in the bracketed-paste mode.
+   The consequences (reproduced with a scratch probe before any fix):
+   - a **phantom Escape** after every completed sequence ("ESC [ A", a mouse report) —
+     a stray Escape cancels the running turn and leaves the focused lane, the exact
+     failure the Alt work exists to prevent;
+   - the **bracketed paste broke**: the paste start produces no event of its own, so the
+     reader's 50 ms grace expires right after it — and the flush reset the parser out of
+     the paste mode, so the pasted bytes arrived as ordinary key events instead of ONE
+     Paste event.
+2. **"ESC ESC x" contradicted the binding design §5** ("the pending ESC is emitted as a
+   standalone Escape ... so `ESC ESC x` is still Escape, then Alt+x"): the implementation
+   emitted only the Alt+x and dropped the Escape. The implementation plan carried the
+   same contradiction — the plan is corrected in place (the spec is the authority).
+   The reviewer's second point (the "two Escapes" claim was only reachable by calling
+   `flushEscape()` twice by hand) is answered by the queue: the second Escape is
+   QUEUED, and the reader takes a queued event before it reads new input.
+
+### The fix pass (one pass, TDD)
+
+| Finding | Fix | RED → GREEN |
+|---|---|---|
+| the Escape accounting | a COMPLETED sequence owes NOTHING; the paste mode survives the flush; the held user Escapes are counted apart from the sequence introducer; the events that follow another are queued | `test_vt_parser_reader` (7 failures) + `test_vt_parser_alt` (6 failures) → GREEN |
+| "ESC ESC x" | Escape, then Alt+x (the design §5) | 6 failures → GREEN |
+| the help omits four Alt bindings (**re-graded IMPORTANT**: the same lie the operator reported) | every registered Alt binding is named | 4 failures in `test_help_text` → GREEN |
+| the click callback's self-retaining cycle (**re-graded IMPORTANT**: an unbounded retention) | the new `attachSelfClick` helper holds a `weak_ptr` | a compile error (the helper did not exist) → GREEN (`test_clickable_paragraph`: 10 cases) |
+| the stale gauge comment + the free-form comment banner (MINOR) | the comment states the trailing space is GONE; `help_text.h` uses the Doxygen banner | (comment-only) |
+
+The upstream mirror carries the corrected semantics: the staged (unpushed) commit
+`~/claude/cpp-tui` `feature/meta-alt-keys` was amended from `bb92953` to **`55bc3a4`**
+(same branch, still no upstream tracking, no remote branch contains it). The mirror was
+verified with the same scenarios (a scratch probe against `cpptui.hpp`: all 7 cases pass).
+
+The live proof was RE-RUN after the parser fix, and it gained the **bracketed-paste**
+case (cap-22): the paste start, a 400 ms gap (the reader's grace expires), then the
+body — the lane STAYS focused (no phantom Escape), the pasted text lands in the input as
+one paste, and the NEXT Esc still leaves the lane (the binding is intact). Every Alt
+proof (the picker, the lane switch, Alt+Up/Down/PgUp/Home/End, the wheel) is unchanged.
+
 ## The deviations (deliberate, from the plan)
 
 - **One `UsageTotals` struct, not two** (the spec's duplicate `UsageSnapshot`): the
@@ -225,10 +283,15 @@ The headline proofs (the full transcript: `/tmp/opencode/lane-view/PROOF.txt`):
 | the wheel moves the LANE (three rows per notch), not the hidden main | cap-16/17 |
 | the plain arrows reach the input; the caret moves | cap-18/19 |
 | Alt+Right/Left walk the siblings; the gauge + description repaint | cap-20/21 |
-| Esc returns to the parent; the parent's gauge returns | cap-22 |
-| the PARENT's parked thought row toggles on a click | cap-23 |
-| the Ctrl+P palette advertises the real bindings | cap-24 |
+| **the bracketed paste survives the grace flush (the lane is NOT left)** | **cap-22** |
+| Esc returns to the parent; the parent's gauge returns | cap-23 |
+| the PARENT's parked thought row toggles on a click | cap-24 |
+| the Ctrl+P palette advertises the real bindings | cap-25 |
 | the status bar's gauge + hint sit flush right; one pad row below | every capture |
+
+(The capture numbers above are the POST-FIX set: the reviewer's fix pass
+re-ran the rig and inserted the bracketed-paste proof, so the set is
+cap-00..cap-25.)
 
 ## The three live-proof defects this bundle found (and fixed)
 

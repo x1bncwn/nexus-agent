@@ -1980,13 +1980,20 @@ int main(int argc, char** argv) {
   // attached AT THE PARK — the live body paragraph is clickable from birth
   // (it becomes the parked row), but it has no block to toggle until the
   // park ✓).
+  //
+  // The handler resolves its OWN paragraph at click time, and it does NOT
+  // retain it: `attachSelfClick` holds a weak_ptr, so the paragraph ↔
+  // callback cycle cannot keep the row (and its expanded body) alive after
+  // the transcript drops it.
   auto attachThinkToggle = [&](PaintTarget* owner,
                                const std::shared_ptr<Paragraph>& para) {
     auto cp = std::dynamic_pointer_cast<ClickableParagraph>(para);
     if (!cp) return;
-    cp->on_activate = [owner, para, &toggleThinkBlock]() {
-      toggleThinkBlock(owner, para);
-    };
+    nexustui::attachSelfClick(
+        cp, [owner, &toggleThinkBlock](
+                const std::shared_ptr<ClickableParagraph>& self) {
+          toggleThinkBlock(owner, self);
+        });
   };
 
   // opencode duration (util/locale.ts): 999ms -> "999ms", 61_000 ->

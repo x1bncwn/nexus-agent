@@ -224,6 +224,13 @@ struct, not two). The spec's shape and every field are preserved.
   4. `Escape` + any other byte `c` → the classic **Alt+c**: `event.key = c`,
      `event.alt = true`; `pending_escapes_ = 0`, `meta_ = false`, state =
      `Start`. (Both Escs were the prefix → no Escape event.)
+     **CORRECTION (2026-11-21, the final review): this step contradicted
+     the binding design §5** ("If the next byte is not a sequence start,
+     the pending ESC is emitted as a standalone Escape ... so `ESC ESC x`
+     is still Escape, then Alt+x"). The spec is the binding authority, so
+     the implementation now delivers the standalone Escape FIRST and the
+     Alt+c after it (the parser delivers one event per call, so the
+     Alt+c is queued).
   5. The `CSI`/`SS3` final byte → the event, plus:
      - **NORMALIZE THE BUFFER FIRST (a trap):** `parseCSI(seq)` strips
        exactly the first **two** bytes (`seq.substr(2)` — the "ESC ["),
@@ -258,6 +265,21 @@ struct, not two). The spec's shape and every field are preserved.
      Note: the flush must fire on `pending_escapes_`, **not** only on
      `state_ == Escape` — after a mouse report the state is `Start` but the
      user's Escape is still pending.
+     **CORRECTION (2026-11-21, the final review): this step is the defect
+     the review found.** Counting the ESC bytes and flushing on the COUNT
+     leaks a PHANTOM Escape after every COMPLETED sequence (the count is
+     never cleared for an ordinary sequence) and resets the parser out of
+     the bracketed-paste mode (the paste start produces no event, so the
+     reader's grace flush lands right after it — the pasted bytes then
+     arrive as key events instead of ONE Paste event). The flush now
+     speaks for three DISTINCT things: a queued event, an Escape OWED by a
+     meta-prefixed mouse report, and an Escape still WAITING for its
+     sequence (`state_ == Escape`). A completed sequence owes NOTHING —
+     upstream's own rule. The bracketed-paste mode survives the flush.
+     The flush's public surface is unchanged (`flushEscape(Event&) -> bool`),
+     plus a new `popPending(Event&)` for the queued events (the reader
+     takes a queued event BEFORE it reads new input, so the order is
+     right).
 
   Keep the parser's existing public surface unchanged (`process`, `flushEscape`,
   `in_sequence`).

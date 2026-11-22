@@ -123,6 +123,28 @@ int main() {
     }
   }
 
+  // --- 6b. ESC ESC x (the design §5): the FIRST Escape is standalone, the
+  // byte is parsed with the classic Alt+key semantics. So "ESC ESC x" is
+  // Escape, then Alt+x — the pair is NOT a meta prefix when the byte that
+  // follows does not start a sequence.
+  {
+    VTParser p;
+    auto e = feed(p, "\x1b\x1bx");
+    CHECK(e.size() == 1);
+    if (e.size() == 1) {
+      CHECK(e[0].type == EventType::Key);
+      CHECK(e[0].key == 27);  // the standalone Escape
+      CHECK(!e[0].alt);
+    }
+    // The Alt+x follows (it is queued: the parser delivers one event per
+    // call, and the reader's next call takes the queued one).
+    Event ev;
+    CHECK(p.flushEscape(ev));
+    CHECK(ev.type == EventType::Key);
+    CHECK(ev.key == 'x');
+    CHECK(ev.alt);
+  }
+
   // --- 7. A meta-prefixed MOUSE report keeps the user's Escape -------------
   // (upstream #8's scenario: the Escape must not be swallowed by the mouse)
   // The coordinates ride too: the SGR parser strips a fixed "ESC [ <"

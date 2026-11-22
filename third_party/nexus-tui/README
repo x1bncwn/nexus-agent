@@ -156,16 +156,38 @@ an operator ruling (it would be a new patch (8), not a restoration).
       cancel the running turn (or leave the focused lane) before the
       arrow arrives, so the gesture would be eaten.
     - a meta-prefixed sequence that is NOT a key (a mouse report) leaves
-      the FIRST Escape pending — it was the user's own Escape keypress
+      the FIRST Escape OWED — it was the user's own Escape keypress
       (upstream's #8 rule: the report must not swallow it) — and it
       flushes as a standalone Escape.
-    - the held Escs are COUNTED, not implied by the parser state: one
-      Escape is emitted per flush, so "ESC ESC" is still TWO Escapes (the
-      double-Esc interrupt — Esc, Esc kills a running turn — survives).
+    - with TWO held Escs and a byte that does NOT start a sequence, the
+      FIRST Escape is delivered as a standalone Escape and the byte keeps
+      the classic Alt+key semantics: "ESC ESC x" is Escape, then Alt+x. The
+      pair is only a meta prefix when a SEQUENCE follows it.
+    - "ESC ESC" is still TWO Escapes (the double-Esc interrupt — Esc, Esc
+      kills a running turn — survives). The parser delivers ONE event per
+      call, so the second Escape is QUEUED and the reader takes a queued
+      event BEFORE it reads new input (the queued event was typed first,
+      so it must not arrive after the next keystroke).
+    - THE ACCOUNTING RULE (the correction of 2026-11-21): a sequence
+      CONSUMES the Escape bytes that introduced it, so a COMPLETED
+      sequence owes NOTHING — after "ESC [ A" (or after a mouse report) a
+      flush delivers NO event. Upstream's own rule: the flush only ever
+      speaks for an Escape that is still waiting for its sequence. The
+      first cut of this patch counted the ESC bytes instead, which leaked a
+      PHANTOM Escape after every completed sequence (a stray Escape
+      cancels the running turn and leaves the focused lane — the exact
+      failure this patch exists to prevent).
+    - for the same reason the bracketed-paste mode SURVIVES the flush (as
+      it did upstream): the paste start produces no event of its own, so
+      the reader's grace period expires right after it — and a flush that
+      reset the parser would drop the paste mode, so the pasted bytes
+      would arrive as ordinary key events instead of ONE Paste event.
     - the sequence buffer is NORMALIZED before it is parsed: the parsers
       strip a fixed prefix length ("ESC [", "ESC [ <"), so the extra ESC
       would otherwise be parsed as garbage (the key code is lost: "ESC ESC
-      [ 5 ~" must be Alt+PageUp, not an unknown key).
+      [ 5 ~" must be Alt+PageUp, not an unknown key). It is normalized
+      after a flush too, so a sequence that follows a mid-sequence flush
+      still decodes.
     WHY IT DEVIATES FROM UPSTREAM: upstream's #8 (3ab1f31, 2026-10-17)
     emits the first Escape IMMEDIATELY when the second arrives, so the
     meta prefix yields a PLAIN arrow (alt = false) — the Escape is
@@ -176,9 +198,13 @@ an operator ruling (it would be a new patch (8), not a restoration).
     cannot push — SSH authenticates as x1bncwn and the push is denied;
     there is no x1bncwn/cpp-tui fork and no HTTPS credentials. The
     upstream-ready commit is staged in the local clone (~/claude/cpp-tui,
-    branch feature/meta-alt-keys) and NOT pushed; this fork entry is
-    marked upstream-superseded once upstream lands it.
-    Pinned by tests/test_vt_parser_alt.cpp (9 cases: the meta form, the
-    other arrows, the CSI form, the lone Escape, the double Escape, the
-    classic Alt+key, the meta-prefixed mouse report, the parameterized
-    meta form, and the no-leak-into-the-next-sequence rule).
+    branch feature/meta-alt-keys, commit 55bc3a4) and NOT pushed; this
+    fork entry is marked upstream-superseded once upstream lands it.
+    Pinned by tests/test_vt_parser_alt.cpp (the DECODING: the meta form,
+    the other arrows, the CSI form, the lone Escape, the double Escape,
+    "ESC ESC x", the classic Alt+key, the meta-prefixed mouse report, the
+    parameterized meta form, the no-leak-into-the-next-sequence rule and
+    the fragmented meta form) and tests/test_vt_parser_reader.cpp (the
+    READER contract: no phantom Escape after a completed sequence or a
+    mouse report, the bracketed paste surviving the grace flush, the
+    design's Escape semantics, and the meta forms through the reader).

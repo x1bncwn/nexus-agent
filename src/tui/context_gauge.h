@@ -10,7 +10,10 @@ namespace nexus {
 /// percentage (the status bar keeps the COLOR rule — percent >= 80 is an
 /// error, >= 50 a warning).
 struct ContextGauge {
-  std::string text;  ///< the painted section (leading/trailing spaces included)
+  std::string text;  ///< the painted section (the LEADING space is part of
+                     ///< it; there is NO trailing space — the operator's
+                     ///< 2026-11-21 ruling: the gauge sits flush against
+                     ///< its separator)
   int percent = 0;   ///< the pressure percentage (0 when the window is unknown)
 };
 
