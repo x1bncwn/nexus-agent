@@ -324,7 +324,9 @@ cap-00..cap-25.)
   stray rig server was killed. The rig now cleans up after itself (its
   `drive.sh` kills the fake server + the tmux socket at the end of the run) —
   a rig must not outlive its own run and poison the suite. No app code changed.
-- The upstream-ready library commit: `bb92953` (staged, NOT pushed).
+- The upstream-ready library commit: `55bc3a4` (staged, NOT pushed) — it was
+  `bb92953` until the final review's fix pass amended it (the corrected Escape
+  accounting).
 
 ## The operator's rulings (the open ones)
 
