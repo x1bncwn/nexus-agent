@@ -249,6 +249,13 @@ add_test(NAME sse_adapter COMMAND test_sse_adapter)
 # Upstream Paragraph contract pins (post-revendor): word-boundary wraps,
 # span colors across multibyte boundaries, wide-char adjacency, the
 # wrap-cache zero-work repaint, and content-exactness across wraps.
+# The status bar's BACKGROUND: the default fill is the theme's panel_bg
+# (upstream); the opt-in transparent bar paints on the TERMINAL's own
+# background (the operator's 2026-11-22 ruling).
+add_executable(test_status_bar EXCLUDE_FROM_ALL test_status_bar.cpp)
+target_link_libraries(test_status_bar PRIVATE nexustui::nexustui)
+add_test(NAME status_bar COMMAND test_status_bar)
+
 add_executable(test_input_multiline EXCLUDE_FROM_ALL test_input_multiline.cpp)
 target_link_libraries(test_input_multiline PRIVATE nexustui::nexustui)
 add_test(NAME input_multiline COMMAND test_input_multiline)
@@ -514,7 +521,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_vt_parser_alt test_vt_parser_reader test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
-  test_job_registry test_subagent test_mb_part test_transcript_buffer
+  test_job_registry test_subagent test_mb_part test_transcript_buffer test_status_bar
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe test_help_text
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window

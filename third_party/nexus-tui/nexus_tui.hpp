@@ -13550,6 +13550,20 @@ class StatusBar : public Widget {
   std::vector<Section> sections;
   std::string separator = " │ ";  // Unicode vertical line (U+2502)
 
+  /// @brief Paint the bar on the TERMINAL's own background (the opt-in
+  /// transparent fill).
+  ///
+  /// The bar's fill is the theme's `panel_bg` by default — the widget had
+  /// no way to ask for "no background of my own" (`Color::resolve` maps a
+  /// DEFAULT color to the fallback, so the default color could never
+  /// reach the cells). When this flag is set, the fill writes the DEFAULT
+  /// background color into every cell, which the renderer emits as SGR 49
+  /// — the terminal's own background, no band.
+  ///
+  /// The default is FALSE: upstream's rendering is unchanged for every
+  /// other user (the capability is opt-in).
+  bool transparent_background = false;
+
   StatusBar() { fixed_height = 1; }
 
   void add_section(StyledText content, int width = 0,
@@ -13558,7 +13572,11 @@ class StatusBar : public Widget {
   }
 
   void render(Buffer &buffer) override {
-    Color bg = bg_color.resolve(Theme::current().panel_bg);
+    // The TRANSPARENT fill: the default color (SGR 49 — the terminal's
+    // own background) instead of the theme's panel_bg band.
+    Color bg = transparent_background
+                   ? Color()
+                   : bg_color.resolve(Theme::current().panel_bg);
     Color fg = fg_color.resolve(Theme::current().foreground);
     Color sep_fg = Theme::current().border;
 

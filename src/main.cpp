@@ -1597,6 +1597,15 @@ int main(int argc, char** argv) {
   // Bottom panel: input row + status row, both full width, both carrying
   // the rail at the far left.
   root->add(prompt_box);
+  // THE PAD UNDER THE INPUT (the operator's 2026-11-22 ruling): bottom-up
+  // the panel is PADDING · STATUS · PADDING · INPUT — exactly ONE padding
+  // row between the status bar and the input line ✓ (the transparent pad
+  // is air, not a band: it carries the terminal's own background ✓).
+  auto input_pad = std::make_shared<Label>(StyledText(" "));
+  input_pad->fixed_height = 1;
+  input_pad->selectable = false;
+  input_pad->focusable = false;
+  root->add(input_pad);
 
   // === status bar: spinner · model · <gap> · tokens · hint =================
   // Layout: left cluster (spinner, model+effort) hugs the left edge; a
@@ -1605,6 +1614,13 @@ int main(int argc, char** argv) {
   // (token meter, ctrl+p hint) pins to the right edge, with the filler's
   // own "│" separators framing the gap.
   auto status = std::make_shared<PinnedStatusBar>();
+  // THE TRANSPARENT STATUS BAR (the operator's 2026-11-22 ruling: "THE
+  // STATUS BAR SHOULD NOT BE COLORED"): the bar paints on the TERMINAL's
+  // own background — no panel_bg band ✓ (the fork's opt-in capability,
+  // third_party/nexus-tui/nexus_tui.hpp — the default is unchanged ✓).
+  // The 2-cell RAIL stays (the operator's ruling: only the bar's
+  // BACKGROUND changes ✓ — the rail is the panel's spine ✓).
+  status->transparent_background = true;
   // Bare pipe separator: spacing is baked into each section's content so the
   // spinner cell is symmetric instead of inheriting a leading space.
   status->separator = "│";

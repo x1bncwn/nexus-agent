@@ -208,3 +208,25 @@ an operator ruling (it would be a new patch (8), not a restoration).
     READER contract: no phantom Escape after a completed sequence or a
     mouse report, the bracketed paste surviving the grace flush, the
     design's Escape semantics, and the meta forms through the reader).
+
+13. (2026-11-22) StatusBar: the OPT-IN transparent background. The status
+    bar's fill used `bg_color.resolve(Theme::current().panel_bg)`
+    unconditionally, so a bar always painted a panel_bg band and the app
+    could not ask for the terminal's own background (`Color::resolve` maps
+    a default color to the fallback — there was no way to express
+    "terminal default" on this widget). `StatusBar` grows
+    `bool transparent_background = false;`: when set, the fill writes the
+    DEFAULT background color into every cell, which the renderer emits as
+    SGR 49 (the terminal's own background). The default is UNCHANGED (the
+    band stays) — the capability is opt-in, so every other upstream user
+    renders exactly as before.
+    WHY IT DEVIATES FROM UPSTREAM: upstream has no such flag; the
+    alternative (reinterpreting `Color::is_default` on this widget) would
+    silently change every upstream StatusBar user's rendering.
+    UPSTREAM INTENT: the same change, as a PR to jonoton/cpp-tui. We
+    cannot push — SSH authenticates as x1bncwn and the push is denied;
+    the upstream-ready commit is staged in the local clone
+    (~/claude/cpp-tui, branch feature/meta-alt-keys) and NOT pushed.
+    Pinned by tests/test_status_bar.cpp (the default fill is panel_bg;
+    the transparent fill is the default color; the foreground is
+    untouched).
