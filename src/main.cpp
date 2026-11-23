@@ -36,6 +36,7 @@ using nexus::PaintLiveState;
 using nexus::ThinkBlock;
 #include "tui/lane_nav.h"
 #include "tui/lane_keys.h"
+#include "tui/lane_input.h"
 #include "tui/context_gauge.h"
 #include "tui/viewport_geometry.h"
 #include "tui/think_block.h"
@@ -1133,6 +1134,13 @@ int main(int argc, char** argv) {
   std::function<void()> refreshStatus;
   /// Point the transcript at the focused lane (the swap keeps every lane's
   /// own scroll offset — the main view returns EXACTLY as it was).
+  // THE INPUT LINE'S MODE HOOK (the operator's 2026-11-22 ruling): the
+  // input line is READ-ONLY while a child lane is focused — we cannot
+  // prompt a subagent directly. The hook is ASSIGNED after the input
+  // widget exists (the input is created later in this scope) — applyFocus
+  // is the ONE focus-change point, so it drives the mode from here.
+  std::function<void()> applyInputMode;
+
   auto applyFocus = [&]() {
     if (focusedSession.empty()) {
       transcript->setActiveLane(nullptr, nullptr);
@@ -1146,6 +1154,10 @@ int main(int argc, char** argv) {
                                   &it->second.scrollOffset);
       }
     }
+    // THE INPUT LINE FOLLOWS THE FOCUS ✓ (the one mode-change point ✓):
+    // the lane's line is read-only ✓ and the parent's draft is stashed
+    // and restored across the change ✓.
+    if (applyInputMode) applyInputMode();
     // THE GAUGE FOLLOWS THE FOCUS ✓ (the one repaint point ✓): every focus
     // change (the picker ✓, Esc → parent ✓, the sibling walk ✓) lands here
     // ✓ — the status bar now shows the NEW view's numbers ✓.
@@ -1591,6 +1603,65 @@ int main(int argc, char** argv) {
     prompt_right_pad->bg_color = Theme::current().input_bg;
   };
   bool lastFocused = true;  // cache so we only repaint on a real transition
+
+  // === The input line's MODE (the operator's 2026-11-22 ruling) ==========
+  // The input line is READ-ONLY while a child lane is focused — we cannot
+  // prompt a subagent directly. The mode + the parent's draft live here;
+  // the ONE focus-change point (applyFocus) drives them.
+  nexus::InputDraft inputDraft;
+  nexus::InputMode currentInputMode = nexus::InputMode::Editable;
+
+  // THE INPUT'S FOCUS POLICY (the 2026-11-22 ruling): the composer is
+  // focused ONLY when no child lane is focused and no dialog owns the
+  // keyboard. EVERY focus request routes through here — the tool-result
+  // toggle, the picker closes, the terminal focus-in, the startup — so a
+  // lane's composer can never take the focus back (the builder check's
+  // finding 2: the old guard inventory missed half the call sites).
+  //
+  // `afterDialogClose`: the picker's on_close hook can run while the
+  // dialog is still on the app's stack (the library fires the hook before
+  // it closes the dialog), so the picker close passes true — the dialog
+  // is going away anyway. The LANE check always applies.
+  auto requestInputFocus = [&](bool afterDialogClose = false) {
+    if (!focusedSession.empty()) return;  // a lane is focused: the line is a notice
+    if (!afterDialogClose && !app.dialog_stack.empty()) return;
+    input->set_focus(true);
+  };
+
+  // The mode hook (assigned once the input widget exists): the focus
+  // change drives the placeholder, the read-only flag, the focusability,
+  // and the parent's draft (stashed on the way into a lane, restored on
+  // the way back — the draft is NEVER lost).
+  applyInputMode = [&]() {
+    const nexus::InputMode mode =
+        nexus::inputModeFor(!focusedSession.empty());
+    if (mode != currentInputMode) {
+      if (mode == nexus::InputMode::ReadOnly) {
+        // Into a lane: the parent's half-typed prompt is STASHED (the
+        // lane's line shows ITS notice, not the parent's text).
+        inputDraft.stash(input->get_value());
+        input->set_value("");
+      } else {
+        // Back to the parent: the draft returns.
+        input->set_value(inputDraft.saved());
+        inputDraft.clear();
+      }
+      currentInputMode = mode;
+    }
+    input->placeholder = nexus::inputPlaceholder(mode);
+    input->read_only = (mode == nexus::InputMode::ReadOnly);
+    input->focusable = (mode == nexus::InputMode::Editable);
+    // The lane's line cannot take the focus (the fork's read_only also
+    // refuses the mouse-press focus — the widget's own path).
+    if (mode == nexus::InputMode::ReadOnly) {
+      input->set_focus(false);
+    } else {
+      // Back in the main: the composer takes the focus back THROUGH THE
+      // FOCUS POLICY ✓ (it refuses while a dialog owns the keyboard ✓).
+      requestInputFocus();
+    }
+    reflectFocus();
+  };
 
   main_row->add(main_area);
   root->add(main_row);
@@ -2180,8 +2251,10 @@ int main(int argc, char** argv) {
     // (2) The Input is the app's ONLY keyboard consumer; the global
     // click-to-focus walk can hand focus to chrome widgets (sidebar,
     // status row), after which typed text vanishes. Re-focus after
-    // every toggle ("input line not consistently getting focus").
-    input->set_focus(true);
+    // every toggle ("input line not consistently getting focus") —
+    // THROUGH THE FOCUS POLICY ✓ (a lane's composer must never take
+    // the focus back ✓ — the builder check's finding 2 ✓).
+    requestInputFocus();
   };
 
   // Render a structured tool event into transcript rows (claudex tool style):
@@ -3319,6 +3392,7 @@ int main(int argc, char** argv) {
               &queuedPrompts, &renderToolEvent, &addAgentRow,
               &collapseThinking, &miniTheme,
               &reflectFocus, &lastFocused,
+              &requestInputFocus,
               &childPaint, &childLanes, &pendingUsage,
               ev]() {
       switch (ev.type) {
@@ -3535,8 +3609,8 @@ int main(int argc, char** argv) {
           // keys while has_focus(), so: unfocus it while the picker is up,
           // restore when the picker closes.
           input->set_focus(false);
-          dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
-            input->set_focus(true);
+          dlg->on_close = [&requestInputFocus, &lastFocused, &reflectFocus]() {
+            requestInputFocus(/*afterDialogClose=*/true);
             lastFocused = true;
             reflectFocus();
           };
@@ -4117,8 +4191,8 @@ int main(int argc, char** argv) {
          dlg->list = list;  // select() dereferences dlg->list->scroll_offset
          dlg->swallow_next_enter = true;  // drop the Enter that typed /sessions
          input->set_focus(false);
-         dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
-           input->set_focus(true);
+         dlg->on_close = [&requestInputFocus, &lastFocused, &reflectFocus]() {
+           requestInputFocus(/*afterDialogClose=*/true);
            lastFocused = true;
            reflectFocus();
          };
@@ -4163,8 +4237,8 @@ int main(int argc, char** argv) {
          dlg->list = list;  // select() dereferences dlg->list->scroll_offset
          dlg->swallow_next_enter = true;  // drop the Enter that typed /theme
          input->set_focus(false);          // keep arrows/Enter off the input
-         dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
-           input->set_focus(true);
+         dlg->on_close = [&requestInputFocus, &lastFocused, &reflectFocus]() {
+           requestInputFocus(/*afterDialogClose=*/true);
            lastFocused = true;
            reflectFocus();
          };
@@ -4203,6 +4277,28 @@ int main(int argc, char** argv) {
     // before dialog dispatch, so bail out here when one is on screen.
     for (auto &d : app.dialog_stack)
       if (d->is_open) return;
+    // THE LANE'S COMPOSER IS READ-ONLY (the operator's 2026-11-22 ruling):
+    // we cannot prompt a subagent directly. The notice paints IN THE LANE
+    // (the view the operator is looking at — the scoped curTarget swap ✓)
+    // and the text is neither submitted nor queued — the turn never starts.
+    if (!focusedSession.empty()) {
+      auto it = childLanes.find(focusedSession);
+      if (it != childLanes.end()) {
+        PaintTarget* savedTarget = curTarget;
+        curTarget = &it->second.target;
+        struct TargetRestore {
+          PaintTarget** slot;
+          PaintTarget* saved;
+          ~TargetRestore() { *slot = saved; }
+        } targetRestore{&curTarget, savedTarget};
+        // CHROME, NOT TRANSCRIPT (appendChromeLine): the notice is live
+        // UI state — it is never recorded, so a resumed lane does not
+        // replay it as transcript content.
+        appendChromeLine("·info",
+                         "the child lane is read-only — Esc returns to the parent");
+      }
+      return;
+    }
     std::string text = input->get_value();
     // THE PENDING RENAME (2026-11-14): the input line is the rename field
     // ✓ — the next Enter commits the title ✓ (and the input is cleared ✓
@@ -4381,7 +4477,7 @@ int main(int argc, char** argv) {
   // Re-focus the prompt Input so typed text lands in the input line, not
   // nowhere. (The library re-arms the mouse DECSET family on this same
   // event and forwards it here with consume=false semantics.)
-  app.register_key(1090, [&]() { input->set_focus(true); }, false, false,
+  app.register_key(1090, [&]() { requestInputFocus(); }, false, false,
                    false, /*consume=*/false);
 
   // Scroll keys: page-up / page-down scroll the transcript viewport *without*
@@ -4486,8 +4582,8 @@ int main(int argc, char** argv) {
     dlg->list = list;
     dlg->swallow_next_enter = true;  // drop the Enter that opened us
     input->set_focus(false);
-    dlg->on_close = [&input, &lastFocused, &reflectFocus]() {
-      input->set_focus(true);
+    dlg->on_close = [&requestInputFocus, &lastFocused, &reflectFocus]() {
+      requestInputFocus(/*afterDialogClose=*/true);
       lastFocused = true;
       reflectFocus();
     };
@@ -4658,8 +4754,9 @@ int main(int argc, char** argv) {
   // nexustui's App::run assigns initial focus BEFORE its first layout pass (all
   // widgets still measure 0x0), so collect_focusables finds nothing — the
   // input ends up unfocused and typing would do nothing. Focus it explicitly;
-  // the focused flag persists through the loop.
-  input->set_focus(true);
+  // the focused flag persists through the loop. THROUGH THE FOCUS POLICY ✓
+  // (the startup is the main view — no lane, no dialog ✓).
+  requestInputFocus();
   reflectFocus();  // light the prompt/transcript frames violet on entry
   agent.start();  // worker consumes submit()'s queue; UI loop owns main thread
 

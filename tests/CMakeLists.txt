@@ -252,6 +252,19 @@ add_test(NAME sse_adapter COMMAND test_sse_adapter)
 # The status bar's BACKGROUND: the default fill is the theme's panel_bg
 # (upstream); the opt-in transparent bar paints on the TERMINAL's own
 # background (the operator's 2026-11-22 ruling).
+# The input line's MODE in the focused view: a child lane is READ-ONLY
+# (we cannot prompt a subagent directly) and the parent's draft is
+# stashed across the focus change. Pure — no terminal.
+add_executable(test_lane_input EXCLUDE_FROM_ALL test_lane_input.cpp)
+target_include_directories(test_lane_input PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME lane_input COMMAND test_lane_input)
+
+# The vendored Input's OPT-IN read-only composer + its multiline
+# placeholder (the fork capabilities the read-only lane needs).
+add_executable(test_input_readonly EXCLUDE_FROM_ALL test_input_readonly.cpp)
+target_link_libraries(test_input_readonly PRIVATE nexustui::nexustui)
+add_test(NAME input_readonly COMMAND test_input_readonly)
+
 add_executable(test_status_bar EXCLUDE_FROM_ALL test_status_bar.cpp)
 target_link_libraries(test_status_bar PRIVATE nexustui::nexustui)
 add_test(NAME status_bar COMMAND test_status_bar)
@@ -522,6 +535,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_vt_parser_alt test_vt_parser_reader test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
   test_job_registry test_subagent test_mb_part test_transcript_buffer test_status_bar
+  test_lane_input test_input_readonly
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe test_help_text
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window

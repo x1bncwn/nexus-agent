@@ -230,3 +230,39 @@ an operator ruling (it would be a new patch (8), not a restoration).
     Pinned by tests/test_status_bar.cpp (the default fill is panel_bg;
     the transparent fill is the default color; the foreground is
     untouched).
+
+14. (2026-11-22) Input: the OPT-IN read-only composer. The widget had
+    no way to refuse input: `Input::on_event` called `set_focus(true)`
+    on a mouse press and `Widget::set_focus` ignores `focusable`, so an
+    app that set `focusable = false` still got a focusable, typable
+    composer (a click re-enabled typing). `Input` grows
+    `bool read_only = false;`: while set, `on_event` refuses the key
+    mutations (insertion, backspace, cut, undo/redo, paste) and the
+    mouse-press focus — only select-all and copy still act, because a
+    read-only composer is COPYABLE. The default is UNCHANGED — every
+    other upstream user types exactly as before.
+    WHY IT DEVIATES FROM UPSTREAM: upstream has no such flag; the
+    alternative (app-side focus juggling) cannot beat the widget's own
+    mouse path — the widget focuses ITSELF on a press.
+    UPSTREAM INTENT: the same change, as a PR to jonoton/cpp-tui. We
+    cannot push — SSH authenticates as x1bncwn and the push is denied;
+    the upstream-ready commit is staged in the local clone
+    (~/claude/cpp-tui, branch feature/meta-alt-keys) and NOT pushed.
+    Pinned by tests/test_input_readonly.cpp.
+
+15. (2026-11-22) Input: the MULTILINE PLACEHOLDER. `render_multiline`
+    never painted the placeholder — the placeholder branch lived only in
+    the single-line path, and a multiline input takes the other path
+    entirely — so a multiline composer showed NO placeholder at all (the
+    app's own " Message the agent…" never appeared). The multiline path
+    now paints the placeholder on its FIRST row when the value is empty,
+    dimmed with the theme's `input_placeholder`, exactly like the
+    single-line path; a non-empty composer still paints the value.
+    WHY IT DEVIATES FROM UPSTREAM: this is a BUG FIX — the single-line
+    path has always had the placeholder, and the multiline path is the
+    same widget's other branch.
+    UPSTREAM INTENT: the same change, as a PR to jonoton/cpp-tui. We
+    cannot push — the upstream-ready commit is staged in the local clone
+    (~/claude/cpp-tui, branch feature/meta-alt-keys) and NOT pushed.
+    Pinned by tests/test_input_readonly.cpp (the multiline placeholder
+    paints on an empty composer and yields to the value on a typed one).

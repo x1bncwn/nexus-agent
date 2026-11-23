@@ -5099,6 +5099,22 @@ class Input : public Widget
   // Configuration
   std::string placeholder = "";
   std::string empty_char = " ";  // Default filler (space for clean modern look)
+  /// @brief The OPT-IN read-only composer.
+  ///
+  /// While set, the widget refuses the input: the key mutations
+  /// (insertion, backspace, cut, undo/redo, paste) do nothing and a
+  /// mouse press does NOT take the focus. The selection may still be
+  /// dragged and copied — a read-only composer is copyable.
+  ///
+  /// WHY THIS EXISTS: `on_event` calls `set_focus(true)` on a mouse press
+  /// and `Widget::set_focus` ignores `focusable` — so an app that set
+  /// `focusable = false` still got a focusable, typable composer (a click
+  /// re-enabled typing). The app-side focus juggling cannot beat the
+  /// widget's own mouse path.
+  ///
+  /// The default is FALSE: upstream's behavior is unchanged for every
+  /// other user (the capability is opt-in).
+  bool read_only = false;
   bool accepts_tab =
       false;  ///< If true, Tab key inserts spaces instead of moving focus
   int tab_size = 4;          ///< Number of spaces for Tab key
@@ -5313,7 +5329,11 @@ class Input : public Widget
             TextHelper::visual_to_char_pos(value_chars, click_visual_x);
 
         if (event.mouse_left()) {
-          set_focus(true);
+          // THE READ-ONLY COMPOSER: the press may select (a read-only
+          // composer is copyable) but it must NOT take the focus — the
+          // widget's own mouse path is what made a "read-only" composer
+          // typable again.
+          if (!read_only) set_focus(true);
 
           // Handle press via SelectionState
           selection_state_.handle_mouse_press(value_chars, char_pos,
@@ -5370,6 +5390,26 @@ class Input : public Widget
     // Handle Key Events
     if (has_focus() && event.is_key_event()) {
       bool changed = false;
+
+      // THE READ-ONLY COMPOSER: only the SELECTION keys act (select-all
+      // and copy — a read-only composer is copyable); every mutation is
+      // refused (and the key is consumed, so it never leaks as a stray
+      // command to the app).
+      if (read_only) {
+        if (event.is_select_all()) {
+          selection_state_.drag_start_idx = 0;
+          cursor_char_pos_ = (int)count_chars();
+          selection_state_.start = 0;
+          selection_state_.end = cursor_char_pos_;
+          update_view_offset();
+          return true;
+        }
+        if (event.is_copy()) {
+          if (has_selection()) copy_to_clipboard(get_selected_text());
+          return true;
+        }
+        return true;
+      }
 
       // Handle Ctrl+A
       if (event.is_select_all()) {
@@ -5552,6 +5592,9 @@ class Input : public Widget
     // Handle Paste event (bracketed paste)
     if (has_focus() && event.type == EventType::Paste &&
         !event.paste_text.empty()) {
+      // THE READ-ONLY COMPOSER: a paste changes nothing (the event is
+      // consumed — it never reaches the app as a stray command).
+      if (read_only) return true;
       save_undo_state();
       if (has_selection()) delete_selection();
 
@@ -5770,6 +5813,33 @@ class Input : public Widget
     for (int r = 0; r < rows_to_paint; ++r) {
       const auto& range = m.rows[r];
       int col = 0;
+      // THE MULTILINE PLACEHOLDER: an EMPTY composer paints the
+      // placeholder on its first row (the single-line path always did —
+      // the multiline path did not, so a multiline composer showed NO
+      // placeholder at all). The placeholder is dimmed with the theme's
+      // `input_placeholder`, exactly like the single-line path.
+      const bool placeholder_row = (r == 0) && value_.empty() &&
+                                   !placeholder.empty();
+      if (placeholder_row) {
+        const auto ph_chars = TextHelper::prepare_text_for_render(placeholder);
+        for (const auto& ci : ph_chars) {
+          if (col >= width) break;
+          Cell cell;
+          cell.content = ci.content;
+          cell.bg_color = base_bg;
+          cell.fg_color =
+              placeholder_color.resolve(Theme::current().input_placeholder);
+          buffer.set(x + col, y + r, cell);
+          if (ci.display_width == 2 && col + 1 < width) {
+            Cell skip;
+            skip.content = "";
+            skip.bg_color = base_bg;
+            buffer.set(x + col + 1, y + r, skip);
+            col++;
+          }
+          col += std::max(1, ci.display_width);
+        }
+      }
       for (int ci = range.first; ci < range.second && col < width; ++ci) {
         const auto& c = m.chars[ci];
         Cell cell;

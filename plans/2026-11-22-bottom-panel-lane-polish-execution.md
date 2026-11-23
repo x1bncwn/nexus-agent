@@ -346,6 +346,26 @@ each one gets its test in the task that owns the code:
       Pinned by tests/test_input_readonly.cpp.
   ```
 
+- [ ] **Step 10a: The fork's multiline PLACEHOLDER** (the live proof's
+  finding, 2026-11-22): the fork's `Input::render_multiline` never paints
+  the placeholder — the placeholder branch lives only in the single-line
+  path (`nexus_tui.hpp:5205`), and a multiline input takes the other path
+  entirely (:5160). So a multiline composer shows NO placeholder at all.
+  The app's composer IS multiline (`src/main.cpp:1547`), so the app's own
+  placeholder never showed — and **Task 2's read-only notice rides that
+  placeholder**, so the lane's notice would be invisible.
+  - **the fork capability**: `render_multiline` paints the placeholder
+    (the placeholder's chars, `placeholder_color`, the base bg) on the
+    FIRST row when the value is empty — the same shape as the single-line
+    path's placeholder branch.
+  - **the test** (in `tests/test_input_readonly.cpp`): a multiline `Input`
+    with a placeholder and an empty value renders the placeholder's text
+    into the buffer; with a non-empty value it renders the value, not the
+    placeholder.
+  - **the README entry** (the fork's ledger): appended as entry 15 (the
+    read-only composer's entry is 14), and the same patch lands in the
+    upstream mirror (staged, not pushed).
+
 - [ ] **Step 11: The upstream mirror** — in `~/claude/cpp-tui` (branch
   `feature/meta-alt-keys`): apply the SAME patch to the library's `Input`,
   add the same README entry (renumbered to the mirror's own list),
@@ -813,7 +833,7 @@ each one gets its test in the task that owns the code:
 - [ ] **Step 5: The fork README entry 15** + the upstream mirror commit
   (the same patch in `~/claude/cpp-tui`, staged/committed locally, **not**
   pushed; the SHA recorded in the ledger) — as in Task 1 Steps 6-7 (the
-  entry is numbered 15: Task 1 wrote 13, Task 2 wrote 14).
+  entry is numbered 15: Task 1 wrote 13, Task 2 wrote 14 and 15).
 
 - [ ] **Step 6: The failing test (the prompt history)** — new
   `tests/test_prompt_history.cpp`:
