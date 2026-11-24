@@ -37,6 +37,7 @@ using nexus::ThinkBlock;
 #include "tui/lane_nav.h"
 #include "tui/lane_keys.h"
 #include "tui/lane_input.h"
+#include "tui/picker_close.h"
 #include "tui/context_gauge.h"
 #include "tui/viewport_geometry.h"
 #include "tui/think_block.h"
@@ -90,14 +91,20 @@ class PickerDialog : public Dialog {
   }
 
   void dismiss() {
-    // close() → App::close_dialog hides us; also run the one-shot hook.
+    // THE HOOK GOES FIRST (the 2026-11-23 picker segfault): the hook is a
+    // MEMBER of this dialog, and close() can DESTROY the dialog (the app's
+    // dialog stack holds the last reference) → reading the member after
+    // the close is a USE-AFTER-FREE: the hook's closure is freed with the
+    // dialog, and the move-clone that follows copies the freed block's
+    // bytes (the allocator's freelist pointers) into the new closure → the
+    // hook fires with GARBAGE captures → SIGSEGV on the first dereference
+    // (the gdb backtrace: `requestInputFocus` reading a null capture).
+    // Taking the hook out FIRST makes it independent of the dialog's
+    // lifetime ✓ (tests/test_picker_close.cpp pins the contract).
+    nexus::PickerCloseHook hook = nexus::takePickerCloseHook(on_close);
     if (g_activePicker.get() == this) g_activePicker.reset();
     close();
-    if (on_close) {
-      auto f = std::move(on_close);
-      on_close = nullptr;
-      f();
-    }
+    if (hook) hook();
   }
 
   /// The app's pre-existing registered key handlers call these through

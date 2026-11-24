@@ -371,6 +371,13 @@ add_executable(test_viewport_geometry EXCLUDE_FROM_ALL test_viewport_geometry.cp
 target_include_directories(test_viewport_geometry PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME viewport_geometry COMMAND test_viewport_geometry)
 
+# The picker's ONE-SHOT close hook (the 2026-11-23 picker segfault): the
+# hook is taken out of the dialog BEFORE the close, so it survives the
+# dialog's destruction. Pure — no terminal.
+add_executable(test_picker_close EXCLUDE_FROM_ALL test_picker_close.cpp)
+target_include_directories(test_picker_close PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME picker_close COMMAND test_picker_close)
+
 # The parked thought block's disclosure: the header + body text and the
 # reasoning title/body split. Pure text — no terminal.
 add_executable(test_think_disclosure EXCLUDE_FROM_ALL test_think_disclosure.cpp)
@@ -535,7 +542,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_vt_parser_alt test_vt_parser_reader test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
   test_job_registry test_subagent test_mb_part test_transcript_buffer test_status_bar
-  test_lane_input test_input_readonly
+  test_lane_input test_input_readonly test_picker_close
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe test_help_text
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window
