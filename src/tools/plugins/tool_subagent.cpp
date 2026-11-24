@@ -69,9 +69,13 @@ class SubagentTool {
       // affordance row for a background child (a foreground child keeps
       // the parent's inline rows instead).
       req.background = true;
-      const std::string result = g_runner->runBackground({req}, err);
-      if (result.empty()) return "Error: " + err;
-      return result;
+      // THE PER-CHILD BODY (the 2026-11-22 bundle, Task 4): runBackground
+      // returns ONE body per child ✓ — the plugin launches exactly ONE
+      // child ✓, so its body is that child's own ✓ (its description + its
+      // session + the notification promise ✓).
+      const auto results = g_runner->runBackground({req}, err);
+      if (results.empty()) return "Error: " + err;
+      return results.front().body;
     }
     const std::string result = g_runner->run(args["description"].asString(),
                                       args["prompt"].asString(), model, err);

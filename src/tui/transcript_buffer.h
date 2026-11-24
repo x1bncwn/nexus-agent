@@ -15,6 +15,7 @@
 ///     the renderer paints styled cells directly, no color step.
 /// Single-threaded (the UI thread owns all of it).
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -84,8 +85,49 @@ class TranscriptBuffer {
     for (int oldPos : order) reordered.push_back(std::move(parts_[(size_t)oldPos]));
     parts_ = std::move(reordered);
     pinnedSteerIds_.clear();
+    // THE ANCHOR SURVIVES THE REORDER (the builder check's finding 7):
+    // the relation is rebased through the SAME remap — its KEYS (the
+    // result ids) AND its VALUES (the call ids). A relation left on the
+    // pre-reorder ids would point at the wrong parts (a result would
+    // paint under somebody else's call).
+    std::map<int, int> rebased;
+    for (const auto& kv : resultAfterCall_) {
+      const int oldResult = kv.first;
+      const int oldCall = kv.second;
+      if (oldResult < 0 || oldResult >= (int)remap.size()) continue;
+      if (oldCall < 0 || oldCall >= (int)remap.size()) continue;
+      const int newResult = remap[(size_t)oldResult];
+      const int newCall = remap[(size_t)oldCall];
+      if (newResult < 0 || newCall < 0) continue;
+      rebased[newResult] = newCall;
+    }
+    resultAfterCall_ = std::move(rebased);
     paintOrderDirty_ = true;  // the registry IS the new paint order
     return remap;
+  }
+
+  /// ANCHOR A RESULT UNDER ITS CALL ROW (the 2026-11-22 bundle, Task 4).
+  ///
+  /// The relation "this result row paints DIRECTLY UNDER its call row" —
+  /// two same-round tool calls each get their own result, even when the
+  /// results arrive after both calls (the result of call 1 must not hang
+  /// under call 2).
+  ///
+  /// The REGISTRY stays append-only (the ids never move — the parts are
+  /// the storage); only the PAINT ORDER changes, and BOTH the window read
+  /// and the mouse walk read it — they can never disagree about which row
+  /// belongs to which part.
+  ///
+  /// Invalid ids are ignored; re-anchoring a result replaces its call.
+  ///
+  /// @param callId the call row's part id.
+  /// @param resultId the result row's part id.
+  void anchorResultAfter(int callId, int resultId) {
+    if (callId < 0 || callId >= (int)parts_.size()) return;
+    if (resultId < 0 || resultId >= (int)parts_.size()) return;
+    if (callId == resultId) return;
+    resultAfterCall_[resultId] = callId;
+    paintOrderDirty_ = true;
   }
 
   /// The paint order: registry order with pinned steer parts hoisted
@@ -102,10 +144,40 @@ class TranscriptBuffer {
     if (!paintOrderDirty_) return paintOrderCache_;
     paintOrderCache_.clear();
     paintOrderCache_.reserve(parts_.size());
+    // THE ANCHORED RESULTS (the result row paints under its own call
+    // row — see anchorResultAfter): the relation is result id -> call id.
+    // The map is ordered by result id, so several results under one call
+    // keep their registry order.
+    std::map<int, std::vector<int>> resultsForCall;
+    for (const auto& kv : resultAfterCall_) {
+      const int resultId = kv.first;
+      const int callId = kv.second;
+      if (resultId < 0 || resultId >= (int)parts_.size()) continue;
+      if (callId < 0 || callId >= (int)parts_.size()) continue;
+      resultsForCall[callId].push_back(resultId);
+    }
+    const auto isPinned = [this](int id) {
+      return std::find(pinnedSteerIds_.begin(), pinnedSteerIds_.end(), id) !=
+             pinnedSteerIds_.end();
+    };
+    // The parts already emitted (an anchored result is emitted under its
+    // call, not at its own registry position).
+    std::vector<char> emitted(parts_.size(), 0);
     for (int i = 0; i < (int)parts_.size(); ++i) {
-      if (std::find(pinnedSteerIds_.begin(), pinnedSteerIds_.end(), i) ==
-          pinnedSteerIds_.end())
-        paintOrderCache_.push_back(i);
+      if (isPinned(i)) continue;
+      if (emitted[i]) continue;  // already under its call
+      paintOrderCache_.push_back(i);
+      emitted[i] = 1;
+      // THIS CALL's result paints DIRECTLY UNDER it ✓.
+      auto it = resultsForCall.find(i);
+      if (it != resultsForCall.end()) {
+        for (int resultId : it->second) {
+          if (resultId < 0 || resultId >= (int)emitted.size()) continue;
+          if (isPinned(resultId) || emitted[resultId]) continue;
+          paintOrderCache_.push_back(resultId);
+          emitted[resultId] = 1;
+        }
+      }
     }
     for (int id : pinnedSteerIds_) paintOrderCache_.push_back(id);
     paintOrderDirty_ = false;
@@ -124,6 +196,7 @@ class TranscriptBuffer {
   void clearParts() {
     parts_.clear();
     pinnedSteerIds_.clear();
+    resultAfterCall_.clear();
     paintOrderDirty_ = true;
   }
 
@@ -208,6 +281,11 @@ class TranscriptBuffer {
   /// Pinned pending-steer marker parts (see pinAsPendingSteer). Ordered
   /// by creation; hoisted last in paintOrder().
   std::vector<int> pinnedSteerIds_;
+  /// The ANCHORED results (see anchorResultAfter): result part id -> the
+  /// call part id it paints under. The registry stays append-only; this
+  /// map is the ONE reordering relation (the pinned-steer hoist is the
+  /// other).
+  std::map<int, int> resultAfterCall_;
   /// The cached paint order (see paintOrder) and its build counter.
   mutable std::vector<int> paintOrderCache_;
   mutable bool paintOrderDirty_ = true;

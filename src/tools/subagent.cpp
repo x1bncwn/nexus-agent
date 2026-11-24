@@ -707,12 +707,17 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
           if (r.ok && decodedReplyIsEmpty(decoded))
             payload = "(subagent returned no output)";
           r.body = r.ok
-              ? "Subagent '" + lc.req.description + "' completed. " +
+              ? "Subagent '" + lc.req.description + "' (" +
+                    lc.childSession + ") completed. " +
                     lc.req.description + " · " +
                     std::to_string(usage.inputTokens) + " tok in / " +
                     std::to_string(usage.outputTokens) + " tok out" +
                     std::string("\n\n") + payload
               : (msg.empty() ? "Error: child produced no output" : msg);
+          // THE CHILD'S OWN SESSION (the 2026-11-22 bundle, Task 4): the
+          // body names WHICH child finished ✓ (the model's tool result
+          // must identify the child, not just its description ✓).
+          r.childSession = lc.childSession;
           r.tokensIn = usage.inputTokens;
           r.tokensOut = usage.outputTokens;
           out.push_back(std::move(r));
@@ -743,21 +748,29 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
   return out;
 }
 
-std::string SubagentRunner::runBackground(std::vector<ChildRequest> children,
-                                         std::string& error) {
-  if (children.empty()) return "background: no children requested";
+std::vector<SubagentRunner::ChildResult> SubagentRunner::runBackground(
+    std::vector<ChildRequest> children, std::string& error) {
+  std::vector<ChildResult> out;
+  if (children.empty()) {
+    error = "background: no children requested";
+    return out;
+  }
   const int childDepth = parentDepth() + 1;
   if (childDepth > maxDepth_) {
     error = "subagent delegation depth exceeded (max " +
             std::to_string(maxDepth_) + ")";
-    return {};
+    return out;
   }
   if (!ctx_ || session_.empty()) {
     error = "no active session";
-    return {};
+    return out;
   }
   backgroundCancelReason_.clear();
   std::string ids;
+  // The children registered by THIS call — a whole-group refusal rolls
+  // them back (a refusal must not leave orphan children running with no
+  // result body).
+  const std::size_t firstNew = background_.size();
   for (auto& c : children) {
     std::string err;
     long long seeded = 0;
@@ -765,7 +778,9 @@ std::string SubagentRunner::runBackground(std::vector<ChildRequest> children,
         prepChildSession(childDepth, seeded, "bg", c.prompt, err);
     if (childSession.empty()) {
       error = err;
-      return {};
+      background_.resize(firstNew);
+      out.clear();
+      return out;
     }
     BackgroundChild bc;
     bc.req = c;
@@ -773,16 +788,23 @@ std::string SubagentRunner::runBackground(std::vector<ChildRequest> children,
     background_.push_back(std::move(bc));
     if (!ids.empty()) ids += ", ";
     ids += c.description + " (" + childSession + ")";
+    // THE PER-CHILD BODY (the 2026-11-22 bundle, Task 4): each call owns
+    // its OWN body — its own description + its own session + the
+    // notification promise ✓ (the old shape gave every same-round call
+    // the SAME combined launch notice).
+    const BackgroundLaunch launch = backgroundLaunch(c.description, childSession);
+    ChildResult r;
+    r.callId = c.callId;
+    r.childSession = launch.session;
+    r.body = launch.body;
+    r.ok = true;
+    r.order = out.size();
+    out.push_back(std::move(r));
   }
   Logger::log("[subagent] background: " + std::to_string(children.size()) +
                   " child(ren) registered: " + ids,
               Logger::INFO, "subagent");
-  return "background: " + std::to_string(children.size()) +
-         " subagent(s) launched — " + ids +
-         ". You will be notified automatically when each finishes; the "
-         "notice carries its result. Do NOT poll or sleep — work on "
-         "non-overlapping tasks or briefly say what you launched and "
-         "end the turn.";
+  return out;
 }
 
 void SubagentRunner::pumpBackground() {

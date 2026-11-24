@@ -1382,7 +1382,7 @@ void test_run_background() {
   // are still live.
   std::string err;
   const auto t0 = std::chrono::steady_clock::now();
-  const std::string result = runner.runBackground(
+  const auto results = runner.runBackground(
       {{"b0", "bg zero", "go", "http://127.0.0.1:8096/v1/chat/completions"},
        {"b1", "bg one", "go", "http://127.0.0.1:8096/v1/chat/completions"},
        {"b2", "bg two", "go", "http://127.0.0.1:8096/v1/chat/completions"}},
@@ -1390,8 +1390,20 @@ void test_run_background() {
   const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
-  CHECK(!result.empty());
-  CHECK(result.find("background") != std::string::npos);
+  // ONE result per child (the 2026-11-22 bundle, Task 4 ✓): each carries
+  // ITS OWN call id + ITS OWN session + its own body ✓.
+  CHECK(results.size() == 3);
+  CHECK(err.empty());
+  CHECK(results[0].callId == "b0");
+  CHECK(results[1].callId == "b1");
+  CHECK(results[2].callId == "b2");
+  CHECK(!results[0].childSession.empty());
+  CHECK(!results[1].childSession.empty());
+  CHECK(!results[2].childSession.empty());
+  CHECK(results[0].childSession != results[1].childSession);
+  CHECK(results[1].childSession != results[2].childSession);
+  CHECK(results[0].body != results[1].body);
+  CHECK(results[1].body != results[2].body);
   CHECK(wall < 500);  // immediate return; children still streaming
   CHECK(runner.hasBackground());
 
@@ -1418,11 +1430,13 @@ void test_run_background() {
   }
 
   // Cancellation: a second background batch killed mid-flight.
-  const std::string r2 = runner.runBackground(
+  const auto r2 = runner.runBackground(
       {{"b3", "bg three", "go", "http://127.0.0.1:8096/v1/chat/completions"},
        {"b4", "bg four", "go", "http://127.0.0.1:8096/v1/chat/completions"}},
       err);
-  CHECK(!r2.empty());
+  CHECK(r2.size() == 2);
+  CHECK(r2[0].callId == "b3");
+  CHECK(r2[1].callId == "b4");
   CHECK(runner.hasBackground());
   runner.cancelAllBackground("operator interrupt");
   for (int i = 0; i < 50 && runner.hasBackground(); ++i) {

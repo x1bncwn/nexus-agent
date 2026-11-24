@@ -631,6 +631,10 @@ void Agent::forwardToolEvent(const nexus::LlamaClient::ToolEvent& te) {
   /// The background job's id (the launch row's key ✓ — the settle event
   /// carries the same id ✓).
   ev.jobId = te.jobId;
+  /// The NATIVE tool-call id (the 2026-11-22 bundle, Task 4): the UI pairs
+  /// a result row with ITS OWN call row through it ✓ — never by matching
+  /// prose ✓.
+  ev.toolCallId = te.callId;
   sink_(ev);
 }
 
@@ -667,6 +671,9 @@ void Agent::forwardChildEvent(
   ev.resultBytes = ce.tool.resultBytes;
   ev.resultMoreLines = ce.tool.resultMoreLines;
   ev.isError = ce.tool.isError;
+  /// The child's OWN tool-call id (the 2026-11-22 bundle, Task 4): the
+  /// lane's result row is anchored under ITS OWN call row through it ✓.
+  ev.toolCallId = ce.tool.callId;
   sink_(ev);
 }
 

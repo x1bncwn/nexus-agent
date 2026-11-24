@@ -106,6 +106,12 @@ struct AgentEvent {
   std::string jobId;
   std::string jobStatus;
   std::string jobDetail;
+  /// ToolCallStart / ToolCallEnd: the NATIVE tool-call id (the provider's
+  /// own id ✓ — empty when the provider sent none ✓). The UI pairs a
+  /// result row with ITS OWN call row through this id ✓ — never by
+  /// matching prose ✓ (two same-round calls must not share a result row
+  /// ✓ — the 2026-11-22 bundle, Task 4 ✓).
+  std::string toolCallId;
 };
 
 using EventSink = std::function<void(const AgentEvent&)>;

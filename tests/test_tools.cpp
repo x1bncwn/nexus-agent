@@ -10,6 +10,7 @@
 
 #include "tools/job_registry.h"
 #include "tools/tool_manager.h"
+#include "tools/subagent.h"
 #include "core/context_manager.h"
 
 #include <unistd.h>
@@ -502,6 +503,32 @@ int main(int argc, char** argv) {
     CHECK(out["timed_out"].asBool() == true);
     CHECK(out["signal"].asString() == "KILL" &&
           "grace expired -> SIGKILL escalation");
+  }
+
+  {
+    // THE PER-CHILD LAUNCH NOTICE (the 2026-11-22 bundle, Task 4): each
+    // subagent call owns ITS OWN result body. Two same-round background
+    // calls used to share ONE combined body (both rows showed the same
+    // launch notice) — each notice carries ITS OWN child's description
+    // and session.
+    //
+    // THE ASSERTIONS ARE ON THE FIELDS, NOT THE PROSE (the operator's
+    // rule: no string matching in the tests ✓): the notice is a
+    // STRUCTURED value ✓ — its description + its session + its body ✓.
+    // The body itself is the model's text ✓ — the tests never match it
+    // (a reworded promise must not break the suite ✓).
+    const nexus::BackgroundLaunch a = nexus::backgroundLaunch("desc A", "sess-A");
+    const nexus::BackgroundLaunch b = nexus::backgroundLaunch("desc B", "sess-B");
+    // Each notice names ITS OWN child.
+    CHECK(a.description == "desc A");
+    CHECK(a.session == "sess-A");
+    CHECK(b.description == "desc B");
+    CHECK(b.session == "sess-B");
+    // The two notices are DIFFERENT bodies (no shared combined notice).
+    CHECK(a.body != b.body);
+    // Neither body is empty (the model's tool result carries something).
+    CHECK(!a.body.empty());
+    CHECK(!b.body.empty());
   }
 
   std::filesystem::remove_all(dir);

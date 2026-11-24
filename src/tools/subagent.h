@@ -79,6 +79,51 @@ inline void applySubagentModelOverride(LlamaConfig& cfg,
   for (auto& p : cfg.providers) p.model = model;
 }
 
+/// ONE background child's launch notice — the STRUCTURED facts + the
+/// rendered body (the 2026-11-22 bundle, Task 4).
+///
+/// Each background subagent call owns ITS OWN result body: the body names
+/// THAT child (its description + its session) — two same-round calls used
+/// to share one combined body (both rows showed the same notice).
+///
+/// The description + the session ride as FIELDS (not only inside the
+/// prose ✓): the caller pairs a body with its call through them ✓ —
+/// the tests assert the fields, never the prose ✓ (the operator's rule: no
+/// string matching in the tests ✓).
+struct BackgroundLaunch {
+  /// The child's description (the task's label — the lane's label ✓).
+  std::string description;
+  /// The child's own session id ("<parent>-sub-<seq>" ✓).
+  std::string session;
+  /// The rendered notice (the model's tool result ✓).
+  std::string body;
+};
+
+/// Render ONE background child's launch notice.
+///
+/// The body keeps the NOTIFICATION PROMISE (the output-surfacing
+/// contract, 2026-10-08): the child settles later as a notice, so the
+/// model must NOT poll, sleep, or wait for it.
+///
+/// @param description the child's description (the task's label).
+/// @param session the child's own session id ("<parent>-sub-<seq>").
+/// @return the notice for THIS child (its fields + its body).
+inline BackgroundLaunch backgroundLaunch(const std::string& description,
+                                         const std::string& session) {
+  BackgroundLaunch out;
+  out.description = description;
+  out.session = session;
+  std::string body = "background subagent launched: " + description;
+  if (!session.empty()) body += " (" + session + ")";
+  body +=
+      ". The child settles later — you will be notified automatically "
+      "when it finishes; the notice carries its result. Do NOT poll or "
+      "sleep — work on non-overlapping tasks or briefly say what you "
+      "launched and end your turn.";
+  out.body = std::move(body);
+  return out;
+}
+
 class SubagentRunner {
  public:
   // Absolute delegation-depth cap (dsh depthLimit; default 1 — children
@@ -212,6 +257,10 @@ class SubagentRunner {
     long long tokensIn = 0;
     long long tokensOut = 0;
     std::size_t order = 0;
+    /// The CHILD's own session id (the "<parent>-sub-<seq>" id ✓). The
+    /// completion body names it ✓ — the model's body must identify WHICH
+    /// child finished (the 2026-11-22 bundle, Task 4).
+    std::string childSession;
   };
 
   /// BACKGROUND children (the 2026-10-26 plan, Task 2): register the
@@ -227,8 +276,13 @@ class SubagentRunner {
   /// Register children as background lanes and return the tool result
   /// immediately. Live children are bounded by maxParallel_; the rest
   /// queue and promote as lanes free. Empty result + `error` on refusal.
-  std::string runBackground(std::vector<ChildRequest> children,
-                            std::string& error);
+  ///
+  /// The result is PER CHILD (the 2026-11-22 bundle, Task 4): each
+  /// registered child gets its OWN body (its own description + its own
+  /// session + the notification promise) — two same-round calls must not
+  /// share one combined body.
+  std::vector<ChildResult> runBackground(std::vector<ChildRequest> children,
+                                         std::string& error);
   /// One non-blocking drive pass: kick/pump every live child, capture
   /// finishes (Settled + notice), promote queued children. The engine's
   /// top-of-loop hook calls this; its single wait multiplexes the

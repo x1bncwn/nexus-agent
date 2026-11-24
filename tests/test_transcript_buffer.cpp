@@ -353,6 +353,91 @@ int main() {
     }
   }
 
+  /// 12. THE RESULT ANCHOR (the 2026-11-22 bundle, Task 4): a tool
+  ///     RESULT row paints DIRECTLY UNDER ITS OWN CALL row, even when it
+  ///     was appended later (two same-round subagent calls: each result
+  ///     must hang under its own call, not under the other one).
+  ///
+  ///     The REGISTRY stays append-only (the ids never move); only the
+  ///     PAINT ORDER changes — the window read and the mouse walk both
+  ///     read it, so they can never disagree about which row belongs to
+  ///     which part.
+  {
+    TranscriptBuffer tb;
+    const int gap = tb.appendPart();     // 0
+    const int call1 = tb.appendPart();   // 1
+    const int call2 = tb.appendPart();   // 2
+    const int result2 = tb.appendPart(); // 3
+    tb.part(gap).spans.colored("gap\n", nexustui::Color());
+    tb.part(call1).spans.colored("call1\n", nexustui::Color());
+    tb.part(call2).spans.colored("call2\n", nexustui::Color());
+    tb.part(result2).spans.colored("result2\n", nexustui::Color());
+
+    // The result that already follows its call: the order does not move.
+    tb.anchorResultAfter(call2, result2);
+    CHECK(tb.paintOrder() == std::vector<int>({gap, call1, call2, result2}));
+
+    // A LATER result for an EARLIER call: it paints under its own call.
+    const int result1 = tb.appendPart(); // 4
+    tb.part(result1).spans.colored("result1\n", nexustui::Color());
+    tb.anchorResultAfter(call1, result1);
+    CHECK(tb.paintOrder() ==
+          std::vector<int>({gap, call1, result1, call2, result2}));
+    // The REGISTRY is untouched — append-only holds.
+    CHECK(tb.parts() == 5);
+    CHECK(tb.part(result2).spans.plain_text() == "result2\n");
+
+    // The PAINTED output follows the paint order (the window read walks
+    // it ✓). ONE exact comparison against the fixture — the tests never
+    // SEARCH the painted text (the operator's rule: no string matching in
+    // the tests ✓ — a reworded row must not break the suite ✓).
+    tb.formatAll(60);
+    auto rows = tb.styledWindowRows(0, 10, 60);
+    std::string painted;
+    for (const auto& r : rows) {
+      std::string line;
+      for (const auto& c : *r) line += c.content;
+      while (!line.empty() && line.back() == ' ') line.pop_back();  // the pad
+      painted += line;
+    }
+    CHECK(painted == "gapcall1result1call2result2");
+  }
+
+  /// 13. THE ANCHOR SURVIVES A STEER DELIVERY (the builder check's
+  ///     finding 7): the delivery reorders the registry, so the anchor's
+  ///     ids (BOTH the result and the call) must be rebased — a relation
+  ///     left on the pre-reorder ids would point at the wrong parts (a
+  ///     result painting under somebody else's call).
+  {
+    TranscriptBuffer tb;
+    const int call = tb.appendPart();    // 0
+    const int steer = tb.appendPart();   // 1
+    const int result = tb.appendPart();  // 2
+    tb.part(call).spans.colored("call\n", nexustui::Color());
+    tb.part(steer).spans.colored("steer\n", nexustui::Color());
+    tb.part(result).spans.colored("result\n", nexustui::Color());
+    tb.anchorResultAfter(call, result);
+    tb.pinAsPendingSteer(steer);
+    // Before the delivery: the result is under its call, the steer last.
+    CHECK(tb.paintOrder() == std::vector<int>({call, result, steer}));
+
+    const std::vector<int> remap = tb.deliverPendingSteers();
+    // old [call=0, steer=1, result=2] -> new [call=0, result=1, steer=2]
+    CHECK(remap[0] == 0 && remap[1] == 2 && remap[2] == 1);
+    // The rebased anchor: the result still paints under its own call.
+    CHECK(tb.paintOrder() == std::vector<int>({0, 1, 2}));
+    tb.formatAll(60);
+    auto rows = tb.styledWindowRows(0, 10, 60);
+    std::string painted;
+    for (const auto& r : rows) {
+      std::string line;
+      for (const auto& c : *r) line += c.content;
+      while (!line.empty() && line.back() == ' ') line.pop_back();  // the pad
+      painted += line;
+    }
+    CHECK(painted == "callresultsteer");
+  }
+
   if (failures == 0) std::printf("transcript_buffer: ALL PASS\n");
   return failures == 0 ? 0 : 1;
 }

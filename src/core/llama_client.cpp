@@ -4580,7 +4580,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                                     ? std::string()
                                     : Json::writeString(wb, call.args);
           if (preview.size() > 65536) preview = preview.substr(0, 65536);
-          toolSink({/*start=*/true, tool_name, preview, "", 0, 0, false});
+          toolSink({/*start=*/true, tool_name, preview, "", 0, 0, false,
+                    /*jobId=*/"", /*callId=*/call.id});
         }
         const bool toolCallable = toolManager_->getTool(tool_name) != nullptr ||
                                   toolManager_->isToolLoaded(tool_name);
@@ -4604,7 +4605,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                              tool_result.rfind("Error", 0) == 0;
           toolSink({/*start=*/false, tool_name, "", prev,
                     tool_result.size(), droppedLines, isErr,
-                    backgroundJobIdOf(tool_result)});
+                    backgroundJobIdOf(tool_result), /*callId=*/call.id});
         }
       }
       return std::make_pair(tool_name + (tool_id.empty() ? "" :
@@ -4701,9 +4702,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                       "\"arguments\":\"{...}\"}";
         auto toolSink = toolEventSinkSnapshot();
         if (toolSink)
-          toolSink({true, label, "", "", 0, 0, false});
+          toolSink({true, label, "", "", 0, 0, false, "",
+                    /*callId=*/e.call.id});
         if (toolSink)
-          toolSink({false, label, "", tool_result, tool_result.size(), 0, true});
+          toolSink({false, label, "", tool_result, tool_result.size(), 0, true,
+                    "", /*callId=*/e.call.id});
       } else {
         std::tie(label, tool_result) = runOneCall(e.call, std::string(), e.idx);
       }
@@ -4753,7 +4756,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         auto toolSink = toolEventSinkSnapshot();
         for (const auto& cr : children)
           if (toolSink) toolSink({true, "subagent",
-                                  cr.description, "", 0, 0, false});
+                                  cr.description, "", 0, 0, false, "",
+                                  /*callId=*/cr.callId});
         std::map<std::string, std::string> byId;
         std::vector<nexus::SubagentRunner::ChildRequest> dispatch;
         std::vector<nexus::SubagentRunner::ChildRequest> background;
@@ -4779,13 +4783,20 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         }
         if (!background.empty()) {
           std::string bgErr;
-          const std::string launch =
+          const auto bgResults =
               subagentRunner_->runBackground(background, bgErr);
-          const std::string body = launch.empty()
-                                       ? ("Error: background subagent refused: " +
-                                          bgErr)
-                                       : launch;
-          for (auto& cr : background) byId[cr.callId] = body;
+          if (bgResults.empty()) {
+            // THE WHOLE-GROUP REFUSAL (the depth/session refusals ✓):
+            // every background call keeps today's error body ✓.
+            const std::string body =
+                "Error: background subagent refused: " + bgErr;
+            for (auto& cr : background) byId[cr.callId] = body;
+          } else {
+            // EACH CALL ITS OWN BODY (the 2026-11-22 bundle, Task 4): the
+            // launch body names THAT child (its description + its session)
+            // ✓ — two same-round calls no longer share one notice ✓.
+            for (auto& r : bgResults) byId[r.callId] = r.body;
+          }
         }
         for (auto* e : subagentEntries) {
           const std::string body = byId.count(e->call.id)
@@ -4799,7 +4810,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           if (toolSink)
             toolSink({false, "subagent", "", body,
                       body.size(), 0,
-                      body.rfind("Error", 0) == 0});
+                      body.rfind("Error", 0) == 0, "",
+                      /*callId=*/e->call.id});
         }
       } else {
         // 0/1 call or no runner wired: per-call plugin path (parity).

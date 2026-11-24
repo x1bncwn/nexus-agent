@@ -296,6 +296,12 @@ public:
     /// ✓. The UI ties the launch row to the job by this id ✓ (the settle
     /// event carries the same id ✓).
     std::string jobId;
+    /// The NATIVE tool-call id (the provider's own call id ✓ — empty when
+    /// the provider sent none ✓). The UI pairs a result row with ITS OWN
+    /// call row through this id ✓ — never by matching prose ✓ (two
+    /// same-round calls must not share a result row ✓ — the 2026-11-22
+    /// bundle, Task 4 ✓).
+    std::string callId;
   };
   using ToolEventSink = std::function<void(const ToolEvent&)>;
   void setToolEventSink(ToolEventSink sink);

@@ -551,9 +551,13 @@ each one gets its test in the task that owns the code:
 - Produces:
   - `TranscriptBuffer::anchorResultAfter(int callId, int resultId)` — the
     relation "this result row paints directly under its call row".
-  - `nexus::backgroundLaunchBody(const std::string& description,
+  - `nexus::backgroundLaunch(const std::string& description,
     const std::string& session)` (in `src/tools/subagent.h`) — ONE child's
-    launch body (names THAT child; keeps the notification promise).
+    launch notice as a STRUCTURED value (`nexus::BackgroundLaunch`: the
+    description + the session + the body ✓). **AMENDED (2026-11-24):** the
+    plan's first draft said `backgroundLaunchBody(...) -> std::string`; the
+    notice is STRUCTURED so the tests assert its FIELDS, never its prose
+    (the operator's rule: no string matching in the tests ✓).
   - `SubagentRunner::runBackground(std::vector<ChildRequest>, std::string&
     error)` now returns `std::vector<ChildResult>` (one per child:
     `callId` + `childSession` + `body`).
@@ -610,23 +614,25 @@ each one gets its test in the task that owns the code:
   **PASS**.
 
 - [ ] **Step 8: Write the failing test (the content)** — extend
-  `tests/test_tools.cpp`: `nexus::backgroundLaunchBody("desc A",
-  "sess-A")` and `("desc B", "sess-B")` — the two bodies are **different**,
-  each names **its own** description and session, and each carries the
-  notification promise ("you will be notified automatically").
+  `tests/test_tools.cpp`: `nexus::backgroundLaunch("desc A",
+  "sess-A")` and `("desc B", "sess-B")` — the two notices are
+  **different**, each carries **its own** description and session.
+  **AMENDED (2026-11-24):** the assertions are on the notice's FIELDS (the
+  description + the session) and on the two bodies differing — never on a
+  prose substring (the operator's rule: no string matching in the tests ✓).
 
 - [ ] **Step 9: Run it to verify it fails** —
   `cmake --build build --target test_tools` → **compile error**
-  (`backgroundLaunchBody` does not exist) — the RED evidence.
+  (`backgroundLaunch` does not exist) — the RED evidence.
 
 - [ ] **Step 10: Implement the per-child bodies** —
-  `src/tools/subagent.h`: the free inline `backgroundLaunchBody` (the
-  launch notice + the promise line). `src/tools/subagent.cpp`:
+  `src/tools/subagent.h`: the free inline `backgroundLaunch` (the
+  STRUCTURED notice ✓). `src/tools/subagent.cpp`:
   `runBackground` returns `std::vector<ChildResult>` — one entry per
   registered child (`callId` = the request's, `childSession` = the
-  child's, `body` = `backgroundLaunchBody(description, childSession)`,
-  `ok = true`); the whole-group refusal still sets `error` (the
-  depth/session refusals).
+  child's, `body` = the notice's body, `ok = true`); the whole-group
+  refusal still sets `error` (the depth/session refusals ✓ — and rolls the
+  children back ✓).
 
 - [ ] **Step 11: The engine's mapping** — `src/core/llama_client.cpp`
   (~4780-4789): assign each background call **its own** body

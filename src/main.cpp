@@ -198,6 +198,11 @@ struct ToolRowLive {
   bool resolved = false;
   std::shared_ptr<Widget> row;  ///< the compound row — the part key for
                                 ///< the re-render when the dot recolors
+  /// The NATIVE tool-call id this row was opened by (the provider's own
+  /// id ✓ — empty when the provider sent none ✓). The end event pairs
+  /// with ITS OWN row through it ✓ — the FIFO-by-name pairing stays the
+  /// fallback for an id-less call ✓ (the 2026-11-22 bundle, Task 4 ✓).
+  std::string callId;
 };
 
 /// A click-to-expand tool result: each result body keeps its payload so
@@ -248,6 +253,14 @@ struct PaintTarget {
   std::vector<ExpandableResult> expandables;
   /// The live job id to the expandable result index.
   std::map<std::string, size_t> jobRows;
+  /// The tool-call id → the CALL row's part ids (FIFO per id ✓ — a
+  /// repeated id still pairs in order ✓).
+  ///
+  /// The pair is the NATIVE call id (the provider's own ✓ — never prose
+  /// matching ✓): the result row is anchored under ITS OWN call row
+  /// through it ✓ (the 2026-11-22 bundle, Task 4 ✓ — two same-round
+  /// calls must not share a result row ✓).
+  std::map<std::string, std::deque<int>> callParts;
   /// The recorder (which session the rows belong to).
   std::function<void(const std::string&, const Json::Value&)> record;
   /// The target's VIEW stores (the scroll offset + the tail-follow flag ✓
@@ -293,6 +306,36 @@ struct PaintTarget {
   }
   /// Append a row widget (the target's row list IS the row order).
   void addRow(const std::shared_ptr<Widget>& w) { rows.push_back(w); }
+  /// The target's row widgets in PAINT order (the 2026-11-22 bundle,
+  /// Task 4).
+  ///
+  /// The paint order moves a result row under its OWN call row (the
+  /// anchor ✓), so the GEOMETRY anchors (the toggle's rowTop ✓) must walk
+  /// THAT order — the append order would land on the wrong row ✓.
+  ///
+  /// The order comes from the parts registry's paint order (the same one
+  /// the window read and the mouse walk use ✓ — they can never disagree
+  /// about which row belongs to which part ✓). The content height (the
+  /// row sum) is order-independent ✓.
+  std::vector<std::shared_ptr<Widget>> paintOrderedRows() const {
+    std::vector<std::shared_ptr<Widget>> out;
+    out.reserve(rows.size());
+    std::map<int, std::shared_ptr<Widget>> byPart;
+    for (const auto& w : rows) {
+      auto it = widgetToPart.find(w);
+      if (it == widgetToPart.end()) continue;
+      byPart[it->second] = w;
+    }
+    for (int id : parts.paintOrder()) {
+      auto it = byPart.find(id);
+      if (it != byPart.end()) out.push_back(it->second);
+    }
+    // The rows with no part (defensive — every row gets one today ✓):
+    // they keep their append order at the end ✓.
+    for (const auto& w : rows)
+      if (widgetToPart.find(w) == widgetToPart.end()) out.push_back(w);
+    return out;
+  }
   /// Drop every row, part and per-row table (a session switch). The live
   /// state is reset by the caller (it owns the hooks).
   void clearRows() {
@@ -302,6 +345,7 @@ struct PaintTarget {
     liveRows.clear();
     expandables.clear();
     jobRows.clear();
+    callParts.clear();
   }
 };
 
@@ -2342,7 +2386,11 @@ int main(int argc, char** argv) {
     // anchor walk must read the OWNER's rows ✓ (the main's rows would
     // never contain the lane's row ✓ → the anchor landed at the main's
     // bottom ✓ and the lane's expanded row never scrolled into view ✓).
-    const auto& kids = T.rows;
+    // THE PAINT ORDER (the 2026-11-22 bundle, Task 4): the result row
+    // paints under its OWN call row (the anchor ✓), so the rowTop walk
+    // must follow the PAINT order ✓ — the append order would land on the
+    // wrong row ✓.
+    const std::vector<std::shared_ptr<Widget>> kids = T.paintOrderedRows();
     int rowTop = 0;
     for (const auto& ch : kids) {
       if (ch == r.row) break;
@@ -2420,7 +2468,17 @@ int main(int argc, char** argv) {
       const std::string rowLabel =
           ev.toolName + (marquee.empty() ? "" : " (" + marquee + ")");
       curTarget->liveRows.push_back(
-          {gr.gutter, ev.toolName, rowLabel, gr.body, false, gr.row});
+          {gr.gutter, ev.toolName, rowLabel, gr.body, false, gr.row,
+           ev.toolCallId});
+      // THE CALL-ID KEY (the 2026-11-22 bundle, Task 4): the call row's
+      // part id is remembered under the NATIVE call id ✓ — the end event
+      // anchors ITS result under ITS OWN call row through it ✓ (FIFO per
+      // id ✓ — a repeated id still pairs in order ✓).
+      if (!ev.toolCallId.empty()) {
+        const int callPartId = curTarget->partOf(gr.row);
+        if (callPartId >= 0)
+          curTarget->callParts[ev.toolCallId].push_back(callPartId);
+      }
       /// Plan-C record (see recordTranscript): the start row is painted —
       /// persist its twin. `arg` holds the ENGINE's arg preview (not the
       /// marquee): replay re-runs toolArgMarquee on it so the painted row
@@ -2429,6 +2487,9 @@ int main(int argc, char** argv) {
         Json::Value payload;
         payload["name"] = ev.toolName;
         payload["arg"] = ev.toolArg;
+        // THE CALL ID (the 2026-11-22 bundle, Task 4): it rides the record
+        // ✓ so the replay anchors the result under ITS OWN call row ✓.
+        if (!ev.toolCallId.empty()) payload["call_id"] = ev.toolCallId;
         curTarget->record("tool_start", payload);
       }
     } else if (ev.type == agent::AgentEvent::ToolCallEnd) {
@@ -2441,17 +2502,34 @@ int main(int argc, char** argv) {
       const std::string& note = pvR.note;
       const bool isErr = pvR.error;
       bool matched = false;
-      for (auto& tr : curTarget->liveRows) {
-        if (tr.resolved || tr.name != ev.toolName) continue;
-        tr.resolved = true;
-        tr.dot->fg_color = isErr ? theme.error : theme.success;
-        // Buffer path: the dot recolor is a WIDGET mutation — the row's
-        // part must re-render or the cached cells keep the pending color
-        // forever (the operator's "dots never turn green/red" report:
-        // the stock walk repainted this for free; parts need the mark).
-        curTarget->markDirty(tr.row);
-        matched = true;
-        break;
+      // THE CALL-ID PAIRING (the 2026-11-22 bundle, Task 4): the end
+      // event resolves ITS OWN call row through the NATIVE call id ✓ —
+      // two same-round calls of the SAME name no longer race for the
+      // first unresolved row ✓. The FIFO-by-name pairing stays the
+      // fallback for an id-less call ✓ (a malformed entry ✓).
+      if (!ev.toolCallId.empty()) {
+        for (auto& tr : curTarget->liveRows) {
+          if (tr.resolved || tr.callId != ev.toolCallId) continue;
+          tr.resolved = true;
+          tr.dot->fg_color = isErr ? theme.error : theme.success;
+          curTarget->markDirty(tr.row);
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        for (auto& tr : curTarget->liveRows) {
+          if (tr.resolved || tr.name != ev.toolName) continue;
+          tr.resolved = true;
+          tr.dot->fg_color = isErr ? theme.error : theme.success;
+          // Buffer path: the dot recolor is a WIDGET mutation — the row's
+          // part must re-render or the cached cells keep the pending color
+          // forever (the operator's "dots never turn green/red" report:
+          // the stock walk repainted this for free; parts need the mark).
+          curTarget->markDirty(tr.row);
+          matched = true;
+          break;
+        }
       }
       // Result body renderer, shared by the initial collapsed paint and
       // the click-to-expand toggle. Collapsed: 3-line fold + "… +N (click
@@ -2464,6 +2542,21 @@ int main(int argc, char** argv) {
         auto gr = addGutterRow("  ↳  ", theme.input_placeholder,
                                nexus::buildResultBody(ev.toolName, ev.toolResult, ev.isError, false, std::string()),
                                /*clickableBody=*/true, /*blockGap=*/false);
+        // THE ANCHOR (the 2026-11-22 bundle, Task 4): the result row
+        // paints DIRECTLY UNDER ITS OWN call row ✓ (the paint order moves
+        // it there ✓ — the registry stays append-only ✓). The call id is
+        // the NATIVE one ✓ (FIFO per id ✓ — a repeated id still pairs in
+        // order ✓).
+        if (!ev.toolCallId.empty()) {
+          auto it = curTarget->callParts.find(ev.toolCallId);
+          if (it != curTarget->callParts.end() && !it->second.empty()) {
+            const int callPartId = it->second.front();
+            it->second.pop_front();
+            const int resultPartId = curTarget->partOf(gr.row);
+            if (resultPartId >= 0)
+              curTarget->parts.anchorResultAfter(callPartId, resultPartId);
+          }
+        }
         curTarget->expandables.push_back({gr.row, gr.body, ev, false,
                                      gr.gutter->fixed_width, ev.jobId,
                                      std::string()});
@@ -2497,6 +2590,9 @@ int main(int argc, char** argv) {
         // record ✓ — the replay keys the row by it ✓ (the settle twin
         // flips it ✓).
         if (!ev.jobId.empty()) payload["job_id"] = ev.jobId;
+        // THE CALL ID (the 2026-11-22 bundle, Task 4): it rides the record
+        // ✓ so the replay anchors the result under ITS OWN call row ✓.
+        if (!ev.toolCallId.empty()) payload["call_id"] = ev.toolCallId;
         curTarget->record("tool_end", payload);
       }
     }
@@ -2630,6 +2726,10 @@ int main(int argc, char** argv) {
         ev.type = agent::AgentEvent::ToolCallStart;
         ev.toolName = payload.get("name", "").asString();
         ev.toolArg = payload.get("arg", "").asString();
+        // THE CALL ID (the 2026-11-22 bundle, Task 4): the replayed rows
+        // anchor the result under ITS OWN call row through it ✓ — without
+        // it a resumed session would lose the anchor ✓.
+        ev.toolCallId = payload.get("call_id", "").asString();
         renderToolEvent(ev);
       } else if (e.kind == "tool_end") {
         agent::AgentEvent ev;
@@ -2641,6 +2741,7 @@ int main(int argc, char** argv) {
         ev.resultMoreLines = payload.get("more_lines", 0).asInt();
         ev.isError = payload.get("is_error", false).asBool();
         ev.jobId = payload.get("job_id", "").asString();
+        ev.toolCallId = payload.get("call_id", "").asString();
         renderToolEvent(ev);
       } else if (e.kind == "job_settled") {
         // THE FLIP TWIN (replay ✓): the row that launched the job flips to
@@ -2915,6 +3016,7 @@ int main(int argc, char** argv) {
         tev.toolName = ev.toolName;
         tev.toolArg = ev.toolArg;
         tev.childSession = ev.childSession;
+        tev.toolCallId = ev.toolCallId;  // the lane's own call id ✓
         renderToolEvent(tev);
         break;
       }
@@ -2930,6 +3032,7 @@ int main(int argc, char** argv) {
         tev.isError = ev.isError;
         tev.jobId = ev.jobId;         // the lane's job row is keyed by it ✓
         tev.childSession = ev.childSession;
+        tev.toolCallId = ev.toolCallId;  // the lane's own call id ✓
         renderToolEvent(tev);
         break;
       }
