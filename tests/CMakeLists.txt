@@ -371,6 +371,14 @@ add_executable(test_viewport_geometry EXCLUDE_FROM_ALL test_viewport_geometry.cp
 target_include_directories(test_viewport_geometry PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME viewport_geometry COMMAND test_viewport_geometry)
 
+# The TAP CAPTURE (the transcript's mouse router): the widget that consumed
+# the press is captured with its press-time geometry, so the release is
+# routed to it even when the content moved under the finger.
+add_executable(test_tap_capture EXCLUDE_FROM_ALL test_tap_capture.cpp)
+target_include_directories(test_tap_capture PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_tap_capture PRIVATE nexustui::nexustui)
+add_test(NAME tap_capture COMMAND test_tap_capture)
+
 # The picker's ONE-SHOT close hook (the 2026-11-23 picker segfault): the
 # hook is taken out of the dialog BEFORE the close, so it survives the
 # dialog's destruction. Pure — no terminal.
@@ -467,6 +475,9 @@ add_test(NAME steer_coalesce COMMAND test_steer_coalesce)
 add_executable(test_paint_target EXCLUDE_FROM_ALL test_paint_target.cpp)
 target_include_directories(test_paint_target PRIVATE ${CMAKE_SOURCE_DIR}/src
                            ${CMAKE_SOURCE_DIR}/third_party/nexus-tui)
+# jsoncpp ✓ — paint_target.h reaches transcript_layout.h (the row builders),
+# which parses the reasoning payload.
+target_link_libraries(test_paint_target PRIVATE jsoncpp_lib)
 add_test(NAME paint_target COMMAND test_paint_target)
 
 # The transcript's ROW SHAPES (2026-11-16, the parity plan's task 5): the
@@ -542,7 +553,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_vt_parser_alt test_vt_parser_reader test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
   test_job_registry test_subagent test_mb_part test_transcript_buffer test_status_bar
-  test_lane_input test_input_readonly test_picker_close
+  test_lane_input test_input_readonly test_picker_close test_tap_capture
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe test_help_text
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window

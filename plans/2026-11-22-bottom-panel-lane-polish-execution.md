@@ -444,7 +444,12 @@ each one gets its test in the task that owns the code:
 - Produces:
   - `nexus::LiveDisclosure` (in `src/tui/think_block.h`): `bool expanded`
     (public), `void syncMaster(bool showThinking)`, `void toggle()`.
-  - `PaintLiveState::liveExpanded` (bool) — the live block's own state.
+  - `PaintLiveState::disclosure` — a `nexus::LiveDisclosure` object (the
+    live block's OWN state; the master seeds and re-syncs it, the click
+    flips it). **AMENDED (2026-11-23):** the plan's first draft said
+    `PaintLiveState::liveExpanded (bool)`; the object replaces it so the
+    state machine lives in ONE place (the master sync + the click are the
+    object's own methods — a second raw bool would let the two drift).
 - Consumes: Task 2's `nexus::InputMode`? No — independent.
 
 - [ ] **Step 1: Write the failing test** — extend
@@ -469,9 +474,11 @@ each one gets its test in the task that owns the code:
   build -R think_disclosure` → **PASS**.
 
 - [ ] **Step 5: The live block's state** — `src/tui/paint_target.h`:
-  add `bool liveExpanded = false;` to `PaintLiveState` with the contract
-  comment (the live block's OWN disclosure; seeded from the master at the
-  block's birth; flipped by the click; re-synced by `/thinking`).
+  add `nexus::LiveDisclosure disclosure;` to `PaintLiveState` with the
+  contract comment (the live block's OWN disclosure; seeded from the
+  master at the block's birth; flipped by the click; re-synced by
+  `/thinking`). **AMENDED (2026-11-23):** the object, not a raw bool — see
+  the Interfaces block.
 
 - [ ] **Step 6: The app's wiring** — `src/main.cpp`:
 

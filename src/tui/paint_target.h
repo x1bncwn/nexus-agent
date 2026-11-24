@@ -26,6 +26,8 @@
 
 #include <nexus_tui.hpp>
 
+#include "tui/think_block.h"
+
 namespace nexus {
 
 using nexustui::Horizontal;
@@ -72,6 +74,15 @@ struct PaintLiveState {
   bool replyParkArmed = true;
   /// The parked thinking blocks (the settled thought rows).
   std::vector<ThinkBlock> collapsedThink;
+  /// The LIVE block's own disclosure (the operator's 2026-11-22 ruling:
+  /// the ACTIVE reasoning block toggles on click — the header collapses
+  /// the body under it, the header brings it back).
+  ///
+  /// The state machine IS the field (one truth — a second raw bool would
+  /// be a second truth): the master (`/thinking`) seeds and re-syncs it,
+  /// the click flips it. UI state — never persisted (a replayed block
+  /// starts collapsed iff the master is off).
+  nexus::LiveDisclosure disclosure;
   /// The markdown amortization cache (the closed blocks render once —
   /// the cache holds their spans and the prefix already rendered).
   StyledText reasonSpansCache;

@@ -103,6 +103,39 @@ int main() {
     CHECK(body == "body");
   }
 
+  // --- The LIVE block's disclosure state machine (the 2026-11-22 ruling:
+  //     the ACTIVE reasoning block toggles on click) ---------------------
+  // A fresh live block is COLLAPSED; the master (`/thinking`) seeds and
+  // re-syncs it; the click flips it.
+  {
+    nexus::LiveDisclosure live;
+    CHECK(!live.expanded);          // collapsed at birth
+    live.syncMaster(true);          // the master seeds it open
+    CHECK(live.expanded);
+    live.toggle();                  // the click collapses it
+    CHECK(!live.expanded);
+    live.toggle();                  // ...and expands it again
+    CHECK(live.expanded);
+    live.syncMaster(false);         // the master re-syncs it closed
+    CHECK(!live.expanded);
+    live.syncMaster(true);
+    CHECK(live.expanded);
+  }
+
+  // --- The two-block INDEPENDENCE: one block's toggle never touches the
+  //     other's state (the audit's gap; the shared helper lands later,
+  //     here the state machine only). -------------------------------------
+  {
+    nexus::LiveDisclosure a;
+    nexus::LiveDisclosure b;
+    a.syncMaster(true);
+    CHECK(a.expanded);
+    CHECK(!b.expanded);   // the other block is untouched
+    b.toggle();
+    CHECK(b.expanded);
+    CHECK(a.expanded);    // still expanded — the blocks are independent
+  }
+
   if (failures) std::printf("think_disclosure: %d failure(s)\n", failures);
   else std::printf("think_disclosure: OK\n");
   return failures ? 1 : 0;

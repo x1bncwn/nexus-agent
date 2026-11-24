@@ -9,6 +9,31 @@
 
 namespace nexus {
 
+/// The LIVE reasoning block's disclosure state (the operator's 2026-11-22
+/// ruling: the ACTIVE reasoning block toggles on click — the header
+/// collapses the body under it, the header brings it back).
+///
+/// The state machine is PURE so it can be pinned without a terminal:
+///   - a fresh block is COLLAPSED (the body hidden under the header);
+///   - the master (`/thinking`) SEEDS and RE-SYNCS it (`syncMaster`);
+///   - the click flips it (`toggle`).
+///
+/// The parked blocks have their own per-block flag (the `ThinkBlock`'s
+/// `expanded`) — the two are independent: the live block's click never
+/// touches a parked block, and `/thinking` re-syncs both.
+class LiveDisclosure {
+ public:
+  /// The block's own state: true = the body is shown under the header.
+  bool expanded = false;
+
+  /// The master's seed / re-sync (`/thinking`): the live block follows the
+  /// master mode — the master owns the block until the operator clicks it.
+  void syncMaster(bool showThinking) { expanded = showThinking; }
+
+  /// The click: flip the block's own state.
+  void toggle() { expanded = !expanded; }
+};
+
 /// The reasoning title/body split (opencode's reasoning-summary split,
 /// `context/thinking.ts`): a leading bolded title block ("**Title**"
 /// followed by a blank line) is the disclosure metadata; the rest is the

@@ -38,6 +38,7 @@ using nexus::ThinkBlock;
 #include "tui/lane_keys.h"
 #include "tui/lane_input.h"
 #include "tui/picker_close.h"
+#include "tui/tap_capture.h"
 #include "tui/context_gauge.h"
 #include "tui/viewport_geometry.h"
 #include "tui/think_block.h"
@@ -467,6 +468,19 @@ class TailScroll : public ScrollableVertical {
   // up = content up). Drag = manual scroll: breaks follow while active.
   int drag_anchor_y_ = -1;
 
+  /// THE TAP CAPTURE (the 2026-11-23 live proof): the widget that consumed
+  /// the PRESS, with its geometry at that moment.
+  ///
+  /// WHY: a streaming row MOVES between the press and the release — the
+  /// tail re-pins under the growing content — so the CONTENT position under
+  /// the finger changes and the release would map to a DIFFERENT part: the
+  /// tapped widget never sees its release and the tap is LOST (the live
+  /// reasoning block expanded but never collapsed). The capture routes the
+  /// release to the widget that took the press, with its press-time
+  /// geometry restored — the widget-local anchor then measures the
+  /// FINGER's drift only ✓ (src/tui/tap_capture.h ✓).
+  nexus::TapCapture tapCapture_;
+
     // ---- MESSAGEBUFFER — THE transcript path (the 2026-10-15 ruling,
     // single-path since 2026-10-17: the offscreen machinery and the
     // legacy widget-tree walk are DELETED; the phone pass verified the
@@ -598,9 +612,22 @@ class TailScroll : public ScrollableVertical {
       // and the pin snapped back every frame).
       const bool isPress = e.mouse_left() && !e.mouse_motion();
       const bool isRelease = e.mouse_release();
-      if (!e.mouse_wheel() && (isPress || isRelease) &&
-          e.x >= x && e.x < x + width &&
-          e.y >= y && e.y < y + height) {
+      // THE RELEASE GOES TO THE CAPTURED WIDGET (the tap capture ✓): the
+      // content moved under the finger (the streaming tail re-pinned), so
+      // the content-position mapping would hand the release to a DIFFERENT
+      // part and the tap would be lost ✓. The captured widget is routed to
+      // with its PRESS-time geometry ✓ — the finger's drift only ✓.
+      if (isRelease && tapCapture_.armed()) {
+        mbufConsumed = tapCapture_.withPressGeometry(
+            [&](const std::shared_ptr<nexustui::Widget>& w) {
+              return w->on_event(e);
+            });
+        tapCapture_.clear();
+        // NO early return: the container's own release side effects (the
+        // drag anchor reset + the bottom-release re-arm) still run ✓.
+      } else if (!e.mouse_wheel() && (isPress || isRelease) &&
+                 e.x >= x && e.x < x + width &&
+                 e.y >= y && e.y < y + height) {
         const int cy = activeOffset() + (e.y - y);
         int walked = 0;
         // Paint-order walk (pinned steer markers hoisted last) — the
@@ -623,6 +650,12 @@ class TailScroll : public ScrollableVertical {
                 std::dynamic_pointer_cast<nexustui::Container>(p.widget))
               cont->layout();  // compound rows: children at real geometry
             mbufConsumed = p.widget->on_event(e);
+            // THE PRESS CAPTURE (the tap capture ✓): the widget that took
+            // the press OWNS the release — the content may move under the
+            // finger before it comes ✓ (the streaming tail re-pins).
+            if (isPress && mbufConsumed && p.widget) {
+              tapCapture_.capture(p.widget, p.widget->x, p.widget->y);
+            }
             break;
           }
           walked += h;
@@ -2051,6 +2084,23 @@ int main(int argc, char** argv) {
     T.markDirty(blk.para);
   };
 
+  // THE VIEWPORT CLAMP (the shared arithmetic — the tool-result toggle ✓,
+  // the /thinking master ✓ and the live block's click ✓ all use it):
+  // a collapse shrinks the content while the offset still points into the
+  // pre-shrink tail — the "scrolled to empty bottom" failure (everything
+  // vanishes; the stale pin keeps re-arming).
+  //
+  // The clamp runs against the FRESH row sum (content_height is stale
+  // until the next layout) and the PIN's own target (nexus::clampOffset
+  // — the old clamp stopped one row short, a visible snap).
+  auto clampTargetOffset = [&](PaintTarget* T, int& offset) {
+    if (!T) return;
+    int content = 0;
+    for (const auto& ch : T->rows)
+      content += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
+    offset = nexus::clampOffset(offset, content, transcript->height);
+  };
+
   // THE BLOCK'S OWN TOGGLE (the 2026-11-20 lane view): clicking a parked
   // row opens/closes THAT block's body.
   //
@@ -2087,6 +2137,61 @@ int main(int argc, char** argv) {
         cp, [owner, &toggleThinkBlock](
                 const std::shared_ptr<ClickableParagraph>& self) {
           toggleThinkBlock(owner, self);
+        });
+  };
+
+  // THE LIVE BLOCK'S TOGGLE (the operator's 2026-11-22 ruling): the
+  // ACTIVE reasoning block toggles on click — the header collapses the
+  // body under it, the header (or the body) brings it back.
+  //
+  // THE OWNER (the same rule as the parked toggle ✓): a lane's live
+  // header is clicked LONG after the lane's event, when `curTarget` is
+  // the MAIN — so the handler carries the owner's pointer ✓ (the lane's
+  // target address is stable ✓).
+  //
+  // THE REPAINT is a std::function ASSIGNED after paintLiveBlocks exists
+  // (the toggle lives before it — the birth attaches the handler ✓).
+  std::function<void(PaintTarget*)> repaintLiveThinking;
+  auto toggleLiveThinking = [&](PaintTarget* owner) {
+    if (!owner) return;
+    owner->live.disclosure.toggle();
+    if (owner->live.disclosure.expanded) {
+      // THE RESTORE: the closed-block cache re-sets its styled text ✓ (the
+      // cache stays warm — the restore costs no whole-body re-render ✓).
+      owner->live.reasonClosedDirty = true;
+    } else {
+      // THE COLLAPSE: the body goes under the header — BOTH paragraphs
+      // (the closed blocks + the active tail ✓) are cleared and hidden ✓.
+      if (owner->live.thinkTailPara) {
+        owner->live.thinkTailPara->set_styled(StyledText());
+        owner->live.thinkTailPara->visible = false;
+      }
+      if (owner->live.thinkingPara) {
+        owner->live.thinkingPara->set_styled(StyledText());
+        owner->live.thinkingPara->visible = false;
+      }
+    }
+    if (repaintLiveThinking) repaintLiveThinking(owner);
+    // THE VIEWPORT (the builder check's finding 5): a collapse shrinks the
+    // content while the offset still points into the pre-shrink tail — the
+    // clamp runs against the NEW height ✓ (the shared arithmetic ✓).
+    if (owner->scrollOffset) clampTargetOffset(owner, *owner->scrollOffset);
+  };
+
+  // Attach the live toggle to the live block's header or body paragraph.
+  //
+  // The PARKED toggle replaces this handler at the park (attachSelfClick
+  // sets the paragraph's on_activate ✓ — the same paragraph becomes the
+  // settled row ✓), so a parked row toggles ITSELF and a live row toggles
+  // the live block ✓.
+  auto attachLiveToggle = [&](PaintTarget* owner,
+                               const std::shared_ptr<Paragraph>& para) {
+    auto cp = std::dynamic_pointer_cast<ClickableParagraph>(para);
+    if (!cp) return;
+    nexustui::attachSelfClick(
+        cp, [owner, &toggleLiveThinking](
+                const std::shared_ptr<ClickableParagraph>&) {
+          toggleLiveThinking(owner);
         });
   };
 
@@ -2161,7 +2266,10 @@ int main(int argc, char** argv) {
     blk.full = rt;          // the RAW text (the body is its split)
     blk.title = title;
     blk.dur = sec;
-    blk.expanded = showThinking;  // the master mode at park time
+    // The settled row starts collapsed IFF the live body was collapsed ✓
+    // (the block's OWN state — the operator's 2026-11-22 ruling ✓ — not
+    // the global master ✓).
+    blk.expanded = curTarget->live.disclosure.expanded;
     // THE ONE BUILDER (the header + the body + the geometry + the dirty
     // flag): the park, the replay, the per-block click and the /thinking
     // master all paint through it.
@@ -2991,14 +3099,29 @@ int main(int argc, char** argv) {
         // The live trio: header (spinner line), closed blocks (amortized),
         // active tail (per delta). Contiguous paragraphs read as ONE
         // block visually.
-        curTarget->live.thinkHeaderPara = appendPara(StyledText());
+        //
+        // THE HEADER IS THE TOGGLE (the operator's 2026-11-22 ruling): the
+        // ACTIVE reasoning block toggles on click — the header collapses
+        // the body under it and brings it back ✓ — so it is born CLICKABLE
+        // ✓ (the body's click does the same ✓ — both paragraphs are the
+        // body ✓).
+        curTarget->live.thinkHeaderPara = appendPara(StyledText(), /*clickable=*/true);
         // THE LIVE BODY IS THE PARKED ROW (the park reuses this very
         // paragraph - the live trio merges into the settled single para),
         // so it is born CLICKABLE: the tap handler is attached at the park
         // (there is no block to toggle before it) and the row then opens
         // ITS OWN body (the 2026-11-20 lane view).
         curTarget->live.thinkingPara = appendPara(StyledText(), /*clickable=*/true);
-        curTarget->live.thinkTailPara = appendPara(StyledText());
+        curTarget->live.thinkTailPara = appendPara(StyledText(), /*clickable=*/true);
+        // THE BLOCK'S OWN DISCLOSURE (the 2026-11-22 ruling): seeded from
+        // the master at the birth ✓ — the click owns it from then on ✓.
+        curTarget->live.disclosure.syncMaster(showThinking);
+        // The click handlers are attached AT BIRTH ✓ (the live block has no
+        // parked block to toggle yet ✓ — the park replaces them with the
+        // parked toggle ✓).
+        attachLiveToggle(curTarget, curTarget->live.thinkHeaderPara);
+        attachLiveToggle(curTarget, curTarget->live.thinkingPara);
+        attachLiveToggle(curTarget, curTarget->live.thinkTailPara);
         // Empty body/tail paras are INVISIBLE until they hold content —
         // an eagerly-created empty paragraph paints a BLANK ROW inside
         // the reasoning block (start of stream, /thinking hide mode,
@@ -3031,7 +3154,12 @@ int main(int argc, char** argv) {
       // it streams (title split into the header). Perf rests on the
       // Paragraph wrap cache (paint-side) + the dirty gate; the markdown
       // pass per delta is the same cost opencode pays.
-      if (showThinking) rt = reasoningText;
+      //
+      // THE BLOCK'S OWN STATE (the 2026-11-22 ruling): the live body
+      // follows the LIVE BLOCK's disclosure ✓ — NOT the global master ✓
+      // (the master only seeds and re-syncs it ✓ — the click owns it
+      // between those ✓).
+      if (curTarget->live.disclosure.expanded) rt = reasoningText;
       // opencode live header: "Thinking" / "Thinking: <title>" — the title
       // is the leading bold block of the FULL reasoning; probe just the
       // head (constant work), never the whole buffer. The HEAD PROBE feeds
@@ -3065,8 +3193,9 @@ int main(int argc, char** argv) {
       // closed: set_styled ONLY when a block closed (wrap cache survives)
       // tail:   O(active block) per paint
       StyledText hdr;
-      const auto [hdrIcon, hdrLabel] =
-          nexus::buildThinkHeaderLive(liveTitle, (long long)rlen / 4, spinPos);
+      const auto [hdrIcon, hdrLabel] = nexus::buildThinkHeaderLive(
+          liveTitle, (long long)rlen / 4, spinPos,
+          /*collapsed=*/!curTarget->live.disclosure.expanded);
       hdr.colored_bold(hdrIcon, theme.primary);
       hdr.colored(hdrLabel, dimColor);
       if (curTarget->live.thinkHeaderPara) {
@@ -3080,7 +3209,7 @@ int main(int argc, char** argv) {
         // (default); unmarked it never painted at all.
         curTarget->markDirty(curTarget->live.thinkHeaderPara);
       }
-      if (showThinking && !liveBody.empty()) {
+      if (curTarget->live.disclosure.expanded && !liveBody.empty()) {
         // MessageBuffer model (qt-irc-test): invalidation is EVENT-DRIVEN
         // (collapseThinking / turn reset / toggleThinking clear the cache at
         // the event site) — never verified by re-comparing content per read.
@@ -3245,6 +3374,34 @@ int main(int argc, char** argv) {
     }
   };
 
+  // THE LIVE BLOCK'S REPAINT (assigned once paintLiveBlocks exists ✓):
+  // the click toggles the OWNER's live block ✓ — the owner's OWN reasoning
+  // text feeds the repaint ✓ (the main's feed / the lane's own buffer ✓ —
+  // one renderer, many targets ✓).
+  repaintLiveThinking = [&](PaintTarget* owner) {
+    if (!owner) return;
+    std::string reasoning;
+    if (owner == &mainTarget) {
+      std::lock_guard<std::mutex> lk(feed.m);
+      reasoning = feed.reasoning;
+    } else {
+      for (auto& [laneSession, lane] : childLanes) {
+        (void)laneSession;
+        if (&lane.target == owner) {
+          reasoning = lane.reasonBuf;
+          break;
+        }
+      }
+    }
+    PaintTarget* savedTarget = curTarget;
+    curTarget = owner;
+    // The REPLY rides EMPTY on purpose ✓: the toggle concerns the
+    // reasoning block only — the live reply row must not be disturbed ✓
+    // (and the content-arrival park must not fire from a click ✓).
+    paintLiveBlocks(reasoning, std::string());
+    curTarget = savedTarget;
+  };
+
   // Busy-tick: the only timer. Animates the spinner + refreshes the thinking
   // header's elapsed seconds between deltas. App::run marks needs_render
   // after every timer callback — no explicit app.update() needed here.
@@ -3281,8 +3438,9 @@ int main(int argc, char** argv) {
         const Color dimColor = theme.input_placeholder;
         StyledText hdr;
         const auto [liveTitle, discardBody] = reasoningSummary(headProbe);
-        const auto [hdrIcon, hdrLabel] =
-            nexus::buildThinkHeaderLive(liveTitle, (long long)rlen / 4, spinPos);
+        const auto [hdrIcon, hdrLabel] = nexus::buildThinkHeaderLive(
+            liveTitle, (long long)rlen / 4, spinPos,
+            /*collapsed=*/!curTarget->live.disclosure.expanded);
         hdr.colored_bold(hdrIcon, theme.primary);
         hdr.colored(hdrLabel, dimColor);
         curTarget->live.thinkHeaderPara->set_styled(hdr);
@@ -3307,8 +3465,9 @@ int main(int argc, char** argv) {
             0, std::min<size_t>(lane.reasonBuf.size(), 256));
         const auto [laneTitle, laneDiscard] = reasoningSummary(laneHead);
         (void)laneDiscard;
-        const auto [laneIcon, laneLabel] =
-            nexus::buildThinkHeaderLive(laneTitle, (long long)laneLen / 4, spinPos);
+        const auto [laneIcon, laneLabel] = nexus::buildThinkHeaderLive(
+            laneTitle, (long long)laneLen / 4, spinPos,
+            /*collapsed=*/!lane.target.live.disclosure.expanded);
         StyledText laneHdr;
         laneHdr.colored_bold(laneIcon, theme.primary);
         laneHdr.colored(laneLabel, theme.input_placeholder);
@@ -3731,6 +3890,10 @@ int main(int argc, char** argv) {
         blk.expanded = showThinking;
         rebuildThinkBlock(T, blk);
       }
+      // THE LIVE BLOCK FOLLOWS THE MASTER TOO ✓ (the 2026-11-22 ruling):
+      // /thinking re-syncs the live block's own disclosure ✓ — the click
+      // owns it between the master's syncs ✓.
+      T.live.disclosure.syncMaster(showThinking);
     };
     flipParked(mainTarget);
     for (auto& [laneSession, lane] : childLanes) {
@@ -3751,20 +3914,9 @@ int main(int argc, char** argv) {
     // view's offset must be clamped against ITS OWN rows. The old code
     // clamped the MAIN's offset even when a lane was focused (the lane's
     // viewport stranded past its own content end).
-    {
-      auto clampView = [&](PaintTarget* T, int& offset) {
-        if (!T) return;
-        int content = 0;
-        for (const auto& ch : T->rows)
-          content += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
-        // THE PIN TARGET (the pure arithmetic ✓): the same target the pin
-        // uses — the old clamp stopped one row short (a visible snap).
-        offset = nexus::clampOffset(offset, content, transcript->height);
-      };
-      clampView(&mainTarget, transcript->scroll_offset);
-      for (auto& [laneSession, lane] : childLanes)
-        clampView(&lane.target, lane.scrollOffset);
-    }
+    clampTargetOffset(&mainTarget, transcript->scroll_offset);
+    for (auto& [laneSession, lane] : childLanes)
+      clampTargetOffset(&lane.target, lane.scrollOffset);
     // The LIVE segment follows the new mode immediately (header-only vs
     // header+tail) instead of waiting for the next reasoning delta. Mark
     // dirty: the paint gate bails on a clean feed (no queued delta).

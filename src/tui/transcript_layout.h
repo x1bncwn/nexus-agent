@@ -72,12 +72,18 @@ inline const char* brailleFrame(int frame) {
 
 /// The live thinking header — opencode's ReasoningHeader: the animated
 /// icon + "Thinking"/"Thinking: <title> · <N> tok" ✓.
+///
+/// A COLLAPSED live block appends the house affordance ("(click to
+/// expand)" — the collapsed result fold says the same) ✓ — the body is
+/// hidden under the header, so the header is the way back ✓.
 inline std::pair<std::string, std::string> buildThinkHeaderLive(
-    const std::string& title, long long tok, int frame) {
+    const std::string& title, long long tok, int frame,
+    bool collapsed = false) {
   const std::string gauge = " · " + prettyCount(tok) + " tok";
   const std::string icon = brailleFrame(frame);
-  const std::string label = title.empty() ? "Thinking" + gauge
-                                          : "Thinking: " + title + gauge;
+  std::string label = title.empty() ? "Thinking" + gauge
+                                    : "Thinking: " + title + gauge;
+  if (collapsed) label += " (click to expand)";
   return {icon + " ", label};
 }
 
