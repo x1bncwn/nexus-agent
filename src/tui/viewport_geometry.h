@@ -43,6 +43,31 @@ inline int wheelOffset(int offset, int wheelDelta, int contentHeight,
   return clampOffset(offset + step, contentHeight, viewportHeight);
 }
 
+/// Does a mouse RELEASE re-arm the tail-follow?
+///
+/// The explicit bottom gesture is a DRAG that ended at the bottom — the
+/// one drag-side path allowed to re-arm the follow (it clears the sticky
+/// hold). A plain CLICK (a press + a release with no movement) is NOT
+/// that gesture.
+///
+/// WHY (the 2026-11-24 live proof): a click that expands a parked
+/// reasoning block anchors the viewport on that block's TOP — the offset
+/// moves UP — and the layout has not run since the expansion, so the tail
+/// the release compares against is the PRE-expansion one (often 0). The
+/// click's release therefore read as "at the bottom", the follow was
+/// re-armed, and the pin yanked the view to the new end: the toggled
+/// block's header scrolled out of sight and the block could not be
+/// collapsed again.
+///
+/// @param dragMoved did the press->release gesture actually move (a drag)?
+/// @param offset the active view's offset at the release.
+/// @param tailTarget the pin target the view is compared against.
+/// @return true when the release is the explicit bottom gesture.
+inline bool releaseRearmsFollow(bool dragMoved, int offset, int tailTarget) {
+  if (!dragMoved) return false;
+  return offset >= tailTarget - 1;
+}
+
 }  // namespace nexus
 
 #endif  // NEXUS_TUI_VIEWPORT_GEOMETRY_H

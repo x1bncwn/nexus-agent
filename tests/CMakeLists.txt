@@ -379,6 +379,13 @@ target_include_directories(test_tap_capture PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_tap_capture PRIVATE nexustui::nexustui)
 add_test(NAME tap_capture COMMAND test_tap_capture)
 
+# The ROW-TOP ANCHOR (a row that grows must open from its top): the
+# geometry is PURE — the parts in paint order, the hidden ones counting
+# nothing (the window read's rule). No terminal.
+add_executable(test_row_anchor EXCLUDE_FROM_ALL test_row_anchor.cpp)
+target_include_directories(test_row_anchor PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME row_anchor COMMAND test_row_anchor)
+
 # The picker's ONE-SHOT close hook (the 2026-11-23 picker segfault): the
 # hook is taken out of the dialog BEFORE the close, so it survives the
 # dialog's destruction. Pure — no terminal.
@@ -553,7 +560,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_vt_parser_alt test_vt_parser_reader test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
   test_job_registry test_subagent test_mb_part test_transcript_buffer test_status_bar
-  test_lane_input test_input_readonly test_picker_close test_tap_capture
+  test_lane_input test_input_readonly test_picker_close test_tap_capture test_row_anchor
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe test_help_text
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window

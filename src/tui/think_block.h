@@ -1,8 +1,11 @@
 #ifndef NEXUS_TUI_THINK_BLOCK_H
 #define NEXUS_TUI_THINK_BLOCK_H
 
+#include <cstddef>
+#include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "mini_highlight.h"
 #include "transcript_layout.h"
@@ -73,6 +76,37 @@ inline std::pair<std::string, std::string> splitThinkTitle(
   size_t e = content.find_last_not_of(" \t\r\n");
   content = e == std::string::npos ? "" : content.substr(0, e + 1);
   return std::make_pair(title, content);
+}
+
+/// Toggle the PARKED thought block that owns `para` (the per-block
+/// disclosure — the 2026-11-22 bundle, Task 5).
+///
+/// The PARAGRAPH identity resolves the block (the row's identity ✓ — the
+/// click handler carries the paragraph ✓); the OTHER blocks' flags are
+/// untouched ✓ (the blocks are independent ✓ — one block's click never
+/// opens another ✓).
+///
+/// The helper only flips the flag and returns the index ✓ — the REBUILD
+/// stays in the app (it needs the painters ✓).
+///
+/// TEMPLATE, not a plain function: `ThinkBlock` lives in
+/// `src/tui/paint_target.h`, which INCLUDES this header ✓ — a plain
+/// function would need that include back (an include CYCLE ✓). The
+/// template is the SAME helper ✓ — no second truth ✓.
+///
+/// @param blocks the target's parked thought blocks.
+/// @param para the clicked block's paragraph (null -> -1 ✓).
+/// @return the toggled block's index, or -1 when the paragraph is unknown.
+template <typename BlockT>
+int toggleThinkBlock(std::vector<BlockT>& blocks,
+                      const std::shared_ptr<Paragraph>& para) {
+  if (!para) return -1;
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    if (blocks[i].para != para) continue;
+    blocks[i].expanded = !blocks[i].expanded;
+    return (int)i;
+  }
+  return -1;
 }
 
 /// The parked thought block's text: the settled header ("∴ + Thought:

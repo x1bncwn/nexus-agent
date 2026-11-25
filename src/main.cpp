@@ -41,6 +41,7 @@ using nexus::ThinkBlock;
 #include "tui/tap_capture.h"
 #include "tui/context_gauge.h"
 #include "tui/viewport_geometry.h"
+#include "tui/row_anchor.h"
 #include "tui/think_block.h"
 #include "tui/child_lane_text.h"
 #include "tui/status_fit.h"
@@ -306,36 +307,6 @@ struct PaintTarget {
   }
   /// Append a row widget (the target's row list IS the row order).
   void addRow(const std::shared_ptr<Widget>& w) { rows.push_back(w); }
-  /// The target's row widgets in PAINT order (the 2026-11-22 bundle,
-  /// Task 4).
-  ///
-  /// The paint order moves a result row under its OWN call row (the
-  /// anchor ✓), so the GEOMETRY anchors (the toggle's rowTop ✓) must walk
-  /// THAT order — the append order would land on the wrong row ✓.
-  ///
-  /// The order comes from the parts registry's paint order (the same one
-  /// the window read and the mouse walk use ✓ — they can never disagree
-  /// about which row belongs to which part ✓). The content height (the
-  /// row sum) is order-independent ✓.
-  std::vector<std::shared_ptr<Widget>> paintOrderedRows() const {
-    std::vector<std::shared_ptr<Widget>> out;
-    out.reserve(rows.size());
-    std::map<int, std::shared_ptr<Widget>> byPart;
-    for (const auto& w : rows) {
-      auto it = widgetToPart.find(w);
-      if (it == widgetToPart.end()) continue;
-      byPart[it->second] = w;
-    }
-    for (int id : parts.paintOrder()) {
-      auto it = byPart.find(id);
-      if (it != byPart.end()) out.push_back(it->second);
-    }
-    // The rows with no part (defensive — every row gets one today ✓):
-    // they keep their append order at the end ✓.
-    for (const auto& w : rows)
-      if (widgetToPart.find(w) == widgetToPart.end()) out.push_back(w);
-    return out;
-  }
   /// Drop every row, part and per-row table (a session switch). The live
   /// state is reset by the caller (it owns the hooks).
   void clearRows() {
@@ -511,6 +482,17 @@ class TailScroll : public ScrollableVertical {
   // drag scrolls by the vertical delta (natural touch direction: finger
   // up = content up). Drag = manual scroll: breaks follow while active.
   int drag_anchor_y_ = -1;
+  /// Did the CURRENT press->release gesture actually MOVE (a drag)?
+  ///
+  /// The bottom-release re-arm is a DRAG gesture ✓ — a plain CLICK is not
+  /// ✓ (the 2026-11-24 live proof: the click that expanded a parked
+  /// reasoning block anchored the view on the block's top ✓ — the
+  /// release then re-armed the follow against a STALE tail ✓ — the pin
+  /// yanked the view to the new end ✓ and the block's header scrolled
+  /// out of sight ✓). The gate is PURE ✓
+  /// (`nexus::releaseRearmsFollow` ✓ — src/tui/viewport_geometry.h ✓ —
+  /// unit-pinned ✓ — tests/test_viewport_geometry.cpp ✓).
+  bool dragMoved_ = false;
 
   /// THE TAP CAPTURE (the 2026-11-23 live proof): the widget that consumed
   /// the PRESS, with its geometry at that moment.
@@ -707,10 +689,12 @@ class TailScroll : public ScrollableVertical {
       }
       if (e.mouse_left() && !e.mouse_motion()) {
         drag_anchor_y_ = e.y;
+        dragMoved_ = false;  // a fresh gesture: the drag flag starts clean
       } else if (e.mouse_drag() && drag_anchor_y_ >= 0) {
         int dy = e.y - drag_anchor_y_;
         drag_anchor_y_ = e.y;
         if (dy != 0) {
+          dragMoved_ = true;  // the gesture MOVED — a drag, not a click
           // PHASE 1 CLAMP UNIFICATION: the drag clamp uses the SAME tail
           // formula as the pin (tailOffset), so a following user's pinned
           // position is always INSIDE the drag's legal range — the pty
@@ -744,10 +728,21 @@ class TailScroll : public ScrollableVertical {
         // PHASE 1 BOTTOM-RELEASE RE-ARM: dragging TO the bottom and
         // releasing is an explicit "take me to the tail" gesture — the one
         // drag-side path allowed to re-arm follow (clears the sticky hold).
-        if (activeOffset() >= tailOffset() - 1) {
+        //
+        // THE GESTURE MUST BE A DRAG ✓ (the 2026-11-24 live proof ✓ — the
+        // gate is PURE ✓ — `nexus::releaseRearmsFollow` ✓): a plain CLICK
+        // is not "take me to the tail" ✓ — and the click's own side effect
+        // (the toggle's row anchor ✓) moves the offset ✓ — against the
+        // STALE tail (the layout has not run since the expansion ✓) the
+        // offset reads as "at the bottom" ✓ → the re-arm fired ✓ → the
+        // pin yanked the view to the new end ✓ → the toggled row's header
+        // scrolled out of sight ✓.
+        if (nexus::releaseRearmsFollow(dragMoved_, activeOffset(),
+                                       tailOffset())) {
           traceScroll("drag-release at bottom: explicit re-arm");
           on_rearm();
         }
+        dragMoved_ = false;
       }
       // MBUF: non-wheel mouse events never reach the base's child walk —
       // the tree's geometry is stale under the buffer path (a stale-
@@ -2145,6 +2140,69 @@ int main(int argc, char** argv) {
     offset = nexus::clampOffset(offset, content, transcript->height);
   };
 
+  // THE ROW-TOP ANCHOR (the shared arithmetic — the tool-result toggle ✓
+  // and the parked-thought toggle ✓): a row that GROWS must open FROM ITS
+  // TOP ✓.
+  //
+  // WHY (the 2026-11-24 live proof): a parked thought block's body is the
+  // whole reasoning — expanding it adds hundreds of rows ✓; the tail pin
+  // then yanks the view to the NEW end ✓ and the block's HEADER scrolls out
+  // of sight ✓ (the operator cannot collapse it again without scrolling
+  // back ✓). The tool-result toggle already anchors for exactly this
+  // reason ("open blocks from their TOP instead" ✓).
+  //
+  /// @param T the OWNING target (the main's or a lane's ✓).
+  /// @param row the row to bring to the top (the toggled row ✓).
+  auto anchorRowTop = [&](PaintTarget* T,
+                          const std::shared_ptr<Widget>& row) {
+    if (!T || !row) return;
+    // THE ROW'S IDENTITY (the part id ✓ — the paragraph/row widget is
+    // registered as a part ✓ — the mouse walk resolves rows the same way
+    // ✓).
+    const int targetId = T->partOf(row);
+    if (targetId < 0) return;
+    // THE SAME ROWS THE WINDOW READ WALKS (the ONE truth ✓): the parts
+    // registry in PAINT order ✓ — the HIDDEN parts contribute NOTHING ✓
+    // (the window read's rule ✓).
+    //
+    // WHY (the 2026-11-24 live proof's SECOND finding): the old walk
+    // counted every row widget — including the HIDDEN ones (the live
+    // thinking paragraph + the live reply row ✓) — so the anchor landed
+    // ONE row too far ✓ and the toggled block's HEADER sat exactly one
+    // row ABOVE the viewport ✓ (the operator could not see it ✓ and not
+    // click it back ✓).
+    std::vector<nexus::RowSpan> spans;
+    spans.reserve(T->rows.size());
+    for (int id : T->parts.paintOrder()) {
+      auto& p = T->parts.part(id);
+      nexus::RowSpan s;
+      s.id = id;
+      s.visible = p.effectiveVisible();
+      s.height = p.visibleHeight();
+      // THE FRESH HEIGHT: the toggled part's widget was just re-styled ✓
+      // — its CACHED row count is stale until the next wrapAt ✓ — so the
+      // content height would count the collapsed body ✓ (the clamp would
+      // be wrong ✓). The widget's REQUESTED height wins (the compound
+      // rows carry their body height in `fixed_height` ✓ — their measured
+      // height is stale with them ✓).
+      if (id == targetId && p.widget) {
+        const int fresh = p.widget->fixed_height > 0 ? p.widget->fixed_height
+                                                     : p.widget->height;
+        if (fresh > 0) s.height = fresh;
+      }
+      spans.push_back(s);
+    }
+    const nexus::RowAnchor a = nexus::anchorFor(spans, targetId);
+    if (!a.found) return;  // the row is not in the registry (defensive ✓)
+    // THE PIN'S OWN CLAMP (the ONE formula ✓ — src/tui/viewport_geometry.h
+    // ✓): the anchor must not land past the tail ✓.
+    const int maxScroll = nexus::tailOffsetFor(a.content, transcript->height);
+    // THE OWNER'S VIEW (the lane's own offset + follow ✓): the main's
+    // scroll/follow must not move when a LANE's row is toggled ✓.
+    if (T->scrollOffset) *T->scrollOffset = std::min(a.rowTop, maxScroll);
+    if (T->follow) *T->follow = false;  // deliberate anchor; submit re-arms
+  };
+
   // THE BLOCK'S OWN TOGGLE (the 2026-11-20 lane view): clicking a parked
   // row opens/closes THAT block's body.
   //
@@ -2156,12 +2214,17 @@ int main(int argc, char** argv) {
   auto toggleThinkBlock = [&](PaintTarget* owner,
                               const std::shared_ptr<Paragraph>& para) {
     if (!owner || !para) return;
-    for (auto& blk : owner->live.collapsedThink) {
-      if (blk.para != para) continue;
-      blk.expanded = !blk.expanded;
-      rebuildThinkBlock(*owner, blk);
-      return;
-    }
+    // THE PURE HELPER (the 2026-11-22 bundle, Task 5): the paragraph
+    // identity resolves the block ✓ and ONLY that block's flag flips ✓ —
+    // the helper is unit-pinned ✓ (tests/test_think_disclosure.cpp ✓).
+    const int idx = nexus::toggleThinkBlock(owner->live.collapsedThink, para);
+    if (idx < 0) return;
+    nexus::ThinkBlock& blk = owner->live.collapsedThink[(std::size_t)idx];
+    rebuildThinkBlock(*owner, blk);
+    // THE ANCHOR (the live proof's finding ✓): the expanded block grows by
+    // its whole body ✓ — open it FROM ITS TOP ✓ (the header stays visible
+    // ✓ and the block stays collapsible ✓).
+    anchorRowTop(owner, blk.para);
   };
 
   // Attach the per-block toggle to a parked row (the click handler is
@@ -2386,31 +2449,10 @@ int main(int argc, char** argv) {
     // anchor walk must read the OWNER's rows ✓ (the main's rows would
     // never contain the lane's row ✓ → the anchor landed at the main's
     // bottom ✓ and the lane's expanded row never scrolled into view ✓).
-    // THE PAINT ORDER (the 2026-11-22 bundle, Task 4): the result row
-    // paints under its OWN call row (the anchor ✓), so the rowTop walk
-    // must follow the PAINT order ✓ — the append order would land on the
-    // wrong row ✓.
-    const std::vector<std::shared_ptr<Widget>> kids = T.paintOrderedRows();
-    int rowTop = 0;
-    for (const auto& ch : kids) {
-      if (ch == r.row) break;
-      rowTop += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
-    }
-    // content_height is only recomputed at layout() time, so it is STALE
-    // here (still the pre-toggle value). Clamping against the stale value
-    // let a COLLAPSE land past the new content end — the viewport showed
-    // blank rows below the last line (“scrolled to empty bottom”). Sum the
-    // children fresh instead: r.row->fixed_height was updated above, so
-    // this is the post-toggle content height.
-    int content = 0;
-    for (const auto& ch : kids)
-      content += ch->fixed_height > 0 ? ch->fixed_height : ch->height;
-    int maxScroll = std::max(0, content - transcript->height);
-    // THE OWNER'S VIEW (the lane's own offset + follow ✓): the main's
-    // scroll/follow must not move when a LANE's row is toggled ✓ (the
-    // review's I2 ✓ — the main silently stopped following its tail ✓).
-    if (T.scrollOffset) *T.scrollOffset = std::min(rowTop, maxScroll);
-    if (T.follow) *T.follow = false;  // deliberate anchor; submit re-arms follow
+    // THE SHARED ARITHMETIC ✓ (the 2026-11-22 bundle, Task 5): the row-top
+    // anchor is one helper ✓ — the paint-ordered walk ✓ + the fresh content
+    // sum ✓ + the owner's view ✓.
+    anchorRowTop(&T, r.row);
     // (2) The Input is the app's ONLY keyboard consumer; the global
     // click-to-focus walk can hand focus to chrome widgets (sidebar,
     // status row), after which typed text vanishes. Re-focus after

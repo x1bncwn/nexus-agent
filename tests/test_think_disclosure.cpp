@@ -5,8 +5,11 @@
 // parked row's text (the "∴ + / - Thought" header + the body when
 // expanded) and the reasoning title/body split.
 #include <cstdio>
+#include <memory>
 #include <string>
+#include <vector>
 
+#include "tui/paint_target.h"
 #include "tui/think_block.h"
 
 static int failures = 0;
@@ -134,6 +137,40 @@ int main() {
     b.toggle();
     CHECK(b.expanded);
     CHECK(a.expanded);    // still expanded — the blocks are independent
+  }
+
+  // --- The PARKED blocks' toggle (the pure helper — the 2026-11-22 bundle,
+  //     Task 5): the paragraph identity resolves the block; the OTHER
+  //     blocks' flags are untouched (the blocks are independent ✓). -----
+  {
+    std::vector<nexus::ThinkBlock> blocks;
+    nexus::ThinkBlock b0;
+    b0.para = std::make_shared<nexus::Paragraph>(nexus::StyledText("one"));
+    nexus::ThinkBlock b1;
+    b1.para = std::make_shared<nexus::Paragraph>(nexus::StyledText("two"));
+    blocks.push_back(b0);
+    blocks.push_back(b1);
+
+    // Block 0's paragraph -> index 0, and ONLY block 0 flips ✓.
+    CHECK(nexus::toggleThinkBlock(blocks, blocks[0].para) == 0);
+    CHECK(blocks[0].expanded);
+    CHECK(!blocks[1].expanded);
+
+    // Block 1's paragraph -> index 1 ✓ (and block 0 stays as it was ✓).
+    CHECK(nexus::toggleThinkBlock(blocks, blocks[1].para) == 1);
+    CHECK(blocks[1].expanded);
+    CHECK(blocks[0].expanded);
+
+    // A SECOND toggle of block 0 collapses it again (the flag flips ✓).
+    CHECK(nexus::toggleThinkBlock(blocks, blocks[0].para) == 0);
+    CHECK(!blocks[0].expanded);
+    CHECK(blocks[1].expanded);
+
+    // An UNKNOWN paragraph -> -1 and NOTHING changes ✓.
+    auto stranger = std::make_shared<nexus::Paragraph>(nexus::StyledText("x"));
+    CHECK(nexus::toggleThinkBlock(blocks, stranger) == -1);
+    CHECK(!blocks[0].expanded);
+    CHECK(blocks[1].expanded);
   }
 
   if (failures) std::printf("think_disclosure: %d failure(s)\n", failures);

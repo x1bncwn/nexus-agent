@@ -717,10 +717,41 @@ each one gets its test in the task that owns the code:
 - Test: `tests/test_think_disclosure.cpp`,
   `tests/test_transcript_layout.cpp`
 
+> **AMENDED (2026-11-25 — the live proof):** the parked block's expansion
+> yanked the view to the new tail, so the block's header scrolled out of
+> sight and the operator could not collapse it again. Two causes, both
+> traced to the evidence (the anchor trace + the scroll trace):
+>
+> - the plain CLICK re-armed the tail-follow through the "drag-release at
+>   bottom" path (that path is a DRAG gesture — it never checked that a
+>   drag happened, and the click's own anchor moved the offset against a
+>   STALE tail);
+> - the anchor's row walk counted the HIDDEN parts (the window read skips
+>   them), so the anchor landed one row too far — the toggled header sat
+>   exactly one row above the viewport.
+>
+> The fixes are PURE and unit-pinned:
+> - `src/tui/viewport_geometry.h` — `nexus::releaseRearmsFollow(dragMoved,
+>   offset, tailTarget)`: the release re-arms the follow only when the
+>   gesture actually DRAGGED and ended at the bottom.
+> - `src/tui/row_anchor.h` (NEW) — `nexus::anchorFor(rows, targetId)`: the
+>   row-top anchor over the parts in PAINT order; the HIDDEN parts
+>   contribute nothing (the window read's rule). The app builds the rows
+>   from the parts registry — the same rows the window read walks.
+
 **Interfaces:**
 - Produces (in `namespace nexus`):
   - `int toggleThinkBlock(std::vector<ThinkBlock>& blocks,
     const std::shared_ptr<Paragraph>& para);` — the toggled index, or `-1`.
+  - **AMENDED (2026-11-25):** the helper is a TEMPLATE
+    (`std::vector<BlockT>&`) — `ThinkBlock` lives in
+    `src/tui/paint_target.h`, which already includes `think_block.h`, so a
+    plain function would need that include back (an include CYCLE).
+  - **AMENDED (2026-11-25):** `bool releaseRearmsFollow(bool dragMoved,
+    int offset, int tailTarget)` (in `src/tui/viewport_geometry.h`).
+  - **AMENDED (2026-11-25):** `struct RowSpan` + `struct RowAnchor` +
+    `RowAnchor anchorFor(const std::vector<RowSpan>& rows, int targetId)`
+    (in `src/tui/row_anchor.h`).
 - Consumes: Task 3's `nexus::ThinkBlock` (already in
   `src/tui/paint_target.h`).
 
@@ -765,6 +796,29 @@ each one gets its test in the task that owns the code:
   RED→GREEN fix) and run the suite green.
 
 - [ ] **Step 8: The canonical gate** → all green.
+
+> **AMENDED (2026-11-25 — the live proof's two findings):** two extra
+> RED→GREEN steps, both pure and unit-pinned:
+>
+> - **Step 8a: the release's re-arm gate** — extend
+>   `tests/test_viewport_geometry.cpp`: a release that did NOT drag never
+>   re-arms the follow (even at the tail); a release that DID drag and
+>   ended at the tail does. RED: `nexus::releaseRearmsFollow` does not
+>   exist → compile error. GREEN: the helper in
+>   `src/tui/viewport_geometry.h` + the app's `TailScroll` tracks whether
+>   the gesture moved (`dragMoved_`).
+> - **Step 8b: the row-top anchor's geometry** — new
+>   `tests/test_row_anchor.cpp`: the hidden parts contribute nothing; the
+>   target's row top is the visible rows above it; the content height is
+>   the visible rows' sum; a hidden target still has a position; an
+>   unknown target yields no anchor. RED: `nexus::anchorFor` does not
+>   exist → compile error. GREEN: the helper in `src/tui/row_anchor.h` +
+>   the app's `anchorRowTop` walks the parts registry (the same rows the
+>   window read walks) and uses the toggled part's FRESH widget height.
+>
+> The live proofs: **PROOF 5** (the parked block expands and collapses with
+> its header in view), **PROOF-RESULT** (the tool-result toggle — the
+> anchor's sibling), **PROOF 3** re-run (the live reasoning block).
 
 - [ ] **Step 9: Commit**
 

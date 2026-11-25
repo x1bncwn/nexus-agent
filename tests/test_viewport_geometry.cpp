@@ -19,6 +19,7 @@ static int failures = 0;
   } while (0)
 
 using nexus::clampOffset;
+using nexus::releaseRearmsFollow;
 using nexus::tailOffsetFor;
 using nexus::wheelOffset;
 
@@ -47,6 +48,21 @@ int main() {
   CHECK(wheelOffset(78, 1, 100, 20) == 81);   // clamped AT the pin target
   CHECK(wheelOffset(0, 1, 10, 20) == 0);      // the content fits -> no scroll
   CHECK(wheelOffset(10, -1, 100, 20) == 7);   // three rows, not one
+
+  // --- the RELEASE's re-arm gate (the 2026-11-24 live proof's fix).
+  //
+  // The explicit bottom gesture is a DRAG that ended at the bottom — the
+  // one drag-side path allowed to re-arm the tail-follow. A plain CLICK
+  // (press + release, no movement) is NOT that gesture: the click's own
+  // side effect (a toggle's row anchor) moves the offset, and the layout
+  // has not run since the expansion — so the offset is compared against a
+  // STALE tail and the click reads as "at the bottom".
+  CHECK(!releaseRearmsFollow(false, 81, 81));   // a click at the tail
+  CHECK(!releaseRearmsFollow(false, 5, 0));      // a click after an anchor
+  CHECK(!releaseRearmsFollow(false, 0, 0));      // a click, everything fits
+  CHECK(releaseRearmsFollow(true, 81, 81));      // a drag that ended at the tail
+  CHECK(releaseRearmsFollow(true, 80, 81));      // a drag one row above the tail
+  CHECK(!releaseRearmsFollow(true, 50, 81));     // a drag that ended mid-view
 
   if (failures) std::printf("viewport_geometry: %d failure(s)\n", failures);
   else std::printf("viewport_geometry: OK\n");

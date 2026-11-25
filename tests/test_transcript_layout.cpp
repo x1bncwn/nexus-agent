@@ -138,6 +138,29 @@ int main() {
     CHECK(nexus::laneLiveBody(grown).compare(0, big.size(), big) == 0);
   }
 
+  // 7. THE LANE'S LIVE BODY — THE BYTE DIMENSION (the 2026-11-22 bundle,
+  //    Task 5).
+  //
+  // A CHARACTERIZATION case (the helper is already correct ✓ — it pins the
+  // contract against a future regression ✓): the case above is ~2.8 KiB —
+  // UNDER the old 16 KiB window's cut — so a regression that re-introduced
+  // the cut would still pass it ✓. This one is OVER 16 KiB ✓ (64 KiB ✓).
+  //
+  // The assertions are STRUCTURAL (the operator's rule: no string matching
+  // in the tests ✓): the body passes through UNTOUCHED ✓ — the same SIZE
+  // ✓ and the same BYTES ✓. A cut (or a marker) would change the size or
+  // the bytes ✓, so no prose assertion is needed ✓.
+  {
+    std::string huge;
+    huge.reserve(64 * 1024 + 64);
+    for (int i = 0; i < 4096; ++i)
+      huge += "lane parity line " + std::to_string(i) + "\n";
+    CHECK(huge.size() > 16 * 1024);  // the case is OVER the old cut ✓
+    const std::string& out = nexus::laneLiveBody(huge);
+    CHECK(out.size() == huge.size());   // no cut ✓
+    CHECK(out == huge);                 // byte-identical ✓ (no marker ✓)
+  }
+
   if (failures == 0) std::printf("transcript_layout: all passed\n");
   return failures == 0 ? 0 : 1;
 }
