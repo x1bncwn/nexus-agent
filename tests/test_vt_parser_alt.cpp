@@ -233,6 +233,71 @@ int main() {
     }
   }
 
+  // --- 11. THE CTRL+ALT COMBO (the 2026-11-26 live proof) ------------------
+  //
+  // A terminal sends alt+ctrl+<key> as ESC + the CONTROL byte (xterm's
+  // "meta sends escape" convention — ctrl+alt+b is ESC 0x02). The Escape
+  // state took the byte LITERALLY: the event carried the raw byte with
+  // alt=true and ctrl=FALSE — so the app's {ctrl,alt} registrations never
+  // matched and the advertised ctrl+alt scroll family (opencode's
+  // session.line.up / session.page.up / …) was DEAD.
+  {
+    VTParser p;
+    auto e = feed(p, "\x1b\x02");  // ESC + ctrl+b
+    CHECK(e.size() == 1);
+    if (e.size() == 1) {
+      CHECK(e[0].type == EventType::Key);
+      CHECK(e[0].key == 'b');  // the LETTER, not the raw byte
+      CHECK(e[0].ctrl);
+      CHECK(e[0].alt);
+      CHECK(!e[0].shift);
+    }
+  }
+  // The "ESC ESC x" form (the design §5) decodes the same way: the first
+  // Escape is standalone, the byte that follows is the ctrl+alt combo.
+  {
+    VTParser p;
+    auto e = feed(p, "\x1b\x1b\x02");
+    CHECK(e.size() == 1);
+    if (e.size() == 1) {
+      CHECK(e[0].type == EventType::Key);
+      CHECK(e[0].key == 27);  // the standalone Escape
+      CHECK(!e[0].alt);
+    }
+    Event ev;
+    CHECK(p.flushEscape(ev));
+    CHECK(ev.type == EventType::Key);
+    CHECK(ev.key == 'b');
+    CHECK(ev.ctrl);
+    CHECK(ev.alt);
+  }
+  // The CONTROL bytes that are NOT letters keep their own meaning (the
+  // same exclusion set the Start state uses): ESC + CR is alt+Enter, not
+  // ctrl+M.
+  {
+    VTParser p;
+    auto e = feed(p, "\x1b\r");
+    CHECK(e.size() == 1);
+    if (e.size() == 1) {
+      CHECK(e[0].type == EventType::Key);
+      CHECK(e[0].key == 13);
+      CHECK(!e[0].ctrl);
+      CHECK(e[0].alt);
+    }
+  }
+  // A plain ESC + letter is UNCHANGED: alt+letter, no ctrl.
+  {
+    VTParser p;
+    auto e = feed(p, "\x1b" "b");
+    CHECK(e.size() == 1);
+    if (e.size() == 1) {
+      CHECK(e[0].type == EventType::Key);
+      CHECK(e[0].key == 'b');
+      CHECK(!e[0].ctrl);
+      CHECK(e[0].alt);
+    }
+  }
+
   if (failures) std::printf("vt_parser_alt: %d failure(s)\n", failures);
   else std::printf("vt_parser_alt: OK\n");
   return failures ? 1 : 0;

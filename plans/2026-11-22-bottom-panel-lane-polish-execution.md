@@ -836,7 +836,7 @@ each one gets its test in the task that owns the code:
 - Modify: `third_party/nexus-tui/nexus_tui.hpp` — the `Input`'s vertical
   caret (the `on_event` nav branches ~5464-5505; the public API near
   `cursor_wrap_row`/`cursor_wrap_col`, ~5612-5643)
-- Modify: `third_party/nexus-tui/README` — entry 14
+- Modify: `third_party/nexus-tui/README` — entry 16
 - Modify: `~/claude/cpp-tui` (the upstream mirror)
 - Create: `src/tui/prompt_history.h`
 - Modify: `src/tui/lane_keys.h` — the key map
@@ -844,7 +844,9 @@ each one gets its test in the task that owns the code:
 - Modify: `src/main.cpp` — the registrations (~4541-4588), the help's
   wiring, the history's wiring
 - Test: `tests/test_input_multiline.cpp`, `tests/test_prompt_history.cpp`
-  (new), `tests/test_lane_keys.cpp`, `tests/CMakeLists.txt`
+  (new), `tests/test_lane_keys.cpp`, `tests/test_help_text.cpp` (the
+  golden rewritten — the operator's no-string-matching rule ✓),
+  `tests/CMakeLists.txt`
 
 **Interfaces:**
 - Produces:
@@ -866,7 +868,7 @@ each one gets its test in the task that owns the code:
 - Consumes: Task 2's `nexus::InputMode` (the lane's read-only state) and
   the fork's `Input::read_only` (the lane's composer cannot act).
 
-- [ ] **Step 1: The failing test (the fork's caret API)** — extend
+- [x] **Step 1: The failing test (the fork's caret API)** — extend
   `tests/test_input_multiline.cpp`: a multiline `Input` (width 6) with
   the value `"aa bb cc"` (two wrapped rows):
   - `can_move_cursor_up()` is false at the top row, true after the caret
@@ -876,11 +878,11 @@ each one gets its test in the task that owns the code:
     at the same column);
   - a single-line input: both `can_move_*` are false.
 
-- [ ] **Step 2: Run it to verify it fails** —
+- [x] **Step 2: Run it to verify it fails** —
   `cmake --build build --target test_input_multiline` → **compile error**
   (no `move_cursor_up`) — the RED evidence.
 
-- [ ] **Step 3: Implement the fork's caret API** —
+- [x] **Step 3: Implement the fork's caret API** —
   `third_party/nexus-tui/nexus_tui.hpp`, the `Input` class:
 
   - `bool can_move_cursor_up() const;` — `multiline &&
@@ -893,16 +895,22 @@ each one gets its test in the task that owns the code:
     `wrapped_rows()`' char ranges and `cursor_wrap_col()`), returning
     whether the caret moved. A single-line input never moves.
 
-- [ ] **Step 4: Run it to verify it passes** —
+- [x] **Step 4: Run it to verify it passes** —
   `cmake --build build --target test_input_multiline && ctest --test-dir
   build -R input_multiline` → **PASS**.
 
-- [ ] **Step 5: The fork README entry 15** + the upstream mirror commit
+- [x] **Step 5: The fork README entry 16** + the upstream mirror commit
   (the same patch in `~/claude/cpp-tui`, staged/committed locally, **not**
   pushed; the SHA recorded in the ledger) — as in Task 1 Steps 6-7 (the
-  entry is numbered 15: Task 1 wrote 13, Task 2 wrote 14 and 15).
+  entry is numbered 16: Task 1 wrote 13, Task 2 wrote 14 and 15).
 
-- [ ] **Step 6: The failing test (the prompt history)** — new
+  > **AMENDED (2026-11-25):** the mirror's `Input` is SINGLE-LINE (upstream
+  > has no wrapped-row model for it — its multiline widget is the
+  > `TextArea` ✓), so the upstream-ready port went on the `TextArea` ✓
+  > (the virtual lines ✓, the char-based caret ✓) — the mirror's commit
+  > `91f7291` ✓ — and the fork's README entry says so ✓.
+
+- [x] **Step 6: The failing test (the prompt history)** — new
   `tests/test_prompt_history.cpp`:
 
   - `append("a")`, `append("b")` → `move(-1, "")` returns `"b"` (the
@@ -915,16 +923,16 @@ each one gets its test in the task that owns the code:
     draft is never overwritten).
   - a duplicate of the last entry is not appended twice (`size()` stays).
 
-- [ ] **Step 7: Run it to verify it fails** —
+- [x] **Step 7: Run it to verify it fails** —
   `cmake --build build --target test_prompt_history` → **compile error**
   (`nexus::PromptHistory` does not exist) — the RED evidence.
 
-- [ ] **Step 8: Implement `src/tui/prompt_history.h`** — the header-only
+- [x] **Step 8: Implement `src/tui/prompt_history.h`** — the header-only
   `PromptHistory` with opencode's semantics (the index convention: `0` =
   the draft slot, negative = the entries counted from the newest; the
   guard; the 50-entry cap).
 
-- [ ] **Step 9: Register the test** in `tests/CMakeLists.txt` (pure; no
+- [x] **Step 9: Register the test** in `tests/CMakeLists.txt` (pure; no
   libraries beyond the standard):
 
   ```cmake
@@ -935,11 +943,11 @@ each one gets its test in the task that owns the code:
   add_test(NAME prompt_history COMMAND test_prompt_history)
   ```
 
-- [ ] **Step 10: Run it to verify it passes** —
+- [x] **Step 10: Run it to verify it passes** —
   `cmake --build build --target test_prompt_history && ctest --test-dir
   build -R prompt_history` → **PASS**.
 
-- [ ] **Step 11: The failing test (the key map)** — extend
+- [x] **Step 11: The failing test (the key map)** — extend
   `tests/test_lane_keys.cpp`: the plain arrows' ownership —
   - a picker open → `PickerUp`/`PickerDown` (the input never sees them);
   - a lane focused → `↑` = `ParentSession`, `↓` = `TogglePicker`,
@@ -950,21 +958,21 @@ each one gets its test in the task that owns the code:
   - `mapSessionArrow(1065, false)` = `None` (the main has no parent),
     `mapSessionArrow(1066, false)` = `TogglePicker`.
 
-- [ ] **Step 12: Run it to verify it fails** —
+- [x] **Step 12: Run it to verify it fails** —
   `cmake --build build --target test_lane_keys` → **compile error** (the
   new maps do not exist) — the RED evidence.
 
-- [ ] **Step 13: Implement the key maps** in `src/tui/lane_keys.h` — the
+- [x] **Step 13: Implement the key maps** in `src/tui/lane_keys.h` — the
   two pure functions above; keep the existing `mapViewKey` for the
   scroll family, with the **Alt arm removed** (opencode's scroll keys are
   `pageup`/`pagedown`/`ctrl+alt+y|e|u|d|b|f`/`home`/`end`/`ctrl+g`/
   `ctrl+alt+g`).
 
-- [ ] **Step 14: Run it to verify it passes** —
+- [x] **Step 14: Run it to verify it passes** —
   `cmake --build build --target test_lane_keys && ctest --test-dir build
   -R lane_keys` → **PASS**.
 
-- [ ] **Step 15: The app's registrations** — `src/main.cpp`:
+- [x] **Step 15: The app's registrations** — `src/main.cpp`:
 
   - **remove** the Alt family (the `registerAltViewKey` helper and its six
     calls: Alt+↑/↓/←/→/PgUp/PgDn/Home/End) — the operator's 2026-11-22
@@ -999,20 +1007,72 @@ each one gets its test in the task that owns the code:
   - the status bar's hint + `src/tui/help_text.h`: the advertised keys
     become opencode's (`↑` parent, `↓` picker, `←`/`→` lanes,
     `PageUp`/`PageDown` scroll, `Home`/`End` jump, `Ctrl+Alt+Y/E` a line,
-    `Ctrl+A`/`Ctrl+E` the line's home/end, `Ctrl+T` think, `Enter`
-    send/queue, `Ctrl+S` steer, `Esc` interrupt, `Ctrl+P` commands) — the
-    Alt entries are **removed** (the help must not lie; the 2026-11-21
-    finding).
+    `Ctrl+T` think, `Enter` send/queue, `Ctrl+S` steer, `Esc`
+    parent/interrupt, `Ctrl+P` commands) — the Alt entries are
+    **removed** (the help must not lie; the 2026-11-21 finding).
 
-- [ ] **Step 16: The canonical gate** → all green.
+    > **AMENDED (2026-11-25 — the builder check, finding 11):** the
+    > `Ctrl+A`/`Ctrl+E` (opencode's `input.line.home`/`input.line.end`)
+    > are **NOT** implemented and **NOT** advertised ✔ — the fork's
+    > `Input` binds `Ctrl+A` to SELECT ALL ✔ (upstream's contract ✔ —
+    > the fork's README's rule ✔) and opencode's own select-all lives
+    > on `super+a` ✔ (a key our terminal stack cannot deliver
+    > reliably ✔); the app binds `Home`/`End` to the session's
+    > first/last message ✔ (opencode's `session.first`/`session.last`
+    > ✔ — the same conflict opencode resolves with `ctrl+a`/`ctrl+e`
+    > ✔). Advertising a binding the app does not own is the exact
+    > defect the help-text suite exists to catch ✔ (the 2026-11-21
+    > finding ✔) — so the help advertises exactly what the app binds
+    > ✔. The help-text suite's assertions were rewritten as an
+    > **exact golden** ✔ (the operator's no-string-matching rule ✔ —
+    > 2026-11-24 ✔ — the old `find(...)` prose checks are GONE ✔).
+    >
+    > The status bar's focused-lane segment teaches the NEW key ✔
+    > ("↑ to return" ✔ — opencode's `session.parent` ✔ — Esc still
+    > returns ✔ and the lane's own placeholder says so ✔ — but the
+    > SESSION key is the advertised one ✔).
 
-- [ ] **Step 17: Commit**
+- [x] **Step 15b: The live proof's findings (2026-11-26)** — three
+  defects the live rig caught, each fixed with its own RED→GREEN pin:
+
+  1. **The picker opened with NO highlighted row** — the fork's App focus
+     walk gives the focus to the dialog's FIRST focusable widget (the
+     `ScrollableVertical` opts IN) and the walk BLURRED the selected row.
+     FIX: the picker's list is PASSIVE (`list->focusable = false` — one
+     place, every picker) → the walk lands on the first ROW.
+  2. **The deliberate anchor was undone by the follow RE-DERIVATION** — the
+     re-derivation runs in the LIVE-PAINT path, where the tail is STALE
+     until the next layout → it read "at the bottom" → the follow came back
+     → the pin yanked the expanded row out of sight (the flake).
+     FIX: the anchor sets the MAIN's sticky `manualHold` and the
+     re-derivation becomes a PURE veto (`nexus::deriveFollow` →
+     `std::optional<bool>` — no decision while the hold is set).
+  3. **The ADVERTISED ctrl+alt scroll family was DEAD** — a terminal sends
+     alt+ctrl+<key> as ESC + the CONTROL byte, and the fork's VTParser took
+     that byte LITERALLY (the raw byte with alt=true, ctrl=FALSE) → the
+     app's {ctrl,alt} registrations never matched.
+     FIX: the fork's Escape state decodes a control byte to its letter and
+     KEEPS the alt bit (the same mapping the Start state already uses) —
+     README entry **17** + the mirror's commit `52b0eb8` + the pin in
+     `tests/test_vt_parser_alt.cpp`.
+
+  The proof's scroll-family assertions were WEAK ("the view differs" — the
+  streaming child moved the view on its own): the proof now waits for the
+  FOREGROUND child's settle (the stable content) and asserts the WINDOW'S
+  FIRST ROW moved.
+
+- [x] **Step 16: The canonical gate** → all green.
+
+- [x] **Step 17: Commit**
 
   ```bash
   git add third_party/nexus-tui/nexus_tui.hpp third_party/nexus-tui/README \
           src/tui/prompt_history.h src/tui/lane_keys.h src/tui/help_text.h \
-          src/main.cpp tests/test_input_multiline.cpp \
-          tests/test_prompt_history.cpp tests/test_lane_keys.cpp tests/CMakeLists.txt
+          src/tui/viewport_geometry.h src/main.cpp tests/test_input_multiline.cpp \
+          tests/test_prompt_history.cpp tests/test_lane_keys.cpp \
+          tests/test_help_text.cpp tests/test_viewport_geometry.cpp \
+          tests/test_vt_parser_alt.cpp tests/CMakeLists.txt \
+          plans/2026-11-22-bottom-panel-lane-polish-execution.md
   git commit -m "the key map is opencode's: the arrows are the session keys, the input keeps its history"
   ```
 

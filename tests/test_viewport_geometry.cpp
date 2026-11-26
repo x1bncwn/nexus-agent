@@ -6,6 +6,7 @@
 // the wheel must all agree on ONE target (the pin's +1 window), and the
 // wheel must move the ACTIVE view (the focused lane's own offset).
 #include <cstdio>
+#include <optional>
 
 #include "tui/viewport_geometry.h"
 
@@ -19,6 +20,7 @@ static int failures = 0;
   } while (0)
 
 using nexus::clampOffset;
+using nexus::deriveFollow;
 using nexus::releaseRearmsFollow;
 using nexus::tailOffsetFor;
 using nexus::wheelOffset;
@@ -63,6 +65,39 @@ int main() {
   CHECK(releaseRearmsFollow(true, 81, 81));      // a drag that ended at the tail
   CHECK(releaseRearmsFollow(true, 80, 81));      // a drag one row above the tail
   CHECK(!releaseRearmsFollow(true, 50, 81));     // a drag that ended mid-view
+
+  // --- the position-based follow re-derivation (the 2026-11-25 live
+  //     proof's fix: the STALE tail must not re-arm the follow).
+  //
+  // The re-derivation runs in the LIVE-PAINT path: between a click and the
+  // next layout the content height (and with it the tail) is STALE. A stale
+  // tail reads "at the bottom" -> the follow comes back -> the pin yanks
+  // the view to the new end and the row the operator just expanded leaves
+  // the screen. The sticky hold (set by the deliberate anchor) makes the
+  // re-derivation make NO DECISION.
+  {
+    // No hold: the position decides (the legacy bottom-adjacent rule).
+    const auto atTail = deriveFollow(false, 81, 81);
+    CHECK(atTail.has_value());
+    CHECK(atTail.value_or(false) == true);
+    const auto oneAbove = deriveFollow(false, 80, 81);
+    CHECK(oneAbove.has_value());
+    CHECK(oneAbove.value_or(true) == true);
+    const auto midView = deriveFollow(false, 50, 81);
+    CHECK(midView.has_value());
+    CHECK(midView.value_or(true) == false);
+    const auto fits = deriveFollow(false, 0, 0);
+    CHECK(fits.has_value());
+    CHECK(fits.value_or(false) == true);
+
+    // The HOLD IS A VETO: no decision at all (the follow keeps its value).
+    CHECK(!deriveFollow(true, 81, 81).has_value());
+    CHECK(!deriveFollow(true, 0, 81).has_value());
+    // THE REGRESSION CASE: a STALE tail (0) with the offset at the stale
+    // tail -> the old rule said "at the bottom" -> the follow came back.
+    CHECK(!deriveFollow(true, 81, 0).has_value());
+    CHECK(!deriveFollow(true, 0, 0).has_value());
+  }
 
   if (failures) std::printf("viewport_geometry: %d failure(s)\n", failures);
   else std::printf("viewport_geometry: OK\n");

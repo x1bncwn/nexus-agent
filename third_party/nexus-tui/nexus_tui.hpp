@@ -1764,19 +1764,35 @@ class VTParser {
         // is parsed with the classic Alt+key semantics — "ESC ESC x" is
         // Escape, then Alt+x. The parser delivers ONE event per call, so
         // the Alt+key is queued.
+        //
+        // THE CTRL+ALT COMBO (nexus-tui patch: the 2026-11-26 live proof):
+        // a terminal sends alt+ctrl+<key> as ESC + the CONTROL byte
+        // (xterm's "meta sends escape" convention — ctrl+alt+b is
+        // ESC 0x02). The byte used to be taken LITERALLY: the event
+        // carried the RAW byte with alt=true and ctrl=FALSE, so an
+        // application's {ctrl,alt} registrations never matched and the
+        // advertised ctrl+alt key families were DEAD. The control byte
+        // decodes to its LETTER here (the same mapping the Start state
+        // uses) and KEEPS the alt bit — the bytes that are not letters
+        // (backspace, tab, LF, CR, Escape) keep their own meaning.
+        const bool ctrl_byte = c >= 1 && c <= 26 && c != 8 && c != 9 &&
+                               c != 10 && c != 13 && c != 27;
+        const int key = ctrl_byte ? c + 96 : c;
         if (pending_user_escapes_ >= 2) {
           event.type = EventType::Key;
           event.key = 27;
           event.alt = false;
           Event alt_event;
           alt_event.type = EventType::Key;
-          alt_event.key = c;
+          alt_event.key = key;
           alt_event.alt = true;
+          alt_event.ctrl = ctrl_byte;
           queued_events_.push_back(alt_event);
         } else {
           event.type = EventType::Key;
-          event.key = c;
+          event.key = key;
           event.alt = true;
+          event.ctrl = ctrl_byte;
         }
         state_ = State::Start;
         esc_bytes_ = 0;
@@ -5682,6 +5698,46 @@ class Input : public Widget
   const std::vector<std::pair<int, int>>& wrapped_rows() const {
     return wrap_model().rows;
   }
+
+  // ---- nexus-tui patch: the VERTICAL CARET (2026-11-22) ----------------
+  // The caret can move to the previous/next WRAPPED row at the same CELL
+  // column — opencode's `input.move.up` / `input.move.down` ✓.
+  //
+  // WHY IT IS A PUBLIC API: the APP owns the policy (which of the four
+  // key contexts applies ✓) and the LIBRARY owns the cursor model ✓. The
+  // widget's `on_event` still IGNORES ↑/↓ ✓ — the app registers them
+  // with consume=true ✓ and drives the whole decision itself ✓ ("one
+  // owner, one move" ✓).
+  //
+  // The wrap model's row projection is the truth ✓ — the same rows the
+  // render paints ✓ (never a second opinion ✓). A single-line input
+  // never moves ✓ (there is only one row ✓).
+
+  /// Can the caret move to the previous wrapped row?
+  bool can_move_cursor_up() const {
+    if (!multiline) return false;
+    return cursor_wrap_row() > 0;
+  }
+
+  /// Can the caret move to the next wrapped row?
+  bool can_move_cursor_down() const {
+    if (!multiline) return false;
+    return cursor_wrap_row() + 1 < wrapped_line_count();
+  }
+
+  /// Move the caret to the previous wrapped row, keeping the cell column.
+  /// @return whether the caret MOVED.
+  bool move_cursor_up() {
+    if (!can_move_cursor_up()) return false;
+    return move_cursor_to_wrap_row(cursor_wrap_row() - 1, cursor_wrap_col());
+  }
+
+  /// Move the caret to the next wrapped row, keeping the cell column.
+  /// @return whether the caret MOVED.
+  bool move_cursor_down() {
+    if (!can_move_cursor_down()) return false;
+    return move_cursor_to_wrap_row(cursor_wrap_row() + 1, cursor_wrap_col());
+  }
   /// Wrap-model rebuild counter (test pin: unchanged inputs = zero work).
   long long wrap_computations() const { return wrap_computations_; }
 
@@ -5729,6 +5785,36 @@ class Input : public Widget
 
   static bool wrap_is_ws(const CharInfo& ci) {
     return ci.content == " " || ci.content == "\t";
+  }
+
+  /// Move the caret to the wrapped row `row` at (or before) the cell
+  /// column `col` — the VERTICAL CARET's arithmetic ✓.
+  ///
+  /// The caret keeps the CELL column ✓ (the same column it had ✓); a
+  /// shorter row clamps the caret to that row's end ✓ (the standard
+  /// editor behavior ✓). The selection is cleared ✓ (the nav keys clear
+  /// it too ✓ — a stale anchor would paint a wrong selection ✓).
+  ///
+  /// @return whether the caret MOVED ✓ (false when the target position is
+  ///         the current one ✓).
+  bool move_cursor_to_wrap_row(int row, int col) {
+    if (!multiline) return false;
+    const WrapModel& m = wrap_model();
+    if (row < 0 || row >= (int)m.rows.size()) return false;
+    const std::pair<int, int> range = m.rows[(size_t)row];
+    int cells = 0;
+    int pos = range.first;
+    for (; pos < range.second; ++pos) {
+      const int w = m.chars[(size_t)pos].display_width > 0
+                        ? m.chars[(size_t)pos].display_width : 0;
+      if (cells + w > col) break;
+      cells += w;
+    }
+    if (pos == (int)cursor_char_pos_) return false;  // the caret did not move
+    clear_selection();
+    cursor_char_pos_ = (size_t)pos;
+    update_view_offset();
+    return true;
   }
 
   const WrapModel& wrap_model() const {

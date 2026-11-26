@@ -42,6 +42,7 @@ using nexus::ThinkBlock;
 #include "tui/context_gauge.h"
 #include "tui/viewport_geometry.h"
 #include "tui/row_anchor.h"
+#include "tui/prompt_history.h"
 #include "tui/think_block.h"
 #include "tui/child_lane_text.h"
 #include "tui/status_fit.h"
@@ -88,6 +89,15 @@ class PickerDialog : public Dialog {
   // The app's own registered keys (Enter/Esc/arrows) route through
   // g_activePicker — the dialog NEVER registers or unregisters keys.
   void open() {
+    // THE LIST IS PASSIVE (the 2026-11-25 finding): the fork's App focus
+    // walk gives the focus to the dialog's FIRST focusable widget ✓ —
+    // the list (ScrollableVertical opts IN ✓) took it ✓ — and the walk
+    // BLURS the widget the app had focused ✓ (the SELECTED row ✓) → the
+    // picker opened with NO highlighted row ✓ (the same class as the app's
+    // transcript container ✓ — see the transcript's own focusable=false ✓).
+    // With the list passive ✓, the walk lands on the first ROW ✓ — the
+    // selection is visible from the FIRST frame ✓.
+    if (list) list->focusable = false;
     Dialog::open();
     g_activePicker = std::static_pointer_cast<PickerDialog>(shared_from_this());
   }
@@ -146,9 +156,11 @@ class PickerDialog : public Dialog {
       if (e.is_escape()) { dismiss(); return true; }
       // THE ARROWS ARE NOT HANDLED HERE ✓ (2026-11-20): the app's
       // registered keys OWN the picker's navigation ✓ (they route through
-      // g_activePicker ✓). The app's registrations run with consume=false
-      // ✓ (so the plain arrows reach the Input ✓), so a branch here would
-      // move the selection a SECOND time ✓ — one press, TWO rows ✓.
+      // g_activePicker ✓). The app's ↑/↓ registrations consume the event ✓
+      // (2026-11-22 — the plain arrows are the SESSION keys ✓ — one owner,
+      // one move ✓) and they route the press HERE ✓ — so a branch in this
+      // dialog would move the selection a SECOND time ✓ — one press, TWO
+      // rows ✓.
       if (e.is_enter() && selected < (int)actions.size()) {
         actions[selected]();
         return true;
@@ -1630,6 +1642,12 @@ int main(int argc, char** argv) {
   auto input = std::make_shared<Input>();
   input->placeholder = " Message the agent…";
   input->cursor_color = theme.foreground;  // white cursor, not the orange accent
+  // THE PROMPT HISTORY (opencode's ✓ — the 2026-11-22 bundle, Task 6 ✓):
+  // the submitted prompts ✓ — the up/down arrows recall them ✓ — seeded
+  // on resume ✓ (the session's own prompts ✓). The seam is PURE ✓
+  // (src/tui/prompt_history.h ✓ — unit-pinned ✓ —
+  // tests/test_prompt_history.cpp ✓); the app owns the wiring ✓.
+  nexus::PromptHistory promptHistory;
   // Word-wrap the input (2026-10-11 engine re-implementation): wraps at
   // word boundaries at the input's realized width; the model is cached
   // and is the SINGLE source for the row count the render paints.
@@ -1935,7 +1953,11 @@ int main(int argc, char** argv) {
           (it != childLanes.end() && !it->second.description.empty())
               ? it->second.description
               : focusedSession;
-      text = " · viewing " + label + " — Esc to return ";
+      // THE LANE'S SEGMENT TEACHES THE NEW KEY ✓ (opencode's
+      // session.parent ✓ — the 2026-11-22 bundle, Task 6 ✓): "↑ to
+      // return" ✓ (Esc still returns ✓ — the lane's own placeholder says
+      // so ✓ — but the SESSION key is the one we advertise ✓).
+      text = " · viewing " + label + " — ↑ to return ";
     } else if (running > 0) {
       text = " ↓ " + std::to_string(running) + " subagents ";
     }
@@ -2201,6 +2223,17 @@ int main(int argc, char** argv) {
     // scroll/follow must not move when a LANE's row is toggled ✓.
     if (T->scrollOffset) *T->scrollOffset = std::min(a.rowTop, maxScroll);
     if (T->follow) *T->follow = false;  // deliberate anchor; submit re-arms
+    // THE DELIBERATE ANCHOR HOLDS THE FOLLOW (the 2026-11-25 live proof):
+    // the main's sticky hold suppresses the position-based re-derivation
+    // ✓ — that re-derivation runs in the LIVE-PAINT path ✓, where the
+    // content height (and with it the tail) is STALE until the next layout
+    // ✓ — a stale tail reads "at the bottom" ✓ → the follow comes back ✓
+    // → the pin yanks the view to the new end ✓ and the row the operator
+    // just expanded leaves the screen ✓.
+    //
+    // The MAIN only ✓: a LANE's anchor must not touch the main's hold ✓
+    // (the main view must return EXACTLY as it was ✓ — the review's M8 ✓).
+    if (T == &mainTarget) manualHold = true;
   };
 
   // THE BLOCK'S OWN TOGGLE (the 2026-11-20 lane view): clicking a parked
@@ -2671,6 +2704,13 @@ int main(int argc, char** argv) {
     } replayRestore{&curTarget, savedReplayTarget};
 
     if (clearFirst) {
+      // THE PROMPT HISTORY (opencode's ✓ — the 2026-11-22 bundle, Task 6
+      // ✓): a session switch RESEEDS the history from the session's own
+      // prompts ✓ (the replay's you-rows ✓ — the same set the live path
+      // records ✓). The MAIN's target only ✓ — a LANE's replay must not
+      // touch the operator's history ✓ (the lane's prompts are the
+      // parent's ✓ — the child's composer is read-only ✓).
+      if (curTarget == &mainTarget) promptHistory.reset();
       // Clear what the transcript owns: rows, parts, the widget→part map,
       // and every per-turn live structure (a stale curTarget->live.liveReplyPara would make
       // the next real reply overwrite a replayed row).
@@ -2732,9 +2772,12 @@ int main(int argc, char** argv) {
                    "[replay: session predates transcript events — showing "
                    "engine rows only]");
         for (const auto& m : hist) {
-          if (m.role == "user" && m.content.rfind("Tool results:", 0) != 0)
+          if (m.role == "user" && m.content.rfind("Tool results:", 0) != 0) {
             appendLine("you", m.content);
-          else if (m.role == "assistant" && !m.content.empty())
+            // THE PROMPT HISTORY's SEED (the legacy pre-table path ✓ — the
+            // main's target only ✓).
+            if (curTarget == &mainTarget) promptHistory.append(m.content);
+          } else if (m.role == "assistant" && !m.content.empty())
             addAgentRow(m.content);  // empty tool-round rows paint nothing
         }
       }
@@ -2761,8 +2804,14 @@ int main(int argc, char** argv) {
         const std::string text = payload.get("text", "").asString();
         if (who == "agent")
           addAgentRow(text);  // markdown + ● gutter, same as live replies
-        else
+        else {
           appendLine(who, text);
+          // THE PROMPT HISTORY's SEED (the 2026-11-22 bundle, Task 6 ✓):
+          // the replayed you-rows ARE the submitted prompts ✓ (the main's
+          // target only ✓ — a lane's replay must not touch it ✓).
+          if (who == "you" && curTarget == &mainTarget)
+            promptHistory.append(text);
+        }
       } else if (e.kind == "tool_start") {
         agent::AgentEvent ev;
         ev.type = agent::AgentEvent::ToolCallStart;
@@ -3207,20 +3256,31 @@ int main(int argc, char** argv) {
       // While a CHILD lane is focused the main lane is untouched: the
       // re-derivation would move the main lane's follow state under the
       // operator's back (the main view must return EXACTLY as it was).
-      if (!manualHold && focusedSession.empty()) {
-        const bool derived =
-            transcript->scroll_offset >= transcript->tailOffset() - 1;
-        if (derived != followTail) {
-          traceScroll("derive: follow " +
-                      (followTail ? std::string("true") : std::string("false")) +
-                      " -> " +
-                      (derived ? std::string("true") : std::string("false")) +
-                      " offset=" + std::to_string(transcript->scroll_offset) +
-                      " target-1=" +
-                      std::to_string(transcript->tailOffset() - 1) +
-                      " (stale-offset re-arm shows here)");
+      //
+      // THE PURE SEAM (the 2026-11-25 live proof's fix — src/tui/
+      // viewport_geometry.h ✓ — unit-pinned ✓): the hold is a VETO ✓ —
+      // `deriveFollow` returns NO DECISION ✓ (std::nullopt ✓) and the
+      // follow keeps its value ✓. The deliberate anchor sets the hold ✓
+      // (anchorRowTop ✓) — without it the re-derivation compared the
+      // anchor's offset against a STALE tail ✓, read "at the bottom" ✓ and
+      // re-armed the follow ✓ — and the pin yanked the expanded row out of
+      // sight ✓ (the live proof's flake ✓).
+      if (focusedSession.empty()) {
+        const auto derived = nexus::deriveFollow(
+            manualHold, transcript->scroll_offset, transcript->tailOffset());
+        if (derived.has_value()) {
+          if (*derived != followTail) {
+            traceScroll("derive: follow " +
+                        (followTail ? std::string("true") : std::string("false")) +
+                        " -> " +
+                        (*derived ? std::string("true") : std::string("false")) +
+                        " offset=" + std::to_string(transcript->scroll_offset) +
+                        " target-1=" +
+                        std::to_string(transcript->tailOffset() - 1) +
+                        " (stale-offset re-arm shows here)");
+          }
+          followTail = *derived;
         }
-        followTail = derived;
       }
     }
     scrollTail();
@@ -4635,6 +4695,11 @@ int main(int argc, char** argv) {
     if (pendingAsk.load() && text != "/quit" && text != "/q") {
       pendingAsk.store(false);
       appendLine("you", text);
+      // THE PROMPT HISTORY (opencode's ✓ — the 2026-11-22 bundle, Task 6
+      // ✓): the answer is a PROMPT the operator submitted ✓ — it gets a
+      // you-row ✓, so it gets a history entry ✓ (the history and the
+      // transcript's you-rows are ONE set ✓).
+      promptHistory.append(text);
       agent.answerAsk(text);
       return;
     }
@@ -4673,7 +4738,13 @@ int main(int argc, char** argv) {
     // The steer block (you-row + marker + their segment gaps) paints as
     // ONE unit below, so the common-path you-row is skipped for the
     // steer-into-busy case only.
-    if (!(steer && busy)) appendLine("you", text);
+    if (!(steer && busy)) {
+      appendLine("you", text);
+      // THE PROMPT HISTORY (opencode's ✓ — the 2026-11-22 bundle, Task 6
+      // ✓): every SUBMITTED prompt is an entry ✓ (the recall walks the
+      // same set the transcript's you-rows show ✓).
+      promptHistory.append(text);
+    }
     rearmFollow();  // a submitted prompt = "take me to the new turn"
     traceScroll("submit: follow re-armed (explicit gesture)");
     if (steer) {
@@ -4704,6 +4775,7 @@ int main(int argc, char** argv) {
         traceScroll("steer: block pinned at the tail");
         const int blockFirst = curTarget->parts.parts();
         appendLine("you", text);
+        promptHistory.append(text);  // the steered prompt is an entry ✓
         appendLine("·info", "steering the current turn…");
         for (int id = blockFirst; id < curTarget->parts.parts(); ++id)
           curTarget->parts.pinAsPendingSteer(id);
@@ -4769,7 +4841,8 @@ int main(int argc, char** argv) {
   };
   // consume=false so Esc still reaches an open dialog when cancel opts out.
   app.register_key(27, cancel, false, false, false, /*consume=*/false);
-  app.register_key('g', cancel, /*ctrl=*/true);  // Ctrl+G always works
+  // (Ctrl+G is opencode's `session.first` — it is registered below, with
+  // the other VIEW keys ✓ — the interrupt is Esc alone ✓.)
 
   // Ctrl+S = steer: mid-turn it injects the text into the running turn;
   // idle it submits like Enter (so the binding never does nothing).
@@ -4904,11 +4977,19 @@ int main(int argc, char** argv) {
     switch (action) {
       case nexus::ViewAction::None:
         break;
-      case nexus::ViewAction::ScrollUp:
-        scrollBy(-3);
+      case nexus::ViewAction::LineUp:
+        // ONE line (opencode's session.line.up ✓).
+        scrollBy(-1);
         break;
-      case nexus::ViewAction::ScrollDown:
-        scrollBy(+3);
+      case nexus::ViewAction::LineDown:
+        scrollBy(+1);
+        break;
+      case nexus::ViewAction::HalfPageUp:
+        // HALF a page (opencode's session.half.page.up ✓).
+        scrollBy(-std::max(1, transcript->height / 2));
+        break;
+      case nexus::ViewAction::HalfPageDown:
+        scrollBy(+std::max(1, transcript->height / 2));
         break;
       case nexus::ViewAction::PageUp:
         scrollBy(-transcript->height);
@@ -4938,15 +5019,6 @@ int main(int argc, char** argv) {
         }
         scrollTail();
         break;
-      case nexus::ViewAction::PrevLane:
-        cycleSibling(-1);
-        break;
-      case nexus::ViewAction::NextLane:
-        cycleSibling(+1);
-        break;
-      case nexus::ViewAction::OpenSubagentPicker:
-        openSubagentPicker();
-        break;
     }
   };
   /// Is a child lane focused? (the map's lane-focused column ✓).
@@ -4955,62 +5027,161 @@ int main(int argc, char** argv) {
   // THE PLAIN PAGE/HOME/END KEYS STILL SCROLL THE FOCUSED VIEW ✓ (the
   // behavior is unchanged ✓ — they route through the same dispatcher ✓).
   app.register_key(1001, [&] {
-    applyViewAction(nexus::mapViewKey(1001, false, false, laneFocused()));
+    applyViewAction(nexus::mapViewKey(1001, false, false));
   }, /*ctrl=*/false);
   app.register_key(1002, [&] {
-    applyViewAction(nexus::mapViewKey(1002, false, false, laneFocused()));
+    applyViewAction(nexus::mapViewKey(1002, false, false));
   }, /*ctrl=*/false);
   app.register_key(1003, [&] {
-    applyViewAction(nexus::mapViewKey(1003, false, false, laneFocused()));
+    applyViewAction(nexus::mapViewKey(1003, false, false));
   }, /*ctrl=*/false);
   app.register_key(1004, [&] {
-    applyViewAction(nexus::mapViewKey(1004, false, false, laneFocused()));
+    applyViewAction(nexus::mapViewKey(1004, false, false));
   }, /*ctrl=*/false);
 
-  // THE PLAIN ARROWS BELONG TO THE INPUT LINE ✓ (the operator's ruling,
-  // 2026-11-20): they are NOT scrollback keys anymore ✓. consume=false ✓
-  // so the event falls through to the focused Input ✓ (the caret moves
-  // with ←/→ ✓ — the Input owns the plain arrows ✓).
-  // An open PICKER still owns ↑/↓ ✓ — it routes them to its row selection
-  // ✓. ONE owner, ONE move ✓: the dialog's own arrow branches are gone ✓
-  // (PickerDialog::on_event ✓ — otherwise one press moved TWO rows ✓).
-  app.register_key(1065, [&] {
-    if (g_activePicker && g_activePicker->is_open) g_activePicker->routeUp();
-  }, /*ctrl=*/false, /*alt=*/false, /*shift=*/false, /*consume=*/false);
-  app.register_key(1066, [&] {
-    if (g_activePicker && g_activePicker->is_open) g_activePicker->routeDown();
-  }, /*ctrl=*/false, /*alt=*/false, /*shift=*/false, /*consume=*/false);
-  // ←/→ are NOT app keys anymore ✓ (the Input's caret ✓ — the lane
-  // navigation moved to Alt+←/→ ✓ below ✓).
-
-  // THE ALT FAMILY OWNS THE LANES ✓ (the operator's ruling, 2026-11-20):
-  // Alt+Up/Down/PgUp/PgDn/Home/End scroll the FOCUSED VIEW ✓ (the main or
-  // the lane ✓), Alt+Left/Right walk the sibling lanes ✓, and Alt+Right
-  // from the MAIN opens the subagent picker ✓.
-  // consume=true ✓ (the default): the Input must NOT also move its caret
-  // on an Alt+Left ✓.
-  auto registerAltViewKey = [&](int code) {
+  // OPENCODE'S SCROLL FAMILY (the 2026-11-22 bundle, Task 6 ✓ — the
+  // operator's ruling: "WE SAID OPENCODE KEYS NOT ALT+KEYS" ✓): the
+  // ctrl+alt line/half-page/page keys ✓ + the last/first message ✓.
+  // THE MAP IS DATA ✓ (src/tui/lane_keys.h ✓ — unit-pinned ✓) — the
+  // app only wires the keys ✓.
+  auto registerCtrlAltViewKey = [&](int code) {
     app.register_key(code, [&, code]() {
-      applyViewAction(nexus::mapViewKey(code, false, true, laneFocused()));
-    }, /*ctrl=*/false, /*alt=*/true);
+      applyViewAction(nexus::mapViewKey(code, true, true));
+    }, /*ctrl=*/true, /*alt=*/true);
   };
-  registerAltViewKey(1065);  // up
-  registerAltViewKey(1066);  // down
-  registerAltViewKey(1067);  // right
-  registerAltViewKey(1068);  // left
-  registerAltViewKey(1001);  // page-up
-  registerAltViewKey(1002);  // page-down
-  registerAltViewKey(1003);  // home
-  registerAltViewKey(1004);  // end
+  registerCtrlAltViewKey('y');  // a line up
+  registerCtrlAltViewKey('e');  // a line down
+  registerCtrlAltViewKey('u');  // a half page up
+  registerCtrlAltViewKey('d');  // a half page down
+  registerCtrlAltViewKey('b');  // a page up
+  registerCtrlAltViewKey('f');  // a page down
+  registerCtrlAltViewKey('g');  // the LAST message
+  // alt+home: the FIRST message ✓ (opencode's session.first ✓).
+  app.register_key(1003, [&] {
+    applyViewAction(nexus::mapViewKey(1003, false, true));
+  }, /*ctrl=*/false, /*alt=*/true);
+  // CTRL+G IS opencode's `session.first` (the 2026-11-22 bundle, Task 6 ✓
+  // — the operator's ruling ✓): the focused view's FIRST message ✓. The
+  // INTERRUPT is Esc alone ✓ (the ctrl+g interrupt is GONE ✓).
+  app.register_key('g', [&] {
+    // A modal dialog owns the screen ✓ (the same guard as Esc ✓).
+    for (auto &d : app.dialog_stack)
+      if (d->is_open) return;
+    applyViewAction(nexus::mapViewKey('g', true, false));
+  }, /*ctrl=*/true);
+
+  // THE PLAIN ARROWS ARE THE SESSION KEYS (opencode's ✓ — the 2026-11-22
+  // bundle, Task 6 ✓): ONE owner, ONE move ✓ — the app registers them
+  // with consume=true ✓ and drives the whole decision itself ✓ (the map
+  // is DATA ✓ — src/tui/lane_keys.h ✓ — unit-pinned ✓).
+  //
+  // THE FOUR CONTEXTS (the design's D6 ✓):
+  //   1. an open PICKER owns them ✓ (the modal's selection ✓);
+  //   2. a focused LANE owns them ✓ (the session keys ✓ — the lane's
+  //      composer is read-only ✓);
+  //   3. the MAIN + a live input: the input's CARET ✓ (the vertical
+  //      movement ✓ — the fork's API ✓) and, when the caret cannot
+  //      move, the PROMPT HISTORY ✓ (the recall ✓);
+  //   4. the MAIN + an input that cannot act: the PROMPT HISTORY ✓.
+  auto applyPlainArrow = [&](int key) {
+    const bool pickerOpen = g_activePicker && g_activePicker->is_open;
+    const bool lane = laneFocused();
+    // THE INPUT CAN ACT (editable ✓ — NOT the lane's read-only composer
+    // ✓ — and focused ✓).
+    const bool inputCanAct =
+        !lane && input->has_focus() && !input->read_only;
+    const nexus::PlainArrowAction action =
+        nexus::mapPlainArrow(key, pickerOpen, lane, inputCanAct);
+    switch (action) {
+      case nexus::PlainArrowAction::None:
+        break;
+      case nexus::PlainArrowAction::PickerUp:
+        if (g_activePicker) g_activePicker->routeUp();
+        break;
+      case nexus::PlainArrowAction::PickerDown:
+        if (g_activePicker) g_activePicker->routeDown();
+        break;
+      case nexus::PlainArrowAction::InputCaret: {
+        // THE CARET FIRST (opencode's prompt.history.previous/next ✓):
+        // the caret moves between the wrapped rows ✓; when it cannot ✓
+        // (the top/bottom row ✓), the HISTORY takes the key ✓.
+        const bool moved = (key == 1065) ? input->move_cursor_up()
+                                         : input->move_cursor_down();
+        if (moved) break;
+        const int dir = (key == 1065) ? -1 : +1;
+        // THE HISTORY (the fallback ✓): the recall is protected by the
+        // guard ✓ — a pending draft is never overwritten ✓.
+        if (auto recalled = promptHistory.move(dir, input->get_value())) {
+          input->set_value(*recalled);
+          break;
+        }
+        // THE SESSION KEY (the last resort ✓ — the design's D6 ✓: "a
+        // history action tries the history, and a REFUSAL falls through
+        // to mapSessionArrow" ✓): the down arrow opens the picker ✓
+        // (opencode's session.child.first ✓); the up arrow has no session
+        // action in the main ✓.
+        if (nexus::mapSessionArrow(key, false) ==
+            nexus::PlainArrowAction::TogglePicker)
+          openSubagentPicker();
+        break;
+      }
+      case nexus::PlainArrowAction::HistoryPrevious:
+      case nexus::PlainArrowAction::HistoryNext: {
+        const int dir = (action == nexus::PlainArrowAction::HistoryPrevious)
+                            ? -1
+                            : +1;
+        if (auto recalled = promptHistory.move(dir, input->get_value())) {
+          input->set_value(*recalled);
+          break;
+        }
+        // THE REFUSAL FALLS THROUGH TO THE SESSION KEY ✓ (the design's
+        // D6 ✓) — the down arrow opens the picker ✓.
+        if (nexus::mapSessionArrow(key, false) ==
+            nexus::PlainArrowAction::TogglePicker)
+          openSubagentPicker();
+        break;
+      }
+      case nexus::PlainArrowAction::ParentSession:
+        // THE PARENT (opencode's session.parent ✓): leave the lane ✓.
+        focusedSession.clear();
+        applyFocus();
+        break;
+      case nexus::PlainArrowAction::TogglePicker:
+        openSubagentPicker();
+        break;
+      case nexus::PlainArrowAction::PrevLane:
+        cycleSibling(-1);
+        break;
+      case nexus::PlainArrowAction::NextLane:
+        cycleSibling(+1);
+        break;
+    }
+  };
+  // ↑/↓: consume=true ✓ — the widget must NOT also act ✓ (one owner, one
+  // move ✓).
+  app.register_key(1065, [&] { applyPlainArrow(1065); }, /*ctrl=*/false,
+                   /*alt=*/false, /*shift=*/false, /*consume=*/true);
+  app.register_key(1066, [&] { applyPlainArrow(1066); }, /*ctrl=*/false,
+                   /*alt=*/false, /*shift=*/false, /*consume=*/true);
+  // ←/→: the MAIN's caret owns them ✓ (they are NOT registered in the
+  // main ✓ — the map returns None there ✓) and a LANE's session keys own
+  // them ✓ (the sibling walk ✓). consume=false ✓ — the event still falls
+  // through to the input ✓ (the lane's composer is read-only ✓, so the
+  // caret cannot move there ✓).
+  app.register_key(1068, [&] { applyPlainArrow(1068); }, /*ctrl=*/false,
+                   /*alt=*/false, /*shift=*/false, /*consume=*/false);
+  app.register_key(1067, [&] { applyPlainArrow(1067); }, /*ctrl=*/false,
+                   /*alt=*/false, /*shift=*/false, /*consume=*/false);
 
   // NO ctrl+x LEADER (opencode parity, 2026-11-14): there is no leader key
   // upstream ✓ (`config/keybind.ts:138-141` ✓).
   //
-  // THE ARROWS ARE NOT THE NAVIGATION (the operator's 2026-11-20 ruling —
+  // THE ARROWS ARE THE SESSION KEYS (the operator's 2026-11-22 ruling ✓ —
   // this comment used to claim the opposite ✓): the PLAIN arrows are the
-  // INPUT's (the caret ✓), and the ALT family owns the views ✓ (the Alt
-  // registrations above ✓). The picker's ↑/↓ still move its selection ✓
-  // (the picker is a modal that owns its own keys ✓).
+  // session keys ✓ (the prompt history ✓, the picker ✓, the parent ✓, the
+  // siblings ✓ — opencode's ✓), and the ALT arrow family is GONE ✓. The
+  // picker's ↑/↓ still move its selection ✓ (the app's registration routes
+  // them ✓ — one press, one move ✓).
   // Ctrl+D: interrupt the FOCUSED child (the picker's kill). The request
   // rides the control channel to the worker (the registry lives there).
   app.register_key('d', [&] {

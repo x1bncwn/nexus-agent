@@ -1,6 +1,8 @@
 #ifndef NEXUS_TUI_VIEWPORT_GEOMETRY_H
 #define NEXUS_TUI_VIEWPORT_GEOMETRY_H
 
+#include <optional>
+
 namespace nexus {
 
 /// The transcript's pin target: the content's last row sits ONE row above
@@ -65,6 +67,33 @@ inline int wheelOffset(int offset, int wheelDelta, int contentHeight,
 /// @return true when the release is the explicit bottom gesture.
 inline bool releaseRearmsFollow(bool dragMoved, int offset, int tailTarget) {
   if (!dragMoved) return false;
+  return offset >= tailTarget - 1;
+}
+
+/// The position-based re-derivation of the tail-follow: is the view at
+/// the tail?
+///
+/// @param manualHold the sticky hold is set (the operator is looking
+///        somewhere else — a deliberate scroll or a deliberate anchor)?
+/// @param offset the active view's offset.
+/// @param tailTarget the pin target the view is compared against.
+/// @return `std::nullopt` when the hold is set — **NO DECISION** (the
+///         follow keeps its value; the hold is the operator's explicit
+///         "I am looking elsewhere"); otherwise whether the view sits at
+///         the tail.
+///
+/// WHY THE HOLD IS A VETO (the 2026-11-25 live proof): the
+/// re-derivation runs in the LIVE-PAINT path — between a click and the
+/// next layout the content height (and with it the tail) is STALE. A
+/// stale tail reads "at the bottom" → the follow comes back → the pin
+/// yanks the view to the new end — and the row the operator just expanded
+/// is yanked out of sight. The deliberate anchor's sticky hold makes the
+/// re-derivation make NO decision; the hold is cleared only by the
+/// explicit gestures (the drag-release re-arm, the submit, the turn
+/// start).
+inline std::optional<bool> deriveFollow(bool manualHold, int offset,
+                                        int tailTarget) {
+  if (manualHold) return std::nullopt;
   return offset >= tailTarget - 1;
 }
 

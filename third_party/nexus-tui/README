@@ -266,3 +266,52 @@ an operator ruling (it would be a new patch (8), not a restoration).
     (~/claude/cpp-tui, branch feature/meta-alt-keys) and NOT pushed.
     Pinned by tests/test_input_readonly.cpp (the multiline placeholder
     paints on an empty composer and yields to the value on a typed one).
+
+16. (2026-11-22) Input: the VERTICAL CARET — the public capability
+    `can_move_cursor_up()` / `can_move_cursor_down()` (the question)
+    and `move_cursor_up()` / `move_cursor_down()` (the move: the caret
+    to the same CELL column on the previous/next WRAPPED row, the row
+    projection the render paints; a shorter row clamps the caret to its
+    end; the move reports whether the caret MOVED). A single-line input
+    never moves.
+    WHY IT DEVIATES FROM UPSTREAM: upstream's Input ignores the vertical
+    arrows entirely (`on_event` handles only nav left/right/home/end), so
+    a multiline composer could not move its caret between the wrapped
+    rows. The widget's KEY handling is UNCHANGED — the app owns the
+    policy (which key context applies) and drives the move through this
+    API, so the library owns the cursor model and the app owns the
+    decision ("one owner, one move").
+    UPSTREAM INTENT: the same capability, as a PR to jonoton/cpp-tui —
+    adapted to upstream's own model: upstream's multiline widget is the
+    `TextArea` (its `Input` is single-line ✓ — there is no wrapped row
+    to move between ✓), so the mirror's commit (91f7291) exposes the
+    capability on the `TextArea` — `can_move_cursor_up()` /
+    `can_move_cursor_down()` / `move_cursor_up()` / `move_cursor_down()`
+    over its VIRTUAL (wrapped) lines ✓ — and routes the widget's own
+    ↑/↓ through the same methods ✓ (one implementation ✓). We cannot
+    push — SSH authenticates as x1bncwn and the push is denied; the
+    upstream-ready commit is staged in the local clone (~/claude/cpp-tui,
+    branch feature/meta-alt-keys) and NOT pushed.
+    Pinned by tests/test_input_multiline.cpp (the caret's row/column
+    after each move; a single-line input never moves).
+
+17. (2026-11-26) VTParser: the CTRL+ALT COMBO — ESC followed by a
+    CONTROL byte decodes to the letter with ctrl=true and alt=true
+    (xterm's "meta sends escape" convention: ctrl+alt+b is ESC 0x02).
+    The bytes that are not letters (backspace, tab, LF, CR, Escape)
+    keep their own meaning; ESC + a plain letter is unchanged
+    (alt+letter, no ctrl).
+    WHY IT DEVIATES FROM UPSTREAM: upstream's Escape state took the
+    byte LITERALLY — the event carried the RAW byte with alt=true and
+    ctrl=FALSE — so an application's {ctrl,alt} registrations never
+    matched and every advertised ctrl+alt key family was DEAD (the
+    live proof: opencode's ctrl+alt+y/e/u/d/b/f/g scroll family). The
+    Start state already decodes a bare control byte to ctrl+letter;
+    the Escape state now decodes it the same way and keeps the alt bit.
+    UPSTREAM INTENT: the same fix, as a PR to jonoton/cpp-tui. We
+    cannot push — the upstream-ready commit is staged in the local clone
+    (~/claude/cpp-tui, branch feature/meta-alt-keys) and NOT pushed.
+    Pinned by tests/test_vt_parser_alt.cpp (ESC + the control byte
+    decodes to ctrl+letter + alt; ESC ESC + the control byte keeps the
+    standalone Escape and then the combo; ESC + CR stays alt+Enter;
+    ESC + a plain letter stays alt+letter).

@@ -164,6 +164,45 @@ int main() {
     CHECK(in.wrapped_line_count() == 1);
   }
 
+  // 9. THE VERTICAL CARET (the 2026-11-22 bundle, Task 6 — opencode's
+  //    `input.move.up` / `input.move.down`): the caret moves to the
+  //    previous/next WRAPPED row at the same CELL column ✓ — the fork's
+  //    PUBLIC API ✓ (the app owns the policy ✓ — the library owns the
+  //    cursor model ✓).
+  {
+    Input in;
+    in.multiline = true;
+    in.width = 6;
+    in.set_value("aa bb cc");  // two rows: "aa bb " / "cc"
+    // The caret starts at the END (row 1, col 2) ✓.
+    CHECK(in.cursor_wrap_row() == 1);
+    CHECK(in.can_move_cursor_up());     // a row above exists ✓
+    CHECK(!in.can_move_cursor_down());  // the last row ✓
+    CHECK(in.move_cursor_up());         // the caret MOVES ✓
+    CHECK(in.cursor_wrap_row() == 0);
+    CHECK(in.cursor_wrap_col() == 2);   // the same cell column ✓
+    CHECK(!in.can_move_cursor_up());    // the top row ✓
+    CHECK(!in.move_cursor_up());        // and the caret does NOT move ✓
+    CHECK(in.cursor_wrap_row() == 0);
+    CHECK(in.cursor_wrap_col() == 2);
+    CHECK(in.can_move_cursor_down());
+    CHECK(in.move_cursor_down());       // back down ✓
+    CHECK(in.cursor_wrap_row() == 1);
+    CHECK(in.cursor_wrap_col() == 2);   // the same cell column ✓
+  }
+
+  // 10. A SINGLE-LINE input never moves the caret vertically ✓ (there is
+  //     only one row ✓).
+  {
+    Input in;
+    in.width = 6;
+    in.set_value("a long single line value");
+    CHECK(!in.can_move_cursor_up());
+    CHECK(!in.can_move_cursor_down());
+    CHECK(!in.move_cursor_up());
+    CHECK(!in.move_cursor_down());
+  }
+
   if (failures == 0) std::printf("input multiline: ALL PASS\n");
   return failures == 0 ? 0 : 1;
 }
