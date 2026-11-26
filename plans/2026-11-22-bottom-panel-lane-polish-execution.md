@@ -1090,53 +1090,53 @@ each one gets its test in the task that owns the code:
 - Consumes: everything the earlier tasks produced.
 - Produces: the proof table + the mirror SHAs in the ledger.
 
-- [ ] **Step 1: The rig's shape** — the rig's `ROOT` points at this tree,
+- [x] **Step 1: The rig's shape** — the rig's `ROOT` points at this tree,
   the fake server runs in `MODE=sublanenative` on port 8091, the app runs
   under `tmux -L lane-view` (140×42). The rig **cleans up** after itself
   (the fake server + the socket) — a leaked server once broke
   `tests/test_subagent.cpp` (the port clash).
 
-- [ ] **Step 2: Proof 1 — the bottom panel** — capture the pane **with
+- [x] **Step 2: Proof 1 — the bottom panel** — capture the pane **with
   escapes** (`tmux -L lane-view capture-pane -e -p -t app`) and assert:
   the four rows bottom-up (`PADDING · STATUS · PADDING · INPUT`); the
   status row's cells carry **no** `48;2;…` background (the default
   background, SGR 49); the 2-cell rail still carries its color.
 
-- [ ] **Step 3: Proof 2 — the read-only lane** — focus a child lane: the
+- [x] **Step 3: Proof 2 — the read-only lane** — focus a child lane: the
   input row shows the read-only notice; a typed character does not appear;
   **a CLICK on the composer does not focus it** (the fork's `read_only` —
   the builder check's finding 1); Enter paints the read-only info row
   **in the lane**; Esc returns to the parent with the parent's draft
   intact.
 
-- [ ] **Step 4: Proof 3 — the active toggle** — with `/thinking` on, click
+- [x] **Step 4: Proof 3 — the active toggle** — with `/thinking` on, click
   the streaming body: it collapses under the live header; click the
   header: it returns; at the park the settled row starts collapsed;
   `/thinking` re-syncs it.
 
-- [ ] **Step 5: Proof 4 — the attribution** — a same-round two-subagent
+- [x] **Step 5: Proof 4 — the attribution** — a same-round two-subagent
   call: each `●` row has **its own** `↳` body directly under it, with its
   own description and session; clicking the **first** result expands the
   **first** body.
 
-- [ ] **Step 6: Proof 5 — the key map** — in the main: `↑`/`↓` walk the
+- [x] **Step 6: Proof 5 — the key map** (the rig's `proof6.sh` ✓ — the rig's numbering differs from the plan's ✓: `proof5.sh` is the parked block ✓) — in the main: `↑`/`↓` walk the
   prompt history (a draft is protected), `↓` past the history opens the
   picker, the picker's `↑`/`↓` move its selection; in a lane: `↑`
   returns to the parent, `↓` opens the picker, `←`/`→` walk the siblings;
   the **Alt arrows do nothing** (the family is gone).
 
-- [ ] **Step 7: Proof 6 — the gauge** — focus a lane: the gauge shows the
+- [x] **Step 7: Proof 6 — the gauge** (the rig's `proof7.sh` ✓ — written for this bundle ✓: the focused view's occupancy ✓) — focus a lane: the gauge shows the
   lane's occupancy, not the parent's.
 
-- [ ] **Step 8: The canonical gate, once more** (after the rig) → all
+- [x] **Step 8: The canonical gate, once more** (after the rig) → all
   green.
 
-- [ ] **Step 9: The ledger** — fill this plan's ledger section with: the
+- [x] **Step 9: The ledger** — fill this plan's ledger section with: the
   RED evidence per task (the exact failure), the GREEN evidence (the test
   names), the proof table (what was captured, what it showed), the
   upstream mirror's SHAs (Task 1 and Task 6), and the gate's totals.
 
-- [ ] **Step 10: Commit**
+- [x] **Step 10: Commit**
 
   ```bash
   git add plans/2026-11-22-bottom-panel-lane-polish-execution.md
@@ -1147,5 +1147,42 @@ each one gets its test in the task that owns the code:
 
 ## Ledger
 
-*(filled by Task 7 — the RED/GREEN evidence, the proof table, the mirror
-SHAs, the gate totals)*
+### The RED → GREEN evidence (per task)
+
+| Task | The RED (watched fail) | The GREEN (watched pass) |
+|------|------------------------|--------------------------|
+| 1 — the bottom panel | `test_status_bar`: the transparent-background flag did not exist → compile error | `test_status_bar` PASS — the bar's cells carry no background ✓ |
+| 2 — the read-only lane | `test_input_readonly`: the fork's `read_only` flag did not exist → compile error | `test_input_readonly` + `test_lane_input` PASS ✓ |
+| 3 — the active toggle | `test_tap_capture`: the capture helper did not exist → compile error | `test_tap_capture` + `test_think_disclosure` PASS ✓ |
+| 4 — the attribution | `test_paint_target`: the call-id anchor did not exist → compile error | `test_paint_target` PASS — each call owns its result ✓ |
+| 5 — the lane's decisions | `test_row_anchor`: `nexus::anchorFor` did not exist → compile error; the hidden-target case failed | `test_row_anchor` + `test_viewport_geometry` PASS ✓; the >16 KiB case is a CHARACTERIZATION (its RED was captured by re-introducing the old cut ✓) |
+| 6 — the key map | `test_input_multiline` (no `move_cursor_up`) → compile error; `test_prompt_history` (no `nexus::PromptHistory`) → compile error; `test_lane_keys` (the new maps) → compile error; `test_viewport_geometry` (no `nexus::deriveFollow`) → compile error; `test_vt_parser_alt` → 4 assertion failures (the raw byte, no ctrl) | all five PASS ✓; `test_help_text` is an EXACT GOLDEN ✓ |
+
+### The live proof table (the rig: `/tmp/opencode/lane-view/`, tmux, the fake server, the rig's own `db_path`)
+
+| Proof | The mode | What it showed |
+|-------|---------|----------------|
+| PROOF 1 — the bottom panel | sublanenative | ALL PASS — the four rows bottom-up (PADDING · STATUS · PADDING · INPUT) ✓; the status row carries NO background (the terminal's own ✓); the 2-cell rail keeps its color ✓ |
+| PROOF 2 — the read-only lane | sublanenative | ALL PASS — the notice is on the lane's line ✓; a typed character does not appear ✓; a CLICK does not focus the composer ✓; Enter paints the notice IN THE LANE ✓; Esc returns with the draft intact ✓ |
+| PROOF 3 — the active toggle | thinklong | ALL PASS — the live header's marker ✓; the click collapses the live body ✓; the second click expands it ✓ |
+| PROOF 4 — the attribution | sublanenative | ALL PASS — two call rows ✓; each result hangs under ITS OWN call ✓; each body names ITS OWN child ✓ |
+| PROOF 5 — the parked block | thinklong | ALL PASS — the parked row starts collapsed ✓; the click expands it ✓; the header STAYS VISIBLE ✓; the second click collapses it ✓ |
+| PROOF 6 — the key map | sublanenative | ALL PASS — the history walks ✓; the draft is protected ✓; ↓ past the history opens the picker ✓; the picker's arrows move its selection ✓; the lane's ↑/↓/←/→ are the session keys ✓; the ctrl+alt family scrolls ✓ (a page up ✓ / the first ✓ / the last ✓); the ALT ARROWS do nothing ✓; Esc interrupts ✓ |
+| PROOF 7 — the gauge | sublanenative | ALL PASS — the parent's occupancy ✓; the LANE's occupancy when a lane is focused ✓; the parent's own again on the return ✓ |
+| PROOF-RESULT — the tool result | sublanenative | ALL PASS — the click expands the body ✓; the expanded row's TOP stays on screen ✓ (the anchor holds ✓ — the 3 s settle wait makes the stale-tail regression deterministic ✓); the second click collapses it ✓ |
+| the picker proof | sublanenative | PASS — 5 open/close cycles, the app stays alive ✓; the composer is typable again ✓; the focus round-trip works ✓ |
+
+### The upstream mirror (`~/claude/cpp-tui`, branch `feature/meta-alt-keys`, NOT pushed)
+
+| The patch | The commit |
+|-----------|------------|
+| the lane-view bundle's Alt/meta prefix form | `55bc3a4` |
+| Task 1 — the opt-in transparent StatusBar | `c70b44d` |
+| Task 2 — the opt-in read-only composer | `b5689a5` |
+| Task 6 — the TextArea's vertical caret (the mirror's `Input` is single-line) | `91f7291` |
+| Task 6 — the VTParser's ctrl+alt combo | `52b0eb8` |
+
+### The gate's totals
+
+- the canonical gate after every task: `cmake --build build --clean-first --target tests && cmake --build build && ctest --test-dir build` → **all green** every time (57 → 59 → 60 → 61 → 62 → **63/63**).
+- the final gate (Task 6's task-done): **63/63**, `Total Test time (real) = 336.91 sec`.
