@@ -1186,3 +1186,20 @@ each one gets its test in the task that owns the code:
 
 - the canonical gate after every task: `cmake --build build --clean-first --target tests && cmake --build build && ctest --test-dir build` → **all green** every time (57 → 59 → 60 → 61 → 62 → **63/63**).
 - the final gate (Task 6's task-done): **63/63**, `Total Test time (real) = 336.91 sec`.
+
+### The review pass (2026-11-26)
+
+The whole-branch review (an independent reviewer over the branch's diff): **Ready to merge: Yes** ✓ — no Critical ✓.
+
+**The Important finding (FIXED ✓ — `623bdf9`)** — `tests/test_subagent.cpp` pinned FIXED ports (8091-8104) ✓: a developer's live rig (the lane-view rig's fake server owns 8091 ✓) collided with the canonical gate ✓ — twice ✓ ("Address already in use" ✓). FIX: every server takes an EPHEMERAL port from the kernel ✓ (`freePort` ✓) and every client URL comes from ONE builder ✓ (`fakeApiUrl` ✓ — the port and the URL are derived from the SAME variable at every site ✓ — the half-applied migration bound the servers on ephemeral ports while the clients still dialed the old literals ✓, so every case failed with a connection-refused storm instead of the one cause ✓); the two DEAD endpoints reserve a CLOSED port ✓ (a bound-but-not-listening socket refuses every connection deterministically ✓ — and the fd stays open, so the kernel cannot hand that port to anyone else ✓). RED: the suite fails with a fake server holding 8091 ✓ ("subagent: 1 failure(s)" ✓). GREEN: the same suite PASSES with 8091 held ✓ (twice ✓) + the canonical gate ✓.
+
+**The stale Minor (DECLINED ✓)** — the reviewer's "the help-text test uses substring checks" is STALE ✓: `tests/test_help_text.cpp` is an EXACT GOLDEN today ✓ (the keys line ✓ + the commands line ✓ + the tools line ✓ — `CHECK(keys == kGoldenKeys)` ✓).
+
+**The deferred Minors** — the `test_tools` substrings ✓, the Doxygen tags on `viewport_geometry.h` ✓, a comment's clarity ✓, the null-paragraph test ✓ — deferred ✓: none of them touches a bundle contract ✓ (the bundle's own tests are exact goldens ✓ / structured fields ✓ — the operator's 2026-11-24 ruling ✓).
+
+**The environment flake (CHARACTERIZED ✓)** — the gate's one RED (`ts[2] - ts[0] < 1.9` ✓ — the parallel wave's ARRIVAL spread ✓) landed in the run right after the MACHINE REBOOTED ✓ (`uptime` = 2 min ✓): a cold, loaded host stretched one child's dispatch past the threshold ✓. The assertion is PRE-EXISTING ✓ (it ships from `b88cb14` ✓ — the P3 work ✓) and its threshold IS the contract ✓ (the serial shape spaces the arrivals by the server's 2 s sleep ✓ — so the threshold is exactly what separates parallel from serial ✓) — it was NOT weakened ✓. Evidence: the ORIGINAL file passes the same gate ✓ (63/63 ✓ — 313.69 sec ✓) and the fixed file passes it too ✓ (63/63 ✓ — 289.17 sec ✓ — and again ✓ — 341.36 sec ✓). The failure now NAMES its numbers ✓ (`[diag] subparallel spread=...` ✓) and `waitServerReady` names the port it probed ✓ — with a 10 s budget ✓ (it returns the moment the server accepts ✓, so the budget costs nothing in the happy path ✓ — a 3 s budget turned a loaded machine into a false RED ✓).
+
+### The branch's tip
+
+- the review fix: `623bdf9` — the gate's ports come from the kernel ✓.
+- the branch `revendor-cpptui` is pushed to `origin` ✓ (the operator merges it to `master` ✓ — the upstream mirror `~/claude/cpp-tui` stays local ✓).
