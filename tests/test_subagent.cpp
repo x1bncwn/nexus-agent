@@ -199,9 +199,18 @@ void test_child_registry_composition() {
 // (lives in the same anonymous namespace as the tests above)
 
 /// M10: readiness probe — connect-retry until the server accepts (max
-/// ~3s). Replaces fixed 700ms sleeps that flake on slow days.
+/// ~10s). Replaces fixed 700ms sleeps that flake on slow days.
+///
+/// LOUD ON FAILURE (the 2026-11-26 port fix): a server that never came
+/// up must FAIL HERE — not ten seconds later as a cascade of
+/// connection-refused symptoms buried in the case's own assertions.
+///
+/// THE BUDGET IS 10s (not 3s ✓): the probe returns the moment the
+/// server accepts ✓ — so the budget costs nothing in the happy path ✓ —
+/// and it absorbs a python start-up that stalls under load ✓ (a 3s
+/// budget turned a loaded machine into a false RED ✓).
 void waitServerReady(int port) {
-  for (int i = 0; i < 60; ++i) {
+  for (int i = 0; i < 200; ++i) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd >= 0) {
       sockaddr_in addr{};
@@ -216,6 +225,83 @@ void waitServerReady(int port) {
     }
     usleep(50 * 1000);
   }
+  std::fprintf(stderr, "waitServerReady: no server accepted on port %d\n", port);
+  CHECK(false && "the fake server never accepted a connection");
+}
+
+/// A RESERVED, CLOSED endpoint (a port NOTHING listens on ✓).
+///
+/// WHY: the failure-isolation case needs an endpoint that REFUSES the
+/// connection ✓. A FIXED port is a collision hazard ✓ (the same class
+/// the review flagged ✓) and a merely-CLOSED ephemeral port can be
+/// re-claimed by the kernel mid-test ✓. A bound-but-NOT-listening
+/// socket refuses every connection ✓ — deterministically ✓ — and the
+/// fd stays OPEN for the case's lifetime ✓ (so the kernel cannot hand
+/// that port to anyone else ✓).
+///
+/// The caller owns `fdOut` and MUST close it when the case ends ✓.
+int reserveClosedPort(int& fdOut) {
+  fdOut = socket(AF_INET, SOCK_STREAM, 0);
+  if (fdOut < 0) return 0;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(0);  // the kernel picks ✓
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(fdOut, (sockaddr*)&addr, sizeof(addr)) != 0) {
+    close(fdOut);
+    fdOut = -1;
+    return 0;
+  }
+  socklen_t len = sizeof(addr);
+  if (getsockname(fdOut, (sockaddr*)&addr, &len) != 0) {
+    close(fdOut);
+    fdOut = -1;
+    return 0;
+  }
+  return ntohs(addr.sin_port);
+}
+
+/// A FREE TCP PORT (the ephemeral range ✓).
+///
+/// WHY (the 2026-11-26 review): the cases used FIXED ports (8091-8104) ✓
+/// — so a developer's live rig (the lane-view rig's fake server owns
+/// 8091 ✓) collided with the gate ✓ and the canonical gate failed with
+/// "Address already in use" ✓ (twice ✓ — the ledger's Task 1 note ✓).
+/// The kernel hands out an unused port here ✓ and the server binds it ✓ —
+/// a developer's rig can never collide with the suite ✓.
+///
+/// The window between the probe's close and the server's bind is tiny ✓
+/// (and the server's bind failure surfaces as a clear test failure ✓).
+int freePort() {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return 0;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(0);  // the kernel picks ✓
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(fd, (sockaddr*)&addr, sizeof(addr)) != 0) {
+    close(fd);
+    return 0;
+  }
+  socklen_t len = sizeof(addr);
+  if (getsockname(fd, (sockaddr*)&addr, &len) != 0) {
+    close(fd);
+    return 0;
+  }
+  const int port = ntohs(addr.sin_port);
+  close(fd);
+  return port;
+}
+
+/// The fake server's endpoint URL (the ephemeral port ✓).
+///
+/// ONE BUILDER (the 2026-11-26 port fix): the port and the URL are
+/// derived from the SAME variable at EVERY site — the half-applied
+/// migration bound the servers on ephemeral ports while the clients
+/// still dialed the old literals, so every case failed with a
+/// connection-refused storm instead of the one real cause.
+std::string fakeApiUrl(int port) {
+  return "http://127.0.0.1:" + std::to_string(port) + "/v1/chat/completions";
 }
 
 /// Fork+exec a fake SSE server on `port`; returns the pid (0 = failed).
@@ -531,7 +617,7 @@ pid_t spawnScriptedServer(int port) {
 //   2. the recovery's native tool call was thrown away instead of executed.
 void test_nudge_recovery_executes_the_tool_call() {
   const std::string pre = std::filesystem::current_path().string();
-  const int port = 8101;  // free port: the other cases own 8091-8099
+  const int port = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
   // The request dump dir must exist BEFORE the server forks (the child
   // inherits the environment).
   const std::string reqDir =
@@ -620,17 +706,19 @@ void test_nudge_recovery_executes_the_tool_call() {
 }
 
 void test_external_drive() {
+  const int extPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
+  const int loopPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
   const std::string pre = std::filesystem::current_path().string();
   std::filesystem::current_path(NEXUS_SOURCE_DIR);  // schema paths
 
   // 1/2. the external drive: one server, the async engine.
-  pid_t srvA = spawnFakeServer(8091, "tool");
-  waitServerReady(8092);
+  pid_t srvA = spawnFakeServer(extPort, "tool");
+  waitServerReady(extPort);
   {
     const std::string db = (std::filesystem::temp_directory_path() /
                             ("nx-ext-a-" + std::to_string(getpid()) + ".db"))
                                .string();
-    ChildHarness h(db, 8091);
+    ChildHarness h(db, extPort);
     std::filesystem::current_path(NEXUS_SOURCE_DIR);  // after ctor chdir deps
     CHECK(h.client.beginTurn("hello external"));
     CHECK(h.client.turnActive());
@@ -642,13 +730,13 @@ void test_external_drive() {
   killServer(srvA);
 
   // 3. iteration cap: never-final envelopes surface the bound error.
-  pid_t srvC = spawnFakeServer(8093, "toolloop");
-  waitServerReady(8093);
+  pid_t srvC = spawnFakeServer(loopPort, "toolloop");
+  waitServerReady(loopPort);
   {
     const std::string db = (std::filesystem::temp_directory_path() /
                             ("nx-ext-c-" + std::to_string(getpid()) + ".db"))
                                .string();
-    ChildHarness h(db, 8093);
+    ChildHarness h(db, loopPort);
     CHECK(h.client.beginTurn("loop forever"));
     const std::string r = driveTurn(h.client);
     // takeTurnResult returns the strict-ENVELOPE string (the async Done
@@ -664,7 +752,7 @@ void test_external_drive() {
     const std::string db = (std::filesystem::temp_directory_path() /
                             ("nx-ext-d-" + std::to_string(getpid()) + ".db"))
                                .string();
-    ChildHarness h(db, 8091);  // port unused here — no turn begun
+    ChildHarness h(db, extPort);  // port unused here — no turn begun
     CHECK(!h.client.turnActive());
     pollfd fds[8];
     CHECK(h.client.collectWaitFds(fds, 8) == 0);
@@ -677,6 +765,9 @@ void test_external_drive() {
 // --- P3 Task 3: runParallel — union pump, waves, budgets, isolation -------
 
 void test_run_parallel() {
+  const int mainPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
+  const int cancelPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
+  const int utf8Port = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
   const std::string pre = std::filesystem::current_path().string();
   std::filesystem::current_path(NEXUS_SOURCE_DIR);
   const std::string stamps = "/tmp/opencode/subp_" +
@@ -695,7 +786,7 @@ void test_run_parallel() {
     auto ctx = std::make_shared<ContextManager>(db);
     ctx->touchSession("parent");
     LlamaConfig cfg;
-    cfg.apiUrl = "http://127.0.0.1:8094/v1/chat/completions";
+    cfg.apiUrl = fakeApiUrl(mainPort);
     cfg.apiKey = "test";
     cfg.model = "loadtest/fake";
     cfg.stream = true;
@@ -714,8 +805,8 @@ void test_run_parallel() {
     return cs;
   };
 
-  pid_t srv = spawnFakeServer(8094, "subparallel");
-  waitServerReady(8094);
+  pid_t srv = spawnFakeServer(mainPort, "subparallel");
+  waitServerReady(mainPort);
   std::atomic<bool> noCancel{false};
 
   // 1. overlap: 3 children arrive within ~1s of each other (serial >= 6s)
@@ -747,6 +838,10 @@ void test_run_parallel() {
       std::sort(ts.begin(), ts.end());
       // All inside one 2s sleep window (serial = 2s gaps; 1.9 leaves
       // phone-class scheduling headroom while staying unambiguous).
+      if (ts[2] - ts[0] >= 1.9)
+        std::fprintf(stderr,
+                     "[diag] subparallel spread=%.3f ts=%.3f/%.3f/%.3f\n",
+                     ts[2] - ts[0], ts[0], ts[1], ts[2]);
       CHECK(ts[2] - ts[0] < 1.9);
     }
   }
@@ -773,7 +868,7 @@ void test_run_parallel() {
         ctx->rememberRecord("main", fact, "distill", "{\"source\":\"distill\"}",
                             0.9, "open");
     LlamaConfig cfg;
-    cfg.apiUrl = "http://127.0.0.1:8094/v1/chat/completions";
+    cfg.apiUrl = fakeApiUrl(mainPort);
     cfg.apiKey = "test"; cfg.model = "loadtest/fake"; cfg.stream = true;
     SubagentRunner runner(ctx, nullptr, cfg);
     runner.setSession("parent");
@@ -886,12 +981,17 @@ void test_run_parallel() {
     std::filesystem::remove(stamps);
     auto runner = makeRunner(2, 1);
     auto cs = mkChildren(2);
-    cs[0].testApiUrl = "http://127.0.0.1:8094/v1/chat/completions";
-    cs[1].testApiUrl = "http://127.0.0.1:59999/v1/chat/completions";
+    cs[0].testApiUrl = fakeApiUrl(mainPort);
+    // The dead sibling: a RESERVED, CLOSED endpoint ✓ (never a fixed port
+    // ✓ — the review's collision class ✓).
+    int deadFd = -1;
+    const int deadPort = reserveClosedPort(deadFd);
+    cs[1].testApiUrl = fakeApiUrl(deadPort);
     auto results = runner.runParallel(cs, noCancel);
     CHECK(results.size() == 2);
     CHECK(results[0].ok);
     CHECK(!results[1].ok);
+    close(deadFd);  // the reservation's lifetime ends with the case ✓
   }
 
   // 5. budgets: usage counters populate
@@ -912,8 +1012,8 @@ void test_run_parallel() {
   {
     // The forwarder fires only when a child RUNS A TOOL — use a MODE=tool
     // server (child turn = shell+glob calls) so the flip lands mid-pump.
-    pid_t srvT = spawnFakeServer(8098, "toolslow");
-    waitServerReady(8098);
+    pid_t srvT = spawnFakeServer(cancelPort, "toolslow");
+    waitServerReady(cancelPort);
     const std::string db = (std::filesystem::temp_directory_path() /
                             ("nx-cancel-" + std::to_string(getpid()) + ".db"))
                                .string();
@@ -921,7 +1021,7 @@ void test_run_parallel() {
     auto ctx = std::make_shared<ContextManager>(db);
     ctx->touchSession("parent");
     LlamaConfig cfg;
-    cfg.apiUrl = "http://127.0.0.1:8098/v1/chat/completions";
+    cfg.apiUrl = fakeApiUrl(cancelPort);
     cfg.apiKey = "test"; cfg.model = "loadtest/fake"; cfg.stream = true;
     SubagentRunner runner(ctx, nullptr, cfg);
     runner.setSession("parent");
@@ -980,8 +1080,8 @@ void test_run_parallel() {
   // 7b. (review M5) multibyte descriptions truncate at a CODEPOINT.
   // Children must emit TOOL EVENTS for the tag to render — use a
   // toolslow server (its child turns make a think call first).
-  pid_t srvU = spawnFakeServer(8099, "toolslow");
-  waitServerReady(8099);
+  pid_t srvU = spawnFakeServer(utf8Port, "toolslow");
+  waitServerReady(utf8Port);
   {
     std::filesystem::remove(stamps);
     const std::string dbU = (std::filesystem::temp_directory_path() /
@@ -991,7 +1091,7 @@ void test_run_parallel() {
     auto ctxU = std::make_shared<ContextManager>(dbU);
     ctxU->touchSession("parent");
     LlamaConfig cfgU;
-    cfgU.apiUrl = "http://127.0.0.1:8099/v1/chat/completions";
+    cfgU.apiUrl = fakeApiUrl(utf8Port);
     cfgU.apiKey = "test"; cfgU.model = "loadtest/fake"; cfgU.stream = true;
     SubagentRunner runner(ctxU, nullptr, cfgU);
     runner.setSession("parent");
@@ -1050,6 +1150,7 @@ void test_run_parallel() {
 // --- P3 Task 4: engine same-round subagent grouping -----------------------
 
 void test_engine_grouping() {
+  const int mixedPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
   const std::string pre = std::filesystem::current_path().string();
   std::filesystem::current_path(NEXUS_SOURCE_DIR);
   const std::string stamps = "/tmp/opencode/mixed_" +
@@ -1057,8 +1158,8 @@ void test_engine_grouping() {
   ::setenv("SUBLIME_STAMPS", stamps.c_str(), 1);
   std::filesystem::remove(stamps);
 
-  pid_t srv = spawnFakeServer(8095, "mixedcall");
-  waitServerReady(8095);
+  pid_t srv = spawnFakeServer(mixedPort, "mixedcall");
+  waitServerReady(mixedPort);
 
   // The PARENT engine (external drive) with a wired runner + the parent's
   // tool manifest (subagent plugin present). Its turn processes the
@@ -1074,7 +1175,7 @@ void test_engine_grouping() {
   tools->setPluginLibDir(NEXUS_SOURCE_DIR "/tools/lib");
   tools->loadFromFile(NEXUS_SOURCE_DIR "/tools/tools.json", true);
   LlamaConfig cfg;
-  cfg.apiUrl = "http://127.0.0.1:8095/v1/chat/completions";
+  cfg.apiUrl = fakeApiUrl(mixedPort);
   cfg.apiKey = "test";
   cfg.model = "loadtest/fake";
   cfg.stream = true;
@@ -1131,11 +1232,12 @@ void test_engine_grouping() {
 // --- P3 Task 5: attribution prefix pin ---------------------------------------
 
 void test_attribution_prefix() {
+  const int attrPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
   const std::string pre = std::filesystem::current_path().string();
   std::filesystem::current_path(NEXUS_SOURCE_DIR);
 
-  pid_t srv = spawnFakeServer(8097, "tool");
-  waitServerReady(8097);
+  pid_t srv = spawnFakeServer(attrPort, "tool");
+  waitServerReady(attrPort);
 
   const std::string db = (std::filesystem::temp_directory_path() /
                          ("nx-attr-" + std::to_string(getpid()) + ".db"))
@@ -1144,7 +1246,7 @@ void test_attribution_prefix() {
   auto ctx = std::make_shared<ContextManager>(db);
   ctx->touchSession("parent");
   LlamaConfig cfg;
-  cfg.apiUrl = "http://127.0.0.1:8097/v1/chat/completions";
+  cfg.apiUrl = fakeApiUrl(attrPort);
   cfg.apiKey = "test";
   cfg.model = "loadtest/fake";
   cfg.stream = true;
@@ -1214,12 +1316,15 @@ void runOneChildMode(int port, const char* mode,
 }
 
 void test_output_surfacing_bounds() {
+  const int bigPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
+  const int emptyPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
+  const int exactPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
   const std::string pre = std::filesystem::current_path().string();
   std::filesystem::current_path(NEXUS_SOURCE_DIR);
 
   // 1. bigreply: 32KiB head + 32KiB tail + marker + spill file with the
   //    full reply.
-  runOneChildMode(8096, "bigreply", [](SubagentRunner::ChildResult& r) {
+  runOneChildMode(bigPort, "bigreply", [](SubagentRunner::ChildResult& r) {
     CHECK(r.ok);
     CHECK(r.body.find("HEAD-") != std::string::npos);   // 32KiB head kept
     CHECK(r.body.find("-TAIL") != std::string::npos);   // 32KiB tail kept
@@ -1242,12 +1347,12 @@ void test_output_surfacing_bounds() {
   });
 
   // 2. emptyreply: the explicit empty-output guard line.
-  runOneChildMode(8100, "emptyreply", [](SubagentRunner::ChildResult& r) {
+  runOneChildMode(emptyPort, "emptyreply", [](SubagentRunner::ChildResult& r) {
     CHECK(r.body.find("(subagent returned no output)") != std::string::npos);
   });
 
   // 3. exact64k: AT the bound — not truncated, no marker.
-  runOneChildMode(8101, "exact64k", [](SubagentRunner::ChildResult& r) {
+  runOneChildMode(exactPort, "exact64k", [](SubagentRunner::ChildResult& r) {
     CHECK(r.ok);
     CHECK(r.body.find("EXACT-H-") != std::string::npos);
     CHECK(r.body.find("-EXACT-T") != std::string::npos);
@@ -1263,11 +1368,12 @@ void test_output_surfacing_bounds() {
 /// the one-shot runner suppresses today. Pinned end-to-end against
 /// MODE=sublane (reasoning + a manual-envelope shell call + final).
 void test_child_event_lane() {
+  const int lanePort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
   const std::string pre = std::filesystem::current_path().string();
   std::filesystem::current_path(NEXUS_SOURCE_DIR);
 
-  pid_t srv = spawnFakeServer(8095, "sublane");
-  waitServerReady(8095);
+  pid_t srv = spawnFakeServer(lanePort, "sublane");
+  waitServerReady(lanePort);
 
   const std::string db = (std::filesystem::temp_directory_path() /
                           ("nx-lane-" + std::to_string(::getpid()) + ".db"))
@@ -1276,7 +1382,7 @@ void test_child_event_lane() {
   auto ctx = std::make_shared<ContextManager>(db);
   ctx->touchSession("parent");
   LlamaConfig cfg;
-  cfg.apiUrl = "http://127.0.0.1:8095/v1/chat/completions";
+  cfg.apiUrl = fakeApiUrl(lanePort);
   cfg.apiKey = "test";
   cfg.model = "loadtest/fake";
   cfg.stream = true;
@@ -1296,7 +1402,7 @@ void test_child_event_lane() {
 
   std::atomic<bool> noCancel{false};
   std::vector<SubagentRunner::ChildRequest> cs = {
-      {"c0", "lane test", "go work", "http://127.0.0.1:8095/v1/chat/completions"}};
+      {"c0", "lane test", "go work", fakeApiUrl(lanePort)}};
   auto results = runner.runParallel(cs, noCancel);
   CHECK(results.size() == 1);
   CHECK(results[0].ok);
@@ -1343,11 +1449,12 @@ void test_child_event_lane() {
 /// Settled ChildEvent AND a settle NOTICE (the next-user-message
 /// contract). Cancellation kills every live child.
 void test_run_background() {
+  const int bgPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
   const std::string pre = std::filesystem::current_path().string();
   std::filesystem::current_path(NEXUS_SOURCE_DIR);
 
-  pid_t srv = spawnFakeServer(8096, "subparallel");
-  waitServerReady(8096);
+  pid_t srv = spawnFakeServer(bgPort, "subparallel");
+  waitServerReady(bgPort);
 
   const std::string db = (std::filesystem::temp_directory_path() /
                           ("nx-bg-" + std::to_string(::getpid()) + ".db"))
@@ -1356,7 +1463,7 @@ void test_run_background() {
   auto ctx = std::make_shared<ContextManager>(db);
   ctx->touchSession("parent");
   LlamaConfig cfg;
-  cfg.apiUrl = "http://127.0.0.1:8096/v1/chat/completions";
+  cfg.apiUrl = fakeApiUrl(bgPort);
   cfg.apiKey = "test";
   cfg.model = "loadtest/fake";
   cfg.stream = true;
@@ -1383,9 +1490,9 @@ void test_run_background() {
   std::string err;
   const auto t0 = std::chrono::steady_clock::now();
   const auto results = runner.runBackground(
-      {{"b0", "bg zero", "go", "http://127.0.0.1:8096/v1/chat/completions"},
-       {"b1", "bg one", "go", "http://127.0.0.1:8096/v1/chat/completions"},
-       {"b2", "bg two", "go", "http://127.0.0.1:8096/v1/chat/completions"}},
+      {{"b0", "bg zero", "go", fakeApiUrl(bgPort)},
+       {"b1", "bg one", "go", fakeApiUrl(bgPort)},
+       {"b2", "bg two", "go", fakeApiUrl(bgPort)}},
       err);
   const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - t0)
@@ -1431,8 +1538,8 @@ void test_run_background() {
 
   // Cancellation: a second background batch killed mid-flight.
   const auto r2 = runner.runBackground(
-      {{"b3", "bg three", "go", "http://127.0.0.1:8096/v1/chat/completions"},
-       {"b4", "bg four", "go", "http://127.0.0.1:8096/v1/chat/completions"}},
+      {{"b3", "bg three", "go", fakeApiUrl(bgPort)},
+       {"b4", "bg four", "go", fakeApiUrl(bgPort)}},
       err);
   CHECK(r2.size() == 2);
   CHECK(r2[0].callId == "b3");
@@ -1528,7 +1635,7 @@ void test_single_child_path() {
         (std::filesystem::temp_directory_path() /
          ("nx-single-req-" + std::to_string(::getpid()))).string();
     std::filesystem::remove_all(dumpDir);
-    const int port = 8102;
+    const int port = freePort();
     pid_t srv = spawnFakeServer(port, "subparallel", dumpDir.c_str());
     waitServerReady(port);
     const std::string db = (std::filesystem::temp_directory_path() /
@@ -1605,7 +1712,7 @@ void test_single_child_path() {
         (std::filesystem::temp_directory_path() /
          ("nx-single-empty-" + std::to_string(::getpid()))).string();
     std::filesystem::remove_all(dumpDir);
-    const int port = 8103;
+    const int port = freePort();
     pid_t srv = spawnFakeServer(port, "subparallel", dumpDir.c_str());
     waitServerReady(port);
     const std::string db = (std::filesystem::temp_directory_path() /
@@ -1671,7 +1778,11 @@ void test_single_child_path() {
     ctx->touchSession("parent");
     ctx->setMemory("parent", "subagent.depth", "1");
     LlamaConfig cfg;
-    cfg.apiUrl = "http://127.0.0.1:8199/v1/chat/completions";  // never used
+    // Never used (the depth refusal sends NO request ✓) — but it is a
+    // RESERVED, CLOSED endpoint ✓ (never a fixed port ✓).
+    int deadFd = -1;
+    const int deadPort = reserveClosedPort(deadFd);
+    cfg.apiUrl = fakeApiUrl(deadPort);
     cfg.apiKey = "test";
     cfg.model = "loadtest/fake";
     SubagentRunner runner(ctx, nullptr, cfg);
@@ -1686,11 +1797,12 @@ void test_single_child_path() {
     const std::string modelVisible = "Error: " + err;
     CHECK(modelVisible.find("Error: Error:") == std::string::npos);
     CHECK(modelVisible.rfind("Error: ", 0) == 0);
+    close(deadFd);  // the reservation's lifetime ends with the case ✓
     std::filesystem::remove(db);
 
     // (c2) A bare engine fault (the HTTP error ✓ — no prefix ✓) — the
     // plugin's prefix is the ONLY one ✓.
-    const int port = 8104;
+    const int port = freePort();
     pid_t srv = spawnErrorServer(port, 400);
     waitServerReady(port);
     const std::string db2 = (std::filesystem::temp_directory_path() /
