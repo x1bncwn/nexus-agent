@@ -1202,4 +1202,7 @@ The whole-branch review (an independent reviewer over the branch's diff): **Read
 ### The branch's tip
 
 - the review fix: `623bdf9` — the gate's ports come from the kernel ✓.
-- the branch `revendor-cpptui` is pushed to `origin` ✓ (the operator merges it to `master` ✓ — the upstream mirror `~/claude/cpp-tui` stays local ✓).
+- the review record: `00b6c42` — the review pass in this ledger ✓.
+- the merge: `1e6f8d7` — the remote branch carried ONE commit this branch lacked (`9ee6a6d` ✓ — the deprecated `src/core/agent_inbox.h` is deleted ✓); this branch already deleted the same header in `8f29603` ✓ (the memory redesign ✓), so the merge is CONTENT-NEUTRAL ✓ (an empty tree diff ✓) and it keeps the operator's history on the branch ✓ (no force-push ✓). No source includes the header ✓ (the AGENTS.md mentions are prose ✓).
+- the gate on the merged tree: **63/63**, `Total Test time (real) = 331.66 sec` ✓.
+- the branch `revendor-cpptui` is PUSHED to `origin` ✓ (`9ee6a6d..1e6f8d7` ✓ — the operator merges it to `master` ✓ — the upstream mirror `~/claude/cpp-tui` stays local ✓).
