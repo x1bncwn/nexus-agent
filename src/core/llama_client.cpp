@@ -9,6 +9,7 @@
 #include "tool_call_parse.h"
 #include "job_notice.h"
 #include "envelope_text.h"
+#include "llama_envelope.h"
 #include "length_cut.h"
 #include "context_compaction.h"
 #include "context_window.h"
@@ -268,23 +269,6 @@ constexpr long kListTimeoutSeconds = 30;
 /// at 2048 tokens the operator's OWN explicit facts filled it ✓ and the
 /// LEARNED channel (the distilled records ✓) never rode a request ✓).
 }  // namespace
-
-// File-scope helper for error paths outside stepInflight/generate (used by
-// the processAsyncBatch dispatch-loop catch handlers). Mirrors the
-// makeErrorEnvelope lambdas at L1136 and L2204: wraps a plain-text message
-// in the strict {messages:[{message}],tool_calls:[]} envelope so the caller
-// always parses a valid envelope.
-static std::string makeErrorEnvelopeString(const std::string& msg) {
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "";
-  Json::Value synth;
-  synth["messages"] = Json::Value(Json::arrayValue);
-  Json::Value m;
-  m["message"] = msg;
-  synth["messages"].append(m);
-  synth["tool_calls"] = Json::Value(Json::arrayValue);
-  return Json::writeString(wb, synth);
-}
 
 // Build a structured one-line HTTP diagnostic suffix for stepInflight's
 // InflightHTTP branch failure paths. Otherwise the operator is flying blind —
@@ -1130,27 +1114,6 @@ void LlamaClient::setApiKey(const std::string& key) {
 }
 
 namespace {
-/// Wrap a native-mode PROSE final reply into the internal envelope shape
-/// ({"messages":[{"message":<prose>}],"tool_calls":[]}) so the downstream
-/// contract — agent reply extraction, history, UI settle — is unchanged
-/// between native and manual tool transports (operator ruling 2026-10-16:
-/// native is the industry-standard path; no model-specific machinery).
-std::string proseAsEnvelope(const std::string& prose) {
-  Json::Value env(Json::objectValue);
-  env["messages"] = Json::Value(Json::arrayValue);
-  Json::Value m(Json::objectValue);
-  m["message"] = prose;
-  env["messages"].append(m);
-  env["tool_calls"] = Json::Value(Json::arrayValue);
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "";
-  return Json::writeString(wb, env);
-}
-
-// looksLikeToolCallEnvelope lives in envelope_text.h (the native-final
-// guard: envelope-shaped content is never accepted as the prose final —
-// it falls through to the manual salvage/nudge machinery).
-
 /// The mode-aware nudge for native-tools requests whose reply carried a
 /// tool-call structure as text. Manual-mode nudges teach the envelope;
 /// native-mode nudges must NOT (the envelope doesn't exist on that
@@ -2247,14 +2210,14 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                 " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration),
                 Logger::ERROR, "llama_client");
     it->phase = InflightPhase::Done;
-    it->finalContent = makeErrorEnvelopeString(
+    it->finalContent = nexus::envelopeOf(
         std::string("Error: bad_alloc in BuildingBody phase (") + e.what() + ")");
   } catch (const std::exception& e) {
     Logger::log(std::string("[dispatch] BuildingBody kick stepInflight threw: ")
                 + e.what() + " session=" + it->sessionIdSnap,
                 Logger::ERROR, "llama_client");
     it->phase = InflightPhase::Done;
-    it->finalContent = makeErrorEnvelopeString(
+    it->finalContent = nexus::envelopeOf(
         std::string("Error: ") + e.what() + " (BuildingBody phase)");
   }
   if (it->phase == InflightPhase::Done) {
@@ -2322,7 +2285,7 @@ while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
                 " httpCode=" + std::to_string(it->lastHttpCode),
                 Logger::ERROR, "llama_client");
     it->phase = InflightPhase::Done;
-    it->finalContent = makeErrorEnvelopeString(
+    it->finalContent = nexus::envelopeOf(
         std::string("Error: bad_alloc in post-HTTP phase (") + e.what() + ")");
   } catch (const std::exception& e) {
     Logger::log(std::string("[dispatch] completion-pull stepInflight threw: ")
@@ -2330,7 +2293,7 @@ while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
                 " httpCode=" + std::to_string(it->lastHttpCode),
                 Logger::ERROR, "llama_client");
     it->phase = InflightPhase::Done;
-    it->finalContent = makeErrorEnvelopeString(
+    it->finalContent = nexus::envelopeOf(
         std::string("Error: ") + e.what() + " (post-HTTP phase)");
   }
   if (it->phase == InflightPhase::Done) {
@@ -2393,7 +2356,7 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   " session=" + r.sessionIdSnap + " iter=" + std::to_string(r.iteration),
                   Logger::ERROR, "llama_client");
       r.phase = InflightPhase::Done;
-      r.finalContent = makeErrorEnvelopeString(
+      r.finalContent = nexus::envelopeOf(
           std::string("Error: bad_alloc in backoff re-arm phase (") + e.what() + ")");
       try {
         if (r.external) externalResult_ = r.finalContent;
@@ -2419,7 +2382,7 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   + e.what() + " session=" + r.sessionIdSnap,
                   Logger::ERROR, "llama_client");
       r.phase = InflightPhase::Done;
-      r.finalContent = makeErrorEnvelopeString(
+      r.finalContent = nexus::envelopeOf(
           std::string("Error: ") + e.what() + " (backoff re-arm phase)");
       try {
         if (r.external) externalResult_ = r.finalContent;
@@ -2480,7 +2443,7 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   "threw: ") + e.what() + " session=" + dit->sessionIdSnap,
                   Logger::ERROR, "llama_client");
       dit->phase = InflightPhase::Done;
-      dit->finalContent = makeErrorEnvelopeString(
+      dit->finalContent = nexus::envelopeOf(
           std::string("Error: ") + e.what() + " (pre-wait drain)");
     }
     if (dit->phase == InflightPhase::Done) {
@@ -2548,7 +2511,7 @@ if (appdataStallDeadlineMs(inflight_) <= 1) {
     // Emit + cleanup + erase here, mirroring the pre-wait drain.
     curl_multi_remove_handle(multi, r.easy);
     r.phase = InflightPhase::Done;
-    r.finalContent = makeErrorEnvelopeString(
+    r.finalContent = nexus::envelopeOf(
         "stream stalled (no data for " + std::to_string(budget / 1000) +
         "s); all providers exhausted");
     try {
@@ -3350,18 +3313,6 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   writerBuilder["indentation"] = "";
   Json::CharReaderBuilder readerBuilder;
 
-  // Helper: wrap a plain-text message in the strict envelope so the caller
-  // always parses a valid envelope. Mirrors generate():1106-1114.
-  auto makeErrorEnvelope = [&](const std::string& msg) -> std::string {
-    Json::Value synth;
-    synth["messages"] = Json::Value(Json::arrayValue);
-    Json::Value m;
-    m["message"] = msg;
-    synth["messages"].append(m);
-    synth["tool_calls"] = Json::Value(Json::arrayValue);
-    return Json::writeString(writerBuilder, synth);
-  };
-
   // Validate the model's response against the response_format schema using
   // valijson when available, falling back to structural check otherwise.
   // The responseFormatSnap was captured at drain-time under mutex.
@@ -3429,7 +3380,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       req.easy = curl_easy_init();
       if (!req.easy) {
         req.phase = InflightPhase::Done;
-        req.finalContent = makeErrorEnvelope("Error: curl_easy_init failed");
+        req.finalContent = nexus::envelopeOf("Error: curl_easy_init failed");
         return false;
       }
     }
@@ -3447,7 +3398,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           keyRotator_.keys(), keyRotator_.currentIndex());
       if (req.perRequestRotator->empty()) {
         req.phase = InflightPhase::Done;
-        req.finalContent = makeErrorEnvelope("Error: no LLM providers configured");
+        req.finalContent = nexus::envelopeOf("Error: no LLM providers configured");
         return false;
       }
 
@@ -3832,7 +3783,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                       ") — no rotation left, bailing",
                   Logger::WARN, "llama_client");
       req.phase = InflightPhase::Done;
-      req.finalContent = makeErrorEnvelope(
+      req.finalContent = nexus::envelopeOf(
           "stream stalled (no data for " +
           std::to_string((req.sseState && req.sseState->stallBudgetMs > 0
                               ? req.sseState->stallBudgetMs
@@ -3869,7 +3820,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           }
         }
         req.phase = InflightPhase::Done;
-        req.finalContent = makeErrorEnvelope("(turn interrupted)");
+        req.finalContent = nexus::envelopeOf("(turn interrupted)");
         return false;
       }
       // No response from server (CURL error / connection failure). The
@@ -3885,7 +3836,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // no response body, and no request ID. Under kMaxInflight=4 the
       // operator couldn't tell whether two `[generate]` log entries were
       // one request retrying or two concurrent ones. Log the structured
-      // diagnostic BEFORE the makeErrorEnvelope so the operator can grep
+      // diagnostic BEFORE the error envelope so the operator can grep
       // `[async-http]` and see the full picture *before* the truncated
       // version lands. lastCurlRes carries the actual CURLcode
       // (CURLE_URL_MALFORMAT, CURLE_COULDNT_RESOLVE_HOST, etc.) — never
@@ -3935,7 +3886,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         }
       }
       req.phase = InflightPhase::Done;
-      req.finalContent = makeErrorEnvelope("CURL error: request failed (no response from server)");
+      req.finalContent = nexus::envelopeOf("CURL error: request failed (no response from server)");
       return false;
     }
     if (code == 429 || code >= 500) {
@@ -3989,7 +3940,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                                              req.responseBody),
                     Logger::WARN, "llama_client");
         req.phase = InflightPhase::Done;
-        req.finalContent = makeErrorEnvelope(
+        req.finalContent = nexus::envelopeOf(
             "Error: the provider kept answering 429/5xx past the retry budget "
             "(" + std::to_string(req.retryableResponses) + " attempts over " +
             std::to_string(elapsedSecs) +
@@ -4077,7 +4028,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       return false;
       }
       req.phase = InflightPhase::Done;
-      req.finalContent = makeErrorEnvelope("HTTP error: " + std::to_string(code));
+      req.finalContent = nexus::envelopeOf("HTTP error: " + std::to_string(code));
       return false;
     }
 
@@ -4161,7 +4112,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       return stepInflight(req);
     }
     if (!root.isMember("choices") || root["choices"].empty()) {
-      req.content = makeErrorEnvelope("Error: empty choices in response");
+      req.content = nexus::envelopeOf("Error: empty choices in response");
       req.phase = InflightPhase::Done;
       return false;
     }
@@ -4395,7 +4346,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         Logger::log("[llm-branch] native final reply (prose, len=" +
                         std::to_string(contentStr.size()) + ")",
                     Logger::DEBUG, "llama_client");
-        req.content = proseAsEnvelope(contentStr);
+        req.content = nexus::envelopeOf(contentStr);
         keyRotator_.advanceForNextRequest();
         Logger::log("[rr] prompt succeeded — advancing to provider index " +
                         std::to_string(keyRotator_.currentIndex()),
@@ -4501,7 +4452,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     req.iteration++;
     if (req.iteration > MAX_TOOL_ITERATIONS) {
       req.phase = InflightPhase::Done;
-      req.finalContent = makeErrorEnvelope(
+      req.finalContent = nexus::envelopeOf(
           "Error: tool-call loop exhausted maximum iterations (" +
           std::to_string(MAX_TOOL_ITERATIONS) + ")");
       return false;
@@ -4934,7 +4885,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                     " session=" + req.sessionIdSnap,
                     Logger::WARN, "llama_client");
         req.phase = InflightPhase::Done;
-        req.finalContent = makeErrorEnvelope(
+        req.finalContent = nexus::envelopeOf(
             "Error: tool-call loop body-size cap exceeded (" +
             std::to_string(projected.size()) + " > " +
             std::to_string(kMessagesBodyCap) + "); too much tool I/O for one turn");
@@ -5015,7 +4966,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
               return false;
             }
           }
-          req.finalContent = makeErrorEnvelope(
+          req.finalContent = nexus::envelopeOf(
               "Error: the model repeatedly wrote tool calls as plain text "
               "instead of using the tool-calling mechanism; turn aborted "
               "after the nudge budget.");
@@ -5043,13 +4994,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           rawForEnvelope = joined.empty() ? "(no response)" : joined;
         }
       }
-      Json::Value synth;
-      synth["messages"] = Json::Value(Json::arrayValue);
-      Json::Value m;
-      m["message"] = rawForEnvelope;
-      synth["messages"].append(m);
-      synth["tool_calls"] = Json::Value(Json::arrayValue);
-      req.finalContent = Json::writeString(writerBuilder, synth);
+      req.finalContent = nexus::envelopeOf(rawForEnvelope);
       req.phase = InflightPhase::Done;
       return false;
     }

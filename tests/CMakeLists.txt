@@ -16,6 +16,13 @@ add_test(NAME context_manager COMMAND test_context_manager)
 
 # Convenience aggregate: cmake --build build --target tests
 
+# The internal reply envelope — one writer for every producer (the error
+# envelope, the native prose final, the nudge's synth fallback).
+add_executable(test_llama_envelope EXCLUDE_FROM_ALL test_llama_envelope.cpp)
+target_include_directories(test_llama_envelope PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_llama_envelope PRIVATE jsoncpp_lib)
+add_test(NAME llama_envelope COMMAND test_llama_envelope)
+
 add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
   ../src/core/context_manager.cpp
   ../src/tools/skill_manager.cpp
