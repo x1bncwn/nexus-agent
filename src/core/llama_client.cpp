@@ -10,6 +10,7 @@
 #include "job_notice.h"
 #include "envelope_text.h"
 #include "llama_envelope.h"
+#include "response_schema.h"
 #include "length_cut.h"
 #include "context_compaction.h"
 #include "context_window.h"
@@ -34,15 +35,6 @@
 #include <map>
 #include <chrono>
 #include <thread>
-
-// Valijson for JSON Schema validation of model responses
-#ifdef HAVE_VALIJSON
-#include <valijson/schema.hpp>
-#include <valijson/schema_parser.hpp>
-#include <valijson/adapters/jsoncpp_adapter.hpp>
-#include <valijson/validation_results.hpp>
-#include <valijson/validator.hpp>
-#endif
 
 namespace nexus {
 
@@ -347,101 +339,6 @@ std::string httpDiagnosticSuffix(uint64_t reqId,
 // persists as assistant text (the self-seeding loop breaker,
 // 2026-10-19); clean envelopes yield the joined messages[].message
 // strings; failures and raw text still record verbatim.
-
-// Valijson-based response validation against the response_format schema.
-// Returns true if the response is valid according to the schema AND passes
-// structural checks (non-empty messages array, non-empty message strings).
-// If valijson is not available (HAVE_VALIJSON not defined), uses only the
-// structural check (original isValidEnvelope logic).
-// `responseFormat` should be the full response_format object from the request
-// (i.e., the value of LlamaClient::responseFormat_ which contains the
-// json_schema block from schemas/default.json).
-static bool validateResponseAgainstSchema(const std::string& content,
-                                          const Json::Value& responseFormat) {
-  // Structural check (original isValidEnvelope logic): non-empty content,
-  // valid JSON object with a messages array and a tool_calls array. An empty
-  // messages array is permitted ONLY when tool_calls is non-empty (a
-  // tool-call-only turn — the agent is doing work, not replying in prose),
-  // but a final reply must carry at least one non-empty message string.
-  auto structuralCheck = [](const std::string& s) -> bool {
-    if (s.empty()) return false;
-    Json::Value v;
-    std::istringstream es(s);
-    Json::CharReaderBuilder readerBuilder;
-    std::string eErrs;
-    if (!Json::parseFromStream(readerBuilder, es, &v, &eErrs)) return false;
-    if (!v.isObject() ||
-        !v.isMember("messages") || !v["messages"].isArray() ||
-        !v.isMember("tool_calls") || !v["tool_calls"].isArray()) {
-      return false;
-    }
-    const bool hasToolCalls = !v["tool_calls"].empty();
-    // Non-empty messages: every entry must carry non-whitespace text.
-    bool anyMessage = false;
-    for (const auto& m : v["messages"]) {
-      std::string piece = m.get("message", "").asString();
-      if (piece.find_first_not_of(" \t\r\n") != std::string::npos) {
-        anyMessage = true;
-      }
-    }
-    // Valid iff there is at least one real message, OR the turn is a
-    // legitimate tool-call-only envelope (empty messages + tool calls).
-    return anyMessage || hasToolCalls;
-  };
-
-#ifdef HAVE_VALIJSON
-  // Extract the JSON Schema from response_format.json_schema.schema
-  if (!responseFormat.isNull() && responseFormat.isMember("json_schema") &&
-      responseFormat["json_schema"].isMember("schema")) {
-    const Json::Value& schemaValue = responseFormat["json_schema"]["schema"];
-    if (schemaValue.isObject()) {
-      try {
-        // Parse the content as JSON
-        Json::Value contentValue;
-        std::istringstream iss(content);
-        Json::CharReaderBuilder readerBuilder;
-        std::string errs;
-        if (!Json::parseFromStream(readerBuilder, iss, &contentValue, &errs)) {
-          return false;  // Not valid JSON
-        }
-
-        // Convert to valijson schema
-        valijson::Schema valijsonSchema;
-        valijson::SchemaParser parser;
-        valijson::adapters::JsonCppAdapter schemaAdapter(const_cast<Json::Value&>(schemaValue));
-        parser.populateSchema(schemaAdapter, valijsonSchema);
-
-        // Validate content against schema
-        valijson::adapters::JsonCppAdapter contentAdapter(const_cast<Json::Value&>(contentValue));
-        valijson::ValidationResults results;
-        valijson::Validator validator;
-        if (!validator.validate(valijsonSchema, contentAdapter, &results)) {
-          // Schema validation failed - log details for debugging
-          std::string errMsg = "Schema validation failed: ";
-          for (const auto& err : results) {
-            errMsg += err.description + "; ";
-          }
-          Logger::log("[llm-schema-validation] " + errMsg, Logger::DEBUG, "llama_client");
-          return false;
-        }
-        // Schema validation passed - NOW run structural check to ensure
-        // non-empty messages array and non-empty message strings (the
-        // JSON Schema in schemas/default.json allows empty arrays/strings).
-        return structuralCheck(content);
-      } catch (const std::exception& e) {
-        Logger::log("[llm-schema-validation] Valijson exception: " + std::string(e.what()), Logger::WARN, "llama_client");
-        // Valijson exception: run structural check explicitly
-        return structuralCheck(content);
-      }
-    }
-  }
-  // No valijson schema available: run structural check explicitly
-  return structuralCheck(content);
-#else
-  // HAVE_VALIJSON not defined: structural check only
-  return structuralCheck(content);
-#endif
-}
 
 void LlamaClient::setSystemPrompt(const std::string& prompt) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -3317,7 +3214,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // valijson when available, falling back to structural check otherwise.
   // The responseFormatSnap was captured at drain-time under mutex.
   auto isValidEnvelope = [&](const std::string& s) -> bool {
-    return validateResponseAgainstSchema(s, req.responseFormatSnap);
+    return nexus::validateResponseAgainstSchema(s, req.responseFormatSnap);
   };
 
   // Steer drain (kimi-code semantics, sync-path parity): each steered line

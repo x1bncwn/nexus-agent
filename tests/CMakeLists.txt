@@ -23,6 +23,15 @@ target_include_directories(test_llama_envelope PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_llama_envelope PRIVATE jsoncpp_lib)
 add_test(NAME llama_envelope COMMAND test_llama_envelope)
 
+# The response-format gate — the manual-envelope transport's validator.
+add_executable(test_response_schema EXCLUDE_FROM_ALL test_response_schema.cpp)
+target_include_directories(test_response_schema PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_response_schema PRIVATE jsoncpp_lib)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_response_schema PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME response_schema COMMAND test_response_schema)
+
 add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
   ../src/core/context_manager.cpp
   ../src/tools/skill_manager.cpp
