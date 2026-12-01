@@ -1,7 +1,7 @@
 #include "llama_client.h"
-// PromptRequest: needed as the complete type (not just forward-declared) so
-// processAsyncBatch's drain loops can stack-construct `PromptRequest req;`
-// and so concurrency::receiveTimeout<PromptRequest> resolves the template.
+// PromptRequest: the complete type (not just forward-declared) so the
+// drain loops can stack-construct it and receiveTimeout<PromptRequest>
+// resolves the template.
 #include "prompt_request.h"
 #include "build_request_body.h"
 #include "tools/tool_manager.h"
@@ -39,9 +39,7 @@
 
 namespace nexus {
 
-// (The request-shape summary lives in core/request_shape.h — header-only,
-// shared by every path; the old one-arg TU-local declaration died with the
-// sync child engine.)
+// The request-shape summary lives in core/request_shape.h (header-only).
 
 static size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::string* userp) {
   size_t totalSize = size * nmemb;
@@ -50,27 +48,22 @@ static size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::stri
 }
 
 // === SSE streaming write callback ===========================================
-// The fold state, the fold itself, and the stream finalizer live in
-// core/sse_state.h (shared by the sync and async paths, unit-tested).
+// The fold state, the fold, and the finalizer live in core/sse_state.h.
 
 size_t SseWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
   auto* s = static_cast<nexus::SseState*>(userdata);
   const size_t n = size * nmemb;
   if (!s || !s->adapter) return 0;  // abort transfer (CURLE_WRITE_ERROR)
   // Keep the first bytes verbatim (bounded): on a non-200 the server's
-  // error body arrives here — the SSE adapter cannot parse it, so without
-  // this head the rejection reason is lost.
+  // error body arrives here and the SSE adapter cannot parse it.
   if (s->rawHead.size() < 4096) {
     const size_t room = 4096 - s->rawHead.size();
     s->rawHead.append(ptr, std::min(room, n));
   }
-  // Wire-level aliveness (2026-09-28): ANY bytes — including keepalives —
-  // prove the connection is live and the generation may still be thinking.
-  // The stall clock touches HERE, not on visible deltas: reasoning models
-  // legitimately stream silent-thinking stretches; rotating on 60s of no
-  // DELTAS killed live generations (the rotation carousel + clipped
-  // replies). The true zombie (half-open socket, 08:20) produces ZERO
-  // bytes — the callback never runs — and the deadline expires.
+  // Wire-level aliveness: ANY bytes (including keepalives) prove the
+  // connection is live. The stall clock touches HERE, not on visible
+  // deltas — a reasoning model legitimately streams silent-thinking
+  // stretches.
   s->stall.touch(std::chrono::steady_clock::now());
   std::vector<nexus::SseEvent> events;
   if (!s->adapter->feed(ptr, n, events)) {
@@ -82,8 +75,7 @@ size_t SseWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
 }
 
 /// Catalog provider id for this configuration: the first provider block's
-/// explicit `catalog_provider`, else its `name` (the config record identity,
-/// the opencode `canonical` analog). Empty = global-only lookup.
+/// explicit `catalog_provider`, else its `name`. Empty = global-only lookup.
 static std::string catalogProviderFor(const nexus::LlamaConfig& cfg) {
   for (const auto& p : cfg.providers) {
     if (!p.catalogProvider.empty()) return p.catalogProvider;
@@ -92,13 +84,10 @@ static std::string catalogProviderFor(const nexus::LlamaConfig& cfg) {
   return "";
 }
 
-// Resolve a model's context window against the disk-cached catalog
-// (model_catalog.*), scoped to the configured provider. On a MISS do ONE
-// synchronous refresh (models.dev) and retry — cache AGE is not a valid
-// miss signal (a cache refreshed days ago can lack a model released since).
-// First miss costs a single small fetch per process; steady state costs
-// nothing. Definition must live at THIS scope (plain nexus, same as
-// init/setModel callers) so the linkage matches.
+// Resolve a model's context window against the disk-cached catalog, scoped
+// to the configured provider. On a MISS do ONE synchronous refresh and
+// retry — cache AGE is not a valid miss signal. First miss costs one fetch
+// per process; steady state costs nothing.
 static long long resolveCatalogForModel(const std::string& model,
                                         const std::string& catalogProvider) {
   std::string err;
@@ -112,42 +101,22 @@ static long long resolveCatalogForModel(const std::string& model,
 }
 
 namespace {
-constexpr long kSyncRequestTimeoutSeconds = 1800;  // 30 min — reasoning-model
-                                // requests can sit unresolved for several minutes
+constexpr long kSyncRequestTimeoutSeconds = 1800;  // 30 min — reasoning requests can sit unresolved for minutes
 constexpr long kListTimeoutSeconds = 30;
-/// The memory block's TOKEN BUDGET ✓ (the 2026-11-16 memory system
-/// redesign, phase 4 §4 ✓): the old 8192-BYTE cap became a TOKEN budget ✓
-/// — the block rides the system prompt ✓ (outside the compacted span ✓),
-/// so an unbounded block is a hole no compaction can close ✓. The budget
-/// itself lives in context_manager.h ✓ (kMemoryInjectionTokenBudget ✓ —
-/// the 65536-byte cap in tokens ✓ — the operator's ruling ✓ 2026-11-18 ✓:
-/// at 2048 tokens the operator's OWN explicit facts filled it ✓ and the
-/// LEARNED channel (the distilled records ✓) never rode a request ✓).
+/// The memory block's TOKEN BUDGET: the block rides the system prompt
+/// (outside the compacted span), so an unbounded block is a hole no
+/// compaction can close. The budget lives in context_manager.h.
 }  // namespace
 
-// Build a structured one-line HTTP diagnostic suffix for stepInflight's
-// InflightHTTP branch failure paths. Otherwise the operator is flying blind —
-// only seeing "CURL error: request failed" with no HTTP status,
-// no curl result code, no effective URL, no response body, no request ID.
-// Under kMaxInflight=4 the operator CANNOT tell from `[generate]` log entries
-// alone whether two fires belong to one mid-flight request or two concurrent
-// ones, so we unconditionally include `reqId` + session + `httpCode` + the
-// curl_easy result code (CURLE_OK vs whatever) + the effective URL post any
-// ApiKeyRotator-driven provider swap + the first 300 bytes of responseBody
-// (matching the [llm-raw] snip pattern at stepInflight's ParsingReply branch).
-// Returns the suffix as one string so each call site can `Logger::log("[async-http] ..." + this)`.
-//
-// `easy` can be null if we got here before an attempt was armed, so the URL
-// is extracted defensively. Empty URL or empty body_SEIViD gets logged as
-// "(none)" / "(empty)" so the operator can distinguish "curl_easy_getinfo
-// failed" from "the server actually returned an empty body".
-static // Transient-transport classification (2026-09-27): rotate+retry these curl
-// failures through the provider pool (bounded by InflightRequest::
-// transportRetries); a dead keepalive or a reset connection must not
-// surface "CURL error" in the TUI. Operator cancels (ABORTED_BY_CALLBACK)
-// and configuration-class failures (malformed URL, unsupported scheme)
+// Build a structured one-line HTTP diagnostic suffix for the InflightHTTP
+// failure paths: the req id, session, HTTP code, the curl result code, the
+// effective URL and a body snippet — enough to tell two concurrent requests
+// apart. `easy` can be null, so the URL is extracted defensively.
+// Transient-transport classification: rotate+retry these curl failures
+// through the provider pool (bounded by InflightRequest::transportRetries).
+// Operator cancels (ABORTED_BY_CALLBACK) and configuration-class failures
 // stay fatal.
-bool isTransientCurlResult(CURLcode r) {
+static bool isTransientCurlResult(CURLcode r) {
   switch (r) {
     case CURLE_COULDNT_CONNECT:
     case CURLE_GOT_NOTHING:
@@ -190,18 +159,12 @@ std::string httpDiagnosticSuffix(uint64_t reqId,
          " body[0..300]=" + bodySnip;
 }
 
-// parseJsonObject lives in envelope_text.h — the typed-parse gate: a
-// JSON OBJECT is part of every structured payload's definition; scalar
-// or array roots parse as FAILURE (the 2026-10-17 integer-root crash),
-// while trailing content after valid JSON is TOLERATED (failIfExtra
-// rejected VALID tool-call envelopes and the round died as final-turn
-// with the calls lost — the 2026-10-19 premature-turn-end class).
+// parseJsonObject lives in envelope_text.h — the typed-parse gate: a JSON
+// OBJECT is part of every structured payload's definition; scalar/array
+// roots parse as FAILURE. Trailing content after valid JSON is TOLERATED.
 
 // sanitizeAssistantProse + extractReadableAssistantText live in
-// envelope_text.h — history hygiene: envelope-shaped prose NEVER
-// persists as assistant text (the self-seeding loop breaker,
-// 2026-10-19); clean envelopes yield the joined messages[].message
-// strings; failures and raw text still record verbatim.
+// envelope_text.h — envelope-shaped prose NEVER persists as assistant text.
 
 void LlamaClient::setSystemPrompt(const std::string& prompt) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -334,13 +297,8 @@ void LlamaClient::setUsageSink(UsageSink sink) {
 
 /// Publish the counters to the usage sink (the per-child usage channel).
 ///
-/// The snapshot is taken UNDER the lock ✓ and the sink is called AFTER the
-/// lock is released ✓ — a callback under `mutex_` would deadlock ✓ (the
-/// sink's path calls back into the client).
-///
-/// The window rides with the counters ✓ (the member read, INSIDE the lock
-/// scope ✓ — `getMaxContextTokens()` takes `mutex_` itself and would
-/// deadlock here ✓).
+/// The snapshot is taken UNDER the lock and the sink is called AFTER the lock
+/// is released — a callback under `mutex_` would deadlock.
 void LlamaClient::publishUsage_() {
   UsageSink sink;
   UsageTotals snapshot;
@@ -378,13 +336,9 @@ void LlamaClient::steer(const std::string& text, bool notice,
     std::lock_guard<std::mutex> lk(steerMutex_);
     steerQueue_.push_back(SteerEntry{text, notice, label});
   }
-  // QUEUE ONLY — never abort the in-flight request (2026-09-22, per the
-  // opencode/ZCode port spec): both references admit steers and inject at
-  // the NEXT REQUEST BOUNDARY (after tool settlement / at turn close); the
-  // current stream always runs to completion. Our abort-based "responsive
-  // steer" cut the model mid-word mid-JSON, then force-fed it the raw
-  // partial — the exact corruption this queue avoids. Drains live in
-  // ToolCallPending (after tool results) and ParsingReply (turn close).
+  // QUEUE ONLY — never abort the in-flight request: both references admit
+  // steers at the NEXT REQUEST BOUNDARY (after tool settlement / at turn
+  // close). Drains live in ToolCallPending and ParsingReply.
 }
 
 size_t LlamaClient::steerPending() const {
@@ -401,9 +355,8 @@ void LlamaClient::emitSteerEcho(bool notice, const std::string& label,
   const auto sink = infoSinkSnapshot();
   if (!sink) return;
   if (notice) {
-    // THE ENVIRONMENT SPEAKING (a job/subagent settle ✓) — its own
-    // one-liner, NEVER the operator's steer wording ✓ (the live report:
-    // a background job's completion read as if the operator had typed it ✓).
+    // THE ENVIRONMENT SPEAKING (a job/subagent settle) — its own one-liner,
+    // never the operator's steer wording.
     sink(label.empty() ? std::string("background job completed")
                        : label);
     return;
@@ -425,18 +378,14 @@ void LlamaClient::reloadTools() {
 bool LlamaClient::init(const LlamaConfig& config) {
   config_ = config;
 
-  // Seed the key rotator pool. Multi-provider path wins when present:
-  // each entry is a fully-configured (url, key, model, inference-knobs)
-  // Provider. Legacy single-URL/multi-key configs build a fallback pool
-  // synthesizing one Provider per key, all sharing the top-level url/model
-  // and inference defaults.
+  // Seed the key rotator pool. Multi-provider path wins when present: each
+  // entry is a fully-configured (url, key, model, knobs) Provider. Legacy
+  // single-URL/multi-key configs synthesize one Provider per key.
   rebuildKeyPool();
 
-  // THE DISTILL ROLE'S PROVIDER ✓ (2026-11-18 ✓ — the live distiller ✓):
-  // the memory distiller dispatches to the providers RESERVED for the
-  // "distill" role ✓ (the bot's clients.json shape ✓). With no such
-  // provider the distiller is DISABLED ✓ — say so loudly ✓ at startup ✓
-  // (the capture's own refusal log is the second signal ✓).
+  // THE DISTILL ROLE'S PROVIDER: the memory distiller dispatches to the
+  // providers RESERVED for the "distill" role. With no such provider the
+  // distiller is DISABLED — say so loudly at startup.
   if (!config_.providers.empty() &&
       nexus::roleProviderPool(config_.providers, nexus::kDistillRole).empty()) {
     Logger::log("[distill] NO provider carries role=\"distill\" — the memory "
@@ -445,27 +394,17 @@ bool LlamaClient::init(const LlamaConfig& config) {
                 Logger::WARN, "llama_client");
   }
 
-  // Backfill config_.model from providers when it's still empty.
-  // collectProviders() seeds the model on each Provider from the JSON
-  // (falling back to top-level settings.llamaModel), but LlamaConfig::model
-  // is a separate flat-copied field that arrives empty unless the bot
-  // config explicitly set `inference.model` alongside provider entries.
-  // Without this backfill getModel() returns empty at startup — visible
-  // in @getinference and @setmodel's usage hint — while @setmodel sets
-  // it directly and works from then on.
+  // Backfill config_.model from providers when it's still empty — the flat
+  // field arrives empty unless the config set `inference.model` alongside
+  // provider entries.
   if (config_.model.empty() && !config_.providers.empty()) {
     config_.model = config_.providers.front().model;
   }
 
-  // Resolve the context window at startup. PRECEDENCE (strict, no silent
-  // guessing): (1) the PROVIDER POOL's floor — a provider block's
-  // max_context_tokens (the block names the model and the endpoint serving
-  // it; the smallest declared window wins, because a rotation-wide request
-  // must fit the worst endpoint); (2) an explicit
-  // inference.max_context_tokens; (3) the model catalog supplies the window
-  // (refreshed from models.dev on miss, cached on disk — never hardcoded in
-  // code); (4) otherwise 0 = unresolved, warned loudly, never a fallback
-  // number.
+  // Resolve the context window at startup. PRECEDENCE (no silent guessing):
+  // the PROVIDER POOL's floor (smallest declared window wins) → an explicit
+  // inference.max_context_tokens → the model catalog → 0 = unresolved (warned
+  // loudly, never a fallback number).
   {
     const std::string catalogProvider = catalogProviderFor(config_);
     const std::string where = "provider=" +
@@ -504,18 +443,13 @@ bool LlamaClient::init(const LlamaConfig& config) {
 
 // Rebuild keyRotator_ from config_.providers when non-empty (multi-provider
 // path). Otherwise fall back to the legacy pool built from config_.apiKey +
-// config_.apiKeys: synthesize one Provider per distinct key, all sharing the
-// top-level apiUrl/model + inference settings. Providers with an empty apiUrl
-// are dropped by the rotator; an empty key is kept (some local endpoints need
-// no auth).
+// config_.apiKeys: one Provider per distinct key, sharing the top-level
+// apiUrl/model + inference settings.
 void LlamaClient::rebuildKeyPool() {
   if (!config_.providers.empty()) {
-    // THE ROLE SPLIT ✓ (2026-11-18 ✓ — the live distiller ✓): the general
-    // chat pool holds the providers tagged "" or "assistant" ✓; a provider
-    // reserved for another role ✓ ("distill" ✓ — the bot's clients.json
-    // shape ✓) does NOT ride the chat rotation ✓ — it answers that role's
-    // calls only ✓. Before this, `role` was purely informational and every
-    // provider (the distiller's included) shared the chat rotation ✓.
+    // THE ROLE SPLIT: the general chat pool holds the providers tagged "" or
+    // "assistant"; a provider reserved for another role does NOT ride the
+    // chat rotation — it answers that role's calls only.
     std::vector<Provider> generalPool =
         nexus::generalProviderPool(config_.providers);
     keyRotator_.setKeys(std::move(generalPool));
@@ -553,24 +487,14 @@ void LlamaClient::rebuildKeyPool() {
 
 void LlamaClient::resetWindowPeak() {
   std::lock_guard<std::mutex> lock(mutex_);
-  // THE MEASURED BASELINE DIES WITH THE SHAPE (2026-10-31): a compaction
-  // replaces the covered span with a checkpoint, so the previous prompt
-  // count no longer describes this context. The next request measures a
-  // fresh baseline.
+  // THE MEASURED BASELINE DIES WITH THE SHAPE: a compaction replaces the
+  // covered span with a checkpoint, so the previous prompt count no longer
+  // describes this context.
   promptMeasurement_ = PromptMeasurement();
-  /// THE GAUGE IS THE SHAPE THE NEXT REQUEST SHIPS (operator ruling
-  /// 2026-10-25: no stored historical peaks, no stacked patch points).
-  /// Monotonic WITHIN a shape (noteUsage_ peaks = max on every
-  /// response — no per-request movement); ONE DROP at each sanctioned
-  /// shape change (session/model switch, compaction — the existing
-  /// reset points), landing on the DERIVED occupancy of the new shape.
-  /// A durable checkpoint changes the shape: the occupancy = the
-  /// checkpoint summary + exactly the rows request-build ships
-  /// (id > covers_id) — computed from the same tables, never the stale
-  /// stored peak (which describes a context that no longer exists: the
-  /// live "resumed with --resume, gauge still shows the uncompacted
-  /// size"). No checkpoint: the shape is unchanged — the MEASURED
-  /// lastInputTokens stands. Mutex order is llama→ctx (dbMutex_); no
+  /// THE GAUGE IS THE SHAPE THE NEXT REQUEST SHIPS: monotonic WITHIN a shape
+  /// (noteUsage_ peaks = max on every response); ONE DROP at each sanctioned
+  /// shape change (session/model switch, compaction), landing on the DERIVED
+  /// occupancy of the new shape. Mutex order is llama→ctx (dbMutex_); no
   /// reverse path exists.
   if (ctxManager_ && !currentSessionId_.empty()) {
     ContextManager::CompactionRow ckpt;
@@ -584,12 +508,10 @@ void LlamaClient::resetWindowPeak() {
         whole += t;
         if (m.id > ckpt.coversId) derived += t;
       }
-      // THE CALIBRATION (2026-11-12): the derived occupancy is a chars/4
-      // estimate — it is not comparable to the provider's numbers (the
-      // live run read 36% where the provider counted 71%). The stored
-      // peak IS the provider's own count of the pre-compaction shape, so
-      // it calibrates the estimate: derived x (peak / whole). Without it
-      // the gauge is wrong again on every restart (the review's finding).
+      // THE CALIBRATION: the derived occupancy is a chars/4 estimate, not
+      // comparable to the provider's numbers. The stored peak IS the
+      // provider's own count of the pre-compaction shape, so it calibrates
+      // the estimate: derived x (peak / whole).
       const long long peak = usageTotals_.peakWindowTokens;
       usageTotals_.peakWindowTokens = std::max(
           nexus::calibratedOccupancy(derived, whole, peak), 1LL);
@@ -604,18 +526,12 @@ void LlamaClient::setModel(const std::string& model) {
   config_.model = model;
   for (auto& p : config_.providers) p.model = model;
   // A different model counts the same history differently (a different
-  // tokenizer) — the measured baseline from the previous model says
-  // nothing about this one (2026-10-31).
+  // tokenizer) — the previous model's measurement says nothing about this one.
   promptMeasurement_ = PromptMeasurement();
   // Context window precedence (same as init, since /model and /sessions can
-  // switch models live): (1) the PROVIDER POOL's floor — a provider block's
-  // max_context_tokens (the block names the model and the endpoint serving
-  // it; the smallest declared window wins, because a rotation-wide request
-  // must fit the worst endpoint); (2) an explicit
-  // inference.max_context_tokens; (3) the catalog supplies the model's
-  // window (the PROVIDER's entry — e.g. nvidia's minimax-m3.1-flash is
-  // 262144); (4) 0 = unresolved + loud warning. Never carry the previous
-  // model's window over.
+  // switch models live): the PROVIDER POOL's floor → an explicit
+  // inference.max_context_tokens → the catalog → 0 = unresolved + loud
+  // warning. Never carry the previous model's window over.
   const std::string catalogProvider = catalogProviderFor(config_);
   const std::string where = "provider=" +
                             (catalogProvider.empty() ? std::string("<none>")
@@ -649,10 +565,8 @@ void LlamaClient::setModel(const std::string& model) {
 
 namespace {
 /// The mode-aware nudge for native-tools requests whose reply carried a
-/// tool-call structure as text. Manual-mode nudges teach the envelope;
-/// native-mode nudges must NOT (the envelope doesn't exist on that
-/// transport — teaching it re-seeds the exact confusion we're nudging
-/// away from).
+/// tool-call structure as text. Native-mode nudges must NOT teach the
+/// envelope — it does not exist on that transport.
 std::string nativeToolsNudge() {
   return "Your previous reply contained a tool call (or JSON structure) "
          "written as plain text. Do NOT write tool calls as text. Either "
@@ -660,14 +574,10 @@ std::string nativeToolsNudge() {
          "in plain prose for the user.";
 }
 
-/// Bound a tool result for the ToolEvent while keeping JSON-envelope
-/// results VALID. The UI's per-tool formatter re-PARSES the result
-/// (shell → stdout extraction, exit-code detection); a plain byte cap
-/// cuts the envelope mid-JSON, the UI's parse fails, and the operator
-/// sees a raw truncated dump instead of the formatted view (the live
-/// 2026-10-17 report on a >8KiB git log + status shell result). JSON
-/// objects get their string fields trimmed (largest first) until the
-/// serialized form fits; non-JSON results byte-cap exactly as before.
+/// Bound a tool result for the ToolEvent while keeping JSON-envelope results
+/// VALID — the UI re-parses the result, so a plain byte cap would degrade
+/// the row to a raw truncated dump. JSON objects get their string fields
+/// trimmed (largest first); non-JSON results byte-cap exactly as before.
 std::string boundedResultPreview(const std::string& result,
                                  std::size_t cap) {
   if (result.size() <= cap) return result;
@@ -704,9 +614,7 @@ std::string boundedResultPreview(const std::string& result,
 
 namespace {
 // curl header callback: captures the value of a "Retry-After:" header into
-// the `std::string` pointed to by `userptr`. curl delivers every header
-// line (including the status line and the final blank line) here, so we
-// must case-insensitively match the prefix and strip the trailing CRLF.
+// the `std::string` pointed to by `userptr`.
 size_t retryAfterHeaderCallback(char* buffer, size_t size, size_t nitems, void* userptr) {
   const size_t len = size * nitems;
   auto* out = static_cast<std::string*>(userptr);
@@ -737,35 +645,17 @@ size_t retryAfterHeaderCallback(char* buffer, size_t size, size_t nitems, void* 
 }
 }  // namespace
 
-// Build the per-attempt curl_easy_setopt chain for one HTTP attempt
-// against `provider`. This is the multi-handle lift of the old `perform`
-// lambda body: it sets URL, headers, POSTFIELDS, WRITEDATA, HEADERDATA,
-// and the static setopts (WRITEFUNCTION, SSL, CONNECTTIMEOUT, TIMEOUT,
-// MAXFILESIZE, HEADERFUNCTION). Does NOT call curl_easy_perform and does
-// NOT add the easy handle to any multi — caller (sync path inside
-// performWithRotation, async path inside processAsyncBatch) owns the I/O
-// dispatch. The built request body string is stashed on `req.requestBody`
-// so curl's POSTFIELDS pointer stays valid for the duration of the
-// in-flight transfer (critical in the async path, where the body outlives
-// this call by definition; harmless in the sync path, where the body is
-// consumed before the curl_easy_setopt-set WRITEDATA accumulates into
-// req.responseBody).
-//
-// `tools` / `sendToolChoice` are carried on `req` — buildRequestBody
-// ignores both under the manual tool-call design (see build_request_body.h)
-// but they remain on the signature for caller API stability. The
-// InflightRequest carries `messages` + `responseFormatSnap` + `tools` +
-// `sendToolChoice` as per-request frozen snapshots; buildAndStartAttempt
-// reads them and the per-attempt accumulators off `req` only.
+// Build the per-attempt curl_easy_setopt chain for one HTTP attempt against
+// `provider`: URL, headers, POSTFIELDS, WRITEDATA, HEADERDATA and the static
+// setopts. Does NOT call curl_easy_perform and does NOT add the easy handle
+// to any multi — the caller owns the I/O dispatch. The request body is
+// stashed on `req.requestBody` so curl's POSTFIELDS pointer stays valid for
+// the in-flight transfer (the body outlives this call in the async path).
 std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
                                               const Provider& provider) {
-  // Static (per-call, not per-attempt) setopts — idempotent so re-setting
-  // them on every attempt is safe. In the sync path these were set once at
-  // the top of performWithRotation; under the async path they need to be
-  // re-applied per attempt because the same easy handle may have been
-  // recycled across iterations (curl retains some option state across
-  // curl_easy_perform, but curl_multi_remove_handle + curl_easy_setopt
-  // chain on re-arm is the documented safe reset path).
+  // Static (per-call, not per-attempt) setopts — idempotent. They are
+  // re-applied per attempt because the same easy handle may be recycled
+  // across iterations.
   curl_easy_setopt(req.easy, CURLOPT_WRITEFUNCTION, WriteCallback);
   // TLS verification ON by default; a provider must explicitly opt out via
   // `insecure_skip_tls_verify` (self-signed dev endpoints only).
@@ -775,17 +665,14 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
                    provider.insecureSkipTlsVerify ? 0L : 2L);
       curl_easy_setopt(req.easy, CURLOPT_CONNECTTIMEOUT, 15L);
   curl_easy_setopt(req.easy, CURLOPT_TIMEOUT, kSyncRequestTimeoutSeconds);
-  // Body size ceiling — caps runaway responses (large file content routed
-  // through the API, streaming bursts) before they OOM the WriteCallback
-  // accumulator. 10MB is generous for strict-envelope JSON but stops the
-  // multi-GB pathological case.
+  // Body size ceiling — caps runaway responses before they OOM the
+  // WriteCallback accumulator.
   curl_easy_setopt(req.easy, CURLOPT_MAXFILESIZE, 10L * 1024L * 1024L);
   curl_easy_setopt(req.easy, CURLOPT_HEADERFUNCTION, retryAfterHeaderCallback);
-  // Cancelling: when pauseCancelDone_ is false, the cancel flag is honored
-  // (kills in-flight request on CancelCurrent()). Any non-zero return aborts
-  // the transfer with CURLE_ABORTED_BY_CALLBACK — clean, immediate UI
-  // interrupt. The lambda is converted to a function pointer explicitly
-  // (curl's setopt is variadic; a bare lambda would be passed as an object).
+  // Cancelling: the cancel flag is honored (kills the in-flight request on
+  // CancelCurrent()). A non-zero return aborts the transfer with
+  // CURLE_ABORTED_BY_CALLBACK. The lambda is converted to a function pointer
+  // explicitly (curl's setopt is variadic; a bare lambda would be an object).
   curl_easy_setopt(req.easy, CURLOPT_XFERINFOFUNCTION,
                    +[](void* self, curl_off_t, curl_off_t, curl_off_t,
                       curl_off_t) -> int {
@@ -797,25 +684,17 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
 
   // Build the per-provider request body: max_tokens_param, send_top_k,
   // send_repetition_penalty, send_response_format, etc. each take effect
-  // here. We rebuild on every attempt because the rotator may have moved
-  // us to a different provider after a 429.
-  // SSE streaming: when the caller asked for it (req.streamRequest) AND the
-  // provider allows it, we ship stream:true in the body and swap the plain
-  // byte-accumulator for the SSE folding callback.
+  // here. We rebuild on every attempt because the rotator may have moved us
+  // to a different provider after a 429.
   const bool wantStream =
       req.streamRequest && provider.sendStream && req.sseState != nullptr;
   Json::Value request = buildRequestBody(provider, req.messages, req.tools,
                                           req.responseFormatSnap, req.sendToolChoice,
                                           wantStream);
-  // Output-budget clamp (2026-10-30): max_tokens is the OUTPUT budget, but
-  // a config that sets it equal to the model's CONTEXT window makes EVERY
-  // request exceed that window — the prompt tokens ride ON TOP of max_tokens
-  // and NIM rejects the whole request:
-  //   HTTP 400 {"details":{"type":"context_length","limit":262144,
-  //                         "actual":262324}}
-  // The window is resolved at runtime (catalog), so clamp here — where both
-  // numbers are known — instead of failing every turn. The operator's fix
-  // (max_tokens=65536) stays in the config; this is the guard rail.
+  // Output-budget clamp: max_tokens is the OUTPUT budget, but a config that
+  // sets it equal to the model's CONTEXT window makes every request exceed
+  // that window (the prompt tokens ride ON TOP of max_tokens). The window is
+  // resolved at runtime, so clamp here — where both numbers are known.
   if (req.cfgSnap.maxContextTokens > 0) {
     int promptTokens = 0;
     for (const auto& m : req.messages) {
@@ -845,16 +724,13 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
       request[maxName] = room;
     }
   }
-  // serializeRequestBody pins indentation + precision (see build_request_body.h
-  // — jsoncpp's default 17-significant-digit output writes 0.95 as
-  // "0.94999999999999996", which OpenRouter's Stealth upstream 400'd on).
+  // serializeRequestBody pins indentation + precision (jsoncpp's default
+  // 17-significant-digit output writes 0.95 as "0.94999999999999996").
   std::string body = nexus::serializeRequestBody(request);
 
   // ----- Env-gated request dump (repro aid) --------------------------------
   // Set LLAMA_DUMP_REQUEST_DIR to a writable directory and every outgoing
-  // attempt's exact body lands there as req-<reqId>-<seq>.json — feed it back
-  // to curl verbatim (`curl -H auth... --data @file`) to reproduce a server-
-  // side rejection byte-for-byte instead of approximating payloads by hand.
+  // attempt's exact body lands there as req-<reqId>-<seq>.json.
   {
     static const char* dumpDir = std::getenv("LLAMA_DUMP_REQUEST_DIR");
     if (dumpDir && *dumpDir) {
@@ -873,11 +749,8 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
       }
     }
   }
-  // -----
 
-  // ----- DEBUG: log whether response_format is actually in the shipped
-  // body. If `response_format` is missing from `body`, the model can emit
-  // free-form text — that's the "broke format" symptom.
+  // ----- DEBUG: log whether response_format is actually in the shipped body.
   {
     bool has_rf = request.isMember("response_format");
     std::string rf_summary;
@@ -896,7 +769,6 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
                 " response_format=" + rf_summary,
                 Logger::DEBUG, "llama_client");
   }
-  // -----
 
   // Point the handle at THIS provider's endpoint. (The caller no longer
   // pins CURLOPT_URL — that was a single-endpoint assumption.)
@@ -904,11 +776,8 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
 
   // Rebuild headers fresh: free any prior list, append Content-Type + the
   // current provider's Authorization header. The slist anchor is stashed on
-  // req.attemptHeaders so the post-I/O dispatch caller (sync path inside
-  // performWithRotation's retry loop; async path inside processAsyncBatch's
-  // completion handler) can curl_slist_free_all + reset CURLOPT_HTTPHEADER
-  // once the request has actually gone out. We must NOT free the list here
-  // — curl borrows the pointer until the transfer completes.
+  // req.attemptHeaders so the post-I/O caller can free it once the request
+  // has gone out — we must NOT free it here (curl borrows the pointer).
   if (req.attemptHeaders) {
     curl_slist_free_all(req.attemptHeaders);
     req.attemptHeaders = nullptr;
@@ -921,52 +790,31 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   }
   curl_easy_setopt(req.easy, CURLOPT_HTTPHEADER, req.attemptHeaders);
   // Stash the body on the request so POSTFIELDS stays valid for the
-  // in-flight transfer (async: outlives this call; sync: lifetime equals
-  // the curl_easy_perform window, same as the prior local-string body).
+  // in-flight transfer.
   req.requestBody = std::move(body);
   curl_easy_setopt(req.easy, CURLOPT_POSTFIELDS, req.requestBody.c_str());
 
   // Capture Retry-After for THIS attempt only.
   req.retryAfterThisAttempt.clear();
-  // The response accumulator is per-ATTEMPT (2026-11-20): the streaming
-  // branch never writes it, so a stale success body from an earlier
-  // non-streaming attempt surfaced in 429 diagnostics (`body[...]` showed a
-  // valid completion instead of the 429 payload). Clearing here covers BOTH
-  // branches — the diagnostic must describe THIS attempt.
+  // The response accumulator is per-ATTEMPT: the streaming branch never
+  // writes it, so a stale success body from an earlier attempt surfaced in
+  // the 429 diagnostics. Clearing here covers BOTH branches.
   req.responseBody.clear();
   curl_easy_setopt(req.easy, CURLOPT_HEADERDATA, &req.retryAfterThisAttempt);
 
-  // Per-attempt response accumulator. We reset + bind fresh on every
-  // attempt so a re-armament (tool iteration, 429 retry, nudge) doesn't
-  // concatenate a stale prior-attempt body into the new response.
-  //
-  // SSE branch: with wantStream the accumulate target is the SseState's
-  // folding callback instead of the plain string accumulator.
+  // Per-attempt response accumulator. We reset + bind fresh on every attempt
+  // so a re-armament (tool iteration, 429 retry, nudge) doesn't concatenate a
+  // stale prior-attempt body into the new response.
   if (wantStream) {
     if (req.sseState) req.sseState->resetForAttempt(provider.sseAdapter);
     curl_easy_setopt(req.easy, CURLOPT_WRITEFUNCTION, SseWriteCallback);
     curl_easy_setopt(req.easy, CURLOPT_WRITEDATA, req.sseState);
-    // Zombie-stream guard (live NIM incident 2026-09-26: stream delivered
-    // one 3-byte delta then zero bytes for 7.5+ min while curl sat on a
-    // half-killed socket — LB idle-kills mid-generation; CURLOPT_TIMEOUT is
-    // a TOTAL cap (1800s) so it never fires mid-stream). LOW_SPEED_* aborts
-    // when the transfer drops below 1 byte/s for Provider::stallTimeoutS
-    // seconds (default 60; NIM reasoning TTFB is minute-scale true silence
-    // — 2026-10-15 live profile: 55-70s+ to first byte, so the endpoint
-    // config raises it or the guard rotates live generations away).
-    // STREAMING-ONLY: a non-streaming reasoning request legitimately sits
-    // at zero bytes for minutes while the model thinks, then delivers the
-    // whole body at once — applying the guard there would falsely kill
-    // healthy long requests. Reset to 0 on the else-branch: the easy
-    // handle is recycled across attempts (sync fallback, 429 rotate,
-    // tool-iteration re-arm), and a stale low-speed cap leaking into a
-    // plain attempt would abort it at 60s of a legit pause. Single-flight
-    // cap on the rotator side (below).
-    // Per-request appdata watch (see SseState): keepalives defeat the
-    // LOW_SPEED byte counter; visible-data arrival is the honest stall
-    // signal. State on the REQUEST, not the TU — children interleave.
-    // One clock, one budget: curl's LOW_SPEED seconds and the appdata
-    // deadline both derive from it, so the two guards cannot drift apart.
+    // Zombie-stream guard: LOW_SPEED_* aborts when the transfer drops below
+    // 1 byte/s for Provider::stallTimeoutS seconds. STREAMING-ONLY: a
+    // non-streaming reasoning request legitimately sits at zero bytes for
+    // minutes, so the guard is reset to 0 on the else-branch.
+    // Per-request appdata watch: keepalives defeat the LOW_SPEED byte
+    // counter, so the clock touches on ANY byte, not on visible deltas.
     req.sseState->stall.arm((long long)std::max(1, provider.stallTimeoutS) * 1000,
                              std::chrono::steady_clock::now());
     curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -982,11 +830,9 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   }
 
   // The per-attempt header list (`hdrs`) is owned by curl after
-  // CURLOPT_HTTPHEADER — the caller frees it after the I/O dispatch
-  // completes (sync: after curl_easy_perform; async: after
-  // curl_multi_remove_handle on a completion event) by resetting
-  // CURLOPT_HTTPHEADER to nullptr, which releases the bound list. We do
-  // NOT free it here (the list must survive until curl's request is sent).
+  // CURLOPT_HTTPHEADER — the caller frees it after the I/O dispatch by
+  // resetting CURLOPT_HTTPHEADER to nullptr. We do NOT free it here (the
+  // list must survive until curl's request is sent).
   return req.requestBody;
 }
 
@@ -999,23 +845,16 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
                                                             bool sendToolChoice,
                                                             bool stream,
                                                             const ApiKeyRotator* altRotator) {
-  // WHICH ROTATOR BACKS THIS CALL ✓ (the qt-irc-test port ✓): the
-  // role-filtered `altRotator` ✓ (the distiller's own pool ✓) or the
-  // global chat rotator ✓. The selected rotator owns the retry loop ✓ —
-  // the global one stays untouched ✓, so a background distill call never
-  // disturbs the chat rotation's round-robin ✓.
+  // WHICH ROTATOR BACKS THIS CALL: the role-filtered `altRotator` (the
+  // distiller's own pool) or the global chat rotator. The selected rotator
+  // owns the retry loop; the global one stays untouched.
   ApiKeyRotator* rotator = altRotator ? const_cast<ApiKeyRotator*>(altRotator)
                                       : &keyRotator_;
   rotator->reset(); // fresh logical request
   const StreamSink sinkSnap = streamSinkSnapshot();
 
   // Cache static setopts once. buildAndStartAttempt re-applies them per
-  // attempt (idempotent for sync usage), but the WRITEFUNCTION + SSL +
-  // CONNECTTIMEOUT + TIMEOUT + MAXFILESIZE + HEADERFUNCTION setopts are
-  // stable for the life of this call. Setting them once here keeps the
-  // per-attempt work in buildAndStartAttempt to a minimum, then the
-  // helper re-applies them defensively (matches its async-call contract
-  // where the same easy handle may be recycled across iterations).
+  // attempt (idempotent), so the per-attempt work stays minimal.
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
   curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);  // explicit: curl default
   curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);  // explicit: curl default
@@ -1025,17 +864,9 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retryAfterHeaderCallback);
 
   // Carrier for the per-attempt state that buildAndStartAttempt needs to
-  // touch. We do NOT populate the original PromptRequest fields (prompt) —
-  // this synchronous path doesn't collect them; the async loop owns that
-  // integration. We DO populate
-  // the fields buildAndStartAttempt reads/writes: easy (the caller's curl
-  // handle), messages (snapshot from the args), responseFormatSnap
-  // (snapshot), tools/sendToolChoice (no-op carry under the manual
-  // tool-call design but plumbed for parity), plus the per-attempt scratch
-  // responseBody / retryAfterThisAttempt / attemptHeaders fields the helper
-  // binds to the easy handle. The carrier is destroyed at function exit
-  // — its destructor runs no curl cleanup (easy is the caller's handle,
-  // not ours), so dropping it is just field teardown.
+  // touch. We do NOT populate the original PromptRequest fields — the sync
+  // path doesn't collect them. The carrier is destroyed at function exit; its
+  // destructor runs no curl cleanup (easy is the caller's handle).
   InflightRequest reqCarrier;
   reqCarrier.easy = curl;
   reqCarrier.messages = messages;
@@ -1045,9 +876,7 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
 
   // Streaming state: owned here (stack), borrowed by the carrier each attempt.
   // buildAndStartAttempt picks SseWriteCallback iff streamRequest &&
-  // provider.sendStream; after the transfer we fold the SSE stream into a
-  // synthesized non-streaming-shaped body so the caller's parse path is
-  // unchanged.
+  // provider.sendStream.
   SseState sse;
   sse.onText = &sinkSnap.onText;
   sse.onReasoning = &sinkSnap.onReasoning;
@@ -1059,25 +888,20 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   auto perform = [&](const Provider& provider) -> HttpAttemptResult {
     const bool streamAttempt =
         reqCarrier.streamRequest && provider.sendStream;
-    // Native-mode bookkeeping: the LAST attempt's value is what served
-    // the final body (rotation overwrites per attempt; the synthesized
-    // non-streaming retry at §5d uses the same provider flags).
+    // Native-mode bookkeeping: the LAST attempt's value is what served the
+    // final body (rotation overwrites per attempt).
     nativeToolsShipped =
         provider.sendNativeTools && tools.isArray() && !tools.empty();
-    // buildAndStartAttempt sets URL, headers, POSTFIELDS, WRITEDATA,
-    // HEADERDATA, plus the static setopts (WRITEFUNCTION, SSL, etc.).
-    // It stashes the per-attempt body + header-list + response
-    // accumulators on reqCarrier; we read them off after curl_easy_perform.
+    // buildAndStartAttempt sets URL, headers, POSTFIELDS, WRITEDATA and the
+    // static setopts, and stashes the per-attempt accumulators on reqCarrier.
     buildAndStartAttempt(reqCarrier, provider);
 
     CURLcode curlRes = curl_easy_perform(curl);
     long httpCode = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
 
-    // Free the per-attempt header list (curl copied the strings; the
-    // request has now been sent so the slist is safe to release). Detach
-    // from the easy handle so a stale pointer can't survive the next
-    // attempt's fresh append inside buildAndStartAttempt.
+    // Free the per-attempt header list (curl copied the strings). Detach it
+    // from the easy handle so a stale pointer can't survive the next attempt.
     curl_slist_free_all(reqCarrier.attemptHeaders);
     reqCarrier.attemptHeaders = nullptr;
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, nullptr);
@@ -1086,9 +910,8 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
     result.httpCode = httpCode;
     result.body = std::move(reqCarrier.responseBody);
     result.retryAfterHeader = reqCarrier.retryAfterThisAttempt;
-    // A streaming attempt never fills responseBody (the SSE callback owns
-    // the bytes), so the server's own rejection reason was lost and the
-    // diagnostic printed "(empty)". Fall back to the raw wire head.
+    // A streaming attempt never fills responseBody (the SSE callback owns the
+    // bytes), so fall back to the raw wire head for the diagnostic.
     if (result.body.empty() && httpCode != 200 && !sse.rawHead.empty())
       result.body = sse.rawHead;
 
@@ -1102,25 +925,21 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
       bool usable = (curlRes == CURLE_OK) && httpCode == 200 && !fin.hardFail &&
                     fin.adapterAccepts;
       // 429/5xx are NOT "stream unusable" — they are transient and must flow
-      // back through driveHttpRetry's rotation loop as a streaming retry.
-      // Downgrading them to a non-streaming retry here would abandon
-      // streaming for the whole turn and kill live reasoning/content deltas.
+      // back through the retry loop as a streaming retry. Downgrading them to
+      // a non-streaming retry would abandon streaming for the whole turn.
       const bool transientHttp = (httpCode == 429 || httpCode == 500 ||
                                   httpCode == 502 || httpCode == 503 ||
                                   httpCode == 504);
       if (usable) {
         result.body = fin.body;
       } else if (transientHttp) {
-        // Leave result.body as the accumulate (empty/partial) body; the
-        // outcome below is RateLimited429/Retryable5xx, which driveHttpRetry
-        // consumes and retries — the next attempt is a stream again.
+        // Leave result.body as the accumulate body; the outcome below drives
+        // the retry — the next attempt is a stream again.
         result.body.clear();
       } else {
-        // §5d fallback: the endpoint genuinely can't stream (bad response
-        // format, adapter rejection, hard parse failure) — one non-streaming
-        // retry with a local provider copy, transparent to the caller. The
-        // SSE-side deltas already surfaced just get re-shown when the
-        // retried (full-body) result is parsed.
+        // The endpoint genuinely can't stream (bad response format, adapter
+        // rejection, hard parse failure) — one non-streaming retry with a
+        // local provider copy, transparent to the caller.
         Logger::log("[sse] stream attempt unusable (curlRes=" +
                         std::to_string((int)curlRes) + " http=" +
                         std::to_string(httpCode) + " hardFail=" +
@@ -1148,11 +967,8 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
 
     if (curlRes != CURLE_OK) {
       // Transport error. Transient classes (dead keepalive, reset/refused
-      // connection, TLS blip, DNS) rotate like 429/5xx (2026-09-27: a
-      // transport hiccup must not surface "CURL error" in the TUI); the
-      // sync retry loop's backoff driver bounds them by attempt count,
-      // and an exhausted pool still lands on the honest envelope.
-      // Cancel + config-class failures stay non-retryable.
+      // connection, TLS blip, DNS) rotate like 429/5xx; the retry loop's
+      // backoff driver bounds them. Cancel + config-class failures stay fatal.
       result.outcome = isTransientCurlResult(curlRes)
                            ? HttpAttemptOutcome::Retryable5xx
                            : HttpAttemptOutcome::NonRetryableError;
@@ -1173,9 +989,8 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
                httpCode == 503 || httpCode == 504) {
       result.outcome = HttpAttemptOutcome::Retryable5xx;
     } else {
-      // A 400 with a context-length overflow body is ACTIONABLE — it tells
-      // us exactly what to shrink. classify it distinctly: the retry loops
-      // (sync + async) can then run ONE salvage compaction pass and retry.
+      // A 400 with a context-length overflow body is ACTIONABLE — classify it
+      // distinctly so the retry loops can run ONE salvage compaction pass.
       if (httpCode == 400 &&
           nexus::isContextLengthOverflow(httpCode, result.body)) {
         result.outcome = HttpAttemptOutcome::ContextExceeded;
@@ -1191,18 +1006,8 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   };
 
   // Retry budget for the rotator-driven 429/5xx loop within ONE logical
-  // request. With a 2-key pool, maxAttempts=4 lets the loop try each key
-  // twice with one fallback sleep in between — fine when NIM's 429 windows
-  // are sub-minute, but useless when NIM enforces a longer quota cooldown
-  // (we observed sustained 429s with no Retry-After header today). Bumped
-  // to 10 so the loop has ~5 full rotations + 4 sleeps to land a slot
-  // when NIM's window opens.
-  //
-  // fallbackRetryAfter: sleep duration when the 429 carries NO Retry-After
-  // header (NIM's typical behaviour — its 429 body is just
-  // {"status":429,"title":"Too Many Requests"} with no rate-limit hints).
-  // 15s spreads our fallback retry attempts enough that a per-minute
-  // quota window is likely to refresh between attempts.
+  // request: 10 attempts gives the loop ~5 full rotations + 4 sleeps.
+  // fallbackRetryAfter: the sleep when the 429 carries NO Retry-After header.
   constexpr std::size_t kMaxAttempts = 10;
   constexpr auto kFallbackRetryAfter = std::chrono::milliseconds(15000);
 
@@ -1212,9 +1017,7 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
 
   if (final.outcome == HttpAttemptOutcome::Success) {
     // Round-robin: bump currentIndex_ so the next logical request starts on
-    // the next provider. Caller-friendly — the rotator stays ready for the
-    // next request with no extra bookkeeping. reset() is harmless here
-    // because advanceForNextRequest() doesn't touch triedSinceReset_.
+    // the next provider.
     rotator->advanceForNextRequest();
   } else {
     // Terminal non-429/5xx outcomes or exhausted retries: clear rotation
@@ -1233,10 +1036,8 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   return out;
 }
 
-// GET <modelsUrl>/models to enumerate the catalog a provider exposes.
-// Handled without the strict response_format and without the tool envelope;
-// body parse is a flat {"data":[{id,...}]} with each `id` promoted to the
-// caller's list.
+// GET <modelsUrl>/models to enumerate the catalog a provider exposes. Handled
+// without the strict response_format; the body is a flat {"data":[{id,...}]}.
 std::vector<std::string> LlamaClient::listModels() {
   std::vector<std::string> out;
   std::string modelsUrl;
@@ -1248,9 +1049,8 @@ std::vector<std::string> LlamaClient::listModels() {
       modelsUrl = config_.apiUrl;
       apiKey = config_.apiKey;
     } else {
-      // Use the first provider in the pool — same rotation target a chat call
-      // would start from. Trailing path suffixes already point at
-      // /chat/completions; just swap in /models.
+      // Use the first provider in the pool — the same rotation target a chat
+      // call starts from.
       modelsUrl = config_.providers[0].apiUrl;
       apiKey = config_.providers[0].apiKey;
     }
@@ -1308,9 +1108,8 @@ long long LlamaClient::measuredOccupancyFloor(
     const std::vector<nexus::CompactionMsg>& history) const {
   std::lock_guard<std::mutex> lock(mutex_);
   if (promptMeasurement_.promptTokens <= 0) return -1;
-  // A measurement belongs to ONE session and ONE model: another session's
-  // or another model's count says nothing about this prompt (and a
-  // different tokenizer counts differently).
+  // A measurement belongs to ONE session and ONE model: another session's or
+  // another model's count says nothing about this prompt.
   if (promptMeasurement_.sessionId != currentSessionId_) return -1;
   if (!promptMeasurement_.model.empty() && !config_.model.empty() &&
       promptMeasurement_.model != config_.model)
@@ -1330,19 +1129,15 @@ void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
   if (!usage.isObject()) return;
   const long long in = usage.get("prompt_tokens", 0).asLargestInt();
   const long long out = usage.get("completion_tokens", 0).asLargestInt();
-  // Cached prefix: see token_accounting.h — `uncachedInput` is the real
-  // per-turn growth; subtracting the cache hit keeps the status-bar context
-  // gauge from running away as the model re-reads a growing history.
+  // Cached prefix: `uncachedInput` is the real per-turn growth; subtracting
+  // the cache hit keeps the context gauge from running away.
   const TokenAccounting acct = accountUsage(usage);
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    // THE MEASURED PROMPT BASELINE (2026-10-31): the provider's own prompt
-    // count, anchored to the newest history row this request shipped. The
-    // next turn's compaction floor is this count + the rows appended since
-    // (the chars/4 estimate alone under-counts dense text by ~28%).
-    // The anchor must be a REAL row (row ids start at 1): an anchor of 0
-    // stored a measurement whose floor counted the whole history on top of
-    // the provider's count (the audit's finding, 2026-11-12).
+    // THE MEASURED PROMPT BASELINE: the provider's own prompt count,
+    // anchored to the newest history row this request shipped. The next
+    // turn's compaction floor is this count + the rows appended since. The
+    // anchor must be a REAL row (row ids start at 1).
     if (in > 0 && anchorRowId > 0 && !sessionId.empty()) {
       promptMeasurement_.promptTokens = in;
       promptMeasurement_.anchorRowId = anchorRowId;
@@ -1359,36 +1154,25 @@ void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
     if (window > usageTotals_.peakWindowTokens)
       usageTotals_.peakWindowTokens = window;
     // Persist a per-session snapshot (agent_memory KV, session-scoped) so a
-    // restarted/resumed session's gauge shows the last-known real occupancy
-    // instead of 0 — see seedUsageTotals() and agent.cpp setSession().
-    // NOTE: we hold mutex_ here, but ContextManager has its own lock and never
-    // calls back into LlamaClient, so no deadlock cycle.
+    // restarted session's gauge shows the last-known real occupancy. NOTE: we
+    // hold mutex_ here, but ContextManager never calls back into LlamaClient.
     persistUsageSnapshot(currentSessionId_);
   }
-  // THE USAGE PUBLISH (outside the lock scope ✓ — the sink's callback
-  // must never run under mutex_ ✓): the per-child usage channel ✓ (the
-  // lane's gauge reads its own snapshot ✓).
+  // THE USAGE PUBLISH (outside the lock scope — the sink's callback must
+  // never run under mutex_).
   publishUsage_();
 }
 
-/// THE USAGE SNAPSHOT PERSISTENCE (the gauge's durable twin ✓).
+/// THE USAGE SNAPSHOT PERSISTENCE (the gauge's durable twin).
 ///
-/// Called after every request's usage ✓ AND after every compaction ✓ — the
-/// compaction RESETS the gauge ✓ (the new shape's occupancy ✓) and the
-/// snapshot must follow ✓: otherwise a restart seeds the PRE-compaction
-/// peak ✓ (the operator's live report: the gauge read 6% right after the
-/// compaction ✓ and 66% again after --resume ✓).
-///
-/// THE CALLER HOLDS mutex_ ✓ (noteUsage_ ✓ and the compaction's gauge
-/// block ✓ — a nested lock would deadlock ✓).
+/// Called after every request's usage AND after every compaction — the
+/// compaction RESETS the gauge, so the snapshot must follow it. THE CALLER
+/// HOLDS mutex_ (a nested lock would deadlock).
 void LlamaClient::persistUsageSnapshot(const std::string& sessionId) {
   if (!ctxManager_ || sessionId.empty()) return;
-  // Persist the PEAK, not the last request's count (2026-09-29, the
-  // gauge-regression-on-restart bug): providers re-tokenize the same
-  // history differently (80K vs 90K across the pool), so the LAST
-  // request's count can be lower than the session peak — a restart
-  // seeded that lower value and the gauge read as "fluctuating down".
-  // The peak only ever falls at compaction, which resets it explicitly.
+  // Persist the PEAK, not the last request's count: providers re-tokenize
+  // the same history differently, so a restart seeded the lower value and the
+  // gauge read as "fluctuating down". The peak only falls at compaction.
   ctxManager_->setMemory(sessionId, "usage.prompt_tokens",
                          std::to_string(usageTotals_.peakWindowTokens));
   ctxManager_->setMemory(sessionId, "usage.input_tokens",
@@ -1400,28 +1184,24 @@ void LlamaClient::persistUsageSnapshot(const std::string& sessionId) {
 std::string LlamaClient::generateRaw(const std::string& prompt,
                                     const std::string& systemPrompt,
                                     const std::string& role) {
-  // NO ROLE ✓ — the general chat pool ✓ (the compaction summarizer rides it
-  // ✓ — the call is on a user's critical path ✓ and must never be refused
-  // because a role pool is unconfigured ✓).
+  // NO ROLE — the general chat pool: the compaction summarizer rides it and
+  // must never be refused because a role pool is unconfigured.
   if (role.empty()) {
     Logger::log("[raw-call] role=general pool=chat", Logger::INFO,
                 "llama_client");
     return doRawGenerate(prompt, systemPrompt, nullptr);
   }
 
-  // THE ROLE-DISPATCHED POOL ✓ (2026-11-18 ✓ — the live distiller ✓): the
-  // providers RESERVED for this role ✓ (the bot's clients.json shape ✓).
-  // The snapshot is taken under mutex_ ✓ (the config can be reloaded while
-  // the background capture thread runs ✓).
+  // THE ROLE-DISPATCHED POOL: the providers RESERVED for this role. The
+  // snapshot is taken under mutex_ (the config can be reloaded while the
+  // background capture thread runs).
   std::vector<Provider> pool;
   {
     std::lock_guard<std::mutex> lk(mutex_);
     pool = nexus::roleProviderPool(config_.providers, role);
   }
   if (pool.empty()) {
-    // HONEST ERROR ✓ — the call never silently borrows the chat rotation ✓
-    // (a thinking model would burn the raw-call budget and time out ✓ —
-    // the live failure ✓).
+    // HONEST ERROR — the call never silently borrows the chat rotation.
     Logger::log("[raw-call] role=" + role +
                     " — NO provider is configured for that role (the call is "
                     "refused; add a provider block with \"role\": \"" + role +
@@ -1429,10 +1209,8 @@ std::string LlamaClient::generateRaw(const std::string& prompt,
                 Logger::WARN, "llama_client");
     return "Error: no provider configured for role '" + role + "'";
   }
-  // THE CALL'S SHAPE, OBSERVABLE ✓ (the operator's ask ✓): which endpoint
-  // answers the role ✓, which model ✓, and whether thinking is off ✓ (the
-  // distiller's contract ✓ — the JSON array must not be polluted by
-  // chain-of-thought ✓).
+  // THE CALL'S SHAPE, OBSERVABLE: which endpoint answers the role, which
+  // model, and whether thinking is off.
   const Provider& first = pool.front();
   Logger::log("[raw-call] role=" + role + " providers=" +
                   std::to_string(pool.size()) + " first=" +
@@ -1440,8 +1218,7 @@ std::string LlamaClient::generateRaw(const std::string& prompt,
                   " model=" + first.model + " thinking=" +
                   (first.disableThinking ? "off" : "on"),
               Logger::INFO, "llama_client");
-  // The role's OWN rotator ✓ — the chat rotation stays untouched ✓ (the
-  // bot's contract ✓).
+  // The role's OWN rotator — the chat rotation stays untouched.
   ApiKeyRotator roleRotator(std::move(pool));
   return doRawGenerate(prompt, systemPrompt, &roleRotator);
 }
@@ -1459,9 +1236,8 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
   std::string summary;
   try {
     // Plain-prose summary via the main provider pool (no response_format, no
-    // role filtering). A summary must be prose; callers reject JSON-looking
-    // summaries below. prevSummary non-empty = the consolidating update
-    // (Task 3): ONE consolidated checkpoint replaces the stack.
+    // role filtering). prevSummary non-empty = the consolidating update: ONE
+    // consolidated checkpoint replaces the stack.
     summary = generateRaw(nexus::buildCompactionPrompt(cmsgs, prevSummary));
   } catch (...) {
     Logger::log("Context compaction: summarizer call threw; the caller "
@@ -1469,8 +1245,8 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
                 Logger::WARN, "llama_client");
     return "";
   }
-  // Strip the strict-envelope habit some models carry: a summary that came
-  // back as JSON or empty is treated as failure (graceful degradation).
+  // Strip the strict-envelope habit some models carry: a JSON-looking or
+  // empty summary is treated as failure (graceful degradation).
   if (!summary.empty()) {
     std::string trimmed;
     for (char ch : summary) {
@@ -1490,25 +1266,17 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
 }
 
 // One-shot raw LLM call over the main provider pool. No conversation history,
-// no tool-call loop, no response_format, no envelope post-processing. Just
-// system + user -> raw response body. Bypasses the session-id guard from
-// generate() (compaction has no single ongoing turn), so we don't take the
-// early-return that generate()'s `currentSessionId_.empty()` check would fire.
+// no tool-call loop, no response_format, no envelope post-processing.
 std::string LlamaClient::doRawGenerate(const std::string& prompt,
                                        const std::string& systemPrompt,
                                        const ApiKeyRotator* altRotator) {
   CURL* curl = curl_easy_init();
   if (!curl) return "Error: curl init failed";
 
-  // THE CALLER'S SYSTEM PROMPT ✓ (2026-11-18 ✓ — the live run ✓). The
-  // default is the compaction's neutral summarization prompt ✓ (the
-  // compaction prompt embeds the expected plain-prose output ✓; this short
-  // message pins "summarize, no extra commentary" ✓) — but a caller with a
-  // DIFFERENT contract ✓ (the memory distiller ✓ — its JSON array ✓) must
-  // pass its own ✓: the system prompt outranks the user message ✓, so the
-  // shared default made the distiller answer with prose ✓ and the schema
-  // gate dropped the span ✓ (the live NIM run ✓ — a false green against the
-  // fake server ✓, which ignores the system prompt ✓).
+  // THE CALLER'S SYSTEM PROMPT. The default is the compaction's neutral
+  // summarization prompt, but a caller with a DIFFERENT contract (the memory
+  // distiller — its JSON array) must pass its own: the system prompt outranks
+  // the user message.
   const std::string kRawSystem =
       systemPrompt.empty()
           ? std::string(
@@ -1533,9 +1301,8 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
   curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);  // explicit: curl default
 
   // No response_format: a summary is prose. Ship an empty format block so
-  // buildRequestBody omits response_format entirely.
-  // `altRotator` — the role-dispatched pool ✓ (the distiller's ✓); null =
-  // the general chat pool ✓.
+  // buildRequestBody omits response_format entirely. `altRotator` = the
+  // role-dispatched pool; null = the general chat pool.
   auto result = performWithRotation(curl, messages,
                                     Json::Value{},       // tools
                                     Json::Value{},       // no response_format
@@ -1544,16 +1311,10 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
                                     altRotator);
   curl_easy_cleanup(curl);
 
-  // Unwrap the OpenAI/NIM chat-completion envelope: {"id":...,"choices":
-  // [{"message":{"content":"<actual model output>"}}]}. Return the content.
-  //
-  // Failures (non-200, empty choices, missing content key, or JSON parse
-  // error) propagate as an empty string so a transient transport hiccup
-  // silently degrades to the plain sliding window (no failed turn).
-  //
-  // INFO diagnostics at each silent-return site (added 2026-07-29): five
-  // sites below can return empty; we log on each so the operator can pin
-  // the failing layer. No behavior change.
+// Unwrap the OpenAI/NIM chat-completion envelope and return the content.
+// Failures (non-200, empty choices, missing content, JSON parse error)
+// propagate as an empty string so a transient hiccup degrades to the plain
+// sliding window (no failed turn).
   auto bodyPreview = [](const std::string& body) {
     return body.size() > 200 ? body.substr(0, 200) + "..." : body;
   };
@@ -1594,37 +1355,22 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
 }
 
 // ============================================================================
-// processAsyncBatch — libcurl-multi dispatch loop (spec §2.3, §3, §8 Step 4)
+// processAsyncBatch — libcurl-multi dispatch loop
 // ============================================================================
 //
-// Replaces the single-threaded generate() loop with a
-// curl_multi_perform-driven dispatch loop. The inference thread reads
-// PromptRequests off the mailbox, builds an InflightRequest for each
-// (system-prompt construction + first HTTP round preparation), and
-// drives libcurl's internal poll to overlap in-flight HTTP transfers across
-// the requests that fit under kMaxInflight.
+// The inference thread reads PromptRequests off the mailbox, builds an
+// InflightRequest for each, and drives libcurl's internal poll to overlap
+// in-flight HTTP transfers under kMaxInflight. A prompt's tool-call
+// iterations stay sequential inside stepInflight's continuation — one
+// prompt's rounds MUST NOT overlap.
 //
-// kMaxInflight=1 routing (Step 4): exactly one PromptRequest is in the multi
-// at a time. The OUTER HTTP transfer of that request goes through the multi
-// handle; subsequent tool-call iterations stay serialized per-request inside
-// stepInflight's continuation (matching spec §3.1: one prompt's tool-call
-// iterations MUST stay sequential). Behaviour is equivalent to today's
-// synchronous generate(); the multi handle is the NEW PATH this step wires in
-// so Step 5's kMaxInflight raise is a one-line knob bump rather than a
-// re-architecture.
-//
-// Memory note (project_async_generate_backpressure_fix): the prior
-// per-request detached-worker attempt was REVERTED for UAF-on-stop; this
-// design adds ZERO new application threads, so stop() reaping is
-// curl_multi_cleanup + curl_easy_cleanup for any in-flight handle — no
-// std::thread join needed because no thread was spawned.
+// ZERO new application threads: stop() reaping is curl_multi_cleanup +
+// curl_easy_cleanup — no std::thread join, because no thread was spawned.
 
-// Per-request appdata stall computation: the deadline is the ms remaining
-// until the OLDEST live streaming request exceeds its silence budget
-// (SseState::stall, from Provider::stallTimeoutS — 60s by default, raised
-// for slow-TTFB reasoning endpoints) without visible data. 0 = no live
-// stream. REQUEST-SCOPED — a child request on this worker can no longer
-// disarm or refresh the parent's watch.
+// Per-request appdata stall computation: the ms remaining until the OLDEST
+// live streaming request exceeds its silence budget (SseState::stall).
+// 0 = no live stream. REQUEST-SCOPED — a child request cannot disarm or
+// refresh the parent's watch.
 namespace {
 // InflightPhase is a nested LlamaClient type — alias it for the helper.
 using IP = LlamaClient::InflightPhase;
@@ -1651,9 +1397,7 @@ LlamaClient::InflightRequest::InflightRequest(InflightRequest&&) noexcept
 LlamaClient::~LlamaClient() {
   // External-drive cleanup (P3): in-flight requests must be detached and
   // freed BEFORE the multi dies (libcurl requires removing easies first;
-  // a cancel mid-wave destroys clients with live turns — review I4: the
-  // easy handles, their header slists, and any multi membership leak
-  // otherwise).
+  // the easy handles, their header slists, and any multi membership leak).
   if (externalMulti_) {
     for (auto& r : inflight_) {
       if (r.easy) {
@@ -1675,15 +1419,9 @@ LlamaClient::~LlamaClient() {
 void LlamaClient::pumpCore(CURLM* multi, const ReplySink& replySink,
                             const TurnSink& turnSink) {
 // 3. Kick off any requests still at BuildingBody. stepInflight for a
-// BuildingBody request does the first buildAndStartAttempt + transitions
-// to InflightHTTP (returning true so we curl_multi_add_handle here). It
-// can also reach Done immediately (e.g. curl_easy_init failed inside
-// stepInflight, or perRequestRotator couldn't be instantiated) in which
-// case we emit + cleanup here.
-//
-// We walk this every outer iteration because the drain loop above can add
-// 0..kMaxInflight new BuildingBody requests per cycle; without this kick
-// path they'd never see their first HTTP flight fire.
+// BuildingBody request does the first buildAndStartAttempt + transitions to
+// InflightHTTP (returning true so we curl_multi_add_handle here). It can also
+// reach Done immediately, in which case we emit + cleanup here.
 for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
   if (it->phase != InflightPhase::BuildingBody) { ++it; continue; }
   bool reAdd = false;
@@ -1711,12 +1449,9 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
       emitReplyAndLog(*it, replySink);
     } catch (const std::exception& e) {
       // emitReplyAndLog points the reply-sink emit + ctxManager row-write
-      // tail; a length_error or bad_alloc there MUST NOT take the
-      // inference thread down. We log the offender + skip the emit/db tail
-      // for this one request (the response is already computed on
-      // it->finalContent; the operator will see a partial or no reply for
-      // this single turn, but the thread keeps serving other inflight_
-      // requests).
+      // tail; a length_error or bad_alloc there MUST NOT take the inference
+      // thread down. We log the offender + skip the emit/db tail for this one
+      // request.
       Logger::log(std::string("[dispatch] BuildingBody emitReplyAndLog threw: ")
                   + e.what() + " session=" + it->sessionIdSnap,
                   Logger::ERROR, "llama_client");
@@ -1732,22 +1467,18 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
   }
 }
 
-// 3.5 Drive the multi: the wait returned because fds moved (or a
-// deadline fired) — curl_multi_perform progresses every live transfer
-// and queues completion messages for block 4. Without this the request
-// sits unsent in the multi (the 2026-09-25 missing-perform hang).
+// 3.5 Drive the multi: the wait returned because fds moved (or a deadline
+// fired) — curl_multi_perform progresses every live transfer and queues
+// completion messages for block 4.
 {
   int stillRunning = 0;
   curl_multi_perform(multi, &stillRunning);
 }
 
 // 4. Pull completions. Each CURLMSG_DONE drives one stepInflight call for
-// the request bound to that easy handle. stepInflight's return value
-// tells the loop whether to re-add the easy handle (a new HTTP attempt:
-// InflightHTTP, AwaitingRetryBackoff elapsed, or a tool-loop iteration
-// re-arming with tool results) or to keep it parked (AwaitingRetryBackoff
-// not yet elapsed — the backoff timer drives this in step 5 below). Done
-// requests emit + cleanup here.
+// the request bound to that easy handle. stepInflight's return value tells
+// the loop whether to re-add the easy handle or to keep it parked (a
+// backoff timer drives the parked case). Done requests emit + cleanup here.
 CURLMsg* msg = nullptr;
 int msgsLeft = 0;
 while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
@@ -1786,18 +1517,15 @@ while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
       if (it->external) externalResult_ = it->finalContent;
       emitReplyAndLog(*it, replySink);
     } catch (const std::exception& e) {
-      // See BuildingBody-emit catch above: emitReplyAndLog's reply-sink
-      // emit + ctxManager row-write tail can throw (string length_error
-      // during envelope concat, or db-write bad_alloc). Localize the
-      // damage: log + skip just this request's reply tail.
+      // See BuildingBody-emit catch above: emitReplyAndLog's tail can throw.
+      // Localize the damage: log + skip just this request's reply tail.
       Logger::log(std::string("[dispatch] completion-pull emitReplyAndLog threw: ")
                   + e.what() + " session=" + it->sessionIdSnap +
                   " httpCode=" + std::to_string(it->lastHttpCode),
                   Logger::ERROR, "llama_client");
     }
     // Free the post-I/O header list and reset the easy handle's HTTPHEADER
-    // binding so no stale pointer survives into a future attempt (since
-    // the easy is cleaned up here, this is purely hygiene).
+    // binding so no stale pointer survives into a future attempt.
     if (it->attemptHeaders) {
       curl_slist_free_all(it->attemptHeaders);
       it->attemptHeaders = nullptr;
@@ -1813,25 +1541,19 @@ while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
 }
 
 // 5. Re-arm retry-backoff timers that have elapsed. stepInflight's
-// AwaitingRetryBackoff→BuildingBody transition (when the per-request
-// perRequestRotator says "pool-wide cooldown elapsed") re-runs
-// buildAndStartAttempt + sets phase to InflightHTTP. We own the multi
-// re-add here.
+// AwaitingRetryBackoff→BuildingBody transition re-runs buildAndStartAttempt
+// + sets phase to InflightHTTP. We own the multi re-add here.
 auto now = std::chrono::steady_clock::now();
 // Iterator loop (not range-for) so the catch paths below can ERASE the
-// request on Done. The old code `continue`d with a Done entry still in
-// inflight_: nothing ever matched it again (BuildingBody kick skips it,
-// completion-pull needs a live easy, this block skips Done), so inflight_
-// never emptied and the wait-selection above fell into the 10ms poll
-// fallback forever — a permanent ~100Hz spin (~5% idle CPU after any
-// backoff-path throw).
+// request on Done. A Done entry left in inflight_ never matches again, so
+// inflight_ would never empty and the wait would fall into the poll
+// fallback forever — a permanent spin.
 for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
   auto& r = *it;
   if (r.phase == InflightPhase::AwaitingRetryBackoff &&
       r.retryReadyAt <= now) {
-    // stepInflight from AwaitingRetryBackoff rotates to the next provider
-    // + rebuilds the attempt body + transitions to InflightHTTP, returning
-    // true to indicate the easy should be re-added to multi.
+    // stepInflight from AwaitingRetryBackoff rotates to the next provider +
+    // rebuilds the attempt body + transitions to InflightHTTP.
     bool reAdd = false;
     try {
       reAdd = stepInflight(r);
@@ -1895,13 +1617,9 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
 }
 
 // 5.5 Drive the multi before sleeping, then DRAIN completions: handles
-// added/re-armed this iteration start connecting immediately, so the
-// wait blocks on REAL fd activity — and a transfer that already FAILED
-// (dead-port connect refused in milliseconds) must not sit unread in
-// curl's queue through the whole wait (the dead-pool E2E, 2026-09-28:
-// each rotation silently waited out the 60s appdata budget because
-// block 4 only drains after the 3.5 perform). NEVER enter the wait
-// with unprocessed completions.
+// added/re-armed this iteration start connecting immediately, and a transfer
+// that already FAILED must not sit unread in curl's queue through the whole
+// wait. NEVER enter the wait with unprocessed completions.
 {
   int stillRunning = 0;
   curl_multi_perform(multi, &stillRunning);
@@ -1953,9 +1671,8 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
 void LlamaClient::handleAppdataExpiry(CURLM* multi,
                                      const ReplySink& replySink,
                                      const TurnSink& turnSink) {
-// 0.5 Appdata-stall expiry (the 08:20 kimi-k3 case): the wait budgeted
-// the deadline; on expiry the stalled streaming request takes the SAME
-// rotate-once/honest-error chain as the curl LOW_SPEED zombie guard —
+// 0.5 Appdata-stall expiry: on expiry the stalled streaming request takes the
+// SAME rotate-once/honest-error chain as the curl LOW_SPEED zombie guard —
 // the watchdog exists because keepalives defeat that guard.
 if (appdataStallDeadlineMs(inflight_) <= 1) {
   for (auto reqIt = inflight_.begin(); reqIt != inflight_.end(); ++reqIt) {
@@ -1971,10 +1688,9 @@ if (appdataStallDeadlineMs(inflight_) <= 1) {
                     std::to_string(r.reqId) + " no visible data for " +
                     std::to_string(budget / 1000) + "s) — rotating",
                 Logger::WARN, "llama_client");
-    // Operator rule (2026-09-28): walk ALL providers before erroring —
-    // each silent budget advances to the next one; the honest envelope
-    // comes only when the rotator has exhausted the pool. A stalled
-    // provider is not a verdict on the pool.
+    // Operator rule: walk ALL providers before erroring — each silent budget
+    // advances to the next one; the honest envelope comes only when the
+    // rotator has exhausted the pool.
     ++r.sseZombieRotations;
     const bool tryNext = r.perRequestRotator->onRateLimited(std::nullopt);
     if (tryNext) {
@@ -1986,11 +1702,9 @@ if (appdataStallDeadlineMs(inflight_) <= 1) {
       break;
     }
     // Pool exhausted: honest envelope, never a truncated reply-as-success.
-    // DRAIN INLINE (2026-09-28, the 23-minute hang): a request killed
-    // OUTSIDE the completion-pull never generates a CURLMSG_DONE, so a
-    // bare phase=Done parks it in `inflight_` forever — no appdata
-    // deadline, no wait wake, the UI spins until the 1h safety cap.
-    // Emit + cleanup + erase here, mirroring the pre-wait drain.
+    // DRAIN INLINE: a request killed OUTSIDE the completion-pull never
+    // generates a CURLMSG_DONE, so a bare phase=Done parks it in `inflight_`
+    // forever. Emit + cleanup + erase here, mirroring the pre-wait drain.
     curl_multi_remove_handle(multi, r.easy);
     r.phase = InflightPhase::Done;
     r.finalContent = nexus::envelopeOf(
@@ -2021,10 +1735,9 @@ void LlamaClient::enqueueRequestImpl(PromptRequest& req, CURLM* multi,
                                        const TurnSink& turnSink,
                                        bool external) {
 
-  // Control messages (kind=Control) are control-plane verbs — route them
-  // to the caller's ControlSink in mailbox order (synchronous, in-line;
-  // they never become inflight_ HTTP turns). Prompts proceed to the
-  // turn admission below.
+  // Control messages (kind=Control) are control-plane verbs — route them to
+  // the caller's ControlSink in mailbox order; they never become inflight_
+  // HTTP turns. Prompts proceed to the turn admission below.
   if (req.kind == PromptRequest::Kind::Control) {
     if (controlSink) {
       controlSink(req.prompt);
@@ -2038,11 +1751,10 @@ void LlamaClient::enqueueRequestImpl(PromptRequest& req, CURLM* multi,
   if (req.prompt.empty()) return;
 
   // === Per-request setup is wrapped in try/catch ========================
-  // Prompt assembly below runs at enqueue time (spec §3.7). A length_error
-  // or bad_alloc from any of it MUST NOT take the inference thread down —
-  // we drop just THIS PromptRequest and let the next enqueue re-enter with
-  // a clean slate. The easy handle is allocated before the try and freed
-  // on the throw path; on the no-throw path ownership moves into ireq.
+  // Prompt assembly runs at enqueue time. A length_error or bad_alloc from
+  // any of it MUST NOT take the inference thread down — we drop just THIS
+  // PromptRequest. The easy handle is allocated before the try and freed on
+  // the throw path; on the no-throw path ownership moves into ireq.
   CURL* rawEasy = curl_easy_init();
   if (!rawEasy) {
     Logger::log("processAsyncBatch: curl_easy_init failed; dropping req",
@@ -2050,17 +1762,12 @@ void LlamaClient::enqueueRequestImpl(PromptRequest& req, CURLM* multi,
     return;
   }
   try {
-    // Per-request setup mirroring the synchronous generate() inline work.
+    // Per-request setup mirroring the synchronous path's inline work.
     //
-    // === Step 5 SNAPSHOT, NOT SETTER ========================================
-    // The synchronous path mutated `this` (currentSessionId_,
-    // currentUser_) before each generate() call so the LLM call could read them
-    // off the LlamaClient globals. Under N=4 concurrency a request B's setters
-    // firing between request A's setup and A's HTTP flight would clobber A's
-    // perspective. Instead we snapshot everything the coroutine needs onto
-    // `ireq.*Snap` and the coroutine reads ONLY off `req.*Snap`. The LlamaClient
-    // globals stay untouched mid-flight; setter calls from the caller's admin
-    // command path land on the next dispatch cycle, never on a mid-flight req.
+    // === SNAPSHOT, NOT SETTER ============================================
+    // Under N=4 concurrency a request B's setters firing between request A's
+    // setup and A's HTTP flight would clobber A's perspective. Instead we
+    // snapshot everything onto `ireq.*Snap` and read ONLY off `req.*Snap`.
     InflightRequest ireq;
     ireq.reqId = sNextReqId.fetch_add(1, std::memory_order_relaxed);
     ireq.sessionIdSnap = currentSessionId_;
@@ -2070,23 +1777,20 @@ void LlamaClient::enqueueRequestImpl(PromptRequest& req, CURLM* multi,
     ireq.multi = multi;
 
     // === Freeze the mutable config snapshot under mutex_ ==================
-    // Same snapshot generate() takes (llama_client.cpp:911-924) — concurrent
-    // admin setters can't race with our reads; the lock is released
-    // immediately, never held across curl multi work.
+    // Concurrent admin setters can't race with our reads; the lock is
+    // released immediately, never held across curl multi work.
     {
       std::lock_guard<std::mutex> lock(mutex_);
       ireq.cfgSnap = config_;
       ireq.systemPromptSnap = systemPrompt_;
       ireq.responseFormatSnap = responseFormat_;
       // StreamSink snapshot: the SseState's sink pointer must survive the
-      // whole turn, so it's frozen onto the request (like cfgSnap) rather
-      // than reading this->streamSink_ at delta-arrival time.
+      // whole turn, so it's frozen onto the request.
       ireq.streamSinkSnap = streamSink_;
     }
 
-    // A prompt turn carries the user's text AS-IS (the qt-irc-test
-    // "User: <nick>" envelope sidebar was IRC-specific; the model should
-    // see the operator's raw text in this role).
+    // A prompt turn carries the user's text AS-IS — the model should see the
+    // operator's raw text in this role.
     ireq.fullPrompt = req.prompt;
 
     ireq.phase = InflightPhase::BuildingBody;
@@ -2097,20 +1801,15 @@ void LlamaClient::enqueueRequestImpl(PromptRequest& req, CURLM* multi,
                     std::to_string(inflight_.size()),
                 Logger::DEBUG, "llama_client");
     if (turnSink) turnSink(true);  // turn admitted → UI busy
-    // CRITICAL: a fresh turn must CLEAR any latched operator cancel —
-    // generate() does this at entry (resetCancel()), but the async
-    // admission path never did, so one Esc permanently poisoned the
-    // progress callback: every subsequent request aborted at its first
-    // progress tick with "CURL error: request failed". The steer-abort
-    // latch is cleared here too (paired guard to steer()'s live-flight
-    // check).
+    // CRITICAL: a fresh turn must CLEAR any latched operator cancel — the
+    // async admission path never did, so one Esc permanently poisoned the
+    // progress callback and every subsequent request aborted at its first
+    // progress tick. The steer-abort latch is cleared here too.
     resetCancel();
 
-    // Step 5: the request is now in `inflight_` at phase BuildingBody. The
-    // completion-pull loop below calls stepInflight for it on the very next
-    // iteration, which fires buildAndStartAttempt + curl_multi_add_handle
-    // and transitions to InflightHTTP. The synchronous-continuation seam
-    // from Step 4 is gone — multi is the only HTTP dispatcher now.
+    // The request is now in `inflight_` at phase BuildingBody. The
+    // completion-pull loop calls stepInflight for it on the very next
+    // iteration, which fires buildAndStartAttempt + curl_multi_add_handle.
   } catch (const std::bad_alloc& e) {
     Logger::log(std::string("[drain] per-request setup threw bad_alloc: ")
                 + e.what() + " — dropping this one PromptRequest, thread continues",
@@ -2134,22 +1833,18 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
                                     ControlSink controlSink,
                                     TurnSink turnSink) {
   // Spec §8 Step 7: 0 → default of 4. Operators may bump or shrink the cap
-  // via the call site (a future LlamaConfig knob can route through here).
+  // via the call site.
   if (kMaxInflight == 0) kMaxInflight = 4;
 
-  // Monotonic per-process request ID source. Lives for the lifetime of
-  // processAsyncBatch (which is the entire inference-thread lifetime).
-  // Assigning to ireq.reqId at drain time gives every
-  // InflightRequest a stable identifier the dispatch-loop and stepInflight
-  // error paths can print so the operator can correlate multi-line logs
-  // (drain → BuildingBody kick → InflightHTTP error → InflightRetryBackoff
-  // → Done) to a single request under kMaxInflight=4 concurrency.
+  // Monotonic per-process request ID source. Assigning to ireq.reqId at drain
+  // time gives every InflightRequest a stable identifier the dispatch-loop
+  // and stepInflight error paths can print so the operator can correlate
+  // multi-line logs to a single request.
 
   CURLM* multi = curl_multi_init();
 
   // === Entry: capture the reply emit hook once before the dispatch loop
-  // starts running. Subsequent setter calls can't race with a mid-flight
-  // request — this local copy is immutable for the lifetime of the loop.
+  // starts running — this local copy is immutable for the loop's lifetime.
   ReplySink replySink;
   JobPumpHook jobPump;
   JobFdsHook jobFdsHook;
@@ -2168,41 +1863,23 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
     subagentDeadlineHook = subagentDeadlineHook_;
   }
 
-  // Container is std::list<InflightRequest>. List chosen because the
-  // InflightRequest holds curl-bound pointers into its OWN std::string
-  // members: CURLOPT_WRITEDATA=&req.responseBody, CURLOPT_HEADERDATA=
-  // &req.retryAfterThisAttempt, CURLOPT_POSTFIELDS=req.requestBody.c_str(),
-  // CURLOPT_HTTPHEADER=req.attemptHeaders (a curl_slist*). Under
-  // kMaxInflight=4 a second PromptRequest may drain WHILE a first is mid-
-  // HTTP-flight — if the backing store were a std::vector, the push_back
-  // could reallocate + move every existing InflightRequest. The std::string
-  // moves preserve heap buffers (libstdc++ steals them) but the curl
-  // WRITEDATA/HEADERDATA pointers are bound to the std::string OBJECT'S
-  // ADDRESS (not its buffer), so the move leaves curl writing into the
-  // old, now-freed object memory → SEGV. List nodes have STABLE addresses:
-  // push_back never moves existing elements, erase never shifts surviving
-  // ones, and the curl-bound pointers stay valid across the entire HTTP
-  // flight. The header comment at InflightRequest::perRequestRotator
-  // (llama_client.h:~L359) prescribed std::list specifically for this —
-  // it was relaxing to std::vector in the Step 5 push that introduced the
-  // SEGV-under-concurrency bug.
-  // P3: the inflight list is instance state now (shared with the
-  // external-drive path). Cleared here for parity with the old call-local
-  // list: a fresh processAsyncBatch call starts empty (residue can only
-  // exist after a stopped loop).
+  // Container is std::list<InflightRequest>: the request holds curl-bound
+  // pointers into its OWN std::string members (CURLOPT_WRITEDATA=
+  // &req.responseBody, CURLOPT_POSTFIELDS=req.requestBody.c_str(), …). A
+  // std::vector reallocation would move every existing request — libstdc++
+  // steals the string's heap buffer, but the curl pointers stay bound to the
+  // OBJECT's address, so curl would write into freed memory. List nodes have
+  // STABLE addresses.
   inflight_.clear();
   std::list<InflightRequest>& inflight = inflight_;
   // [wait] diagnostic state: the gate in block 6 emits on live-stream
   // transitions, not every return (per-return logging flooded ~25/sec).
   bool prevLiveStream = false;
   while (running.load()) {
-    // 0. Background jobs (plans/2026-09-22 #5): pump live pipes/rings and
-    // settle finished jobs at the top of EVERY iteration — busy turns
-    // cycle through curl_multi_poll anyway (~20x/s), and the idle path
-    // 0. Post-wake job maintenance: drain live pipes, reap, settle. Runs
-    // after EVERY wait return — job-pipe readability is a first-class wake
-    // event in the single wait below, so there is NO pump cadence and NO
-    // polling: an idle job costs zero wakeups.
+    // 0. Background jobs: pump live pipes/rings and settle finished jobs at
+    // the top of EVERY iteration. Post-wake job maintenance drains live
+    // pipes, reaps and settles — job-pipe readability is a first-class wake
+    // event in the single wait, so an idle job costs zero wakeups.
     if (jobPump) jobPump();
     if (subagentPump) subagentPump();  // background children (Task 2)
 
@@ -2210,38 +1887,24 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
     handleAppdataExpiry(multi, replySink, turnSink);
     // 1. Drain mailbox while we have headroom under kMaxInflight.
     //
-    // Idle path: when NOTHING is in flight, block on the mailbox condvar via
+    // When NOTHING is in flight, block on the mailbox condvar via
     // concurrency::receive() so the worker sleeps until a real PromptRequest
-    // lands — zero CPU while idle (the old receiveTimeout(0) poll + 50ms
-    // curl_multi_poll spun the loop ~20x/sec because curl_multi_poll returns
-    // immediately when there are no transfers). Blocking receive() is SAFE
-    // only here, when inflight is empty: there is no outstanding HTTP whose
-    // socket completion we must service, so we may sleep on the mailbox
-    // without risk of starving a mid-flight transfer.
-    //
-    // Busy path: once a request is in flight we must drive curl_multi_poll
-    // to service socket fd activity, so the drain uses a short non-blocking
-    // receiveTimeout(0) poll and the multi-poll (below) owns the wait.
-    // enqueueRequest performs the per-request setup (config snapshot, easy
-    // handle alloc, push a BuildingBody InflightRequest). It is shared by BOTH
-    // the drain loop below AND the park sites further down: the park's
-    // receiveTimeout POPS the front mailbox message on wake
-    // (messagequeue.hpp:505-506), so a prompt that arrives mid-park MUST be
-    // enqueued here — silently discarding it was the request-loss bug where a
-    // prompt submitted during a 429/5xx backoff vanished without a reply.
+    // lands — zero CPU while idle. Blocking receive() is SAFE only here:
+    // there is no outstanding HTTP whose socket completion we must service.
+    // Once a request is in flight we must drive curl_multi_poll to service
+    // socket fd activity, so the drain uses a short non-blocking
+    // receiveTimeout(0) poll and the multi-poll owns the wait. enqueueRequest
+    // (shared by the drain loop AND the park sites) performs the per-request
+    // setup: the park's receiveTimeout POPS the front mailbox message on
+    // wake, so a prompt arriving mid-park MUST land here.
     auto enqueueRequest = [&](PromptRequest& req) {
       enqueueRequestImpl(req, multi, controlSink, turnSink, /*external=*/false);
     };
 
-    // 1. Admission is CONSUME-ONLY — and the doorbell is eaten ONLY when
-    // we can actually pop: the byte posted by send() is the wake event in
-    // the wait below. Draining it while a message sits queued behind a
-    // FULL inflight window is a lost wakeup (live 2026-10-02: a
-    // mid-turn self_prompt enqueued while iter-1 streamed waited 3m44s
-    // after turn close for an unrelated wake). Leaving the byte set when
-    // we have no capacity makes the post-completion pass wake immediately
-    // and pop. Zero polling — no timed receive anywhere (2026-09-24: the
-    // receiveTimeout(0)/150ms-park loop was the idle-CPU spin).
+    // 1. Admission is CONSUME-ONLY — and the doorbell is eaten ONLY when we
+    // can actually pop: the byte posted by send() is the wake event in the
+    // wait below. Draining it while a message sits queued behind a FULL
+    // inflight window is a lost wakeup.
     if (inflight.size() < kMaxInflight) {
       concurrency::MessageQueue::drainCurrentEvent();
       while (inflight.size() < kMaxInflight) {
@@ -2253,16 +1916,11 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
 
     pumpCore(multi, replySink, turnSink);
     // 6. THE single blocking wait — the ONLY place this thread ever parks.
-    // Wake sources, all fd- or deadline-driven (zero polling):
-    //   * mailbox doorbell (eventfd; send() posts a byte after enqueue)
-    //   * curl sockets via `multi` (live HTTP transfers)
-    //   * live background-job pipes (registered as CURL_WAIT_POLLIN so job
-    //     output/EOF wakes us the instant bytes land — no pump cadence)
-    //   * a real deadline, when one exists: the earliest retry-backoff
-    //     retryReadyAt or a staged-kill grace expiry (jobDeadlineHook).
-    //     The deadline IS the event — it fires once, the loop acts on it.
-    // With no live events and no deadline the wait is effectively
-    // unbounded (1h safety cap); idle CPU is zero.
+    // Wake sources, all fd- or deadline-driven (zero polling): the mailbox
+    // doorbell (eventfd; send() posts a byte after enqueue), curl sockets via
+    // `multi` (live HTTP transfers), live background-job pipes (registered as
+    // CURL_WAIT_POLLIN), and a real deadline when one exists: the earliest
+    // retry-backoff retryReadyAt or a staged-kill grace expiry.
     {
       std::vector<curl_waitfd> extra;
       extra.reserve(18);
@@ -2317,13 +1975,10 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::steady_clock::now() - waitStart)
               .count();
-      // Stall diagnostics (2026-09-28, the 24-minute tomb): GATED to state
-      // changes (2026-09-28 evening, handoff #13) — the unconditional
+      // Stall diagnostics: GATED to state changes — the unconditional
       // per-return form flooded the log at ~25 lines/sec during healthy
-      // streaming (every curl fd wake is a wait return). Emits when a live
-      // stream APPEARS, and when a wait consumes its FULL budget (nothing
-      // woke it — the true stall signature, and the one case this line
-      // exists to prove reached the wait).
+      // streaming. Emits when a live stream APPEARS, and when a wait
+      // consumes its FULL budget (the true stall signature).
       bool liveStream = false;
       for (const auto& r : inflight)
         if (r.phase == InflightPhase::InflightHTTP && r.streamRequest)
@@ -2356,11 +2011,10 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
               Logger::INFO, "llama_client");
 }
 
-// The typed session log's writer (Phase 2, 2026-11-12). The payload's
-// surfaceOp goes FIRST for the surface events (the fold reads it with a
-// scanner that takes the first match).
-// The event payload's JSON (compact, no indentation — the log's rows are
-// read back and folded, not displayed).
+// The typed session log's writer. The payload's surfaceOp goes FIRST for the
+// surface events (the fold reads it with a scanner that takes the first
+// match). The event payload's JSON is compact — the log's rows are read back
+// and folded, not displayed.
 static std::string writeEventJson(const Json::Value& v) {
   Json::StreamWriterBuilder w;
   w["indentation"] = "";
@@ -2383,10 +2037,8 @@ long long LlamaClient::appendEvent(const std::string& sessionId,
   return ctxManager_->appendEvent(sessionId, type, dataJson);
 }
 
-// The message's text for the estimator AND the summarizer: the content
-// plus the tool calls — the assistant's calls ARE part of what the model
-// said ✓ (the native pairing ✓; without them the estimate missed 8 KB per
-// round and the span came out empty ✓).
+// The message's text for the estimator AND the summarizer: the content plus
+// the tool calls — the assistant's calls ARE part of what the model said.
 static std::string messageText(const nexus::ProjectedMessage& m) {
   std::string text = m.content;
   if (!m.toolCalls.empty()) text += "\n" + m.toolCalls;
@@ -2400,9 +2052,8 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   if (window <= 0) return false;  // the window never resolved — ship as is
   const long long reserved = config_.reservedContextTokens;
 
-  // THE SURFACE (Phase 3): the log's fold — the model's view IS the log
-  // now ✓. A session with no events yet (the first turn) has nothing to
-  // compact ✓.
+  // THE SURFACE: the log's fold — the model's view IS the log now. A session
+  // with no events yet has nothing to compact.
   const auto events = ctxManager_->getEvents(sessionId);
   if (events.empty()) return false;
   const auto fold = nexus::foldSession(events);
@@ -2438,8 +2089,7 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   if (view.empty()) return false;
 
   // THE OCCUPANCY: the provider's own count for the last request (the
-  // measured baseline, anchored to the last shipped event's seq ✓) + the
-  // growth since. The chars/4 estimate alone under-counts dense text ✓.
+  // measured baseline, anchored to the last shipped event's seq) + growth.
   long long occupancyFloor = -1;
   {
     cpu_probe::ScopeProbe probePlan("compaction_gate_plan");
@@ -2449,20 +2099,18 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   for (const auto& cm : view)
     total += nexus::estimateTokens(cm.content) +
              static_cast<int>(cm.role.size()) / 4 + 1;
-  // THE CALIBRATION BASIS: the provider's measured count describes the
-  // WHOLE shape, so the factor's denominator must be this raw whole-shape
-  // estimate — never the shadowed span (mixing bases inflated the factor by
-  // whole/span; the 2026-11-20 audit).
+  // THE CALIBRATION BASIS: the provider's measured count describes the WHOLE
+  // shape, so the factor's denominator must be this raw whole-shape estimate
+  // — never the shadowed span.
   const long long rawTotal = total;
   if (occupancyFloor > total) total = occupancyFloor;
   const long long ceiling = nexus::compactionCeiling(window, reserved);
-  // THE FORCED PASS (/compact ✓): the ceiling check is bypassed ✓ — the
-  // operator pays the round-trip on purpose ✓.
+  // THE FORCED PASS (/compact): the ceiling check is bypassed — the operator
+  // pays the round-trip on purpose.
   if (!force && total < ceiling) return false;  // under the ceiling — ship as is
 
-  // THE SPAN: the oldest conversation nodes, leaving the newest
-  // keepTokens worth verbatim ✓. The roles let the selector keep an
-  // assistant and its tool results on the same side of the cut ✓.
+  // THE SPAN: the oldest conversation nodes, leaving the newest keepTokens
+  // worth verbatim.
   const auto span = nexus::selectCompactionSpan(
       fold.nodes, nodeTokens, nodeRoles,
       nexus::compactionKeepTokens(window, reserved));
@@ -2492,19 +2140,16 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     m.content = cm.content;
     overflowMsgs.push_back(std::move(m));
   }
-  // THE PREVIOUS CHECKPOINT: the SURFACE carries it ✓ — the prior
-  // compaction's replacement is a surface node ✓, so the span's content
-  // already holds its text ✓ and the summarizer consolidates it ✓. The
-  // `compactions` table is a Phase-1 artifact (its covers_id names legacy
-  // row ids ✗) — reading it here would double-count the checkpoint in the
-  // baseline (the span holds it too ✓).
+  // THE PREVIOUS CHECKPOINT: the SURFACE carries it — the prior compaction's
+  // replacement is a surface node, so the span's content already holds its
+  // text and the summarizer consolidates it. The `compactions` table names
+  // legacy row ids — reading it here would double-count the checkpoint.
   const std::string prev;
   long long before = nexus::checkpointTokensEstimate(prev);
   for (const auto& cm : spanMsgs) before += nexus::estimateTokens(cm.content);
 
-  // THE MINIMUM-SUMMARIZE ECONOMY RULE (shared with the planner): a
-  // couple of short lines cost more latency than the context they free.
-  // /compact bypasses it (force), and a skipped pass spends no attempt.
+  // THE MINIMUM-SUMMARIZE ECONOMY RULE: a couple of short lines cost more
+  // latency than the context they free. /compact bypasses it (force).
   if (!nexus::summarizeWorthwhile(before, force)) {
     Logger::log("[compaction] skipped: the overflow is below the summarize "
                 "threshold (" + std::to_string(before) + " < " +
@@ -2513,9 +2158,8 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     return false;
   }
 
-  // THE ATTEMPT CAP (the review's finding): a refused or failed
-  // compaction must not cost a blocking summarizer round-trip on EVERY
-  // request of the turn ✓.
+  // THE ATTEMPT CAP: a refused or failed compaction must not cost a blocking
+  // summarizer round-trip on EVERY request of the turn.
   if (!nexus::compactionAttemptAllowed(attempts, kCompactionAttemptBudget)) {
     Logger::log("[compaction] skipped: the turn already spent its "
                 "compaction attempts (" + std::to_string(attempts) + ")",
@@ -2534,17 +2178,15 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
                 " older message(s)…"));
 
   // THE SUMMARY (an LLM call, nested in the same curl-multi batch). The
-  // span's CONTENT is summarized ✓; the consolidating update embeds the
-  // previous checkpoint ✓ (the durable table still holds it ✓).
+  // consolidating update embeds the previous checkpoint.
   std::string summary;
   {
     cpu_probe::ScopeProbe probeSumm("compaction_gate_summarize");
     summary = compactedHistorySummary(sessionId, overflowMsgs, prev);
   }
   const long long after = nexus::checkpointTokensEstimate(summary);
-  // The SHIPPED replacement carries the checkpoint framing (the preamble +
-  // the <summary> wrapper) — the fits check and the gauge below must count
-  // what actually ships, not the bare summary text.
+  // The SHIPPED replacement carries the checkpoint framing — the fits check
+  // and the gauge must count what actually ships, not the bare summary text.
   const long long replacementTokens =
       nexus::estimateTokens(nexus::checkpointMessage(summary));
 
@@ -2561,10 +2203,9 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     return false;
   }
 
-  // THE COMPACTED SHAPE MUST FIT UNDER THE CEILING (the 2026-11-20
-  // audit): a summary smaller than its span can still be too big beside
-  // the verbatim tail. `compactedShapeFits` was dead code — this is its
-  // production call. Refuse the pass and keep the previous shape.
+  // THE COMPACTED SHAPE MUST FIT UNDER THE CEILING: a summary smaller than
+  // its span can still be too big beside the verbatim tail. Refuse the pass
+  // and keep the previous shape.
   const long long startSeq = span.front().seq;
   const long long endSeq = span.back().seq;
   long long tailTokens = 0;
@@ -2585,10 +2226,9 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     return false;
   }
 
-  // THE COMMIT (Phase 3): the bracket + the REPLACEMENT. The replacement
-  // is a user/message carrying the framed checkpoint and the range it
-  // shadows ✓ — the fold splices that range out of the surface and the
-  // log keeps the shadowed rows forever ✓.
+  // THE COMMIT: the bracket + the REPLACEMENT. The replacement is a
+  // user/message carrying the framed checkpoint and the range it shadows —
+  // the fold splices that range out of the surface.
   {
     Json::Value start;
     start["compactionId"] = Json::Int64(compactionId);
@@ -2605,9 +2245,8 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     sum["shadowedTokenCount"] = Json::Int64(before);
     appendEvent(sessionId, "compaction/summary", writeEventJson(sum));
 
-    // The replacement's payload: the surfaceOp FIRST ✓ (the fold's scanner
-    // takes the first match ✓) and in the REPLACE form ✓ — the generic
-    // surfacePayload helper writes an append ✓, so the op is spliced in here.
+    // The replacement's payload: the surfaceOp FIRST (the fold's scanner
+    // takes the first match) and in the REPLACE form.
     Json::Value cited(Json::arrayValue);
     for (const auto& node : span) cited.append(Json::Int64(node.seq));
     Json::Value replBody;
@@ -2627,15 +2266,11 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   }
 
   // THE GAUGE: the new shape's occupancy, scaled by the session's
-  // calibration factor ✓ (the provider's count ÷ our estimate of the shape
-  // it counted ✓).
-  //
-  // BOTH SIDES OF THE RATIO DESCRIBE THE WHOLE SHAPE (the 2026-11-20
-  // audit): the old denominator was the SPAN's estimate, so the factor was
-  // whole/span and the gauge inflated by the span's share. The numerator
+  // calibration factor (the provider's count ÷ our estimate of the shape it
+  // counted). BOTH SIDES OF THE RATIO DESCRIBE THE WHOLE SHAPE: the numerator
   // is the SHIPPED new shape — the framed replacement's content + its role
-  // overhead + the verbatim tail (the same row accounting the fits check
-  // used) — never the bare summary, which omits the framing.
+  // overhead + the verbatim tail — never the bare summary, which omits the
+  // framing.
   {
     std::lock_guard<std::mutex> lock(mutex_);
     promptMeasurement_ = PromptMeasurement();
@@ -2643,20 +2278,16 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
                              static_cast<int>(std::string("user").size()) / 4 + 1;
     usageTotals_.peakWindowTokens = std::max(
         nexus::calibratedOccupancy(rawNew, rawTotal, occupancyFloor), 1LL);
-    // THE SNAPSHOT FOLLOWS THE GAUGE ✓ (2026-11-14): the compaction
-    // lowered the peak ✓ — the durable snapshot must lower with it ✓ (a
-    // restart seeded the PRE-compaction peak ✓ — the operator's live
-    // report: 6% right after the compaction ✓, 66% again after --resume
-    // ✓).
+    // THE SNAPSHOT FOLLOWS THE GAUGE: the compaction lowered the peak, so the
+    // durable snapshot must lower with it (a restart seeded the
+    // PRE-compaction peak).
     persistUsageSnapshot(sessionId);
   }
-  // THE USAGE PUBLISH (outside the lock scope ✓): the compaction LOWERED
-  // the peak ✓ — the lane's gauge must drop with it ✓ (otherwise the lane
-  // would keep showing the pre-compaction occupancy ✓).
+  // THE USAGE PUBLISH (outside the lock scope): the compaction LOWERED the
+  // peak, so the lane's gauge must drop with it.
   publishUsage_();
-  // THE REBUILD lives in the REQUEST path ✓ (compactIfNeeded ✓): the
-  // forced path (/compact ✓) has no request to rebuild ✓ — the next
-  // request reads the new surface from the log ✓ ✓.
+  // THE REBUILD lives in the REQUEST path: the forced path (/compact) has no
+  // request to rebuild — the next request reads the new surface from the log.
   Logger::log("[compaction] checkpoint recorded: seqs " +
                   std::to_string(startSeq) + ".." + std::to_string(endSeq) +
                   " tokens " + std::to_string(before) + "->" +
@@ -2678,14 +2309,13 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
                       /*force=*/false))
     return false;
 
-  // THE REBUILD: the request's messages = the projection of the NEW
-  // surface ✓ (the fold applied the replacement ✓).
+  // THE REBUILD: the request's messages = the projection of the NEW surface.
   const auto newEvents = ctxManager_->getEvents(req.sessionIdSnap);
   const auto newFold = nexus::foldSession(newEvents);
   if (!newFold.ok) return true;  // the log advanced; the request keeps its shape
   const auto newProjected = nexus::projectSurface(newFold);
-  // The system message is the request's FIRST entry ✓ — the CURRENT
-  // composed prompt ✓ (the logged one is the session's record ✓).
+  // The system message is the request's FIRST entry — the CURRENT composed
+  // prompt (the logged one is the session's record).
   const Json::Value systemMsg = req.messages[Json::Value::ArrayIndex(0)];
   req.messages = Json::Value(Json::arrayValue);
   req.msgRowIds.clear();
@@ -2714,8 +2344,7 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
 }
 
 bool LlamaClient::compactNow(const std::string& sessionId) {
-  // THE FORCED PASS (/compact ✓): the same core ✓ — the ceiling is
-  // bypassed ✓ (the operator pays the round-trip on purpose ✓).
+  // THE FORCED PASS (/compact): the same core — the ceiling is bypassed.
   long long window = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2738,17 +2367,13 @@ bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
   if (req.recoveredFromContextOverflow) return false;  // one try per request
   req.recoveredFromContextOverflow = true;
 
-  // Rebuild: system + history (pruned) + live echo + prompt tail — reuse the
-  // same skeleton BuildingBody produced, minus the summary call. This
-  // lives next to the assembly seam; if messages[] has shrunk to nothing
-  // meaningful, we still rewrite in place and the request goes again.
+  // Rebuild: system + history (pruned) + live echo + prompt tail — the same
+  // skeleton BuildingBody produced, minus the summary call.
   Json::Value rebuiltMessages;
   rebuiltMessages.append(req.messages[0]);  // the system entry, verbatim
   // Prune the middle band: anything between the system row and the most
-  // recent assistant echo. Convert in-place with the pruner's breadth order
-  // (largest blob first), then re-append. The row ids ride along: a
-  // dropped message must drop its id too, or the ids shift and the
-  // checkpoint covers the wrong rows (the review's finding, 2026-11-12).
+  // recent assistant echo. The row ids ride along — a dropped message must
+  // drop its id too, or the checkpoint covers the wrong rows.
   std::vector<Json::Value> middle;
   std::vector<long long> middleIds;
   for (Json::ArrayIndex i = 1; i + 1 < req.messages.size(); ++i) {
@@ -2789,32 +2414,24 @@ bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
 }
 
 bool LlamaClient::stepInflight(InflightRequest& req) {
-  // Writer reused across envelope construction — same indentation setting as
-  // generate()'s writerBuilder (llama_client.cpp:1098).
+  // Writer reused across envelope construction.
   Json::StreamWriterBuilder writerBuilder;
   writerBuilder["indentation"] = "";
   Json::CharReaderBuilder readerBuilder;
 
   // Validate the model's response against the response_format schema using
-  // valijson when available, falling back to structural check otherwise.
-  // The responseFormatSnap was captured at drain-time under mutex.
+  // valijson when available, falling back to the structural check.
   auto isValidEnvelope = [&](const std::string& s) -> bool {
     return nexus::validateResponseAgainstSchema(s, req.responseFormatSnap);
   };
 
-  // Steer drain (kimi-code semantics, sync-path parity): each steered line
-  // becomes a user-role message on req.messages AND is persisted to the
-  // conversation db; the InfoSink echo tells the UI it landed. `ids` (when
-  // given) rides along so the request's row-id mapping stays aligned with
-  // the messages array — a steered row IS a durable row.
-  //
-  // THE COALESCING (kimi parity, 2026-11-15): CONSECUTIVE OPERATOR steers
-  // become ONE user message (the texts joined by "\n\n"). The operator's
-  // rapid Ctrl+S presses are one intent; a flood of separate user turns
-  // reorders the conversation and reads as spam to the model. A NOTICE (a
-  // settle notice ✓) stays its own developer message and BREAKS the
-  // operator run ✓ — the environment speaking must never be merged into
-  // the operator's words.
+  // Steer drain: each steered line becomes a user-role message on
+  // req.messages AND is persisted to the conversation db; the InfoSink echo
+  // tells the UI it landed. `ids` (when given) rides along so the request's
+  // row-id mapping stays aligned with the messages array. THE COALESCING:
+  // CONSECUTIVE OPERATOR steers become ONE user message (the texts joined by
+  // "\n\n"); a NOTICE (a settle notice) stays its own developer message and
+  // BREAKS the operator run.
   auto drainSteers = [&](Json::Value& msgs,
                          std::vector<long long>* ids = nullptr,
                          long long* anchor = nullptr) -> int {
@@ -2828,16 +2445,15 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     for (const auto& s : batch)
       inputs.push_back(nexus::SteerInput{s.text, s.notice, s.label});
     const std::vector<nexus::SteerGroup> groups = nexus::coalesceSteers(inputs);    for (const auto& g : groups) {
-      // The NOTICE (a settle notice ✓) rides as a developer message in
-      // the typed log — the environment speaking, not the operator (the
-      // operator's steers are user messages ✓).
+      // The NOTICE rides as a developer message in the typed log — the
+      // environment speaking, not the operator.
       const char* role = g.notice ? "developer" : "user";
       Json::Value um;
       um["role"] = role;
       um["content"] = g.text;
       msgs.append(um);
-      // The event ✓ (the log's record of the injection ✓ — the legacy
-      // conversation_history row is no longer written ✓).
+      // The event — the log's record of the injection. The legacy
+      // conversation_history row is no longer written.
       Json::Value ev;
       ev["role"] = role;
       ev["message"]["content"] = g.text;
@@ -2868,14 +2484,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     }
 
     // First-entry setup: instantiate the per-request rotator, build the
-    // system prompt + messages[]. On subsequent entries (after ToolCallPending
-    // or NudgePending have appended assistant echo + user turn) messages[] is
-    // already populated and we skip straight to buildAndStartAttempt.
+    // system prompt + messages[]. On re-entry (after ToolCallPending or
+    // NudgePending appended their turns) messages[] is already populated.
     if (!req.perRequestRotator) {
       // Seed at the GLOBAL rotator's current position: consecutive prompts
-      // round-robin across the pool (qt-irc contract; the sync path honors
-      // this via advanceForNextRequest — the async engine seeds here and
-      // advances at terminal success).
+      // round-robin across the pool (the sync path honors this via
+      // advanceForNextRequest).
       req.perRequestRotator = std::make_unique<ApiKeyRotator>(
           keyRotator_.keys(), keyRotator_.currentIndex());
       if (req.perRequestRotator->empty()) {
@@ -2885,14 +2499,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
 
       // ----- Build the system prompt with embedded tool vocab -------------
-      // Mirrors generate()'s config snapshot. Local operator is admin;
-      // systemPromptSnap, cfgSnap — LlamaClient globals are off-limits here.
+      // The sync path's config snapshot, rebuilt here: the LlamaClient globals
+      // are off-limits on this path.
       Json::Value toolsJson = toolManager_->getToolsJson(/*includeAdmin=*/true);
-      // NATIVE tools: the tools array rides the REQUEST (buildRequestBody
-      // ships it per-provider); the server teaches the model. The manual-
-      // envelope contract below (teaching + vocab text) is manual-mode
-      // only — teaching envelope JSON to a native request confuses the
-      // model into hand-writing the very structure the transport handles.
+      // NATIVE tools: the tools array rides the REQUEST; the server teaches
+      // the model. The manual-envelope contract below (teaching + vocab text)
+      // is manual-mode only — teaching envelope JSON to a native request
+      // confuses the model into hand-writing the structure the transport
+      // handles.
       const bool nativeMode = req.cfgSnap.sendNativeTools;
       req.tools = toolsJson;  // shipped per-attempt when the provider opts in
 
@@ -2940,14 +2554,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
 
       // ----- Build messages[] = system + surface + user -------------------
-      // The log is the record (Phase 3): the messages come from the FOLDED
-      // SURFACE ✓. The legacy conversation_history fetch is LAZY now ✓ —
-      // the fallback path is its only consumer ✓ (a session with no events
-      // yet ✓) — so a normal request does no legacy read at all ✓.
-      //
-      // Summarizer failure degrades to shipping verbatim — this runs on
-      // the batch loop's thread, so the extra call only fires on
-      // plan.needed (rare, cache-covered).
+      // The log is the record: the messages come from the FOLDED SURFACE. The
+      // legacy conversation_history fetch is the FALLBACK (a session with no
+      // events yet), so a normal request does no legacy read at all.
       req.messages = Json::Value(Json::arrayValue);
       req.msgRowIds.clear();
       req.checkpointMsgIndex = -1;
@@ -2956,10 +2565,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       systemMsg["content"] = systemContent;
       req.messages.append(systemMsg);
       req.msgRowIds.push_back(0);  // the system message is not a db row
-      // THE TURN'S FIRST EVENT (Phase 2): turn/start, then the system
-      // message (the surface's node 0 — once per session: a system change
-      // is a REPLACEMENT, which lands with Phase 3's compaction on the
-      // fold), then the operator's prompt.
+      // THE TURN'S FIRST EVENT: turn/start, then the system message (the
+      // surface's node 0 — once per session), then the operator's prompt.
       {
         const long long turnId = nextTurnId();
         req.turnId = turnId;
@@ -2975,13 +2582,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         }
       }
 
-      // THE CONVERSATION (Phase 3): the FOLDED SURFACE — the log is the
-      // record ✓. The legacy history path is the FALLBACK (a session with
-      // no events yet ✓ — the first turn of a fresh session ✓).
+      // THE CONVERSATION: the FOLDED SURFACE — the log is the record. The
+      // legacy history path is the FALLBACK.
       bool shipped = false;
-      // THE PROJECTION (hoisted ✓ — the request-shape log reads the seed's
-      // STRUCTURED descriptor from it ✓ — the seed event's payload ✓ — never
-      // matched out of the message's text ✓).
+      // THE PROJECTION (hoisted — the request-shape log reads the seed's
+      // STRUCTURED descriptor from it).
       std::vector<nexus::ProjectedMessage> projected;
       {
         cpu_probe::ScopeProbe probeSurface("surface_build");
@@ -3002,9 +2607,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                         " events=" + std::to_string(events.size()),
                     Logger::INFO, "llama_client");
         for (const auto& m : projected) {
-          // The system node is the surface's node 0 — the request ships
-          // the CURRENT composed system prompt ✓ (the logged one is the
-          // session's record ✓; a system change is a replacement ✓).
+          // The system node is the surface's node 0 — the request ships the
+          // CURRENT composed system prompt.
           if (m.role == "system") continue;
           Json::Value jsonMsg;
           jsonMsg["role"] = m.role;
@@ -3028,17 +2632,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         shipped = !projected.empty();
       }
       if (!shipped) {
-        // NO LEGACY FALLBACK (the operator's ruling, 2026-11-13): the typed
-        // log IS the record ✓ — the legacy conversation_history table is not
-        // a source anymore ✓ (the request build ✓, the listing ✓, the
-        // history tool ✓).
+        // NO LEGACY FALLBACK: the typed log IS the record — the legacy
+        // conversation_history table is not a source anymore.
         //
-        // A pre-log session keeps its legacy rows as a READ-ONLY ARCHIVE ✓
-        // (they are never deleted ✓ — the operator's data ✓) — but they are
-        // NOT the model's context ✓.
-        //
-        // The note is LOUD ✓: a silently empty context reads as a bug ✓
-        // (the operator's "the history vanished" report shape ✓).
+        // A pre-log session keeps its legacy rows as a READ-ONLY ARCHIVE (they
+        // are never deleted — the operator's data), but they are NOT the
+        // model's context.
         const auto legacy = ctxManager_->getHistory(req.sessionIdSnap, 1);
         if (!legacy.empty()) {
           Logger::log("[request-build] the session predates the typed log; "
@@ -3055,17 +2654,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       userMsg["content"] = req.fullPrompt;
       req.messages.append(userMsg);
       req.msgRowIds.push_back(0);  // the durable id lands after the persist
-      // THE BUDGETED MEMORY INJECTION (the 2026-11-16 memory system
-      // redesign, phase 4 §4 ✓): the memory block rides the SYSTEM prompt
-      // ✓ — outside the compacted span ✓ — so it must be BOUNDED ✓ (the
-      // 8192-byte cap became a TOKEN budget ✓) and RELEVANT ✓ (the
-      // distilled records are selected by SIMILARITY to this turn's prompt
-      // ✓ — not by recency ✓).
-      //
-      // It is composed HERE ✓ — per request ✓ — because only the request
-      // path knows the query ✓ (the operator's prompt ✓). The operator's
-      // explicit facts (the legacy KV ✓) come first ✓ (they are the
-      // explicit instruction ✓); the distilled records fill what is left ✓.
+      // THE BUDGETED MEMORY INJECTION: the memory block rides the SYSTEM
+      // prompt (outside the compacted span), so it must be BOUNDED (a TOKEN
+      // budget) and RELEVANT (the distilled records are selected by
+      // SIMILARITY to this turn's prompt, not by recency). It is composed
+      // HERE, per request, because only the request path knows the query.
+      // The operator's explicit facts come first.
       std::string memoryBlock;
       if (memoryInjection_ && ctxManager_ && !req.sessionIdSnap.empty()) {
         memoryBlock = ctxManager_->buildMemoryBlock(
@@ -3078,17 +2672,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           req.messages[0]["content"] = composed;
         }
       }
-      // THE REQUEST'S SHAPE, OBSERVABLE ✓ (2026-11-18 ✓ — the operator's
-      // ask ✓): the message count ✓ + the roles ✓, whether the SEED
-      // reached this request ✓ (the subagent handoff ✓ — its STRUCTURED
-      // descriptor ✓ — the format id ✓ + the fact count ✓ + the digest ✓),
-      // and whether the memory block rode it ✓.
-      // The child's context is the SEED + the task ✓ — a copied history
-      // would show a large message count ✓ (the raw copy was removed ✓).
+      // THE REQUEST'S SHAPE, OBSERVABLE: the message count + the roles,
+      // whether the SEED reached this request (its STRUCTURED descriptor),
+      // and whether the memory block rode it. The child's context is the SEED
+      // + the task — a copied history would show a large message count.
       //
-      // IT LOGS UNCONDITIONALLY ✓ (the child's client carries no
-      // ContextManager ✓ — so the old gate skipped the child's request ✓
-      // — exactly the request the operator wants to SEE ✓).
+      // IT LOGS UNCONDITIONALLY: the child's client carries no
+      // ContextManager, so the old gate skipped the request — exactly the
+      // request the operator wants to SEE.
       Logger::log("[request-shape] req=" + std::to_string(req.reqId) +
                       " session=" + req.sessionIdSnap + " " +
                       requestShapeSummary(req.messages, projected) + " memory=" +
@@ -3096,13 +2687,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                            ? std::string("none")
                            : std::to_string(memoryBlock.size()) + "B"),
                   Logger::DEBUG, "llama_client");
-      // THE PROMPT'S EVENT (Phase 3): the log is the record ✓ — the
-      // legacy conversation_history row is no longer written ✓ (the table
-      // stays the backfill's source and a read-only archive ✓).
+      // THE PROMPT'S EVENT: the log is the record — the legacy
+      // conversation_history row is no longer written (the table stays the
+      // backfill's source and a read-only archive).
       //
-      // REAL-TIME durability (2026-10-13's interrupt memory hole) is now
-      // the EVENT: it lands before the first request goes out ✓, so an
-      // operator cancel mid-turn keeps everything the turn did ✓.
+      // REAL-TIME durability: it lands before the first request goes out, so
+      // an operator cancel mid-turn keeps everything the turn did.
       if (ctxManager_ && !req.sessionIdSnap.empty()) {
         Json::Value u;
         u["role"] = "user";
@@ -3112,23 +2702,17 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         if (promptSeq > 0) {
           if (!req.msgRowIds.empty()) req.msgRowIds.back() = promptSeq;
           // THE ANCHOR (the measurement's base): the newest durable thing
-          // this request ships — in the LOG's id space now ✓ (the seqs ✓).
-          // A stale anchor made the next gate's delta count the current
-          // turn's rows AGAIN (the measured count already includes them) —
-          // the occupancy inflated per tool round and the compaction fired
-          // on every exchange (the review's finding, 2026-11-12).
+          // this request ships — in the LOG's id space now (the seqs). A
+          // stale anchor made the next gate's delta count the current turn's
+          // rows AGAIN, so the occupancy inflated per tool round.
           req.promptAnchorRowId = promptSeq;
         }
       }
 
-      // THE ORPHAN-STEER DRAIN (kimi parity, 2026-11-15): a steer that
-      // arrived BEFORE this request was assembled (the operator pressed
-      // Ctrl+S between the prompt submission and the request build) must
-      // ride THIS request — not wait for the next step boundary, where it
-      // would land after the model had already answered the prompt it
-      // belongs with. Drained AFTER the prompt's event, so the log's order
-      // is prompt → steer ✓ (and the surface for the NEXT turn reads it
-      // from the log exactly once ✓).
+      // THE ORPHAN-STEER DRAIN: a steer that arrived BEFORE this request was
+      // assembled must ride THIS request — not wait for the next step
+      // boundary, where it would land after the model had already answered
+      // the prompt it belongs with. Drained AFTER the prompt's event.
       drainSteers(req.messages, &req.msgRowIds, &req.promptAnchorRowId);
 
       // Reset per-request tool-call + nudge state (on a fresh request these
@@ -3139,11 +2723,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       req.content.clear();
       req.firstTurnRaw.clear();
 
-      // SSE streaming on the async path: owning SseState lives on the
+      // SSE streaming on the async path: the owning SseState lives on the
       // InflightRequest (list-address-stable). streamRequest+sendStream gate
       // happens per-attempt inside buildAndStartAttempt; when the operator's
-      // inference.stream is off this block leaves sseState null and the
-      // attempt ships non-streaming (and the UI streams nothing).
+      // inference.stream is off the attempt ships non-streaming.
       if (req.cfgSnap.stream) {
         if (!req.sseOwner) {
           req.sseOwner = std::make_unique<SseState>();
@@ -3155,18 +2738,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
     }  // end first-entry setup
 
-    // THE COMPACTION GATE (opencode's shape, 2026-11-11): the check runs
-    // BEFORE every request that ships a prompt — here it covers the turn's
-    // first request AND every re-arm that comes back through this phase
-    // (the nudge, the cancel drain, the steer re-arm). The tool round and
-    // the length-continue call it at their own seams. A summarizer failure
-    // degrades to shipping the previous shape — compaction never fails a
-    // turn.
+    // THE COMPACTION GATE: the check runs BEFORE every request that ships a
+    // prompt — here it covers the turn's first request AND every re-arm that
+    // comes back through this phase (the nudge, the cancel drain, the steer
+    // re-arm). A summarizer failure degrades to shipping the previous shape.
     compactIfNeeded(req);
 
-    // THE REQUEST'S EVENTS (Phase 2): the step, the canonical envelope
-    // (request/header — the occupancy's anchor is matched by it) and the
-    // route (request/context). Log-only: the surface does not change.
+    // THE REQUEST'S EVENTS: the step, the canonical envelope
+    // (request/header) and the route (request/context). Log-only.
     {
       const long long step = req.iteration + 1;
       Json::Value s;
@@ -3209,22 +2788,16 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     long code = req.lastHttpCode;
     // Zombie-stream recovery (LOW_SPEED abort): the streaming attempt was
     // killed mid-stream by the stall guard. This is a TRANSPORT failure of
-    // THIS attempt, not a verdict on the provider — LB idle-kills are
-    // random and re-arming on the next provider in the pool gives a fresh
-    // connection. Rotate exactly ONCE (single-flight cap via
-    // sseZombieRotations): the abort is CURLE_OPERATION_TIMEDOUT with
-    // headers already received, so code==200 here and without this
-    // intercept the request would fall into the 200-OK path and emit a
-    // TRUNCATED reply as success.
-    // gotDone read below is the mid-stream test: guard + streamRequest +
-    // non-null sseState.
+    // THIS attempt, not a verdict on the provider. Rotate exactly ONCE (the
+    // abort is CURLE_OPERATION_TIMEDOUT with headers already received, so
+    // code==200 here and without this intercept the request would fall into
+    // the 200-OK path and emit a TRUNCATED reply as success). gotDone is the
+    // mid-stream test: guard + streamRequest + non-null sseState.
     if (code == 200 && req.lastCurlRes == CURLE_OPERATION_TIMEDOUT &&
         req.streamRequest && req.sseState && !req.sseState->gotDone) {
-      // Rotation budget available: rotate ONCE to the next provider
-      // (single-flight cap via sseZombieRotations — a provider whose LB
-      // reliably idle-kills long streams must not bounce the request
-      // around the pool forever). This is a TRANSPORT failure of THIS
-      // attempt, not a verdict on the provider — LB idle-kills are random.
+      // Rotation budget available: rotate ONCE to the next provider (a
+      // provider whose LB reliably idle-kills long streams must not bounce
+      // the request around the pool forever).
       if (req.sseZombieRotations < 1) {
         ++req.sseZombieRotations;
         const bool tryNext = req.perRequestRotator->onRateLimited(std::nullopt);
@@ -3236,18 +2809,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                         ") — rotating to next provider",
                     Logger::WARN, "llama_client");
         if (tryNext) {
-          // Re-arm INLINE (mirroring the AwaitingRetryBackoff exit at
-          // 3415-3420): the completion-pull caller re-adds the easy to
+          // Re-arm INLINE: the completion-pull caller re-adds the easy to
           // multi on `return true`. Setting phase=BuildingBody with
           // `return false` would PARK the request — the BuildingBody kick
           // only runs at the top of the next dispatch-loop iteration, and
-          // block 6's curl_multi_wait(1h) has no deadline budgeted for it,
-          // so with an empty multi the worker strands the request on a
-          // wake that never comes (unless some unrelated mailbox event
-          // rescues it — masking the bug in interactive use).
-          // buildAndStartAttempt frees + rebuilds attemptHeaders and
-          // resetForAttempt()s the SseState fold; deltas already surfaced
-          // to the UI before the stall simply re-stream on the new attempt.
+          // the wait has no deadline budgeted for it, so with an empty multi
+          // the worker strands the request on a wake that never comes.
           Provider p = req.perRequestRotator->currentProvider();
           buildAndStartAttempt(req, p);
           req.phase = InflightPhase::InflightHTTP;
@@ -3255,9 +2822,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         }
       }
       // Budget spent (or pool exhausted): honest error, not a truncated
-      // reply-as-success. The 200-OK path below would
-      // synthesizeNonStreamingBody from the PARTIAL fold — silent
-      // corruption; bailing here shows the operator what happened.
+      // reply-as-success. The 200-OK path below would synthesize a body from
+      // the PARTIAL fold — silent corruption.
       Logger::log("[async-http] zombie stream (req=" +
                       std::to_string(req.reqId) + " " +
                       httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
@@ -3275,20 +2841,16 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       return false;
     }
     if (code == 0) {
-      // OPERATOR CANCEL (Esc): the progress callback aborted the in-flight
-      // transfer on purpose — this is not a provider failure. Surfacing the
-      // raw "CURL error" envelope painted a scary error as the agent's own
-      // reply. Emit a quiet, honest note instead.
+      // OPERATOR CANCEL (Esc): the progress callback aborted the transfer on
+      // purpose — emit a quiet, honest note, not a scary error envelope.
       if (isCancelRequested()) {
         Logger::log("[async-cancel] req=" + std::to_string(req.reqId) +
                         " aborted by operator",
                     Logger::INFO, "llama_client");
-        // PENDING STEER DRAIN (the kimi turn-close contract — a turn must
-        // never END with unconsumed steers; live 2026-10-19: an interrupt
-        // dropped the operator's steered words on the floor). A cancel with
-        // steers pending keeps the turn OPEN: drain them as the next user
-        // messages and re-arm — the model answers the steer next round. A
-        // SECOND Esc (no pending steers) closes the turn as before.
+        // PENDING STEER DRAIN: a turn must never END with unconsumed steers.
+        // A cancel with steers pending keeps the turn OPEN: drain them as the
+        // next user messages and re-arm. A SECOND Esc (no pending steers)
+        // closes the turn as before.
         if (steerPending() > 0) {
           const int n = drainSteers(req.messages, &req.msgRowIds, &req.promptAnchorRowId);
           if (n > 0) {
@@ -3297,7 +2859,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                             " pending steer(s); re-arming",
                         Logger::INFO, "llama_client");
             resetCancel();  // the operator's interrupt was consumed by the
-                            // drain — a fresh request answers the steer
+                            // drain — a fresh request answers the steer.
             req.phase = InflightPhase::BuildingBody;
             return false;  // BuildingBody kick re-arms a fresh attempt
           }
@@ -3306,34 +2868,19 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         req.finalContent = nexus::envelopeOf("(turn interrupted)");
         return false;
       }
-      // No response from server (CURL error / connection failure). The
-      // previous Step 4 path tried a 429-style rotation here, but the
-      // synchronous generate():1127-1130 just breaks out with a CURL
-      // error envelope. We mirror that — bail with the error envelope
-      // rather than retry-through-rotation, since a 0 code means the
-      // transport itself failed (DNS, TLS, refused), not a rate limit.
+      // No response from server (CURL error / connection failure): a 0 code
+      // means the transport itself failed (DNS, TLS, refused), not a rate
+      // limit — bail with the error envelope.
       //
-      // Per operator feedback: the operator was flying blind
-      // — only saw "CURL error: request failed (no response from server)"
-      // with no HTTP status, no curl_easy result code, no effective URL,
-      // no response body, and no request ID. Under kMaxInflight=4 the
-      // operator couldn't tell whether two `[generate]` log entries were
-      // one request retrying or two concurrent ones. Log the structured
-      // diagnostic BEFORE the error envelope so the operator can grep
-      // `[async-http]` and see the full picture *before* the truncated
-      // version lands. lastCurlRes carries the actual CURLcode
-      // (CURLE_URL_MALFORMAT, CURLE_COULDNT_RESOLVE_HOST, etc.) — never
-      // CURLE_OK here because msg->data.result was non-zero to trigger
-      // curl_multi_info_read's completion path with code==0.
+      // Log the structured diagnostic BEFORE the error envelope so the
+      // operator can grep `[async-http]`. lastCurlRes carries the CURLcode.
       Logger::log("[async-http] CURL error: " +
                       httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
                                            req.lastCurlRes, req.easy,
                                            req.responseBody));
-      // Transient transport failures rotate through the pool (2026-09-27,
-      // operator rule: this error must not surface in the TUI on a hiccup).
-      // Pool-walk (2026-09-28): keep advancing while the rotator has
-      // providers left — ALL attempts on ALL providers before erroring.
-      // Cancel + config-class failures fall through fatal.
+      // Transient transport failures rotate through the pool (operator rule:
+      // this error must not surface in the TUI on a hiccup). Pool-walk: keep
+      // advancing while the rotator has providers left.
       if (isTransientCurlResult(req.lastCurlRes)) {
         ++req.transportRetries;
         const bool tryNext = req.perRequestRotator->onRateLimited(std::nullopt);
@@ -3349,12 +2896,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           req.phase = InflightPhase::InflightHTTP;
           return true;  // re-add the easy to multi
         }
-        // Pool exhausted: qt-irc retry-driver shape — the reference
-        // bounds TOTAL attempts at kMaxAttempts=10 (llama_client.cpp:1059
-        // upstream; our sync path uses the same), NOT 2 passes. Back off
-        // (backoffFor5xx curve) and retry the pool; the rotator resumes
-        // at index 0 with a fresh round. Honest envelope after the 10th
-        // attempt.
+        // Pool exhausted: the retry driver bounds TOTAL attempts at 10 (our
+        // sync path uses the same). Back off (the backoffFor5xx curve) and
+        // retry the pool; the rotator resumes at index 0 with a fresh round.
         constexpr int kMaxTransportAttempts = 10;  // matches kMaxAttempts
         if (req.transportRetries < kMaxTransportAttempts) {
           req.phase = InflightPhase::AwaitingRetryBackoff;
@@ -3378,15 +2922,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // cooldown if it is. The hint is THIS attempt's Retry-After.
       auto retryAfterHint = ApiKeyRotator::parseRetryAfter(req.retryAfterThisAttempt);
       bool tryNext = req.perRequestRotator->onRateLimited(retryAfterHint);
-      // Per operator feedback: structured log for retryable
-      // HTTP failures so the operator can see which provider returned
-      // 429/5xx, what the Retry-After header said (if any), and whether
-      // the rotator is advancing to the next provider vs parking this
-      // request on cooldown. The `retry_after=` field is the parsed
-      // seconds-from-Retry-After header (0 if absent); `disposition=`
-      // records the rotator's decision. Without this the operator only
-      // saw "rate-limited" with no signal of WHICH provider failed or
-      // whether the rotation actually advanced.
+      // Structured log for retryable HTTP failures: which provider returned
+      // 429/5xx, what the Retry-After header said (if any), and whether the
+      // rotator is advancing to the next provider vs parking on cooldown.
       std::string retryAfterStr = std::to_string(
           retryAfterHint.value_or(std::chrono::seconds(0)).count());
       Logger::log("[async-http] retryable " +
@@ -3396,13 +2934,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                       " retry_after=" + retryAfterStr + "s" +
                       " disposition=" + (tryNext ? "rotate" : "cooldown"));
 
-      // THE RETRY BUDGET (2026-11-20): bound the wall clock + attempts
-      // BEFORE spending another rotation or cooldown. Without it a provider
-      // answering 429/5xx forever parks this request forever (the live
-      // 2026-11-19 run: 19 retryable responses over 93 minutes, the same
-      // reqId, the parent's turn blocked on it). The clock starts at the
-      // FIRST retryable response; `onRateLimited` above still ran, so the
-      // key's cooldown bookkeeping stays correct for the next request.
+      // THE RETRY BUDGET: bound the wall clock + attempts BEFORE spending
+      // another rotation or cooldown. Without it a provider answering
+      // 429/5xx forever parks this request forever. The clock starts at the
+      // FIRST retryable response.
       const auto retryNow = std::chrono::steady_clock::now();
       if (!req.retryBudgetStarted) {
         req.retryBudgetStarted = true;
@@ -3434,25 +2969,17 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       if (tryNext) {
         // Pool not exhausted — rotate + re-arm immediately on the next
         // provider. We stay in the BuildingBody family: re-enter BuildingBody
-        // (which skips the setup since perRequestRotator is already
-        // instantiated + messages is populated) and fire a fresh attempt.
+        // (which skips the setup) and fire a fresh attempt.
         Provider next = req.perRequestRotator->currentProvider();
         buildAndStartAttempt(req, next);
         req.phase = InflightPhase::InflightHTTP;
         return true;  // caller adds to multi
       }
       // Pool exhausted — sleep Retry-After (if origin sent one) or stepped
-      // fallback, then retry. The dispatch loop's retry-backoff sweep will call
+      // fallback, then retry. The dispatch loop's retry-backoff sweep calls
       // stepInflight again when retryReadyAt elapses (it stays at
       // AwaitingRetryBackoff until then). When the origin did NOT send
-      // Retry-After (NIM's typical 429 shape — probe 2026-08-10:
-      // {"status":429,"title":"Too Many Requests"} with no rate-limit hints),
-      // use backoffFor429(req.rateLimitedAttempts++) so each consecutive
-      // pool-exhausted entry waits progressively longer (1s, 2s, 4s, 8s, 16s,
-      // 30s cap with ±20% jitter). Jitter decorrelates wake-ups so 4
-      // concurrent in-flight requests that 429 together don't re-collide at
-      // the next sliding-window tick. Matches driveHttpRetry's pool-exhausted
-      // path (http_retry.cpp:65-78) — single source of truth for the curve.
+      // Retry-After, use backoffFor429(req.rateLimitedAttempts++).
       std::chrono::milliseconds waitMs;
       if (retryAfterHint) {
         auto waitSecs = req.perRequestRotator->currentRetryAfter(*retryAfterHint);
@@ -3480,13 +3007,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     }
     if (code != 200) {
       // Non-200, non-retryable (4xx other than 429). Bail with envelope.
-      // Per operator feedback: log the structured diagnostic
-      // — auth-class failures (401/403) are not handled by ApiKeyRotator
-      // and the operator needs to see the response body to diagnose
-      // (most providers return a JSON error object pinpointing the bad
-      // API key / quota / model name). The body snippet cap at 300 chars
-      // matches the [llm-raw] pattern at the ParsingReply branch; this
-      // `hard-bail` disposition tag distinguishes from `rotate`/`cooldown`.
+      // Log the structured diagnostic — auth-class failures (401/403) are not
+      // handled by ApiKeyRotator and the operator needs the response body to
+      // diagnose. The `hard-bail` disposition tag distinguishes it.
       Logger::log("[async-http] hard-bail " +
                       httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
                                            req.lastCurlRes, req.easy,
@@ -3496,7 +3019,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                                                       ? req.sseState->rawHead
                                                       : std::string())));
       // 400-with-context-overflow: one deterministic salvage attempt (the
-      // pruner in llama_client.cpp rewrite) then a re-arm; never loop.
+      // pruner) then a re-arm; never loop.
       if (code == 400 && nexus::isContextLengthOverflow(code, req.responseBody) &&
           salvageFromContextOverflow(req)) {
         Logger::log("[async-http] context-overflow salvage for req=" +
@@ -3524,8 +3047,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // 200 OK — if this attempt streamed over SSE, fold the adapter's
     // trailing frame and synthesize the non-streaming-shaped body so the
     // ParsingReply path is byte-identical either way. On shape rejection
-    // (the "stream:true didn't actually stream" case, §5d of the streaming
-    // spec) retry ONCE in plain mode; after that this request stays plain
+    // retry ONCE in plain mode; after that this request stays plain
     // (sseFallbackDone), because the sync path's per-iteration re-stream
     // only re-pays a known-bad endpoint.
     if (req.streamRequest) {
@@ -3556,20 +3078,19 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         }
       }
     }
-    // 200 OK — record rate-limiter usage, then parse the envelope.
+    // 200 OK — record the usage, then parse the envelope.
     {
       Json::Value root;
       if (parseJsonObject(req.responseBody, root)) {
-        // The anchor + session + model record the MEASURED baseline for
-        // the next turn's compaction floor (2026-10-31).
+        // The anchor + session + model record the MEASURED baseline for the
+        // next turn's compaction floor.
         noteUsage_(root, req.promptAnchorRowId, req.sessionIdSnap,
                    req.cfgSnap.model);
       }
     }
     req.phase = InflightPhase::ParsingReply;
-    // Fall through to ParsingReply in this same call (no HTTP flight needed).
-    // Recurse once so ParsingReply runs in-stride; the dispatch loop sees the
-    // final phase + return on one stride rather than paying an extra poll.
+    // Fall through to ParsingReply in this same call — recurse once so it
+    // runs in-stride rather than paying an extra poll.
     return stepInflight(req);
   }
 
@@ -3577,14 +3098,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // ParsingReply — interpret the just-completed HTTP body.
   // ============================================================
 
-    // === Salvage pruning for ContextExceeded (deepseek-harness style): ====
-    // A provider-side 400 "context/error length exceeded" becomes a single
-    // EXTRA attempt with pruned history — deterministic tool-result pruning
-    // prunes the bulkiest payloads first (no LLM call: a recovery should
-    // never block on the model when the model just screamed ITS own budget).
-    // Rebuilds `msgs` in place (system[0] + history[1..n-2] + tail) and
-    // always DOES prune some bytes before returning true. Guaranteed once
-    // per request by the caller's salvagedOnce flag.
+    // === Salvage pruning for ContextExceeded ====
+    // A provider-side 400 "context length exceeded" becomes a single EXTRA
+    // attempt with pruned history — deterministic tool-result pruning, no
+    // LLM call (a recovery must never block on the model that just failed).
   case InflightPhase::ParsingReply: {
     Json::Value root;
     if (!parseJsonObject(req.responseBody, root)) {
@@ -3602,21 +3119,17 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     Json::Value message = root["choices"][0]["message"];
     std::string contentStr = message.get("content", "").asString();
 
-    // Auto-continue on token-limit clipping (finish_reason=="length"):
-    // the reply was cut mid-flight, possibly mid-envelope. Echo the RAW
-    // partial back as the assistant message + a "continue exactly where
-    // you stopped" nudge, re-arm, and concatenate the next slice onto
-    // `continuationParts` — the joined text is envelope-validated as a
-    // whole once the model actually finishes. Bounded: 3 continuations.
+    // Auto-continue on token-limit clipping (finish_reason=="length"): the
+    // reply was cut mid-flight, possibly mid-envelope. Echo the RAW partial
+    // back as the assistant message + a "continue exactly where you stopped"
+    // nudge, re-arm, and concatenate the next slice. Bounded: 3 continuations.
     {
       const Json::Value fr =
           root["choices"][0].get("finish_reason", Json::Value());
       const std::string finishReason =
           fr.isString() ? fr.asString() : std::string();
       // No-terminal = the stream was cut before [DONE]: the envelope may
-      // parse but be incomplete (live incident 2026-09-28: a truncated
-      // envelope parsed clean and ended the turn mid-reply). Same continue
-      // path as finish_reason=length.
+      // parse but be incomplete. Same continue path as finish_reason=length.
       const bool cutWithoutDone =
           req.streamRequest && req.sseState && !req.sseState->gotDone;
       if ((finishReason == "length" || cutWithoutDone) &&
@@ -3642,9 +3155,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
             "already wrote. Complete the response.";
         req.messages.append(nudge);
         req.msgRowIds.push_back(0);  // the nudge is not a durable row
-        // THE CONTINUATION'S EVENTS (Phase 3): the clipped reply and the
-        // nudge that continues it — the in-turn exchanges live in the log
-        // too (the migrated request reads the surface ✓).
+        // THE CONTINUATION'S EVENTS: the clipped reply and the nudge that
+        // continues it — the in-turn exchanges live in the log too.
         {
           Json::Value a;
           a["turn"] = Json::Int64(req.turnId);
@@ -3657,27 +3169,22 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           u["message"]["content"] = nudge["content"];
           appendEvent(req.sessionIdSnap, "user/message", surfacePayload(u));
         }
-        // THE COMPACTION GATE: the continuation is a request like any
-        // other — the check runs before it (this path re-arms inline, so
-        // it does not pass through the BuildingBody seam).
+        // THE COMPACTION GATE: the continuation is a request like any other —
+        // the check runs before it.
         compactIfNeeded(req);
-        // INLINE re-arm (the parking fix, 2026-09-28 live incident 17:37:
-        // `BuildingBody + return false` strands the request — the kick
-        // only runs at the top of the next dispatch iteration and block 6
-        // has no deadline for an empty multi, so the turn sat 17+ minutes
-        // after the continue nudge). Mirror the AwaitingRetryBackoff exit:
-        // build the attempt HERE, hand the easy back to multi.
+        // INLINE re-arm: `BuildingBody + return false` strands the request —
+        // the kick only runs at the top of the next dispatch iteration and
+        // the wait has no deadline for an empty multi. Mirror the
+        // AwaitingRetryBackoff exit: build the attempt HERE.
         Provider p2 = req.perRequestRotator->currentProvider();
         buildAndStartAttempt(req, p2);
         req.phase = InflightPhase::InflightHTTP;
         return true;  // caller re-adds to multi immediately
       }
-      // Budget-exhausted cut (plan A.3, 2026-10-19): the 4th length cut
-      // with no continuations left. Surface the TRUE cause honestly —
-      // Info row + WARN log — then fall through to the join below so the
-      // cut text still ships as the reply (cut text is REAL content, never
-      // replaced by an error envelope; the message warns it may be
-      // incomplete).
+      // Budget-exhausted cut: surface the TRUE cause honestly — Info row +
+      // WARN log — then fall through to the join below so the cut text still
+      // ships as the reply (cut text is REAL content, never replaced by an
+      // error envelope).
       if (nexus::lengthCutExhausted(finishReason, cutWithoutDone,
                                     req.continuationCount)) {
         const std::string msg =
@@ -3694,9 +3201,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
     }
 
-    // DIAGNOSTIC: log the raw model output BEFORE any parsing. Mirrors
-    // generate():1180-1193. The raw shape tells us whether the model honored
-    // response_format or emitted prose.
+    // DIAGNOSTIC: log the raw model output BEFORE any parsing — the raw
+    // shape tells us whether the model honored response_format.
     {
       std::string raw_snip = contentStr;
       if (raw_snip.size() > 300) raw_snip = raw_snip.substr(0, 300) + "...";
@@ -3712,18 +3218,12 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                   Logger::DEBUG, "llama_client");
     }
 
-    // Try parsing contentStr as the strict envelope {messages, tool_calls}.
-    // parseJsonObject enforces the OBJECT contract (a digit-leading reply
-    // must never reach the member access below).
-    //
-    // NATIVE-MODE EXCLUSION (operator ruling 2026-10-20): when the request
-    // shipped native tools, the manual envelope does NOT exist on this
-    // transport — parsing or salvaging envelope-shaped content teaches
-    // the model the leak "works" (the live diagnosis: the salvage path
-    // caught envelope-as-text and dispatched the calls, positively
-    // reinforcing the exact behavior we're trying to eliminate). In
-    // native mode, envelope-shaped content goes to the NUDGE (which
-    // teaches the tool-calling mechanism), never to the salvage.
+    // Try parsing contentStr as the strict envelope {messages, tool_calls};
+    // parseJsonObject enforces the OBJECT contract. NATIVE-MODE EXCLUSION:
+    // when the request shipped native tools, the manual envelope does NOT
+    // exist on this transport — parsing or salvaging envelope-shaped content
+    // teaches the model the leak "works". In native mode it goes to the
+    // NUDGE, never to the salvage.
     const bool nativeTransport =
         req.perRequestRotator->currentProvider().sendNativeTools &&
         req.tools.isArray() && !req.tools.empty();
@@ -3732,8 +3232,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     if (!nativeTransport) {
       envelopeParsed = parseJsonObject(contentStr, envelope);
       if (!envelopeParsed && !contentStr.empty()) {
-        // Salvage pass for unescaped-arguments emissions — mirrors generate()
-        // (see that comment; observed live on stealth/ox-alpha, 2026-08-22).
+        // Salvage pass for unescaped-arguments emissions.
         std::string repaired;
         if (nexus::repairUnescapedArguments(contentStr, repaired)) {
           Logger::log("[llm-repair] unescaped tool-call arguments string salvaged" +
@@ -3747,8 +3246,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
     }
 
-    // Tool-call path: non-empty tool_calls (either inside the envelope or as
-    // native message.tool_calls). Mirrors generate():1211-1240.
+    // Tool-call path: non-empty tool_calls (inside the envelope or as native
+    // message.tool_calls).
     Json::Value toolCallsArray;
     if (envelopeParsed && envelope.isMember("tool_calls") &&
         envelope["tool_calls"].isArray() && !envelope["tool_calls"].empty()) {
@@ -3780,9 +3279,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       contentStr = Json::writeString(writerBuilder, synth);
     } else {
       // ----- Final-reply branch ----------------------------------------
-      // (Mirrors generate():1241-1537.) No tool calls — final reply or
-      // prose/empty. The helper isValidEnvelope decides whether we forward
-      // or nudge.
+      // No tool calls — final reply or prose/empty. isValidEnvelope decides
+      // whether we forward or nudge.
       Logger::log("[llm-branch] iter=" + std::to_string(req.iteration) +
                       " final-turn envelope_parsed=" +
                       (envelopeParsed ? "1" : "0") +
@@ -3802,25 +3300,19 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
 
       req.content = contentStr;
       // Save the ORIGINAL model output BEFORE any nudge; used by the synth
-      // fallback WARN to correlate pre/post-nudge output. Mirrors
-      // generate():1281 (only on first final-reply attempt).
+      // fallback WARN to correlate pre/post-nudge output.
       if (!req.nudged) {
         req.firstTurnRaw = contentStr;
       }
 
       // NATIVE mode: the serving attempt shipped tools + tool_choice and
       // suppressed the envelope response_format — prose IS the final reply.
-      // Wrap into the internal envelope (shared helper) and ship; the
-      // manual validation/nudge machinery never runs. THE GUARD: envelope-
-      // shaped content is a tool-call retry-intent (the manual-envelope
-      // habit leaking as prose), never an answer — it falls to the manual
-      // machinery (salvage → nudge) instead. THE STRUCTURAL GATE
-      // (2026-10-24, "no hacks" ruling): on the native transport the
-      /// reply channel is PROSE — a final reply NEVER OPENS WITH '{'
-      /// (opensWithBrace). Any brace-rooted content is a tool-call
-      /// emission in some dialect, complete or truncated. The nudge
-      /// loop below teaches the native mechanism; a model that means to
-      /// hand the user JSON fences it in markdown, per the contract.
+      // Wrap into the internal envelope (shared helper) and ship; the manual
+      // validation/nudge machinery never runs. THE STRUCTURAL GATE: on the
+      // native transport the reply channel is PROSE — a final reply NEVER
+      // OPENS WITH '{'. Any brace-rooted content is a tool-call emission in
+      // some dialect, complete or truncated; the nudge loop teaches the
+      // native mechanism.
       const bool nativeFinal =
           req.perRequestRotator->currentProvider().sendNativeTools &&
           req.tools.isArray() && !req.tools.empty() && !contentStr.empty() &&
@@ -3856,9 +3348,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       // schema — a leaked envelope IS a valid envelope, so it would pass and
       // close the turn with the leak as the reply. In native mode the ONLY
       // valid final is nativeFinal (clean prose); envelope-shaped content
-      // goes to the nudge, NEVER to the isValidEnvelope path (the live
-      // 12:21:13 premature close: leak #3, no nudge, [rr] advancing, tool
-      // calls lost — the agent's own forensics).
+      // goes to the NUDGE, never to the isValidEnvelope path.
       if (!nativeTransport && isValidEnvelope(req.content)) {
         // Round-robin across prompts (qt-irc contract): this prompt
         // SUCCEEDED — the next one starts on the next provider.
@@ -3867,9 +3357,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                         std::to_string(keyRotator_.currentIndex()),
                     Logger::INFO, "llama_client");
         // Steer-at-turn-close: a Ctrl+S that arrived while the FINAL request
-        // was in flight must NOT strand the text until the next turn (kimi
-        // holds the turn open instead). Echo the just-finished reply into
-        // messages + persist the steers, then keep going.
+        // was in flight must NOT strand the text until the next turn. Echo
+        // the just-finished reply into messages + persist the steers.
         if (steerPending() > 0) {
           Json::Value echo;
           echo["role"] = "assistant";
@@ -3895,18 +3384,13 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     // Tool-call branch: stash parsed toolCallsArray + contentStr for the
     // ToolCallPending phase to consume.
     req.content = contentStr;
-    // THE NUDGE STREAK RESETS ON RECOVERY (2026-11-15). The nudge budget
-    // measures CONSECUTIVE malformed replies, not the turn total: a model
-    // that recovers by emitting a proper native `message.tool_calls` has
-    // broken the streak, so the next slip starts a fresh budget. Without
-    // the reset an early slip kept counting for the whole request and the
-    // turn could still abort with "turn aborted after the nudge budget"
-    // long after the model had learned the mechanism.
+    // THE NUDGE STREAK RESETS ON RECOVERY: the nudge budget measures
+    // CONSECUTIVE malformed replies, not the turn total — a model that
+    // recovers by emitting a proper native `message.tool_calls` has broken
+    // the streak, so the next slip starts a fresh budget.
     req.nudgeCount = 0;
-    // Carry toolCallsArray through phase transition via a member. We use a
-    // JSON-serialized form stashed in a transient field — but the simpler
-    // approach is to re-parse from req.content in ToolCallPending (the
-    // envelope with tool_calls is in req.content). Avoids extra member.
+    // Carry toolCallsArray through the phase transition by re-parsing from
+    // req.content in ToolCallPending (the envelope with tool_calls is there).
     req.phase = InflightPhase::ToolCallPending;
     return stepInflight(req);
   }
@@ -3915,9 +3399,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // ToolCallPending — execute tool_calls[] from the last reply.
   // ============================================================
   case InflightPhase::ToolCallPending: {
-    // Reparse the envelope from req.content to recover tool_calls[] +
-    // the synthetic envelope string for the assistant echo. (See comment
-    // in ParsingReply for why we don't carry toolCallsArray as a member.)
+    // Reparse the envelope from req.content to recover tool_calls[] + the
+    // synthetic envelope string for the assistant echo.
     Json::Value envelope;
     if (!parseJsonObject(req.content, envelope) ||
         !envelope.isMember("tool_calls") || !envelope["tool_calls"].isArray()) {
@@ -3930,7 +3413,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     }
     const Json::Value& toolCallsArray = envelope["tool_calls"];
 
-    // Bounded by MAX_TOOL_ITERATIONS (generate():899).
+    // Bounded by MAX_TOOL_ITERATIONS.
     const int MAX_TOOL_ITERATIONS = 64;
     req.iteration++;
     if (req.iteration > MAX_TOOL_ITERATIONS) {
@@ -3941,13 +3424,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       return false;
     }
 
-    // Pre-tool-call feedback (2026-09-28, revised 2026-09-29): emit for
-    // ALL tool-turn envelopes — the UI's ReplyChunk handler OVERWRITES the
-    // live-stream row when liveConsumed=false (one display, positioned
-    // above the tool rows), and appends when the live row is already
-    // consumed. The overwrite is the dedupe: emit + live stream are the
-    // same row, never two. The raw envelope echo below persists the
-    // text — no extra DB row.
+    // Pre-tool-call feedback: emit for ALL tool-turn envelopes — the UI's
+    // ReplyChunk handler OVERWRITES the live-stream row when
+    // liveConsumed=false (one display, positioned above the tool rows), and
+    // appends when the live row is already consumed.
     if (true) {
       if (envelope.isMember("messages") && envelope["messages"].isArray()) {
         for (const auto& m : envelope["messages"]) {
@@ -3963,13 +3443,10 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
     }
 
-    // Execute the round's tool calls (P3: two-pass with subagent
-    // GROUPING). Pass 1: structural-parse every entry up front. Pass 2a:
-    // non-subagent calls execute sequentially IN ENVELOPE ORDER (spec's
-    // pinned rule); pass 2b: >= 2 subagent calls run as ONE
-    // SubagentRunner::runParallel wave (results merged per call id,
-    // appended after the sequential results); exactly 1 subagent call
-    // keeps the per-call plugin path (spec parity).
+    // Execute the round's tool calls (P3: two-pass with subagent GROUPING).
+    // Pass 1: structural-parse every entry up front. Pass 2a: non-subagent
+    // calls execute sequentially IN ENVELOPE ORDER; pass 2b: >= 2 subagent
+    // calls run as ONE SubagentRunner::runParallel wave.
     struct ParsedEntry {
       Json::ArrayIndex idx;
       bool ok;
@@ -4026,9 +3503,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         }
         if (toolSink) {
           constexpr std::size_t kPreviewCap = 8192;
-          // JSON-valid bounding (see boundedResultPreview): the UI
-          // re-parses the envelope — a mid-JSON byte cap degrades the
-          // result row to a raw dump.
+          // JSON-valid bounding (see boundedResultPreview): the UI re-parses
+          // the envelope — a mid-JSON byte cap degrades the row to a raw dump.
           std::string prev = boundedResultPreview(tool_result, kPreviewCap);
           int droppedLines = 0;
           if (tool_result.size() > prev.size()) {
@@ -4050,10 +3526,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     resultsMsg["role"] = "user";
     std::string resultsBody;
 
-    // THE ROUND'S EVENTS (Phase 2/3): the assistant's reply — its content
-    // is a BLOCK ARRAY (the text + one tool-call block per call ✓, the
-    // native pairing ✓) — and one tool/call per requested call (log-only
-    // — the model's raw request).
+    // THE ROUND'S EVENTS: the assistant's reply — its content is a BLOCK
+    // ARRAY (the text + one tool-call block per call) — and one tool/call
+    // per requested call (log-only).
     {
       Json::Value a;
       a["turn"] = Json::Int64(req.turnId);
@@ -4065,8 +3540,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       textBlock["text"] = extractReadableAssistantText(req.content);
       blocks.append(textBlock);
       for (const auto& e : entries) {
-        // The NATIVE tool-call shape (the provider's ✓): the projection
-        // passes it through to the request unchanged ✓.
+        // The NATIVE tool-call shape (the provider's): the projection passes
+        // it through to the request unchanged.
         Json::Value call;
         call["id"] = e.call.id;
         call["type"] = "function";
@@ -4124,11 +3599,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       const std::string callErr = e.ok ? std::string() : e.err;
       std::string label, tool_result;
       if (!e.ok) {
-        // M4: malformed entries emit "(unparsed)" start/end gutter rows
-        // (the old loop emitted none) — an intentional, flagged UI parity
-        // change: a rejected call deserves a visible tombstone, not a
-        // silent drop.
-        // Preserve the malformed-entry diagnostics of the old loop.
+        // Malformed entries emit "(unparsed)" start/end gutter rows — an
+        // intentional UI parity change: a rejected call deserves a visible
+        // tombstone, not a silent drop.
         label = "(unparsed)";
         tool_result = "Error: malformed tool call rejected: " + e.err +
                       ". Re-emit the tool_calls entry as "
@@ -4151,9 +3624,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
 
     // Pass 2b: the subagent wave.
     if (!subagentEntries.empty()) {
-      // I2: the grouped path bypasses the per-call callable gate — apply
-      // the SAME manifest gate here: a hallucinated subagent call (the
-      // tool curated out of the surface) must NOT spawn children.
+      // The grouped path bypasses the per-call callable gate — apply the SAME
+      // manifest gate here: a hallucinated subagent call (the tool curated
+      // out of the surface) must NOT spawn children.
       const bool subagentCallable =
           subagentRunner_ != nullptr &&
           (toolManager_->getTool("subagent") != nullptr ||
@@ -4163,9 +3636,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         for (auto* e : subagentEntries) {
           nexus::SubagentRunner::ChildRequest cr;
           cr.callId = e->call.id;
-          // I2: argument validation parity with the plugin (its
-          // instructive rejection beats the runner's opaque begin
-          // failure). Non-string/missing fields reject per entry.
+          // Argument validation parity with the plugin: its instructive
+          // rejection beats the runner's opaque begin failure.
           const Json::Value& d = e->call.args.isObject()
                                      ? e->call.args : Json::Value(Json::objectValue);
           if (!d.get("description", "").isString() ||
@@ -4201,10 +3673,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                 "Error: subagent requires non-empty 'description' and "
                 "'prompt' parameters";
           } else if (cr.background) {
-            // BACKGROUND spawn (the 2026-10-26 plan, Task 2/3): the child
-            // is registered and driven by the registry's pump — the tool
-            // result returns IMMEDIATELY and the child settles later as a
-            // notice (the parent's turn closes meanwhile).
+            // BACKGROUND spawn: the child is registered and driven by the
+            // registry's pump — the tool result returns IMMEDIATELY and the
+            // child settles later as a notice.
             background.push_back(cr);
           } else {
             dispatch.push_back(cr);
@@ -4220,15 +3691,14 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
           const auto bgResults =
               subagentRunner_->runBackground(background, bgErr);
           if (bgResults.empty()) {
-            // THE WHOLE-GROUP REFUSAL (the depth/session refusals ✓):
-            // every background call keeps today's error body ✓.
+            // THE WHOLE-GROUP REFUSAL: every background call keeps today's
+            // error body.
             const std::string body =
                 "Error: background subagent refused: " + bgErr;
             for (auto& cr : background) byId[cr.callId] = body;
           } else {
-            // EACH CALL ITS OWN BODY (the 2026-11-22 bundle, Task 4): the
-            // launch body names THAT child (its description + its session)
-            // ✓ — two same-round calls no longer share one notice ✓.
+            // EACH CALL ITS OWN BODY: the launch body names THAT child (its
+            // description + its session).
             for (auto& r : bgResults) byId[r.callId] = r.body;
           }
         }
@@ -4261,34 +3731,18 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     }
 
     // Append assistant echo (the raw envelope JSON string the model emitted)
-    // + the user tool-results message. Mirrors generate():1579-1591.
+    // + the user tool-results message.
     //
-    // === body-size safety cap (bad_alloc defense, see task #104) ============
+    // === body-size safety cap (bad_alloc defense) ===
     // A pathological tool-call loop can grow req.messages unboundedly: each
-    // iteration appends (a) the raw envelope JSON the model emitted (which
-    // may itself include a tool_calls array with multi-KB arguments) and
-    // (b) the tool results message (which echoes those args + adds the tool
-    // output). Across MAX_TOOL_ITERATIONS=64 iterations the body can reach
-    // ~hundreds of KB (observed 413213 bytes post-mortem in the 2026-08-08
-    // smoke; prior 2026-08-07 log showed 30946→422207 over iter=14+). With
-    // kMaxInflight=4 four such requests overlapping can heap-fragment until
-    // a `std::bad_alloc` escapes processAsyncBatch and kills the inference
-    // thread (the caller's trampoline catches + exits cleanly).
-    //
-    // We measure the candidate body AFTER appending; if it exceeds the cap
-    // we DON'T attempt the next HTTP flight — instead synthesize a final
-    // envelope telling the operator the loop was capped. The messages
-    // array stays at its pre-append size on the cap branch so we don't
-    // leak a giant assistant echo past the abort.
-    //
-    // (Duplicate-text fix, 2026-09-28: this block used to re-emit
-    // messages[].message a SECOND time — unconditionally, after tool
-    // execution — so tool-turn envelope text double-painted (non-streamed
-    // turns: twice via the reply sink; streamed turns: once more on top of
-    // the live SSE TextChunks that already painted it). The pre-tool emit
-    // above is the SINGLE paint path now — gated !streamRequest — and the
-    // raw envelope echo below still persists the text for the model's own
-    // history, so nothing is lost.)
+    // iteration appends the raw envelope JSON (which may include a tool_calls
+    // array with multi-KB arguments) and the tool results message (which
+    // echoes those args + adds the tool output). We measure the candidate
+    // body AFTER appending; if it exceeds the cap we DON'T attempt the next
+    // HTTP flight — instead we synthesize a final envelope telling the
+    // operator the loop was capped. The messages array stays at its
+    // pre-append size on the cap branch, so no giant assistant echo leaks
+    // past the abort.
 
     Json::Value priorAssistant;
     priorAssistant["role"] = "assistant";
@@ -4302,14 +3756,13 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     req.messages.append(resultsMsg);
     req.msgRowIds.push_back(0);
 
-    // REAL-TIME durability (2026-10-13's interrupt memory hole): the
-    // completed tool round is durable the moment it lands — the LOG's
-    // events carry it ✓ (the assistant/message + one tool/result per call
-    // ✓ — the native pairing ✓). The legacy conversation_history rows are
-    // no longer written ✓ (the table stays the backfill's source ✓).
+    // REAL-TIME durability: the completed tool round is durable the moment it
+    // lands — the LOG's events carry it (the assistant/message + one
+    // tool/result per call). The legacy conversation_history rows are no
+    // longer written.
     //
     // The in-memory messages name the round's events: the id mapping stays
-    // index-aligned with `messages` ✓.
+    // index-aligned with `messages`.
     {
       const std::size_t n = req.msgRowIds.size();
       if (n >= 2) {
@@ -4321,40 +3774,25 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       if (req.roundResultsSeq > 0) req.promptAnchorRowId = req.roundResultsSeq;
     }
 
-    // THE COMPACTION GATE — before EVERY request that ships a prompt
-    // (opencode's shape): the tool round is a request like any other, and
-    // a long tool round used to run the context past the window with the
-    // trigger still unevaluated (the gate only ran in the turn's first
-    // message assembly).
+    // THE COMPACTION GATE — before EVERY request that ships a prompt: the
+    // tool round is a request like any other, and a long tool round used to
+    // run the context past the window with the trigger still unevaluated.
     compactIfNeeded(req);
 
     // Steer step-boundary: Ctrl+S that arrived during tool execution lands
     // HERE — after the tool-batch results are in `messages`, before the next
-    // HTTP attempt is built. (kimi-code's drain-at-step boundary.)
+    // HTTP attempt is built.
     drainSteers(req.messages, &req.msgRowIds, &req.promptAnchorRowId);
 
     // Estimate serialized size cheaply via Json::writeString on a throwaway
-    // writer. NB: this is O(body-size) per iteration but the loop is bounded
-    // to MAX_TOOL_ITERATIONS and ToolCallPending only fires per iter, so the
-    // cost is <= 64 × cap_size — negligible vs the curl wait it gates.
+    // writer — O(body-size) per iteration, but the loop is bounded to
+    // MAX_TOOL_ITERATIONS and ToolCallPending only fires per iter.
     //
-    // Cap raised 2026-08-10 from 200 KB → 2 MB after a real-world failure:
-    // the operator's `get_conversation_history limit=500` produced a ~500 KB
-    // tool result in a single iteration, immediately tripping the 200 KB
-    // ceiling and synthesizing
-    //   "Error: tool-call loop body-size cap exceeded (504212 > 204800);
-    //    too much tool I/O for one turn"
-    // before the model ever saw the rows it asked for. The 200 KB cap was
-    // sized for the historical worst case (2026-08-08 smoke: 413 KB across
-    // iter=14+ with mid-KB tool args — well under 200 KB per single iter).
-    // Modern legitimate tool I/O — DB reads with high limits, large file
-    // reads via read_file — easily exceeds 200 KB in a single call. The 2 MB
-    // ceiling admits a single ~500 KB DB dump plus several secondary tool
-    // iterations (each ~100 KB typical) while still bounding pathological
-    // runaway loops at 4 × 2 MB = 8 MB heap pressure under kMaxInflight=4,
-    // comfortably within modern heap budgets. The MAX_TOOL_ITERATIONS=64
-    // outer bound remains the primary runaway defense; the body-size cap
-    // is the secondary bad_alloc guard.
+    // The 2 MB ceiling admits a single ~500 KB DB dump plus several secondary
+    // tool iterations while bounding pathological runaway loops at
+    // 4 × 2 MB = 8 MB heap pressure under kMaxInflight=4. The
+    // MAX_TOOL_ITERATIONS=64 outer bound remains the primary runaway defense;
+    // the body-size cap is the secondary bad_alloc guard.
     static constexpr size_t kMessagesBodyCap = 2 * 1024 * 1024;  // 2 MB
     {
       Json::StreamWriterBuilder capWriter;
@@ -4377,9 +3815,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     }
 
     // Re-arm via BuildingBody (which skips setup since perRequestRotator +
-    // messages are already populated). Fire fresh HTTP attempt on the same
-    // provider — tool iterations don't rotate providers unless THIS attempt
-    // 429s (handled in InflightHTTP).
+    // messages are already populated). Fire a fresh HTTP attempt on the same
+    // provider — tool iterations don't rotate unless THIS attempt 429s.
     Provider p = req.perRequestRotator->currentProvider();
     buildAndStartAttempt(req, p);
     req.phase = InflightPhase::InflightHTTP;
@@ -4390,11 +3827,11 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // NudgePending — malformed envelope; nudge up to maxRetries=2.
   // ============================================================
   case InflightPhase::NudgePending: {
-    const int maxRetries = 8; // native-mode leaks need more correction rounds (operator 2026-10-24: budget 8)
+    // Native-mode leaks need more correction rounds than the manual path.
+    const int maxRetries = 8;
     if (req.nudgeCount >= maxRetries) {
-      // Synth-fallback: wrap raw text in a minimal envelope + WARN log.
-      // Mirrors generate():1460-1536. Uses req.firstTurnRaw for the first-turn
-      // snippet so the WARN correlates pre-nudge vs post-nudge output.
+      // Synth-fallback: wrap raw text in a minimal envelope + WARN log. Uses
+      // req.firstTurnRaw so the WARN correlates pre-nudge vs post-nudge output.
       std::string rawForEnvelope = req.content;
       std::string snippet = req.content;
       if (snippet.size() > 200) snippet = snippet.substr(0, 200) + "...";
@@ -4416,23 +3853,17 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       if (rawForEnvelope.empty()) {
         rawForEnvelope = "(no response)";
       } else {
-        /// NATIVE + brace-rooted exhaustion: the model repeatedly wrote
-        /// its tool-call habit as text — any brace-rooted dialect
-        /// (envelope, collapsed entry, bare arguments, truncated) — and
-        /// never recovered. Shipping the raw garbage as the answer is
-        /// worse than the honest error (the live 2026-10-17 report; the
-        /// structural gate 2026-10-24 — one character rule, no
-        /// key-guessing).
+        /// NATIVE + brace-rooted exhaustion: the model repeatedly wrote its
+        /// tool-call habit as text and never recovered. Shipping the raw
+        /// garbage as the answer is worse than the honest error (the
+        /// structural gate is one character rule, no key-guessing).
         if (req.perRequestRotator->currentProvider().sendNativeTools &&
             req.tools.isArray() && !req.tools.empty() &&
             opensWithBrace(rawForEnvelope)) {
-          /// NEVER CLOSE ON AN UNCONSUMED STEER (the standing rule — the
-          /// interrupt and clean-close sites all drain; this abort path
-          /// dropped the steer instead, the live "steer never reached the
-          /// model on aborted turns" symptom). Drain exactly like the
-          /// sibling close sites: pending steers become the next user
-          /// messages, the turn re-arms with a fresh nudge budget, and
-          /// the model answers the steer next round.
+          /// NEVER CLOSE ON AN UNCONSUMED STEER: the interrupt and clean-close
+          /// sites all drain; this abort path dropped the steer instead. Drain
+          /// exactly like the sibling close sites: pending steers become the
+          /// next user messages and the turn re-arms with a fresh nudge budget.
           if (steerPending() > 0) {
             Json::Value echo;
             echo["role"] = "assistant";
@@ -4482,8 +3913,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       return false;
     }
 
-    // Build the tailored nudge message. Mirrors generate():1366-1407.
-    // Classify the trigger so the model gets a specific correction.
+    // Build the tailored nudge message. Classify the trigger so the model
+    // gets a specific correction.
     std::string nudgeMsg;
     if (req.content.empty()) {
       nudgeMsg = "Your previous response was empty. Please provide a response.";
@@ -4503,13 +3934,9 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
         }
         return true;
       }();
-      /// NATIVE-MODE EXCLUSION (the sync twin at the empty_msg branch;
-      /// live 2026-10-22 13:38: the .content-dialect envelope classified
-      /// empty_msg in a NATIVE session and this branch taught the manual
-      /// envelope shape — re-seeding the habit the nudge exists to
-      /// correct). The envelope does not exist on the native transport:
-      /// empty_msg there is another tool-call retry-intent — the native
-      /// nudge below teaches the native mechanism instead.
+        /// NATIVE-MODE EXCLUSION: the envelope does not exist on the native
+        /// transport — empty_msg there is another tool-call retry-intent, and
+        /// the native nudge below teaches the native mechanism instead.
       const bool nativeTransport =
           req.perRequestRotator->currentProvider().sendNativeTools &&
           req.tools.isArray() && !req.tools.empty();
@@ -4541,7 +3968,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       }
     }
 
-    // DIAGNOSTIC: log the trigger. Mirrors generate():1330-1364.
+    // DIAGNOSTIC: log the trigger.
     {
       std::string trig_snip = req.content;
       if (trig_snip.size() > 300) trig_snip = trig_snip.substr(0, 300) + "...";
@@ -4568,7 +3995,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
                   Logger::DEBUG, "llama_client");
     }
 
-    // Append assistant echo + the nudge user turn. Mirrors generate():1409-1414.
+    // Append assistant echo + the nudge user turn.
     Json::Value priorAssistant;
     priorAssistant["role"] = "assistant";
     priorAssistant["content"] = req.content;
@@ -4579,8 +4006,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     nudgeTurn["content"] = nudgeMsg;
     req.messages.append(nudgeTurn);
     req.msgRowIds.push_back(0);  // the nudge is not a durable row
-    // THE NUDGE'S EVENTS (Phase 3): the malformed reply and the nudge that
-    // asks for a proper one — the in-turn exchanges live in the log too ✓.
+    // THE NUDGE'S EVENTS: the malformed reply and the nudge that asks for a
+    // proper one — the in-turn exchanges live in the log too.
     {
       Json::Value a;
       a["turn"] = Json::Int64(req.turnId);
@@ -4597,9 +4024,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
     req.nudgeCount++;
     req.nudged = true;
 
-    // THE COMPACTION GATE: the nudge is a request like any other — it
-    // ships the conversation, so the check runs before it (this path
-    // re-arms inline and does not pass through the BuildingBody seam).
+    // THE COMPACTION GATE: the nudge ships the conversation, so the check
+    // runs before it.
     compactIfNeeded(req);
 
     // Re-arm for the nudge HTTP. Same provider (nudge doesn't rotate).
@@ -4613,11 +4039,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   // AwaitingRetryBackoff — dispatch loop saw retryReadyAt elapsed.
   // ============================================================
   case InflightPhase::AwaitingRetryBackoff: {
-    // Called by the dispatch loop's Block 5 when retryReadyAt <= now. Re-arm
-    // a fresh HTTP attempt on the new (rotated) provider. The pool may
-    // still have providers to try; if it's truly exhausted AND the cooldown
-    // elapsed, onRateLimited has already cycled through and the next
-    // currentProvider() points back at index 0 with a fresh round ready.
+    // Called by the dispatch loop when retryReadyAt <= now. Re-arm a fresh
+    // HTTP attempt on the new (rotated) provider.
     Provider p = req.perRequestRotator->currentProvider();
     buildAndStartAttempt(req, p);
     req.phase = InflightPhase::InflightHTTP;
@@ -4632,8 +4055,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
 
 // emitReplyAndLog — phase-Done completion handler. Parses the final envelope
 // `finalContent`, dispatches each messages[].message to the caller's emit
-// callback (a 200ms drip separates lines, matching the synchronous path's
-// pacing), and persists user + assistant rows to ctxManager.
+// callback, and persists the user + assistant rows to ctxManager.
 void LlamaClient::emitReplyAndLog(
     InflightRequest& req,
     std::function<void(const std::string& message)> emit) {
@@ -4643,10 +4065,8 @@ void LlamaClient::emitReplyAndLog(
     return;
   }
 
-  // Parse the envelope; send each messages[].message to the reply sink.
-  // (The qt-irc-test 200ms drip between lines was IRC flood protection — a
-  // TUI wants the reply immediately; removed 2026-09-16.)
-  // If no sink is registered, skip the emit but still persist the row.
+  // Parse the envelope; send each messages[].message to the reply sink. If
+  // no sink is registered, skip the emit but still persist the row.
   Json::CharReaderBuilder reader;
   Json::Value root;
   std::string errs;
@@ -4678,19 +4098,13 @@ void LlamaClient::emitReplyAndLog(
     }
   }
 
-  // Persist the FINAL assistant row (REAL-TIME history, 2026-10-13): the
-  // user prompt + every completed tool round now write when they happen
-  // (turn start + the ToolCallPending fold), so this block writes ONLY
-  // the final assistant message — and an operator cancel leaves history
-  // complete: the rounds are durable, finalContent carries the
-  // "(turn interrupted)" marker as the closing note.
+  // Persist the FINAL assistant row (REAL-TIME history): the user prompt +
+  // every completed tool round now write when they happen, so this block
+  // writes ONLY the final assistant message.
   if (!req.skipLLMInternalLog && ctxManager_ && !req.sessionIdSnap.empty()) {
-    // THE TURN'S LAST EVENTS (Phase 3): the assistant's final message (the
-    // surface's assistant/message) and the turn/end. The log is the record
-    // ✓ — the legacy conversation_history row is no longer written ✓.
-    //
-    // The content is the readable text (what the agent actually said ✓),
-    // not the raw envelope JSON ✓.
+    // THE TURN'S LAST EVENTS: the assistant's final message (the surface's
+    // assistant/message) and the turn/end. The log is the record. The content
+    // is the readable text, not the raw envelope JSON.
     const std::string finalText = extractReadableAssistantText(req.finalContent);
     Json::Value a;
     a["turn"] = Json::Int64(req.turnId);
@@ -4708,9 +4122,8 @@ void LlamaClient::emitReplyAndLog(
 
 // === External-drive turn API (P3 parallel subagents) ========================
 //
-// One turn per instance, driven by the caller's thread (see the header
-// contract). No mailbox admission anywhere on this path — the caller's
-// thread-local mailbox is never read, drained, or doorbelled.
+// One turn per instance, driven by the caller's thread. No mailbox admission
+// anywhere on this path — the caller's thread-local mailbox is never read.
 
 bool LlamaClient::beginTurn(const std::string& prompt) {
   if (turnActive()) return false;  // one active turn per instance
