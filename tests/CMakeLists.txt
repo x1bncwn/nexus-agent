@@ -56,7 +56,6 @@ add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
   ../src/core/session_projection.cpp
   ../src/core/http_retry.cpp
   ../src/core/api_key_rotator.cpp
-  ../src/core/llm_rate_limiter.cpp
   ../src/core/build_request_body.cpp
   ../src/core/sse_adapter.cpp
   ../src/core/model_catalog.cpp)
@@ -472,7 +471,6 @@ add_executable(test_subagent EXCLUDE_FROM_ALL test_subagent.cpp
   ../src/core/llama_client.cpp
   ../src/core/http_retry.cpp
   ../src/core/api_key_rotator.cpp
-  ../src/core/llm_rate_limiter.cpp
   ../src/core/build_request_body.cpp
   ../src/core/sse_adapter.cpp
   ../src/core/model_catalog.cpp

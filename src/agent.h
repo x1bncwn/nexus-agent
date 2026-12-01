@@ -220,7 +220,6 @@ class Agent {
 
   // Admin knobs (thread-safe via LlamaClient's internal mutex).
   void setModel(const std::string& m) { llama_->setModel(m); }
-  void setTemperature(double t) { llama_->setTemperature(t); }
   std::string model() const { return llama_->getModel(); }
   // Resolved context window (tokens) for the status-bar gauge.
   long long maxContextTokens() const { return llama_->getMaxContextTokens(); }

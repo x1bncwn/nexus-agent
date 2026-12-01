@@ -208,11 +208,6 @@ void LlamaClient::setSystemPrompt(const std::string& prompt) {
   systemPrompt_ = prompt;
 }
 
-std::string LlamaClient::getSystemPrompt() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return systemPrompt_;
-}
-
 bool LlamaClient::loadSchema(const std::string& schemaPath) {
   std::ifstream file(schemaPath);
   if (!file.is_open()) {
@@ -257,29 +252,11 @@ void LlamaClient::applySchema(const std::string& schemaName) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (schema.isMember("response_format")) {
-      currentSchema_ = schemaName;
       responseFormat_ = schema["response_format"];
     }
   }
   Logger::log("Applied schema: " + schemaName, Logger::INFO, "llama_client");
 }
-
-std::string LlamaClient::listSchemas() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  std::stringstream ss;
-  for (const auto& pair : schemas_) {
-    ss << pair.first << "\n";
-  }
-  return ss.str();
-}
-
-void LlamaClient::clearSchema() {
-  setSystemPrompt("");  // takes mutex_ itself — don't hold across this call.
-  std::lock_guard<std::mutex> lock(mutex_);
-  currentSchema_.clear();
-  responseFormat_ = Json::Value();
-}
-
 
 void LlamaClient::setReplySink(ReplySink hook) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -439,11 +416,6 @@ LlamaClient::InfoSink LlamaClient::infoSinkSnapshot() const {
   return infoSink_;
 }
 
-long long LlamaClient::getReservedContextTokens() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return config_.reservedContextTokens;
-}
-
 void LlamaClient::reloadTools() {
   if (toolManager_) {
     toolManager_->reload();
@@ -452,16 +424,6 @@ void LlamaClient::reloadTools() {
 
 bool LlamaClient::init(const LlamaConfig& config) {
   config_ = config;
-
-  // Initialize rate limiter with default config
-  // Default: 200k tokens/minute, 50 requests/minute
-  LLMRateLimiter::Config rateConfig;
-  rateConfig.maxTokensPerMinute = 200000.0;
-  rateConfig.maxRequestsPerMinute = 50.0;
-  rateConfig.initialTokens = 200000.0;
-  rateConfig.warningThreshold = 0.8;
-  rateConfig.reserveTokens = 1000.0;
-  rateLimiter_ = std::make_unique<LLMRateLimiter>(rateConfig);
 
   // Seed the key rotator pool. Multi-provider path wins when present:
   // each entry is a fully-configured (url, key, model, inference-knobs)
@@ -589,173 +551,6 @@ void LlamaClient::rebuildKeyPool() {
   keyRotator_.setKeys(std::move(pool));
 }
 
-void LlamaClient::addApiKey(const std::string& key) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  // Keep config_.apiKey as the active key; only set it if the pool was empty.
-  if (config_.apiKey.empty()) config_.apiKey = key;
-  config_.apiKeys.push_back(key);
-  rebuildKeyPool();
-}
-
-bool LlamaClient::removeApiKey(const std::string& keyOrLast4) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (keyOrLast4.size() < 4) {
-    // Treat as exact match.
-    auto it = std::find(config_.apiKeys.begin(), config_.apiKeys.end(), keyOrLast4);
-    if (it != config_.apiKeys.end()) { config_.apiKeys.erase(it); rebuildKeyPool(); return true; }
-    if (config_.apiKey == keyOrLast4) { config_.apiKey.clear(); }
-    return false;
-  }
-  // Match by last-4 (case-sensitive) across the active key and the extras.
-  auto matchesTail = [&](const std::string& k) {
-    return k.size() >= 4 && k.compare(k.size() - 4, 4, keyOrLast4) == 0;
-  };
-  bool removed = false;
-  if (!config_.apiKeys.empty()) {
-    auto it = std::remove_if(config_.apiKeys.begin(), config_.apiKeys.end(),
-                             [&](const std::string& k) {
-                               if (matchesTail(k)) { removed = true; return true; }
-                               return false;
-                             });
-    config_.apiKeys.erase(it, config_.apiKeys.end());
-  }
-  if (matchesTail(config_.apiKey)) { config_.apiKey.clear(); removed = true; }
-  if (removed) rebuildKeyPool();
-  return removed;
-}
-
-std::vector<std::string> LlamaClient::listApiKeys() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<std::string> all;
-  if (!config_.apiKey.empty()) all.push_back(config_.apiKey);
-  for (const auto& k : config_.apiKeys) {
-    if (!k.empty() && std::find(all.begin(), all.end(), k) == all.end()) all.push_back(k);
-  }
-  return all;
-}
-
-std::size_t LlamaClient::apiKeyCount() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  std::size_t n = config_.apiKeys.size();
-  if (!config_.apiKey.empty() &&
-      std::find(config_.apiKeys.begin(), config_.apiKeys.end(), config_.apiKey) == config_.apiKeys.end()) {
-    ++n;
-  }
-  return n;
-}
-
-void LlamaClient::clearApiKeys() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.apiKey.clear();
-  config_.apiKeys.clear();
-  rebuildKeyPool();
-}
-
-void LlamaClient::addProvider(const Provider& p) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.providers.push_back(p);
-  rebuildKeyPool();
-}
-
-bool LlamaClient::removeProviderByIndex(std::size_t idx) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (idx >= config_.providers.size()) return false;
-  config_.providers.erase(config_.providers.begin() + idx);
-  rebuildKeyPool();
-  return true;
-}
-
-bool LlamaClient::removeProviderByName(const std::string& name) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto it = std::find_if(config_.providers.begin(), config_.providers.end(),
-                         [&](const Provider& p) { return p.name == name; });
-  if (it == config_.providers.end()) return false;
-  config_.providers.erase(it);
-  rebuildKeyPool();
-  return true;
-}
-
-std::vector<Provider> LlamaClient::listProviders() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return config_.providers;
-}
-
-std::size_t LlamaClient::providerCount() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return config_.providers.size();
-}
-
-// ----- Inference setters (runtime configurable) ----------------------------
-//
-// Each setter does three things under mutex_:
-//   1. update the top-level config_ field (so the getter still returns what
-//      the admin just set, and legacy single-key configs keep working)
-//   2. when config_.providers is non-empty, propagate the value to the same
-//      field on every Provider in the pool (the multi-provider path reads
-//      from Provider fields in buildRequestBody, NOT from config_)
-//   3. call rebuildKeyPool() to push the mutated providers into the live
-//      rotator pool (setKeys copy-swaps the pool, so the rebuild is atomic)
-//
-// rebuildKeyPool() resets the rotator's currentIndex_ to 0 (setKeys behaviour),
-// so an admin tuning @setmodel mid-traffic briefly shifts load back to the
-// first provider. Acceptable for admin-driven, low-frequency commands.
-
-void LlamaClient::setTemperature(double temp) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.temperature = temp;
-  for (auto& p : config_.providers) p.temperature = temp;
-  if (!config_.providers.empty()) rebuildKeyPool();
-}
-
-void LlamaClient::setTopP(double topP) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.topP = topP;
-  for (auto& p : config_.providers) p.topP = topP;
-  if (!config_.providers.empty()) rebuildKeyPool();
-}
-
-void LlamaClient::setTopK(int topK) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.topK = topK;
-  for (auto& p : config_.providers) p.topK = topK;
-  if (!config_.providers.empty()) rebuildKeyPool();
-}
-
-void LlamaClient::setMaxTokens(int maxTokens) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.maxTokens = maxTokens;
-  for (auto& p : config_.providers) p.maxTokens = maxTokens;
-  if (!config_.providers.empty()) rebuildKeyPool();
-}
-
-void LlamaClient::setPresencePenalty(double penalty) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.presencePenalty = penalty;
-  for (auto& p : config_.providers) p.presencePenalty = penalty;
-  if (!config_.providers.empty()) rebuildKeyPool();
-}
-
-void LlamaClient::setRepetitionPenalty(double penalty) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.repetitionPenalty = penalty;
-  for (auto& p : config_.providers) p.repetitionPenalty = penalty;
-  if (!config_.providers.empty()) rebuildKeyPool();
-}
-
-void LlamaClient::setFrequencyPenalty(double penalty) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.frequencyPenalty = penalty;
-  for (auto& p : config_.providers) p.frequencyPenalty = penalty;
-  if (!config_.providers.empty()) rebuildKeyPool();
-}
-
-void LlamaClient::setSeed(int seed) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.seed = seed;
-  for (auto& p : config_.providers) p.seed = seed;
-  if (!config_.providers.empty()) rebuildKeyPool();
-}
-
 void LlamaClient::resetWindowPeak() {
   std::lock_guard<std::mutex> lock(mutex_);
   // THE MEASURED BASELINE DIES WITH THE SHAPE (2026-10-31): a compaction
@@ -850,27 +645,6 @@ void LlamaClient::setModel(const std::string& model) {
                 Logger::WARN, "llama_client");
   }
   if (!config_.providers.empty()) rebuildKeyPool();
-}
-
-void LlamaClient::setApiUrl(const std::string& url) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.apiUrl = url;
-  for (auto& p : config_.providers) p.apiUrl = url;
-  if (!config_.providers.empty()) rebuildKeyPool();
-}
-
-void LlamaClient::setApiKey(const std::string& key) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.apiKey = key;
-  // Legacy semantics: @setapikey updates the FIRST provider's key (or all
-  // providers if the pool shares one endpoint — but to avoid surprising
-  // the admin, we set the first provider only, since most multi-provider
-  // configs use distinct keys per entry and "the api key" is ambiguous).
-  // Use @setprovider for per-provider key updates.
-  if (!config_.providers.empty()) {
-    config_.providers.front().apiKey = key;
-    rebuildKeyPool();
-  }
 }
 
 namespace {
@@ -1395,16 +1169,6 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
       result.outcome = HttpAttemptOutcome::Success;
     } else if (httpCode == 429) {
       result.outcome = HttpAttemptOutcome::RateLimited429;
-      if (!rateLimiter_) {
-        // No internal rate limiter around to record; nothing to do here.
-      } else {
-        // Feed the parser/limiter a best-effort hint. We don't have the
-        // x-rate-limit-* headers here (would need a richer header callback),
-        // so pass empty strings; the limiter falls back to Retry-After.
-        std::string empty;
-        rateLimiter_->handleRateLimitResponse(httpCode, result.retryAfterHeader,
-                                              empty, empty);
-      }
     } else if (httpCode == 500 || httpCode == 502 ||
                httpCode == 503 || httpCode == 504) {
       result.outcome = HttpAttemptOutcome::Retryable5xx;
@@ -1467,37 +1231,6 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   // zero httpCode with an empty body, which the caller already handles.
   out.curlRes = CURLE_OK;
   return out;
-}
-
-// Rate limiting methods
-void LlamaClient::setRateLimiterConfig(const LLMRateLimiter::Config& config) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (rateLimiter_) {
-    rateLimiter_->updateConfig(config);
-  }
-}
-
-LLMRateLimiter::Config LlamaClient::getRateLimiterConfig() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (rateLimiter_) {
-    return rateLimiter_->getConfig();
-  }
-  return LLMRateLimiter::Config{};
-}
-
-LLMRateLimiter::RateLimitStatus LlamaClient::getRateLimitStatus() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (rateLimiter_) {
-    return rateLimiter_->getStatus();
-  }
-  return LLMRateLimiter::RateLimitStatus{};
-}
-
-void LlamaClient::resetRateLimiter() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (rateLimiter_) {
-    rateLimiter_->reset();
-  }
 }
 
 // GET <modelsUrl>/models to enumerate the catalog a provider exposes.
@@ -1625,13 +1358,6 @@ void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
                              usageTotals_.lastCacheReadTokens;
     if (window > usageTotals_.peakWindowTokens)
       usageTotals_.peakWindowTokens = window;
-    if (rateLimiter_) {
-      LLMRateLimiter::TokenUsage tokenUsage;
-      tokenUsage.inputTokens = in;  // rate limiter still bills the full prompt
-      tokenUsage.outputTokens = out;
-      tokenUsage.cacheReadTokens = acct.cacheRead;
-      rateLimiter_->recordUsage(tokenUsage);
-    }
     // Persist a per-session snapshot (agent_memory KV, session-scoped) so a
     // restarted/resumed session's gauge shows the last-known real occupancy
     // instead of 0 — see seedUsageTotals() and agent.cpp setSession().

@@ -101,7 +101,6 @@ src/
                               within the request, rotating until pool
                               exhaustion, then the honest error envelope.
     http_retry.*              429/5xx retry + backoff policy
-    llm_rate_limiter.*        Rate limiting
     messagequeue.hpp             concurrency:: MessageQueue (spawn/send/receive actor kit)
     agent_inbox.h             DEPRECATED mailbox msg type (AgentInboxMsg; kept
                               for QA archeology — the live mailbox carries

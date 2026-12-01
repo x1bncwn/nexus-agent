@@ -88,7 +88,6 @@ add_executable(nexus-agent
   src/main.cpp
   src/core/api_key_rotator.cpp
   src/core/http_retry.cpp
-  src/core/llm_rate_limiter.cpp
   src/core/build_request_body.cpp
   src/core/model_catalog.cpp
   src/core/context_manager.cpp

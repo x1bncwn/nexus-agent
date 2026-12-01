@@ -17,7 +17,6 @@
 #include "context_manager.h"
 #include "context_compaction.h"
 #include "tools/tool_manager.h"
-#include "llm_rate_limiter.h"
 #include "api_key_rotator.h"
 #include "provider.h"
 #include "messagequeue.hpp"  // concurrency::Tid, MessageQueue<PromptRequest>
@@ -178,7 +177,6 @@ public:
   /// a cross-thread write would be a data race ✓ — make it atomic if
   /// another writer ever appears ✓.
   void setMemoryInjection(bool enabled) { memoryInjection_ = enabled; }
-  bool memoryInjectionEnabled() const { return memoryInjection_; }
 
   /// P3: same-round subagent GROUPING. When one envelope carries >= 2
   /// subagent tool_calls, the engine executes them via ONE
@@ -194,11 +192,8 @@ public:
   // catalog + session memories included). The subagent runner seeds the
   // child LlamaClient with this — fork children inherit context.
   std::string currentSystemPrompt() const;
-  std::string getSystemPrompt() const;
   bool loadSchema(const std::string& schemaPath);
   void applySchema(const std::string& schemaName);
-  void clearSchema();
-  std::string listSchemas() const;
 
   // === Reply sink ====================================================
   // The dispatch loop delivers each enveloped reply line through this
@@ -250,7 +245,6 @@ public:
   void steerNotice(const std::string& text, const std::string& label);
   void steer(const std::string& text, bool notice);
   void steer(const std::string& text, bool notice, const std::string& label);
-  size_t steerPending() const;
   // Appdata watchdog (2026-09-27, the 08:20 kimi-k3 stall): keepalive
   // bytes defeat the LOW_SPEED guard; the implementation lives in
   // llama_client.cpp as TU-scope functions (worker-thread-only) armed on
@@ -270,7 +264,6 @@ public:
     std::function<void(const std::string&)> onText;       // delta.content
   };
   void setStreamSink(StreamSink sink);
-  StreamSink streamSinkSnapshot() const;
 
   // Tool-activity sink: one STRUCTURED event per tool-call start/finish,
   // emitted from inside the tool-call loop on the generate()/worker thread.
@@ -305,7 +298,6 @@ public:
   };
   using ToolEventSink = std::function<void(const ToolEvent&)>;
   void setToolEventSink(ToolEventSink sink);
-  ToolEventSink toolEventSinkSnapshot() const;
 
   // Operator-visible status notes that happen INSIDE the engine and merit
   // UI feedback (automatic context compaction firing, unresolved context
@@ -337,46 +329,12 @@ public:
   void setSubagentPump(JobPumpHook hook);
   void setSubagentFdsCollector(JobFdsHook hook);
   void setSubagentDeadlineProvider(JobDeadlineHook hook);
-  InfoSink infoSinkSnapshot() const;
 
-  // Rate limiting
-  void setRateLimiterConfig(const LLMRateLimiter::Config& config);
-  LLMRateLimiter::Config getRateLimiterConfig() const;
-  LLMRateLimiter::RateLimitStatus getRateLimitStatus() const;
-  void resetRateLimiter();
-
-  // Inference settings getters/setters (runtime configurable).
-  //
-  // Each setter updates both the top-level `config_` field AND, when
-  // `config_.providers` is non-empty, the matching field on EVERY Provider
-  // in the pool, then atomically rebuilds the rotator pool — so the change
-  // takes effect on the very next request. Without that propagation, the
-  // multi-provider path (which reads from `Provider.<field>` per-attempt in
-  // buildRequestBody) would silently ignore @setmodel, @settemp, etc.
-  // getters return the top-level value (back-compat: the value the admin
-  // just set; also the value legacy single-key configs see).
-  void setTemperature(double temp);
-  double getTemperature() const { std::lock_guard<std::mutex> lock(mutex_); return config_.temperature; }
-  void setTopP(double topP);
-  double getTopP() const { std::lock_guard<std::mutex> lock(mutex_); return config_.topP; }
-  void setTopK(int topK);
-  int getTopK() const { std::lock_guard<std::mutex> lock(mutex_); return config_.topK; }
-  void setMaxTokens(int maxTokens);
-  int getMaxTokens() const { std::lock_guard<std::mutex> lock(mutex_); return config_.maxTokens; }
-  void setPresencePenalty(double penalty);
-  double getPresencePenalty() const { std::lock_guard<std::mutex> lock(mutex_); return config_.presencePenalty; }
-  void setRepetitionPenalty(double penalty);
-  double getRepetitionPenalty() const { std::lock_guard<std::mutex> lock(mutex_); return config_.repetitionPenalty; }
-  void setFrequencyPenalty(double penalty);
-  double getFrequencyPenalty() const { std::lock_guard<std::mutex> lock(mutex_); return config_.frequencyPenalty; }
-  void setSeed(int seed);
-  int getSeed() const { std::lock_guard<std::mutex> lock(mutex_); return config_.seed; }
   // Resolved context window in tokens (the MODEL's context length, from the
   // catalog in setModel/init; model is authoritative). This is the value the
   // status bar divides against. 0 = unresolved (unknown model, no explicit
   // config} — UI must surface that, not silently guess.
   long long getMaxContextTokens() const { std::lock_guard<std::mutex> lock(mutex_); return config_.maxContextTokens; }
-  long long getReservedContextTokens() const;
   void setModel(const std::string& model);
   // Reset the session-peak occupancy gauge (model switch / session switch /
   // compaction): the next reported request re-establishes the peak.
@@ -388,7 +346,6 @@ public:
   // how the TUI populates the /model chooser (matches the rooms /models
   // pattern used by kimi-cli and opencode).
   std::vector<std::string> listModels();
-  void setApiUrl(const std::string& url);
 
   // === Usage counters (for the status bar) =================================
   // Uploaded each time an HTTP 200 response carries `usage`. Sync + async
@@ -441,10 +398,6 @@ public:
     usageTotals_.outputTokens = outputTokens;
     usageTotals_.peakWindowTokens = promptTokens;
   }
-  std::string getApiUrl() const { std::lock_guard<std::mutex> lock(mutex_); return config_.apiUrl; }
-  void setApiKey(const std::string& key);
-  std::string getApiKey() const { std::lock_guard<std::mutex> lock(mutex_); return config_.apiKey; }
-  LlamaConfig getConfig() const { std::lock_guard<std::mutex> lock(mutex_); return config_; }
 
   // === Async multi-handle batch processor ============================
   // Spec: docs/superpowers/specs/2026-08-07-async-prompts-via-libcurl-multi.md
@@ -516,30 +469,6 @@ public:
   /// the Done path when the request was begun externally.
   std::string takeTurnResult();
 
-  // API key-pool management for 429 rotation. The pool is hot-swappable: a
-  // call rebuilds the rotator atomically. The active key (config_.apiKey)
-  // is always present in the pool; addApiKey/removeApiKey keep it in sync.
-  // Pool helpers are NOT thread-safe with respect to a concurrent generate()
-  // call — callers must serialize externally.
-  void addApiKey(const std::string& key);
-  bool removeApiKey(const std::string& keyOrLast4);
-  std::vector<std::string> listApiKeys() const;        // full values; caller masks
-  std::size_t apiKeyCount() const;
-  void clearApiKeys();
-
-  // Multi-provider pool management (preferred over addApiKey family). Each
-  // entry in config_.providers is one (url, key, model, knobs) triple, so the
-  // rotator can load-balance AND shape requests per-provider. Appending a
-  // Provider triggers rebuildKeyPool() hot; removing one by index/name does
-  // the same. listProviders returns the full Provider values (caller masks
-  // apiKey before display). Same thread-safety caveat as above.
-  void addProvider(const Provider& p);
-  bool removeProviderByIndex(std::size_t idx);
-  bool removeProviderByName(const std::string& name);
-  std::vector<Provider> listProviders() const;        // full values; caller masks
-  std::size_t providerCount() const;
-
-
 private:
   LlamaConfig config_;
   mutable std::mutex mutex_;
@@ -572,7 +501,6 @@ private:
   // survives restart; the old std::map died with the process and left
   // forced /compact a no-op.)
 
- public:
   // Cached-or-fresh plain-text summary of `overflow` (oldest-first rows) for
   // a session. Returns "" when summarization failed or produced nothing —
   // the caller MUST fall back to the plain sliding window on "".
@@ -594,9 +522,16 @@ private:
   /// request build ✓ (no synchronization needed ✓ — same thread ✓).
   bool memoryInjection_ = true;
   std::string systemPrompt_;
-  std::string currentSchema_;
   Json::Value responseFormat_;
   std::map<std::string, Json::Value> schemas_;
+
+  /// The sink snapshots — taken under `mutex_` so a concurrent setter swap
+  /// can't race the curl callback. Internal: no external caller.
+  StreamSink streamSinkSnapshot() const;
+  ToolEventSink toolEventSinkSnapshot() const;
+  InfoSink infoSinkSnapshot() const;
+  /// The queued-steer count (the turn-close contract reads it).
+  size_t steerPending() const;
 
   // === Async dispatch wiring (Step 5) ============================
   // See the public setter docs for the contract. These are read under
@@ -651,10 +586,7 @@ private:
 
   // Cancel flag is in the public block above.
 
-  // Rate limiter for LLM API
-  std::unique_ptr<LLMRateLimiter> rateLimiter_;
-
-  // Usage accounting (updated beside every rateLimiter_->recordUsage call).
+  // Usage accounting (the status bar's counters).
   UsageTotals usageTotals_;
 
   // THE MEASURED PROMPT BASELINE (2026-10-31, the measured-baseline
