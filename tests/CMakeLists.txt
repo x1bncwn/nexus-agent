@@ -32,6 +32,14 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME response_schema COMMAND test_response_schema)
 
+# The SSE fold + the stream finalizer — shared by the sync and async paths.
+add_executable(test_sse_state EXCLUDE_FROM_ALL test_sse_state.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/build_request_body.cpp)
+target_include_directories(test_sse_state PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_sse_state PRIVATE jsoncpp_lib CURL::libcurl)
+add_test(NAME sse_state COMMAND test_sse_state)
+
 add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
   ../src/core/context_manager.cpp
   ../src/tools/skill_manager.cpp

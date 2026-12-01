@@ -11,6 +11,7 @@
 #include "envelope_text.h"
 #include "llama_envelope.h"
 #include "response_schema.h"
+#include "sse_state.h"
 #include "length_cut.h"
 #include "context_compaction.h"
 #include "context_window.h"
@@ -48,114 +49,9 @@ static size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::stri
   return totalSize;
 }
 
-// === SSE streaming state + write callback ===================================
-// The sync performWithRotation owns one of these per request and hands a
-// pointer to buildAndStartAttempt via InflightRequest::sseState. The curl
-// write callback folds every SSE event into the accumulators live so the UI
-// sees reasoning + content as they arrive, and afterwards the transport
-// synthesizes the non-streaming-shaped chat-completion body from the
-// accumulated state — generate()'s envelope parse/nudge/tool loop is thereby
-// byte-identical between streaming and non-streaming calls.
-struct SseState {
-  std::unique_ptr<SseAdapter> adapter;
-  const LlamaClient::StreamSink* sink = nullptr;  // borrowed, outlives attempts
-  std::string content;      // folded delta.content (envelope JSON under schema)
-  std::string reasoning;    // folded delta.reasoning_content / delta.reasoning
-  Json::Value toolCalls;    // reassembled native message.tool_calls
-  Json::Value usage;        // usage object from the final chunk, if any
-  bool gotDone = false;
-  bool hardFail = false;
-  std::string finishReason;  // folded from the terminal chunk ("length" = clipped)
-  // Per-request appdata stall clock (2026-09-28): the earlier TU-global
-  // watch broke under interleaved requests — a subagent child's generate()
-  // on the same worker disarmed/reset the PARENT's stalled stream (the
-  // 16m33s live hang). State is per-STREAM now: armedAt set at attempt
-  // build; lastTouch on every visible-data delta.
-  std::chrono::steady_clock::time_point armedAt{};
-  std::chrono::steady_clock::time_point lastTouch{};
-  // Silent-stream budget, ms — armed from Provider.stallTimeoutS at
-  // attempt build (buildAndStartAttempt). BOTH zombie guards read it:
-  // curl LOW_SPEED_TIME is set to the same seconds, and the appdata
-  // deadline helper counts down against this. Default 60s = the
-  // 2026-09-28 contract; slow-TTFB reasoning endpoints raise it.
-  long long stallBudgetMs = 60000;
-  // The first bytes off the wire, verbatim (bounded). The SSE callback owns
-  // the bytes on a streaming attempt, so req.responseBody stays EMPTY — a
-  // 4xx error body (the server's own explanation of the rejection) was
-  // therefore LOST and the diagnostic printed "(empty)". This head keeps
-  // that explanation available for the error path.
-  std::string rawHead;
-
-  void resetForAttempt(const std::string& adapterName) {
-    adapter = makeAdapter(adapterName);
-    content.clear();
-    reasoning.clear();
-    toolCalls = Json::Value(Json::nullValue);
-    usage = Json::Value(Json::nullValue);
-    gotDone = false;
-    hardFail = false;
-    finishReason.clear();
-    rawHead.clear();
-  }
-};
-
-
-// Fold one adapter event into the accumulating state + fire the live sink.
-void foldSseEvent(nexus::SseState& s, const nexus::SseEvent& e) {
-  using K = nexus::SseEvent::Kind;
-  switch (e.kind) {
-    case K::content_delta:
-      s.content += e.content;
-      if (s.sink && s.sink->onText) s.sink->onText(e.content);
-      break;
-    case K::reasoning_delta:
-      // Observability (2026-09-26): "reasoning doesn't render" debugging
-      // kept stalling on the same gap — the reply painted but nothing in
-      // the log could prove whether reasoning deltas ever reached the sink
-      // handoff. Log the FIRST delta of each stream (sink state + byte
-      // count), never the rest: arrival is a one-shot question, volume
-      // would just re-flood the log.
-      if (s.reasoning.empty()) {
-        Logger::log("[sse] first reasoning delta handed to sink (len=" +
-                        std::to_string(e.content.size()) + " sink=" +
-                        (s.sink ? (s.sink->onReasoning ? "live" : "null-cb")
-                                : "null") + ")",
-                    Logger::DEBUG, "llama_client");
-      }
-      s.reasoning += e.content;
-      if (s.sink && s.sink->onReasoning) s.sink->onReasoning(e.content);
-      break;
-
-    case K::tool_call_delta: {
-      // Reassemble fragments per tool index: first fragment of a call carries
-      // id + name; later fragments carry only an arguments continuation.
-      if (!s.toolCalls.isArray()) s.toolCalls = Json::Value(Json::arrayValue);
-      int idx = e.toolIndex;
-      while ((int)s.toolCalls.size() <= idx) {
-        Json::Value tce;
-        tce["id"] = "";
-        tce["type"] = "function";
-        tce["function"]["name"] = "";
-        tce["function"]["arguments"] = "";
-        s.toolCalls.append(tce);
-      }
-      Json::Value& tc = s.toolCalls[idx];
-      if (!e.toolId.empty()) tc["id"] = e.toolId;
-      if (!e.toolName.empty()) tc["function"]["name"] = e.toolName;
-      tc["function"]["arguments"] =
-          tc["function"]["arguments"].asString() + e.content;
-      break;
-    }
-    case K::done:
-      s.gotDone = true;
-      if (!e.finishReason.empty()) s.finishReason = e.finishReason;
-      if (!e.usage.isNull()) s.usage = e.usage;
-      break;
-    case K::error:
-      s.hardFail = true;
-      break;
-  }
-}
+// === SSE streaming write callback ===========================================
+// The fold state, the fold itself, and the stream finalizer live in
+// core/sse_state.h (shared by the sync and async paths, unit-tested).
 
 size_t SseWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
   auto* s = static_cast<nexus::SseState*>(userdata);
@@ -183,29 +79,6 @@ size_t SseWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
   }
   for (const auto& e : events) foldSseEvent(*s, e);
   return n;
-}
-
-// Synthesize a non-streaming-shaped chat-completion body from the folded SSE
-// state so generate()'s existing parse path is reused verbatim.
-// NOTE on reasoning_content: streaming already hand-carried those deltas to
-// the UI via the ReasoningSink, so we do NOT re-emit reasoning_content into
-// the synthesized body (that would double-publish). If reasoning_content
-// shows up in the parse path below, it came from a REAL non-streaming
-// request (the stream-failure fallback) and the UI should surface it.
-std::string synthesizeNonStreamingBody(const nexus::SseState& s) {
-  Json::Value msg;
-  msg["role"] = "assistant";
-  msg["content"] = s.content;                    // envelope JSON (or plain prose)
-  if (s.toolCalls.isArray()) msg["tool_calls"] = s.toolCalls;
-  Json::Value choice;
-  choice["message"] = msg;
-  choice["index"] = 0;
-  if (!s.finishReason.empty()) choice["finish_reason"] = s.finishReason;
-  Json::Value root;
-  root["choices"] = Json::Value(Json::arrayValue);
-  root["choices"].append(choice);
-  if (!s.usage.isNull()) root["usage"] = s.usage;
-  return nexus::serializeRequestBody(root);
 }
 
 /// Catalog provider id for this configuration: the first provider block's
@@ -1406,7 +1279,8 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   // synthesized non-streaming-shaped body so the caller's parse path is
   // unchanged.
   SseState sse;
-  sse.sink = &sinkSnap;
+  sse.onText = &sinkSnap.onText;
+  sse.onReasoning = &sinkSnap.onReasoning;
   reqCarrier.sseState = &sse;
   reqCarrier.streamRequest = stream;
 
@@ -1449,15 +1323,14 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
       result.body = sse.rawHead;
 
     if (streamAttempt) {
-      // Flush the adapter's trailing partial frame (some servers end without
-      // a final newline / [DONE]).
-      for (const auto& e : sse.adapter->finish()) foldSseEvent(sse, e);
-
+      // Flush the adapter's trailing partial frame, fold it, and ask the
+      // adapter whether the response was SSE at all (the shared finalizer).
       char* ct = nullptr;
       curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &ct);
-      bool usable = (curlRes == CURLE_OK) && httpCode == 200 &&
-                    !sse.hardFail &&
-                    sse.adapter->accepts((int)httpCode, ct ? ct : "");
+      const nexus::SseFinish fin =
+          nexus::finishSseAttempt(sse, ct ? ct : "");
+      bool usable = (curlRes == CURLE_OK) && httpCode == 200 && !fin.hardFail &&
+                    fin.adapterAccepts;
       // 429/5xx are NOT "stream unusable" — they are transient and must flow
       // back through driveHttpRetry's rotation loop as a streaming retry.
       // Downgrading them to a non-streaming retry here would abandon
@@ -1466,7 +1339,7 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
                                   httpCode == 502 || httpCode == 503 ||
                                   httpCode == 504);
       if (usable) {
-        result.body = synthesizeNonStreamingBody(sse);
+        result.body = fin.body;
       } else if (transientHttp) {
         // Leave result.body as the accumulate (empty/partial) body; the
         // outcome below is RateLimited429/Retryable5xx, which driveHttpRetry
@@ -3562,7 +3435,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       if (req.cfgSnap.stream) {
         if (!req.sseOwner) {
           req.sseOwner = std::make_unique<SseState>();
-          req.sseOwner->sink = &req.streamSinkSnap;
+          req.sseOwner->onText = &req.streamSinkSnap.onText;
+          req.sseOwner->onReasoning = &req.streamSinkSnap.onReasoning;
         }
         req.sseState = req.sseOwner.get();
         req.streamRequest = true;
@@ -3946,13 +3820,13 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       SseState* s = req.sseState;
       const bool sseEngaged = s && s->adapter;
       if (sseEngaged) {
-        for (const auto& e : s->adapter->finish()) foldSseEvent(*s, e);
         char* ct = nullptr;
         curl_easy_getinfo(req.easy, CURLINFO_CONTENT_TYPE, &ct);
-        const bool usable = !s->hardFail &&
-                            s->adapter->accepts((int)code, ct ? ct : "");
+        const nexus::SseFinish fin =
+            nexus::finishSseAttempt(*s, ct ? ct : "");
+        const bool usable = !fin.hardFail && fin.adapterAccepts;
         if (usable) {
-          req.responseBody = synthesizeNonStreamingBody(*s);
+          req.responseBody = fin.body;
         } else if (!req.sseFallbackDone) {
           Logger::log("[sse] async stream attempt unusable (req=" +
                           std::to_string(req.reqId) + " http=" +
