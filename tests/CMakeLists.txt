@@ -32,6 +32,11 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME response_schema COMMAND test_response_schema)
 
+# The per-request stall clock — one silence budget, two readers.
+add_executable(test_stall_clock EXCLUDE_FROM_ALL test_stall_clock.cpp)
+target_include_directories(test_stall_clock PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME stall_clock COMMAND test_stall_clock)
+
 # The SSE fold + the stream finalizer — shared by the sync and async paths.
 add_executable(test_sse_state EXCLUDE_FROM_ALL test_sse_state.cpp
   ../src/core/sse_adapter.cpp

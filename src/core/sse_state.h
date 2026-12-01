@@ -11,6 +11,7 @@
 #include "build_request_body.h"
 #include "core/logger.hpp"
 #include "sse_adapter.h"
+#include "stall_clock.h"
 
 namespace nexus {
 
@@ -40,12 +41,7 @@ struct SseState {
   // Per-request appdata stall clock: armed at attempt build, touched on every
   // byte off the wire. The state is per-STREAM (not per-process) so a
   // child's stream can never disarm the parent's watch.
-  std::chrono::steady_clock::time_point armedAt{};
-  std::chrono::steady_clock::time_point lastTouch{};
-  // Silent-stream budget, ms — armed from Provider::stallTimeoutS at attempt
-  // build. BOTH zombie guards read it: curl LOW_SPEED_TIME is set to the same
-  // seconds, and the appdata deadline helper counts down against this.
-  long long stallBudgetMs = 60000;
+  nexus::StallClock stall;
   // The first bytes off the wire, verbatim (bounded). The SSE callback owns
   // the bytes on a streaming attempt, so the response body stays EMPTY — a
   // 4xx error body (the server's own explanation of the rejection) was

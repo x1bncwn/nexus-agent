@@ -71,7 +71,7 @@ size_t SseWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
   // DELTAS killed live generations (the rotation carousel + clipped
   // replies). The true zombie (half-open socket, 08:20) produces ZERO
   // bytes — the callback never runs — and the deadline expires.
-  s->lastTouch = std::chrono::steady_clock::now();
+  s->stall.touch(std::chrono::steady_clock::now());
   std::vector<nexus::SseEvent> events;
   if (!s->adapter->feed(ptr, n, events)) {
     s->hardFail = true;  // caller's post-flight check triggers the fallback
@@ -110,16 +110,6 @@ static long long resolveCatalogForModel(const std::string& model,
         return false;
       });
 }
-
-namespace {
-// Progress callback: any non-zero return aborts the transfer with
-// CURLE_ABORTED_BY_CALLBACK — clean, immediate UI interrupt.
-int cancelProgressCallback(void* self, curl_off_t, curl_off_t,
-                           curl_off_t, curl_off_t) {
-  auto* me = static_cast<nexus::LlamaClient*>(self);
-  return me && me->isCancelRequested() ? 1 : 0;
-}
-}  // namespace
 
 namespace {
 constexpr long kSyncRequestTimeoutSeconds = 1800;  // 30 min — reasoning-model
@@ -1018,8 +1008,16 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   curl_easy_setopt(req.easy, CURLOPT_MAXFILESIZE, 10L * 1024L * 1024L);
   curl_easy_setopt(req.easy, CURLOPT_HEADERFUNCTION, retryAfterHeaderCallback);
   // Cancelling: when pauseCancelDone_ is false, the cancel flag is honored
-  // (kills in-flight request on CancelCurrent()).
-  curl_easy_setopt(req.easy, CURLOPT_XFERINFOFUNCTION, &cancelProgressCallback);
+  // (kills in-flight request on CancelCurrent()). Any non-zero return aborts
+  // the transfer with CURLE_ABORTED_BY_CALLBACK — clean, immediate UI
+  // interrupt. The lambda is converted to a function pointer explicitly
+  // (curl's setopt is variadic; a bare lambda would be passed as an object).
+  curl_easy_setopt(req.easy, CURLOPT_XFERINFOFUNCTION,
+                   +[](void* self, curl_off_t, curl_off_t, curl_off_t,
+                      curl_off_t) -> int {
+                     auto* me = static_cast<nexus::LlamaClient*>(self);
+                     return me && me->isCancelRequested() ? 1 : 0;
+                   });
   curl_easy_setopt(req.easy, CURLOPT_XFERINFODATA, this);
   curl_easy_setopt(req.easy, CURLOPT_NOPROGRESS, 0L);
 
@@ -1190,18 +1188,16 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
     // tool-iteration re-arm), and a stale low-speed cap leaking into a
     // plain attempt would abort it at 60s of a legit pause. Single-flight
     // cap on the rotator side (below).
-    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
-    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_TIME,
-                     (long)std::max(1, provider.stallTimeoutS));
     // Per-request appdata watch (see SseState): keepalives defeat the
     // LOW_SPEED byte counter; visible-data arrival is the honest stall
     // signal. State on the REQUEST, not the TU — children interleave.
-    // stallBudgetMs mirrors the LOW_SPEED seconds above (same provider
-    // knob) so both guards fire on the same silence budget.
-    req.sseState->armedAt = std::chrono::steady_clock::now();
-    req.sseState->lastTouch = req.sseState->armedAt;
-    req.sseState->stallBudgetMs =
-        (long long)std::max(1, provider.stallTimeoutS) * 1000;
+    // One clock, one budget: curl's LOW_SPEED seconds and the appdata
+    // deadline both derive from it, so the two guards cannot drift apart.
+    req.sseState->stall.arm((long long)std::max(1, provider.stallTimeoutS) * 1000,
+                             std::chrono::steady_clock::now());
+    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_TIME,
+                     (long)(req.sseState->stall.budgetMs / 1000));
   } else {
     curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_LIMIT, 0L);
     curl_easy_setopt(req.easy, CURLOPT_LOW_SPEED_TIME, 0L);
@@ -1897,13 +1893,12 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
 // curl_multi_cleanup + curl_easy_cleanup for any in-flight handle — no
 // std::thread join needed because no thread was spawned.
 
-// Per-request appdata stall computation (2026-09-28): the deadline is the
-// ms remaining until the OLDEST live streaming request exceeds its silence
-// budget (SseState::stallBudgetMs, from Provider::stallTimeoutS — 60s by
-// default, raised for slow-TTFB reasoning endpoints) without visible data
-// (armedAt/lastTouch on its SseState). 0 = no live stream.
-// REQUEST-SCOPED — a child generate() on this worker can no longer disarm
-// or refresh the parent's watch (the 16m33s hang root cause).
+// Per-request appdata stall computation: the deadline is the ms remaining
+// until the OLDEST live streaming request exceeds its silence budget
+// (SseState::stall, from Provider::stallTimeoutS — 60s by default, raised
+// for slow-TTFB reasoning endpoints) without visible data. 0 = no live
+// stream. REQUEST-SCOPED — a child request on this worker can no longer
+// disarm or refresh the parent's watch.
 namespace {
 // InflightPhase is a nested LlamaClient type — alias it for the helper.
 using IP = LlamaClient::InflightPhase;
@@ -1914,13 +1909,7 @@ long long appdataStallDeadlineMs(const std::list<Req>& inflight) {
   for (const auto& r : inflight) {
     if (r.phase != IP::InflightHTTP || !r.streamRequest || !r.sseState)
       continue;
-    const auto last = std::max(r.sseState->armedAt, r.sseState->lastTouch);
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - last);
-    const long long budget =
-        r.sseState->stallBudgetMs > 0 ? r.sseState->stallBudgetMs : 60000;
-    const long long remain = budget - elapsed.count();
-    const long long clamped = remain < 1 ? 1 : remain;
+    const long long clamped = r.sseState->stall.remainingMs(now);
     if (best == 0 || clamped < best) best = clamped;
   }
   return best;
@@ -2248,12 +2237,9 @@ if (appdataStallDeadlineMs(inflight_) <= 1) {
     if (r.phase != InflightPhase::InflightHTTP || !r.streamRequest ||
         !r.sseState)
       continue;
-    const auto last = std::max(r.sseState->armedAt, r.sseState->lastTouch);
     const long long budget =
-        r.sseState->stallBudgetMs > 0 ? r.sseState->stallBudgetMs : 60000;
-    if (std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - last)
-            .count() < budget)
+        r.sseState->stall.budgetMs > 0 ? r.sseState->stall.budgetMs : 60000;
+    if (r.sseState->stall.elapsedMs(std::chrono::steady_clock::now()) < budget)
       continue;  // a different request expired; only the oldest fires
     Logger::log("[async-http] appdata stall (req=" +
                     std::to_string(r.reqId) + " no visible data for " +
@@ -3556,8 +3542,8 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
       req.phase = InflightPhase::Done;
       req.finalContent = nexus::envelopeOf(
           "stream stalled (no data for " +
-          std::to_string((req.sseState && req.sseState->stallBudgetMs > 0
-                              ? req.sseState->stallBudgetMs
+          std::to_string((req.sseState && req.sseState->stall.budgetMs > 0
+                              ? req.sseState->stall.budgetMs
                               : 60000) / 1000) +
           "s); rotation budget spent");
       return false;
