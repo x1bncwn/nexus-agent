@@ -884,6 +884,65 @@ private:
   /// re-added to `multi`; false when it is Done (the loop cleans it up).
   bool stepInflight(InflightRequest& req);
 
+  /// The BuildingBody phase: assemble the request's body (the system prompt,
+  /// the history shape, the tool catalog) and arm the next HTTP attempt on
+  /// the currently-selected provider. FIRST ENTRY, or re-entry after a tool
+  /// round, a nudge, a steer drain, or the one-shot SSE plain-mode fallback.
+  ///
+  /// Returns true when the easy handle must be re-added to `multi`; false
+  /// parks the request for the dispatch loop's next kick (or ends the turn).
+  bool stepBuildingBody(InflightRequest& req);
+
+  /// The InflightHTTP phase: an HTTP flight just completed. Interpret the
+  /// result — the transport failures, the 429/5xx backoff, the one-shot
+  /// context-overflow salvage, the SSE fold, and the cancel path.
+  ///
+  /// Returns true when the easy handle must be re-added to `multi`; false
+  /// parks the request for the dispatch loop's next kick (or ends the turn).
+  bool stepInflightHttp(InflightRequest& req);
+
+  /// The ParsingReply phase: interpret the just-completed HTTP body — the
+  /// assistant's content, the native-vs-manual transport split, the
+  /// tool-call branch and the nudge branch.
+  ///
+  /// Returns true when the easy handle must be re-added to `multi`; false
+  /// parks the request for the dispatch loop's next kick (or ends the turn).
+  bool stepParsingReply(InflightRequest& req);
+
+  /// The ToolCallPending phase: execute tool_calls[] from the last reply and
+  /// append the assistant echo + the tool results to the request's messages.
+  ///
+  /// Returns true when the easy handle must be re-added to `multi`; false
+  /// parks the request for the dispatch loop's next kick (or ends the turn).
+  bool stepToolCallPending(InflightRequest& req);
+
+  /// The NudgePending phase: the model's reply did not honor the transport's
+  /// contract. Re-prompt with a correction nudge (bounded), or synthesize the
+  /// fallback envelope once the nudge budget is spent.
+  ///
+  /// Returns true when the easy handle must be re-added to `multi`; false
+  /// parks the request for the dispatch loop's next kick (or ends the turn).
+  bool stepNudgePending(InflightRequest& req);
+
+  /// The AwaitingRetryBackoff phase: the dispatch loop saw retryReadyAt
+  /// elapsed. Re-arm a fresh HTTP attempt on the new (rotated) provider.
+  ///
+  /// Returns true when the easy handle must be re-added to `multi`.
+  bool stepAwaitingRetryBackoff(InflightRequest& req);
+
+  /// Drain the queued steers into `msgs` (the request's message array).
+  ///
+  /// Each steered line becomes a user-role message on `msgs` AND is recorded
+  /// in the typed log; the InfoSink echo tells the UI it landed. `ids` (when
+  /// given) rides along so the request's row-id mapping stays aligned with
+  /// the messages array. THE COALESCING: CONSECUTIVE OPERATOR steers become
+  /// ONE user message (the texts joined by "\n\n"); a NOTICE (a settle
+  /// notice) stays its own developer message and BREAKS the operator run.
+  ///
+  /// Returns the number of groups appended. Worker-thread only.
+  int drainSteers(InflightRequest& req, Json::Value& msgs,
+                  std::vector<long long>* ids, long long* anchor);
+
   // Build the per-attempt curl_easy_setopt chain for one HTTP attempt
   // against `provider`: URL, headers, POSTFIELDS, WRITEDATA, HEADERDATA and
   // the static setopts (all idempotent — safe to re-set per attempt). Does

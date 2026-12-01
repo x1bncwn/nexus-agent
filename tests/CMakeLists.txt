@@ -601,4 +601,9 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_steer_coalesce test_paint_target test_transcript_layout test_job_owner
   test_memory_sketch test_memory_store test_memory_capture
   test_seed_snapshot test_provider_pool
-  test_session_projection)
+  test_session_projection
+  # The four extracted-core tests (the envelope/response-schema/SSE-state/
+  # stall-clock headers) — registered with add_test above, so they MUST be
+  # in this DEPENDS list too or a clean build leaves them unbuilt and ctest
+  # reports them as "Not Run".
+  test_llama_envelope test_response_schema test_sse_state test_stall_clock)
