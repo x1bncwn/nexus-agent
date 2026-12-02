@@ -14,11 +14,11 @@
 #                          (the per-child transcript_events rows)
 #   PASS affordance rows — the main transcript shows BOTH children's
 #                          "↳ <desc> — running" rows
-#   PASS tree           — ctrl+x shows the nav TREE with both lanes
-#   PASS nav alpha      — ctrl+x + Down focuses the FIRST (alpha) lane:
-#                          its reasoning + tool row paint
-#   PASS nav beta       — Down again focuses the SECOND (beta) lane:
-#                          its reasoning + tool row paint
+#   PASS picker         — Down shows the picker with both lanes
+#   PASS nav beta       — the picker's Down + Enter focuses the SECOND
+#                          (beta) lane: its reasoning + tool row paint
+#   PASS nav sibling    — the RIGHT arrow walks to the alpha lane: its
+#                          own reasoning + tool row paint
 #   PASS esc            — Esc returns to the parent (the main transcript's
 #                          own rows are back)
 #   PASS per-lane focus — the parent's rows stay out of the focused lane
@@ -110,17 +110,19 @@ done
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-main.txt"
 
-# THE ALT NAVIGATION (the operator's 2026-11-20 ruling): Alt+Right from
-# the MAIN opens the SUBAGENT PICKER ✓ (opencode's `session.child.first` ✓
-# — a picker ✓, not a direct lane focus ✓ — and there is NO ctrl+x leader
-# upstream ✓). The PLAIN arrows are the INPUT's (the caret ✓) — the plain
-# Down does NOT open the picker anymore ✓.
+# THE CURRENT KEY PATH (the 2026-11-22 opencode bundle): the PLAIN Down
+# arrow opens the SUBAGENT PICKER (opencode's `session.child.first` - a
+# picker, not a direct lane focus). It reaches the picker through the D6
+# refusal fallback: the input's caret takes the key first, then the prompt
+# history, and only a REFUSAL opens the picker (an EMPTY input refuses).
+# The ALT arrow family is GONE (the old M-Right here drove a dead key - the
+# 2026-12-01 finding).
 #
-# The picker lists both lanes ✓ (live first ✓); Enter focuses the selected
-# one ✓; the picker's own ↑/↓ move its selection ✓; Esc returns to the
-# parent ✓ (the lane's "Esc to return" marker ✓); Alt+←/→ walk the
-# siblings ✓.
-$T send-keys -t nexus-lane2 M-Right
+# The picker lists both lanes (live first); the picker's own up/down move
+# its selection (one press, one move); Enter focuses the selected one; the
+# RIGHT arrow walks the siblings; Esc returns to the parent (the lane's
+# "Esc to return" marker).
+$T send-keys -t nexus-lane2 Down
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-tree.txt"
 
@@ -131,8 +133,13 @@ $T send-keys -t nexus-lane2 Enter
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-beta.txt"
 
-# Esc: back to the parent (opencode's `session.parent` ✓ — the lane view's
-# "Esc to return" ✓; the plain Up is the input's now ✓).
+# The RIGHT arrow walks to the sibling lane (the alpha one) - capture it.
+$T send-keys -t nexus-lane2 Right
+sleep 2
+$T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-alpha.txt"
+
+# Esc: back to the parent (opencode's `session.parent` - the lane view's
+# "Esc to return" marker).
 $T send-keys -t nexus-lane2 Escape
 sleep 2
 $T capture-pane -p -t nexus-lane2 > "$OUT/lane2-pane-back.txt"
@@ -162,7 +169,7 @@ PY
 
 echo "===== PANE ASSERTS ====="
 PASS=0
-TOTAL=7
+TOTAL=8
 
 # 1) TWO NEW child sessions carry their OWN tool rounds (the parallel
 #    spawn registered two children; each ran its shell round). Only the
@@ -236,13 +243,13 @@ else
   echo "FAIL no cross-talk: the other child's content leaked into the lane"
 fi
 
-# 6) THE UP ARROW returns to the parent (opencode's `session.parent` ✓).
-if ! grep -q "beta child reasoning" "$OUT/lane2-pane-back.txt" &&
+# 6) ESC returns to the parent (opencode's `session.parent`).
+if ! grep -q "beta-tool-ok" "$OUT/lane2-pane-back.txt" &&
    grep -q "launch two background children" "$OUT/lane2-pane-back.txt"; then
-  echo "PASS up arrow: the focus returned to the parent transcript"
+  echo "PASS esc: the focus returned to the parent transcript"
   PASS=$((PASS+1))
 else
-  echo "FAIL up arrow: the focus did not return to the parent"
+  echo "FAIL esc: the focus did not return to the parent"
 fi
 
 # 7) THE LANE TOOL-ROW PARITY PIN (2026-11-16, the parity plan's task 2):
@@ -256,6 +263,16 @@ if ! grep -q '"bin":"sh"' "$OUT/lane2-pane-beta.txt" &&
   PASS=$((PASS+1))
 else
   echo "FAIL lane tool parity: the lane's tool rows still carry the raw args/result"
+fi
+
+# 8) THE SIBLING WALK: the RIGHT arrow moved from beta to alpha — the
+#    alpha lane paints its own tool round and beta's is gone.
+if grep -q "alpha-tool-ok" "$OUT/lane2-pane-alpha.txt" &&
+   ! grep -q "beta-tool-ok" "$OUT/lane2-pane-alpha.txt"; then
+  echo "PASS nav sibling: Right walked to the alpha lane's own content"
+  PASS=$((PASS+1))
+else
+  echo "FAIL nav sibling: the sibling walk did not reach the alpha lane"
 fi
 
 echo "===== $PASS/$TOTAL asserts passed ====="

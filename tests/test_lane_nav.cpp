@@ -1,5 +1,6 @@
-// Lane navigation (the 2026-10-26 plan, Task 4): the PURE cycle logic —
-// which lane comes next, and in what order the picker walks them.
+// Lane navigation (the 2026-10-26 plan, Task 4; the 2026-12-01 natural
+// order): the PURE lane logic — which sibling comes next, and in what
+// order the picker lists them.
 //
 // Pure logic only (no TUI, no network): the header under test carries no
 // state and does no I/O.
@@ -11,8 +12,9 @@
 #include <vector>
 
 using nexus::LaneInfo;
-using nexus::cycleLane;
 using nexus::laneCycleOrder;
+using nexus::naturalLess;
+using nexus::siblingStep;
 
 int main() {
   // ---- laneCycleOrder: LIVE lanes first, settled after -------------------
@@ -25,10 +27,10 @@ int main() {
     };
     auto order = laneCycleOrder(lanes);
     assert(order.size() == 4);
-    // Live lanes first, session-id ascending inside the group.
+    // Live lanes first, natural session-id order inside the group.
     assert(lanes[order[0]].session == "s-1-sub-0");
     assert(lanes[order[1]].session == "s-1-sub-1");
-    // Settled lanes after, session-id ascending inside the group.
+    // Settled lanes after, natural session-id order inside the group.
     assert(lanes[order[2]].session == "s-1-sub-2");
     assert(lanes[order[3]].session == "s-1-sub-3");
   }
@@ -38,7 +40,7 @@ int main() {
     assert(laneCycleOrder(lanes).empty());
   }
   {
-    // All settled -> the plain session-id order.
+    // All settled -> the natural session-id order.
     std::vector<LaneInfo> lanes = {
         {"s-1-sub-1", "b", true},
         {"s-1-sub-0", "a", true},
@@ -48,7 +50,7 @@ int main() {
     assert(lanes[order[1]].session == "s-1-sub-1");
   }
   {
-    // All live -> the plain session-id order.
+    // All live -> the natural session-id order.
     std::vector<LaneInfo> lanes = {
         {"s-1-sub-1", "b", false},
         {"s-1-sub-0", "a", false},
@@ -57,31 +59,97 @@ int main() {
     assert(lanes[order[0]].session == "s-1-sub-0");
     assert(lanes[order[1]].session == "s-1-sub-1");
   }
+  {
+    // NATURAL ORDER inside a group (the 2026-12-01 finding): the session
+    // ids differ only in the child sequence, so a LEXICOGRAPHIC compare
+    // puts "sub-10" before "sub-2" ✓ — the picker then lists the
+    // children out of sequence once a session has ten of them ✓.
+    std::vector<LaneInfo> lanes = {
+        {"s-1-sub-10", "ten", false},
+        {"s-1-sub-2", "two", false},
+        {"s-1-sub-1", "one", false},
+    };
+    auto order = laneCycleOrder(lanes);
+    assert(lanes[order[0]].session == "s-1-sub-1");
+    assert(lanes[order[1]].session == "s-1-sub-2");
+    assert(lanes[order[2]].session == "s-1-sub-10");
+  }
+  {
+    // The natural compare ignores the shared PREFIX: only the differing
+    // tail decides (the ids share "<parent>-sub-" ✓).
+    std::vector<LaneInfo> lanes = {
+        {"s-20261201-170619-sub-9", "nine", false},
+        {"s-20261201-170619-sub-11", "eleven", false},
+        {"s-20261201-170619-sub-10", "ten", false},
+    };
+    auto order = laneCycleOrder(lanes);
+    assert(lanes[order[0]].session == "s-20261201-170619-sub-9");
+    assert(lanes[order[1]].session == "s-20261201-170619-sub-10");
+    assert(lanes[order[2]].session == "s-20261201-170619-sub-11");
+  }
+  {
+    // The natural compare handles a MIXED width: the non-digit chunks
+    // compare as text ✓ and the digit chunks numerically ✓.
+    std::vector<LaneInfo> lanes = {
+        {"s-1-sub-2b", "b", false},
+        {"s-1-sub-2a", "a", false},
+        {"s-1-sub-10", "ten", false},
+    };
+    auto order = laneCycleOrder(lanes);
+    assert(lanes[order[0]].session == "s-1-sub-2a");
+    assert(lanes[order[1]].session == "s-1-sub-2b");
+    assert(lanes[order[2]].session == "s-1-sub-10");
+  }
 
-  // ---- cycleLane: clamped movement over [main, lanes...] -----------------
+  // ---- naturalLess: the digit-run compare (the ordering's core) ---------
   {
-    // cycleSize 3 = main + two lanes.
-    assert(cycleLane(3, 0, +1) == 1);   // main -> first lane
-    assert(cycleLane(3, 1, +1) == 2);   // lane 1 -> lane 2
-    assert(cycleLane(3, 2, +1) == 2);   // down at the end stays
-    assert(cycleLane(3, 2, -1) == 1);   // lane 2 -> lane 1
-    assert(cycleLane(3, 1, -1) == 0);   // lane 1 -> main
-    assert(cycleLane(3, 0, -1) == 0);   // up at the top stays on main
+    // A digit run compares by VALUE, not by width.
+    assert(naturalLess("s-1-sub-2", "s-1-sub-10"));
+    assert(!naturalLess("s-1-sub-10", "s-1-sub-2"));
+    // Leading zeros do not change a run's value.
+    assert(!naturalLess("s-1-sub-07", "s-1-sub-7"));
+    assert(!naturalLess("s-1-sub-7", "s-1-sub-07"));
+    // A shorter id that prefixes the other sorts first.
+    assert(naturalLess("s-1-sub-2", "s-1-sub-2a"));
+    assert(!naturalLess("s-1-sub-2a", "s-1-sub-2"));
+  }
+
+  // ---- siblingStep: the LIVE sibling walk (the wrapped movement) -------
+  //
+  // The live walk (main.cpp's cycleSibling) moves among the LANES ONLY
+  // (the main is not in the sibling list — the picker and Esc own the main
+  // transition) and it WRAPS: the last lane's next is the first lane.
+  {
+    // Two lanes: alpha (0), beta (1).
+    assert(siblingStep(2, 0, +1) == 1);   // alpha -> beta
+    assert(siblingStep(2, 1, +1) == 0);   // beta -> alpha (WRAPS)
+    assert(siblingStep(2, 1, -1) == 0);   // beta -> alpha
+    assert(siblingStep(2, 0, -1) == 1);   // alpha -> beta (WRAPS)
   }
   {
-    // No lanes: the cycle is the main transcript alone.
-    assert(cycleLane(1, 0, +1) == 0);
-    assert(cycleLane(1, 0, -1) == 0);
+    // No lanes: the walk has nowhere to go.
+    assert(siblingStep(0, -1, +1) == -1);
+    assert(siblingStep(0, -1, -1) == -1);
+    assert(siblingStep(1, 0, +1) == 0);   // the single lane stays
+    assert(siblingStep(1, 0, -1) == 0);
   }
   {
-    // A zero direction is a no-op (defensive: the caller always passes
-    // +1/-1).
-    assert(cycleLane(4, 2, 0) == 2);
+    // A focus that is NOT in the list (-1 — the main, or a lane that just
+    // vanished): the walk enters the list from the near end.
+    assert(siblingStep(3, -1, +1) == 0);  // the first lane
+    assert(siblingStep(3, -1, -1) == 2);  // the last lane
   }
   {
-    // Out-of-range current clamps into the cycle and THEN moves.
-    assert(cycleLane(3, 9, -1) == 1);
-    assert(cycleLane(3, -5, +1) == 1);
+    // A zero direction is a no-op — even with NO current lane (it must
+    // not be treated as "enter the list").
+    assert(siblingStep(3, 1, 0) == 1);
+    assert(siblingStep(3, -1, 0) == -1);
+  }
+  {
+    // An out-of-range POSITIVE current enters from the near end too
+    // (defensive: the UI never passes one).
+    assert(siblingStep(3, 9, +1) == 0);
+    assert(siblingStep(3, 9, -1) == 2);
   }
 
   std::printf("test_lane_nav: all assertions passed\n");

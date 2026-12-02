@@ -13,8 +13,8 @@
 #                           own session id, replayable via --session <child>)
 #   PASS affordance row  — the main transcript shows "↳ bg lane — running"
 #                           (the background child's affordance row)
-#   PASS nav             — ctrl+x + Down focuses the child's lane: its
-#                           reasoning + tool row paint in the lane
+#   PASS nav             — Down opens the picker + Enter focuses the
+#                           child's lane: its thinking header + tool row
 #   PASS esc             — Esc returns to the parent (the main transcript's
 #                           own rows are back)
 #
@@ -72,8 +72,25 @@ if [ "$ready" -ne 1 ]; then
   exit 1
 fi
 # No child yet: the bar must NOT advertise the lane binding (operator ruling
-# 2026-10-29: ctrl+x is taught only while a subagent exists).
+# 2026-12-01: the bar teaches "\u2193 N subagents" only while a child RUNS).
 $T capture-pane -p -t nexus-lane > "$OUT/lane-pane-idle.txt"
+
+# Snapshot the child sessions BEFORE the run: the loadtest DB accumulates
+# every prior run's children, so the "lane rows" assert must look at the
+# session THIS run created (a historical row would pass vacuously).
+python3 - <<'PY' > "$OUT/lane-before-sessions.txt"
+import sqlite3
+db = sqlite3.connect("scripts/loadtest/loadtest.db")
+try:
+    rows = db.execute(
+        "SELECT DISTINCT session_id FROM transcript_events "
+        "WHERE session_id LIKE '%-sub-%'").fetchall()
+except sqlite3.OperationalError:
+    rows = []
+for (sid,) in rows:
+    print(sid)
+PY
+
 $T send-keys -t nexus-lane "launch a background child" Enter
 
 # Let the parent launch the child, the child stream + settle, and the
@@ -90,12 +107,15 @@ done
 sleep 4
 $T capture-pane -p -t nexus-lane > "$OUT/lane-pane-main.txt"
 
-# Alt+Right (the operator's 2026-11-20 ruling): from the MAIN it opens the
-# SUBAGENT PICKER ✓; Enter focuses the selected lane ✓. (The ctrl+x leader
-# is GONE ✓ and the plain arrows belong to the input's caret ✓ — they do
-# NOT open the picker ✓.)
-$T send-keys -t nexus-lane M-Right
-sleep 1
+# THE CURRENT KEY PATH (the 2026-11-22 opencode bundle): the PLAIN Down
+# arrow opens the SUBAGENT PICKER ✓ — but only through the D6 refusal
+# fallback ✓: the input's caret takes the key first ✓, then the prompt
+# history ✓, and only a REFUSAL opens the picker ✓ (an EMPTY input with
+# an EMPTY history slot refuses ✓). The ALT arrow family is GONE ✓ (the
+# old M-Right here drove a dead key ✓ — the 2026-12-01 finding ✓).
+$T send-keys -t nexus-lane Down
+sleep 2
+$T capture-pane -p -t nexus-lane > "$OUT/lane-pane-picker.txt"
 $T send-keys -t nexus-lane Enter
 sleep 3
 $T capture-pane -p -t nexus-lane > "$OUT/lane-pane-child.txt"
@@ -132,25 +152,28 @@ echo "===== PANE ASSERTS ====="
 PASS=0
 TOTAL=7
 
-# 1) the child's session rows exist (reasoning + tool rounds recorded
-#    under the CHILD session id — the child's OWN tool round, which the
-#    per-requester fake script now gives to the child)
-if grep -q "CHILD_SESSIONS=1" /dev/null; then :; fi
+# 1) THIS RUN's child session rows exist (its tool rounds recorded under
+#    the CHILD session id — the child's OWN tool round, which the
+#    per-requester fake script gives to the child). Only sessions created
+#    after the before-snapshot count — the DB keeps every prior run's rows.
 child_rows=$(python3 - <<'PY'
 import sqlite3
+before = set(l.strip() for l in
+             open("/tmp/opencode/lane-before-sessions.txt") if l.strip())
 db = sqlite3.connect("scripts/loadtest/loadtest.db")
 try:
     rows = db.execute(
-        "SELECT kind FROM transcript_events "
+        "SELECT session_id, kind FROM transcript_events "
         "WHERE session_id LIKE '%-sub-%' ORDER BY seq").fetchall()
 except sqlite3.OperationalError:
     rows = []
-kinds = [r[0] for r in rows]
-print("yes" if ("tool_start" in kinds and "tool_end" in kinds) else "no")
+new_tools = set(sid for sid, kind in rows
+                if kind in ("tool_start", "tool_end") and sid not in before)
+print("yes" if new_tools else "no")
 PY
 )
 if [ "$child_rows" = "yes" ]; then
-  echo "PASS lane rows: the child's tool rounds recorded under the child session"
+  echo "PASS lane rows: the child's tool rounds recorded under a NEW child session"
   PASS=$((PASS+1))
 else
   echo "FAIL lane rows: no child-session tool_start/tool_end rows"
@@ -225,14 +248,17 @@ else
   echo "FAIL affordance row: no '↳ bg lane —' row in the main pane"
 fi
 
-# 3) the navigation: the child's lane paints its own reasoning AND its own
-#    tool round (the tool row exists only if the CHILD ran the tool)
-if grep -q "background child reasoning" "$OUT/lane-pane-child.txt" &&
+# 3) the navigation: the child's lane paints its own thinking block AND its
+#    own tool round (the tool row exists only if the CHILD ran the tool).
+#    The reasoning BODY is hidden by default (the main's hide mode), so the
+#    assert pins the SETTLED HEADER (the "Thought: <duration>" form) — the
+#    same rule the two-child battery uses.
+if grep -qE "Thought: [0-9]" "$OUT/lane-pane-child.txt" &&
    grep -q "subbg-tool-ok" "$OUT/lane-pane-child.txt"; then
-  echo "PASS nav: the child's lane paints its reasoning + tool round"
+  echo "PASS nav: the child's lane paints its thinking header + tool round"
   PASS=$((PASS+1))
 else
-  echo "FAIL nav: the child's lane did not paint its reasoning + tool round"
+  echo "FAIL nav: the child's lane did not paint its thinking header + tool round"
 fi
 
 # 4) the focus is on the child (the persistent '· viewing …' marker) and
@@ -240,7 +266,7 @@ fi
 #    parent's own rows are back.
 if grep -q "viewing" "$OUT/lane-pane-child.txt" &&
    ! grep -q "viewing" "$OUT/lane-pane-back.txt" &&
-   ! grep -q "background child reasoning" "$OUT/lane-pane-back.txt" &&
+   ! grep -q "subbg-tool-ok" "$OUT/lane-pane-back.txt" &&
    grep -q "launch a background child" "$OUT/lane-pane-back.txt"; then
   echo "PASS esc: Esc returned to the parent transcript"
   PASS=$((PASS+1))
@@ -248,23 +274,26 @@ else
   echo "FAIL esc: the focus did not return to the parent"
 fi
 
-# 5) idle bar: no permanent ctrl+x affordance (the bar teaches ONE
-#    binding: "ctrl+p commands")
-if ! grep -q "ctrl+x" "$OUT/lane-pane-idle.txt"; then
-  echo "PASS idle hint: no ctrl+x affordance before any subagent exists"
+# 5) idle bar: no subagent segment before any child exists (the bar
+#    teaches ONE binding: "ctrl+p commands")
+if ! grep -q "subagents" "$OUT/lane-pane-idle.txt"; then
+  echo "PASS idle hint: no subagent segment before any child exists"
   PASS=$((PASS+1))
 else
-  echo "FAIL idle hint: the bar advertises ctrl+x with no subagent"
+  echo "FAIL idle hint: the bar advertises the subagents segment with no child"
 fi
 
-# 6) with a child lane alive: the TRANSCRIPT teaches the lane navigation
-#    (opencode: "ctrl+x down view subagents" under the subagent launch);
-#    the bar keeps only "ctrl+p commands"
-if grep -q "ctrl+x down view subagents" "$OUT/lane-pane-main.txt"; then
-  echo "PASS lane hint: the transcript teaches ctrl+x down while the lane exists"
+# 6) with a child lane alive: the PICKER lists it (the durable navigation
+#    affordance). The bar's "↓ N subagents" segment paints ONLY while a
+#    child is still RUNNING — by this capture the child has settled, so it
+#    is correctly absent and is not asserted here (the transient window is
+#    too short for a settle-time pane grab).
+if grep -q "subagents" "$OUT/lane-pane-picker.txt" &&
+   grep -q "bg lane" "$OUT/lane-pane-picker.txt"; then
+  echo "PASS lane hint: the picker lists the child lane"
   PASS=$((PASS+1))
 else
-  echo "FAIL lane hint: no 'ctrl+x down view subagents' row under the launch"
+  echo "FAIL lane hint: the picker does not list the child lane"
 fi
 
 echo "===== $PASS/$TOTAL asserts passed ====="

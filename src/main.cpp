@@ -428,7 +428,7 @@ class PinnedStatusBar : public StatusBar {
  public:
   size_t fillIdx = 0;
   /// The live-section updater (the subagent affordance): called at RENDER
-  /// time, so the running-children count and the ctrl+x leader window
+  /// time, so the running-children count and the focused-lane segment
   /// never lag behind the bar.
   std::function<void(StatusBar&)> beforeRender;
   void render(Buffer& b) override {
@@ -1078,13 +1078,11 @@ int main(int argc, char** argv) {
   bool followTail = true;
   bool manualHold = false;
 
-  /// Navigation state (the 2026-10-26 plan, Task 4): the focused lane
-  /// ("" = the MAIN transcript) + the ctrl+x LEADER window (the opencode
-  /// contract: ctrl+x arms a 2s window; the arrows navigate the lanes
-  /// inside it).
+  /// Navigation state (the 2026-10-26 plan, Task 4; the 2026-11-22 key
+  /// map): the focused lane ("" = the MAIN transcript). Down opens the
+  /// subagent picker; Left/Right walk the sibling lanes; Esc (or Up)
+  /// returns to the main.
   std::string focusedSession;      ///< the focused child's session id ("" = main)
-  /// (the ctrl+x leader is gone ✓ — opencode parity ✓ — the arrows ARE the
-  /// navigation ✓)
 
   /// Explicit-gesture re-arm (End/submit/bottom-release/turn start):
   /// clears the sticky hold AND re-arms follow — the ONLY paths allowed
@@ -1175,15 +1173,11 @@ int main(int argc, char** argv) {
     auto it = childLanes.find(focusedSession);
     if (it != childLanes.end()) it->second.follow = true;
   };
-  /// The steady-clock milliseconds (the ctrl+x leader window's clock).
-  auto nowMs = []() -> long long {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-  };
-  /// The navigation cycle: the lanes in the picker's order (live first,
-  /// settled after — the pure rule lives in tui/lane_nav.h). The MAIN
-  /// transcript is cycle index 0, ahead of every lane.
+  /// The lane order: the child lanes in the picker's — and the sibling
+  /// walk's — order (live first, settled after; natural session-id order
+  /// inside each group; the pure rule lives in tui/lane_nav.h). The MAIN
+  /// transcript is NOT in this list: the picker and Esc own that
+  /// transition.
   auto navOrder = [&]() {
     std::vector<nexus::LaneInfo> infos;
     std::vector<std::string> sessions;
@@ -1196,14 +1190,6 @@ int main(int argc, char** argv) {
     out.reserve(idx.size());
     for (auto i : idx) out.push_back(sessions[i]);
     return out;
-  };
-  /// The focus's cycle index (0 = the main transcript).
-  auto navIndex = [&]() {
-    if (focusedSession.empty()) return 0;
-    const auto order = navOrder();
-    for (std::size_t i = 0; i < order.size(); ++i)
-      if (order[i] == focusedSession) return (int)i + 1;
-    return 0;
   };
   /// THE TICK'S ARMING HOOK (the 2026-11-20 lane view): the 250 ms tick
   /// drives the SPINNER's frame ✓ — so it must be armed while the
@@ -1254,14 +1240,24 @@ int main(int argc, char** argv) {
     // ✓ — the status bar now shows the NEW view's numbers ✓.
     if (refreshStatus) refreshStatus();
   };
-  /// Move the focus one lane (dir +1 = down, -1 = up). Clamped: up at the
-  /// main stays on the main, down at the last lane stays there.
-  auto cycleFocus = [&](int dir) {
+  /// Move the focus one SIBLING lane (the ←/→ walk — the wrapped
+  /// movement over the lanes only; the main is not a sibling).
+  ///
+  /// The walk's arithmetic is PURE (src/tui/lane_nav.h — siblingStep ✓):
+  /// the UI only maps the index back to the session id ✓.
+  auto cycleSibling = [&](int dir) {
     const auto order = navOrder();
-    const int size = (int)order.size() + 1;  // + the main transcript
-    const int next = nexus::cycleLane(size, navIndex(), dir);
-    focusedSession = (next == 0) ? std::string() : order[(std::size_t)next - 1];
+    const int n = (int)order.size();
+    if (n <= 0) return;
+    int cur = -1;
+    for (std::size_t i = 0; i < order.size(); ++i)
+      if (order[i] == focusedSession) cur = (int)i;
+    const int next = nexus::siblingStep(n, cur, dir);
+    if (next < 0) return;
+    focusedSession = order[(std::size_t)next];
     applyFocus();
+    // THE STATUS BAR REFRESHES THROUGH applyFocus ✓ (the one repaint
+    // point ✓ — the gauge follows the focus ✓).
   };
   transcript->tab_stop = false;  // passive scroll area; don't enter Tab cycle
   // THE transcript container must NOT be focusable: ScrollableVertical's
@@ -1925,10 +1921,9 @@ int main(int argc, char** argv) {
                                 (gauge.b + th.foreground.b) / 2);
     status->sections[3].styled_content = StyledText().colored(gaugeText.text, gauge);
 
-    // [5] is owned by beforeRender: the hint teaches ctrl+x ONLY while child
-    // lanes exist (the plan's "hint beside the ↓ N subagents segment"), and
-    // is width-fitted there. (The [2] filler width self-syncs at render
-    // time — PinnedStatusBar.)
+    // [5] is owned by beforeRender: the bar is width-fitted there (the
+    // model title truncates before any right-pinned section). (The [2]
+    // filler width self-syncs at render time — PinnedStatusBar.)
   };
   // WIRE THE REFRESH HOOK (the 2026-11-20 lane view): `applyFocus` calls it
   // on every focus change ✓ — the gauge then shows the NEW view's numbers
@@ -1937,11 +1932,10 @@ int main(int argc, char** argv) {
   refreshStatus = [&]() { setStatus(busyNow.load(), /*tickSpinner=*/false); };
   /// The nav segment (the 2026-10-26 plan, Task 4): the focused lane's
   /// identity, or the running-children count. ONLY event-driven state
-  /// lives here: the leader tree was removed because a TIME-based segment
-  /// cannot be rendered by an event-driven TUI — it froze on screen at the
-  /// last paint, outliving the 2s leader window. Lane navigation is taught
-  /// in the TRANSCRIPT instead (opencode's contract: "ctrl+x down view
-  /// subagents" under the launch).
+  /// lives here: the old leader tree was removed because a TIME-based
+  /// segment cannot be rendered by an event-driven TUI — it froze on
+  /// screen at the last paint, outliving the leader window. Navigation is
+  /// taught by the picker (Down) and by this running-children segment.
   status->beforeRender = [&](StatusBar& bar) {
     int running = 0;
     for (const auto& [sid, lane] : childLanes)
@@ -4621,11 +4615,15 @@ int main(int argc, char** argv) {
          appendLine("·help",
                     "tools: shell read_file write_file edit_file glob grep "
                     "web_search todo think remember ask_user");
-          appendLine("·help",
-                     "keys: Up/Dn/PgUp/PgDn scroll · Home/End jump · "
-                     "Ctrl+T toggle thinking · Enter send (queues if busy) · "
-                     "Ctrl+S steer into running turn · Esc/Ctrl+G interrupt");
-        }},
+         // THE ADVERTISED KEYS: the PINNED line (src/tui/help_text.h ✓ —
+         // the Ctrl+P palette's copy ✓). The slash output used to hand-write
+         // its own key line ✓ — and it LIED (the 2026-12-01 finding: it
+         // still claimed "Up/Dn/PgUp/PgDn scroll" and "Esc/Ctrl+G interrupt"
+         // after the arrows moved to the input line and Ctrl+G became the
+         // FIRST message ✓). ONE source of truth ✓ — the golden test
+         // (tests/test_help_text.cpp ✓) pins the line ✓.
+         appendLine("·help", nexus::tui::helpKeysLine());
+       }},
       {"/quit", "/q", "/quit",
        [&](const std::string&) { app.quit(); }},
   };
@@ -4884,39 +4882,22 @@ int main(int argc, char** argv) {
         transcript->activeOffset() + delta, transcript->content_height,
         transcript->height);
   };
-  /// THE ARROW NAVIGATION (opencode parity, 2026-11-14 — the operator's
-  /// ruling):
+  /// THE ARROW NAVIGATION (the 2026-11-22 opencode bundle — the plain
+  /// arrows are the SESSION keys ✓ — src/tui/lane_keys.h ✓ is the map ✓):
   ///   ↑   = the PARENT (the main transcript) ✓ — opencode's
-  ///         `session.parent` ✓ (`config/keybind.ts:138-141` ✓);
+  ///         `session.parent` ✓;
   ///   ←/→ = the SIBLING lanes ✓ — opencode's DECLARED
   ///         `session.child.previous` / `session.child.next` ✓ (dead
   ///         upstream ✓ — the declared intent ✓);
-  ///   ↓   = scroll ✓ (the lane's own tail ✓).
+  ///   ↓   = the subagent picker ✓ — opencode's `session.child.first` ✓.
   ///
-  /// The arrows NAVIGATE only while a CHILD lane is focused ✓ — the main
-  /// transcript keeps its scrollback ✓ (opencode's parent view ✓).
+  /// The arrows NAVIGATE only while a CHILD lane is focused ✓ — in the
+  /// main they are the input's caret and the prompt history ✓.
+  /// Esc returns to the parent ✓ (the `cancel` handler above ✓).
   ///
-  /// 2026-11-20 (the operator's new ruling): the PLAIN arrows belong to
-  /// the INPUT line ✓ — they are not scrollback keys anymore ✓ — and the
-  /// ALT+arrows own the lanes ✓ (the key map: src/tui/lane_keys.h ✓).
-  /// Esc returns to the parent ✓ (the `cancel` handler above ✓ — the
-  /// plain-↑ parent shortcut is gone ✓).
   /// The sibling walk (the lanes in the nav order ✓ — the live first, the
-  /// settled after ✓).
-  auto cycleSibling = [&](int dir) {
-    const auto order = navOrder();
-    if (order.empty()) return;
-    int cur = -1;
-    for (std::size_t i = 0; i < order.size(); ++i)
-      if (order[i] == focusedSession) cur = (int)i;
-    const int n = (int)order.size();
-    const int next = cur < 0 ? (dir > 0 ? 0 : n - 1)
-                             : ((cur + dir) % n + n) % n;
-    focusedSession = order[(std::size_t)next];
-    applyFocus();
-    // THE STATUS BAR REFRESHES THROUGH applyFocus ✓ (the one repaint
-    // point ✓ — the gauge follows the focus ✓).
-  };
+  /// settled after ✓) lives with the focus helpers ✓ (cycleSibling ✓ —
+  /// the pure arithmetic in src/tui/lane_nav.h ✓).
 
   // THE DOWN ARROW OPENS THE SUBAGENT PICKER (opencode parity,
   // 2026-11-14 — the operator's ruling): opencode's `session.child.first`
