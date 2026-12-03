@@ -1755,14 +1755,19 @@ class Handler(BaseHTTPRequestHandler):
                         tf.write('# server pid=%d start=%.3f\n'
                                  % (os.getpid(), t_start))
                         tf.flush()
-                    for i in range(500):
+                    # Benchmark knobs (2026-12-02): the default is the
+                    # original 500 x 30ms (~15s). Longer streams give a
+                    # stable CPU window across phone frequency changes.
+                    chunks = int(os.environ.get('THINK_CHUNKS', '500'))
+                    delay_s = float(os.environ.get('THINK_DELAY_MS', '30')) / 1000.0
+                    for i in range(chunks):
                         self._send(sse_chunk(
                             reasoning=(para if custom else para % i)).encode())
                         if tf is not None:
                             tf.write('%d %.3f\n'
                                      % (i, time.time() - t_start))
                             tf.flush()
-                        time.sleep(0.03)
+                        time.sleep(delay_s)
                     if tf is not None:
                         tf.close()
                 call = envelope('long think done')
