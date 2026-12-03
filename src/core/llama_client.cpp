@@ -485,40 +485,20 @@ void LlamaClient::rebuildKeyPool() {
   keyRotator_.setKeys(std::move(pool));
 }
 
-void LlamaClient::resetWindowPeak() {
+void LlamaClient::resetContextGauge() {
   std::lock_guard<std::mutex> lock(mutex_);
-  // THE MEASURED BASELINE DIES WITH THE SHAPE: a compaction replaces the
-  // covered span with a checkpoint, so the previous prompt count no longer
-  // describes this context.
+  // THE MEASURED BASELINE DIES WITH THE SHAPE: a new session or model counts
+  // the same history differently, so the previous prompt count describes
+  // neither the compaction trigger's floor nor the gauge.
   promptMeasurement_ = PromptMeasurement();
-  /// THE GAUGE IS THE SHAPE THE NEXT REQUEST SHIPS: monotonic WITHIN a shape
-  /// (noteUsage_ peaks = max on every response); ONE DROP at each sanctioned
-  /// shape change (session/model switch, compaction), landing on the DERIVED
-  /// occupancy of the new shape. Mutex order is llama→ctx (dbMutex_); no
-  /// reverse path exists.
-  if (ctxManager_ && !currentSessionId_.empty()) {
-    ContextManager::CompactionRow ckpt;
-    if (ctxManager_->latestCompaction(currentSessionId_, ckpt)) {
-      long long derived = nexus::checkpointTokensEstimate(ckpt.summary);
-      const auto hist =
-          ctxManager_->getHistory(currentSessionId_, nexus::kHistoryFetchRows);
-      long long whole = 0;  // the PRE-compaction shape (the calibration base)
-      for (const auto& m : hist) {
-        const long long t = nexus::estimateTokens(m.content);
-        whole += t;
-        if (m.id > ckpt.coversId) derived += t;
-      }
-      // THE CALIBRATION: the derived occupancy is a chars/4 estimate, not
-      // comparable to the provider's numbers. The stored peak IS the
-      // provider's own count of the pre-compaction shape, so it calibrates
-      // the estimate: derived x (peak / whole).
-      const long long peak = usageTotals_.peakWindowTokens;
-      usageTotals_.peakWindowTokens = std::max(
-          nexus::calibratedOccupancy(derived, whole, peak), 1LL);
-      return;
-    }
-  }
-  usageTotals_.peakWindowTokens = usageTotals_.lastInputTokens;
+  // opencode parity: the gauge is the LAST response's occupancy. A different
+  // shape has no measurement yet; the next response re-establishes it. (The
+  // session path seeds this from the persisted snapshot immediately after.)
+  usageTotals_.lastInputTokens = 0;
+  usageTotals_.lastOutputTokens = 0;
+  usageTotals_.lastCacheReadTokens = 0;
+  usageTotals_.lastPromptTokens = 0;
+  usageTotals_.lastContextTokens = 0;
 }
 
 void LlamaClient::setModel(const std::string& model) {
@@ -526,8 +506,14 @@ void LlamaClient::setModel(const std::string& model) {
   config_.model = model;
   for (auto& p : config_.providers) p.model = model;
   // A different model counts the same history differently (a different
-  // tokenizer) — the previous model's measurement says nothing about this one.
+  // tokenizer) — the previous model's measurement says nothing about this one,
+  // and its gauge occupancy is not this model's count.
   promptMeasurement_ = PromptMeasurement();
+  usageTotals_.lastInputTokens = 0;
+  usageTotals_.lastOutputTokens = 0;
+  usageTotals_.lastCacheReadTokens = 0;
+  usageTotals_.lastPromptTokens = 0;
+  usageTotals_.lastContextTokens = 0;
   // Context window precedence (same as init, since /model and /sessions can
   // switch models live): the PROVIDER POOL's floor → an explicit
   // inference.max_context_tokens → the catalog → 0 = unresolved + loud
@@ -1147,12 +1133,16 @@ void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
     usageTotals_.lastInputTokens = acct.uncachedInput;
     usageTotals_.lastOutputTokens = out;
     usageTotals_.lastCacheReadTokens = acct.cacheRead;
+    usageTotals_.lastPromptTokens = in;
+    // THE GAUGE IS THE LAST RESPONSE'S OCCUPANCY (opencode parity, the
+    // 2026-12-03 freeze): prompt + completion of the response that just
+    // landed. A max() over responses froze the live run at 68% while later
+    // prompts grew to 238K and, after a compaction, could never fall. An
+    // empty usage object reports nothing and must not zero a good reading.
+    if (acct.contextTotal > 0)
+      usageTotals_.lastContextTokens = acct.contextTotal;
     usageTotals_.inputTokens += acct.uncachedInput;
     usageTotals_.outputTokens += out;
-    const long long window = usageTotals_.lastInputTokens +
-                             usageTotals_.lastCacheReadTokens;
-    if (window > usageTotals_.peakWindowTokens)
-      usageTotals_.peakWindowTokens = window;
     // Persist a per-session snapshot (agent_memory KV, session-scoped) so a
     // restarted session's gauge shows the last-known real occupancy. NOTE: we
     // hold mutex_ here, but ContextManager never calls back into LlamaClient.
@@ -1170,11 +1160,14 @@ void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
 /// HOLDS mutex_ (a nested lock would deadlock).
 void LlamaClient::persistUsageSnapshot(const std::string& sessionId) {
   if (!ctxManager_ || sessionId.empty()) return;
-  // Persist the PEAK, not the last request's count: providers re-tokenize
-  // the same history differently, so a restart seeded the lower value and the
-  // gauge read as "fluctuating down". The peak only falls at compaction.
+  // THE GAUGE'S DURABLE TWIN (opencode parity): the last response's full
+  // occupancy. The legacy `usage.prompt_tokens` key keeps the last response's
+  // prompt so an older build reseeds a comparable (prompt-only) gauge; the
+  // seed path reads `usage.context_tokens` first and falls back to it.
+  ctxManager_->setMemory(sessionId, "usage.context_tokens",
+                         std::to_string(usageTotals_.lastContextTokens));
   ctxManager_->setMemory(sessionId, "usage.prompt_tokens",
-                         std::to_string(usageTotals_.peakWindowTokens));
+                         std::to_string(usageTotals_.lastPromptTokens));
   ctxManager_->setMemory(sessionId, "usage.input_tokens",
                          std::to_string(usageTotals_.inputTokens));
   ctxManager_->setMemory(sessionId, "usage.output_tokens",
@@ -2099,10 +2092,6 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   for (const auto& cm : view)
     total += nexus::estimateTokens(cm.content) +
              static_cast<int>(cm.role.size()) / 4 + 1;
-  // THE CALIBRATION BASIS: the provider's measured count describes the WHOLE
-  // shape, so the factor's denominator must be this raw whole-shape estimate
-  // — never the shadowed span.
-  const long long rawTotal = total;
   if (occupancyFloor > total) total = occupancyFloor;
   const long long ceiling = nexus::compactionCeiling(window, reserved);
   // THE FORCED PASS (/compact): the ceiling check is bypassed — the operator
@@ -2265,27 +2254,17 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     appendEvent(sessionId, "compaction/end", writeEventJson(end));
   }
 
-  // THE GAUGE: the new shape's occupancy, scaled by the session's
-  // calibration factor (the provider's count ÷ our estimate of the shape it
-  // counted). BOTH SIDES OF THE RATIO DESCRIBE THE WHOLE SHAPE: the numerator
-  // is the SHIPPED new shape — the framed replacement's content + its role
-  // overhead + the verbatim tail — never the bare summary, which omits the
-  // framing.
+  // THE MEASURED BASELINE DIES WITH THE SHAPE: the compacted surface is a
+  // new context, so the next request re-establishes the provider's count.
+  //
+  // THE GAUGE IS NOT REWRITTEN HERE (opencode parity): it shows the LAST
+  // response's occupancy, and that response measured the pre-compaction
+  // shape. The next response reports the compacted shape's prompt and the
+  // gauge drops to it — exactly when the provider's own number arrives.
   {
     std::lock_guard<std::mutex> lock(mutex_);
     promptMeasurement_ = PromptMeasurement();
-    const long long rawNew = replacementTokens + tailTokens +
-                             static_cast<int>(std::string("user").size()) / 4 + 1;
-    usageTotals_.peakWindowTokens = std::max(
-        nexus::calibratedOccupancy(rawNew, rawTotal, occupancyFloor), 1LL);
-    // THE SNAPSHOT FOLLOWS THE GAUGE: the compaction lowered the peak, so the
-    // durable snapshot must lower with it (a restart seeded the
-    // PRE-compaction peak).
-    persistUsageSnapshot(sessionId);
   }
-  // THE USAGE PUBLISH (outside the lock scope): the compaction LOWERED the
-  // peak, so the lane's gauge must drop with it.
-  publishUsage_();
   // THE REBUILD lives in the REQUEST path: the forced path (/compact) has no
   // request to rebuild — the next request reads the new surface from the log.
   Logger::log("[compaction] checkpoint recorded: seqs " +

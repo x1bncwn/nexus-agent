@@ -300,22 +300,6 @@ void test_composed_shape_keeps_the_tail_verbatim() {
   CHECK(shape[2].id == 4 && shape[2].content == "and my reply");
 }
 
-// The gauge after a compaction: the compacted shape's raw estimate,
-// SCALED by the session's calibration factor (the provider's own count of
-// the pre-compaction shape ÷ our estimate of that shape). Without the
-// factor the gauge read 36% while the provider counted the very same
-// shipped request at 71% — the raw-text estimate ignores the system
-// prompt, the tool schemas and the JSON escaping.
-void test_calibrated_occupancy_scales_the_estimate() {
-  // The provider counted 186000 for a shape we estimated at 94000; the
-  // compacted shape estimates 30000 raw -> ~59361 on the provider's basis.
-  CHECK(nexus::calibratedOccupancy(30000, 94000, 186000) == 59361);
-  // No measurement (or a degenerate shape): the raw estimate stands.
-  CHECK(nexus::calibratedOccupancy(30000, 94000, 0) == 30000);
-  CHECK(nexus::calibratedOccupancy(30000, 0, 186000) == 30000);
-  CHECK(nexus::calibratedOccupancy(0, 94000, 186000) == 0);
-}
-
 // The tail's budget is capped by the window's free space: with a 4000-token
 // window a 15k tail swallowed EVERY message and the compaction could never
 // fire (the live e2e). The tail must fit inside the buffer.
@@ -639,7 +623,6 @@ int main() {
   test_pruner_shrinks_tool_rows_and_preserves_prose();
   test_pruner_respects_utf8_boundaries();
   test_composed_shape_keeps_the_tail_verbatim();
-  test_calibrated_occupancy_scales_the_estimate();
   test_keep_budget_is_capped_by_the_window();
   test_tail_adjustment_never_eats_the_span();
   test_last_durable_row_id();

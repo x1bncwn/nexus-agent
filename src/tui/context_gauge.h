@@ -40,8 +40,9 @@ inline std::string prettyTokens(long long n) {
   return s;
 }
 
-/// The gauge's numbers for one view: its occupancy (the peak prompt
-/// tokens) and its resolved window (0 = unresolved).
+/// The gauge's numbers for one view: its occupancy (the last response's full
+/// context total — opencode `contextUsage()` parity) and its resolved window
+/// (0 = unresolved).
 struct GaugeNumbers {
   long long used = 0;
   long long maxContextTokens = 0;
@@ -49,8 +50,8 @@ struct GaugeNumbers {
 
 /// The context gauge's text + percentage.
 ///
-/// `used` is the FOCUSED VIEW's occupancy (the main's peak, or the focused
-/// child lane's peak) and `maxContextTokens` its resolved window (0 =
+/// `used` is the FOCUSED VIEW's occupancy (the main's last response total, or
+/// the focused child lane's) and `maxContextTokens` its resolved window (0 =
 /// unresolved — the gauge shows "?" instead of a fake percentage).
 inline ContextGauge formatContextGauge(long long used,
                                         long long maxContextTokens) {

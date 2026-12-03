@@ -270,9 +270,11 @@ public:
   // status bar divides against. 0 = unresolved — the UI must surface that.
   long long getMaxContextTokens() const { std::lock_guard<std::mutex> lock(mutex_); return config_.maxContextTokens; }
   void setModel(const std::string& model);
-  // Reset the session-peak occupancy gauge (model switch / session switch /
-  // compaction): the next reported request re-establishes the peak.
-  void resetWindowPeak();
+  /// Clear the context gauge for a sanctioned shape change (session switch or
+  /// model switch): the last response's occupancy belongs to the previous
+  /// shape, and the next response re-establishes it. Also drops the measured
+  /// prompt baseline so the compaction trigger cannot compare across shapes.
+  void resetContextGauge();
   std::string getModel() const { std::lock_guard<std::mutex> lock(mutex_); return config_.model; }
 
   // One-shot synchronous GET <first-provider-apiUrl>/models, returning the
@@ -283,22 +285,27 @@ public:
   // Uploaded each time an HTTP 200 response carries `usage`. Sync + async
   // paths both accumulate here. Read-only accessors for the UI.
   struct UsageTotals {
-    long long inputTokens = 0;   // cumulative prompt tokens, this session
+    long long inputTokens = 0;   // cumulative uncached prompt tokens
     long long outputTokens = 0;  // cumulative completion tokens
-    long long lastInputTokens = 0;   // of the most recent request (uncached)
-    long long lastOutputTokens = 0;  // of the most recent request
+    long long lastInputTokens = 0;   // of the most recent response (uncached)
+    long long lastOutputTokens = 0;  // of the most recent response
     long long lastCacheReadTokens = 0;  // cached prefix re-read (already inside
-                                         // lastInputTokens's prompt_tokens; kept
-                                         // separate for cache-hit reporting)
-    // Session-monotonic window occupancy: max(lastInput+lastCacheRead)
-    long long peakWindowTokens = 0;
+                                         // the prompt; kept for cache reporting)
+    /// The most recent response's FULL prompt (uncached + cache read + cache
+    /// write) — the legacy `usage.prompt_tokens` snapshot key.
+    long long lastPromptTokens = 0;
+    /// THE CONTEXT GAUGE: the most recent response's full occupancy, opencode
+    /// `contextUsage()` parity (prompt + completion, plus reasoning when the
+    /// provider counts it beside completion). NOT monotonic: every response
+    /// replaces it, so a compaction's smaller prompt drops the gauge as soon
+    /// as the next response reports.
+    long long lastContextTokens = 0;
     long long maxContextTokens = 0;  // the RESOLVED window (provider pool's floor,
                                      // the config's value, or the catalog's —
                                      // 0 = unresolved)
   };
   /// The usage sink: called with a SNAPSHOT of the counters after every
-  /// request that reported usage (and after every compaction, so the gauge
-  /// drops with it).
+  /// request that reported usage.
   ///
   /// It fires on the WORKER thread, OUTSIDE `mutex_` — a callback under the
   /// lock would deadlock.
@@ -308,19 +315,17 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
     return usageTotals_;
   }
-  // Seed the counters from a persisted snapshot (see the usage-update site
-  // in llama_client.cpp and agent.cpp setSession) so a resumed session's
-  // status-bar gauge shows the last-known real context occupancy instead
-  // of 0 until the first request completes. `promptTokens` is the FULL
-  // prompt of the last recorded request; stored with cacheRead=0.
-  void seedUsageTotals(long long promptTokens, long long inputTokens,
+  /// Seed the counters from a persisted snapshot (agent.cpp setSession /
+  /// startWithSession) so a resumed session's gauge shows the last-known real
+  /// occupancy instead of 0 until the first request completes. `contextTokens`
+  /// is the parity total; the last-response split is unknown, so the
+  /// per-response fields start clean. Call AFTER resetContextGauge().
+  void seedUsageTotals(long long contextTokens, long long inputTokens,
                        long long outputTokens) {
     std::lock_guard<std::mutex> lock(mutex_);
-    usageTotals_.lastInputTokens = promptTokens;
-    usageTotals_.lastCacheReadTokens = 0;
+    usageTotals_.lastContextTokens = contextTokens;
     usageTotals_.inputTokens = inputTokens;
     usageTotals_.outputTokens = outputTokens;
-    usageTotals_.peakWindowTokens = promptTokens;
   }
 
   // === Async multi-handle batch processor ============================
@@ -518,9 +523,9 @@ private:
                   const std::string& model = std::string());
 
   /// THE USAGE SNAPSHOT PERSISTENCE (the gauge's durable twin): the
-  /// per-session usage KV — written after every request's usage AND after
-  /// every compaction (the compaction lowers the peak — the snapshot must
-  /// follow, or a restart seeds the pre-compaction peak).
+  /// per-session usage KV, written after every request's usage. The gauge key
+  /// is `usage.context_tokens` (the opencode-parity total); the legacy
+  /// `usage.prompt_tokens` key stays current for pre-parity builds.
   ///
   /// THE CALLER HOLDS mutex_ (a nested lock would deadlock).
   void persistUsageSnapshot(const std::string& sessionId);

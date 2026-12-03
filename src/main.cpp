@@ -1875,11 +1875,15 @@ int main(int argc, char** argv) {
     status->sections[1].styled_content =
         StyledText().colored_bold(liveTitle, th.foreground);
 
-    // Context gauge = TOTAL prompt tokens of the most recent request / model
-    // context window (prompt_tokens = uncached + cache-read). The total is the
-    // real window occupancy: grows monotonically within a turn, DROPS on
-    // compaction. Compact form only: "44.5K/1M 22%" — in/out breakdown lives
-    // in logs, not chrome. Window unresolved (0) shows "?" instead of a fake %.
+    // Context gauge = the LAST response's full occupancy / model context
+    // window — OPENCODE PARITY (`contextUsage()`): input + output + reasoning
+    // + cache read + cache write of the most recent assistant message, i.e.
+    // prompt + completion for OpenAI-shaped usage. Every response replaces the
+    // number, so it moves during a long turn and drops as soon as the first
+    // post-compaction response reports the smaller prompt (the 2026-12-03
+    // freeze: the old monotonic prompt-only peak stuck at 68%). Compact form
+    // only: "44.5K/1M 22%" — in/out breakdown lives in logs, not chrome.
+    // Window unresolved (0) shows "?" instead of a fake %.
     //
     // THE FOCUSED VIEW'S OWN NUMBERS (the 2026-11-20 lane view): a focused
     // CHILD LANE shows ITS occupancy + ITS window ✓ (the lane's structured
@@ -1889,7 +1893,7 @@ int main(int argc, char** argv) {
     // ✓ (tests/test_child_usage.cpp): a focused lane NEVER shows the
     // parent's occupancy ✓.
     nexus::GaugeNumbers parentN;
-    parentN.used = agent.usageTotals().peakWindowTokens;
+    parentN.used = agent.usageTotals().lastContextTokens;
     parentN.maxContextTokens = agent.maxContextTokens();
     nexus::GaugeNumbers laneN;
     bool laneFocused = false;
@@ -1897,15 +1901,10 @@ int main(int argc, char** argv) {
       auto laneIt = childLanes.find(focusedSession);
       if (laneIt != childLanes.end()) {
         laneFocused = true;
-        laneN.used = laneIt->second.usage.peakWindowTokens;
+        laneN.used = laneIt->second.usage.lastContextTokens;
         laneN.maxContextTokens = laneIt->second.usage.maxContextTokens;
       }
     }
-    // Monotonic occupancy: providers re-tokenize the same history
-    // differently (glm vs kimi vs deepseek), so the raw per-request count
-    // could DROP after a model switch and read like lost context. The
-    // gauge shows the session PEAK and only ever falls at compaction /
-    // model change / session switch (which reset the peak).
     const nexus::ContextGauge gaugeText =
         nexus::formatFocusedGauge(laneFocused, parentN, laneN);
     const int pct = gaugeText.percent;

@@ -1,6 +1,8 @@
-// Pins token_accounting.h: uncached input = prompt_tokens - cached_tokens,
-// with cache-read sourced from top-level `cached_tokens` or
-// `prompt_tokens_details.cached_tokens`, and clamping so it never goes negative.
+// Pins token_accounting.h: uncached input = prompt_tokens - (cache read +
+// cache write), with the cache fields honoring the provider locations, and
+// the opencode-parity context total (input + output + reasoning + cache read
+// + cache write — which reduces to prompt + completion for OpenAI-shaped
+// usage, adding reasoning only when the provider counts it beside completion).
 #include <cstdio>
 
 #include <json/json.h>
@@ -69,6 +71,84 @@ int main() {
     TokenAccounting a = accountUsage(usage(5000, 10, 9000, -1));
     CHECK(a.uncachedInput == 0);
     CHECK(a.cacheRead == 5000);  // clamped to prompt
+  }
+
+  // --- the opencode-parity context total ----------------------------------
+  // opencode's contextUsage() sums the LAST assistant message's
+  // input + output + reasoning + cache.read + cache.write
+  // (packages/tui/src/util/session.ts). For OpenAI-shaped usage the cache
+  // subsets live inside prompt_tokens and reasoning lives inside
+  // completion_tokens, so the total is prompt + completion.
+
+  // No cache: total = prompt + completion.
+  {
+    TokenAccounting a = accountUsage(usage(5000, 200, -1, -1));
+    CHECK(a.contextTotal == 5200);
+  }
+
+  // NIM-style cache read: the cached prefix is INSIDE prompt_tokens, so the
+  // total stays prompt + completion (not uncached + completion).
+  {
+    TokenAccounting a = accountUsage(usage(22000, 82, -1, 21000));
+    CHECK(a.contextTotal == 22082);
+  }
+
+  // OpenAI reasoning: completion_tokens is inclusive, total_tokens equals
+  // prompt + completion — reasoning must NOT be added twice.
+  {
+    Json::Value u = usage(5000, 800, -1, -1);
+    u["total_tokens"] = (Json::Int64)5800;
+    u["completion_tokens_details"]["reasoning_tokens"] = (Json::Int64)300;
+    TokenAccounting a = accountUsage(u);
+    CHECK(a.reasoning == 300);
+    CHECK(a.contextTotal == 5800);
+  }
+
+  // Reasoning counted BESIDE completion (Gemini-through-Copilot):
+  // total_tokens == prompt + completion + reasoning, so the total adds the
+  // reasoning tokens to the completion they are not inside of.
+  {
+    Json::Value u = usage(5000, 200, -1, -1);
+    u["total_tokens"] = (Json::Int64)5350;
+    u["reasoning_tokens"] = (Json::Int64)150;
+    TokenAccounting a = accountUsage(u);
+    CHECK(a.reasoning == 150);
+    CHECK(a.contextTotal == 5350);
+  }
+
+  // Cache write is a SUBSET of prompt_tokens too: uncached input subtracts
+  // it, the total does not add it.
+  {
+    Json::Value u = usage(10000, 100, -1, 4000);
+    u["prompt_tokens_details"]["cache_write_tokens"] = (Json::Int64)2000;
+    u["total_tokens"] = (Json::Int64)10100;
+    TokenAccounting a = accountUsage(u);
+    CHECK(a.cacheRead == 4000);
+    CHECK(a.cacheWrite == 2000);
+    CHECK(a.uncachedInput == 4000);
+    CHECK(a.contextTotal == 10100);
+  }
+
+  // Alternative provider locations (DeepSeek / DigitalOcean), as opencode's
+  // OpenAI mapping accepts them: prompt_cache_hit_tokens + cache_created.
+  {
+    Json::Value u;
+    u["prompt_tokens"] = (Json::Int64)9000;
+    u["completion_tokens"] = (Json::Int64)50;
+    u["prompt_cache_hit_tokens"] = (Json::Int64)7000;
+    u["cache_created_input_tokens"] = (Json::Int64)500;
+    u["total_tokens"] = (Json::Int64)9050;
+    TokenAccounting a = accountUsage(u);
+    CHECK(a.cacheRead == 7000);
+    CHECK(a.cacheWrite == 500);
+    CHECK(a.uncachedInput == 1500);
+    CHECK(a.contextTotal == 9050);
+  }
+
+  // An empty usage object has no context total (never a fabricated number).
+  {
+    TokenAccounting a = accountUsage(Json::Value(Json::objectValue));
+    CHECK(a.contextTotal == 0);
   }
 
   if (failures == 0) std::printf("token_accounting tests PASSED\n");

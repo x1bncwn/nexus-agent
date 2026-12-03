@@ -531,11 +531,17 @@ void Agent::resumeSession(const std::string& name) { setSession(name); }
 
 void Agent::seedUsageFromSnapshot() {
   nexus::ContextManager::MemoryEntry e;
-  long long prompt = 0, inTok = 0, outTok = 0;
+  long long context = 0, inTok = 0, outTok = 0;
   bool any = false;
   try {
-    if (ctx_->getMemory(sessionId_, "usage.prompt_tokens", &e)) {
-      prompt = std::stoll(e.value);
+    // The parity gauge's snapshot key first; `usage.prompt_tokens` is the
+    // LEGACY key written by pre-parity builds (a prompt-only occupancy) and
+    // remains the fallback for sessions that predate `usage.context_tokens`.
+    if (ctx_->getMemory(sessionId_, "usage.context_tokens", &e)) {
+      context = std::stoll(e.value);
+      any = true;
+    } else if (ctx_->getMemory(sessionId_, "usage.prompt_tokens", &e)) {
+      context = std::stoll(e.value);
       any = true;
     }
     if (ctx_->getMemory(sessionId_, "usage.input_tokens", &e)) {
@@ -551,10 +557,11 @@ void Agent::seedUsageFromSnapshot() {
   }
   if (any) {
     Logger::log("[usage-seed] session=" + sessionId_ +
-                    " prompt=" + std::to_string(prompt) +
-                    " peak=" + std::to_string(prompt),
+                    " context=" + std::to_string(context) +
+                    " in=" + std::to_string(inTok) +
+                    " out=" + std::to_string(outTok),
                 Logger::INFO, "agent");
-    llama_->seedUsageTotals(prompt, inTok, outTok);
+    llama_->seedUsageTotals(context, inTok, outTok);
   }
 }
 
@@ -570,10 +577,12 @@ void Agent::setSession(const std::string& name) {
   // predates the log keeps its rows as the request build's fallback ✓
   // (the graceful path ✓) until the operator says otherwise.
   llama_->setSessionId(sessionId_);
-  // Seed the status-bar usage counters from this session's persisted
-  // snapshot (written by LlamaClient::noteUsage_) so a resumed session
-  // shows its last-known real context occupancy instead of 0 until the
-  // first request completes. Missing/corrupt keys leave counters at 0.
+  // THE PREVIOUS SESSION'S SHAPE DIES FIRST: clear the gauge and the measured
+  // baseline, THEN seed this session's persisted snapshot (written by
+  // LlamaClient::noteUsage_) so a resumed session shows its last-known real
+  // occupancy instead of 0 until the first request completes. Missing/corrupt
+  // keys leave the gauge at 0.
+  llama_->resetContextGauge();
   seedUsageFromSnapshot();
   tools_->setSession(sessionId_);  // remember + job fencing read this
   tools_->pushStateToPlugins();
@@ -583,7 +592,6 @@ void Agent::setSession(const std::string& name) {
   // session ✓ (the LOG is the watermark ✓), so the capture's cached
   // watermark is dropped ✓ and the new session's log is re-read ✓.
   if (capture_) capture_->setSession(sessionId_);
-  llama_->resetWindowPeak();  // session switch: re-peak the occupancy gauge
   // Rebuild the system prompt with this session's memory block — before
   // any turns run. Caller expects refreshMemorySystemBlock to be available.
   refreshMemorySystemBlock();
@@ -597,20 +605,16 @@ void Agent::startWithSession(const std::string& name) {
   ctx_->touchSession(sessionId_);
   // NO BACKFILL (the operator's ruling, 2026-11-13): see setSession ✓.
   llama_->setSessionId(sessionId_);
+  // Same ordering as setSession: clear the previous shape's gauge/measurement
+  // BEFORE seeding this session's persisted occupancy.
+  llama_->resetContextGauge();
   tools_->setSession(sessionId_);  // remember + job fencing read this
   tools_->pushStateToPlugins();
   if (jobs_) jobs_->setOwnerSession(sessionId_);
   if (subagents_) subagents_->setSession(sessionId_);
   if (capture_) capture_->setSession(sessionId_);
   refreshMemorySystemBlock();
-  seedUsageFromSnapshot();  // same 0-gauge fix as setSession
-  // GAUGE = THE SHAPE THE NEXT REQUEST SHIPS (setSession parity): the
-  // seed restored the STORED peak — for a compacted session that value
-  // describes the pre-compaction context and must be replaced by the
-  // DERIVED occupancy (checkpoint + shipped rows). The operator's live
-  // report: resumed with --resume, gauge still shows the uncompacted
-  // size — 2026-10-25.
-  llama_->resetWindowPeak();
+  seedUsageFromSnapshot();
 }
 
 std::string Agent::sessionName() const { return sessionId_; }
