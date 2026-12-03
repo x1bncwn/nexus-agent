@@ -168,14 +168,14 @@ int main() {
     }
   }
 
-  // 8. THE INCREMENTAL WRAP over the app's REAL usage (2026-11-16): the
-  //    thinking body grows by whole PARAGRAPHS (the closed blocks) and
-  //    its text is STYLED (the markdown spans). The incremental path must
-  //    paint EXACTLY like a fresh paragraph with the same text — the
-  //    operator's live report: the reasoning came out "truncated / wrapped
-  //    mid word / missing" with NEXUS_INCREMENTAL_WRAP=1 ✓.
+  // 8. THE INCREMENTAL WRAP over the app's REAL usage (2026-11-16, made
+  //    PERMANENT 2026-12-02): the thinking body grows by whole PARAGRAPHS
+  //    (the closed blocks) and its text is STYLED (the markdown spans).
+  //    The incremental path must paint EXACTLY like a fresh paragraph with
+  //    the same text — the operator's live report: the reasoning came out
+  //    "truncated / wrapped mid word / missing" with the incremental path
+  //    on. The env gate is gone; this case pins the always-on path.
   {
-    setenv("NEXUS_INCREMENTAL_WRAP", "1", 1);
     const int W = 24, H = 12;
     const std::string a = "Alpha paragraph one with a few words to wrap.";
     const std::string b = "Beta paragraph two also wraps across the line.";
@@ -217,7 +217,22 @@ int main() {
         std::printf("  incremental=%.120s\n  fresh      =%.120s\n",
                     painted.c_str(), expect.c_str());
     }
-    unsetenv("NEXUS_INCREMENTAL_WRAP");
+    // A SHRINK is NOT append-only: the incremental path must refuse and
+    // the full rebuild must paint exactly like a fresh paragraph (steer
+    // rewrites / replayed segments replace text instead of extending it).
+    {
+      const std::string shrunk = a + "\n\n";
+      p.set_styled(StyledText().colored(shrunk, Color(1, 2, 3)));
+      Buffer buf(W + 6, H + 2);
+      p.render(buf);
+      std::string painted;
+      for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+          const std::string& cell = buf.get(x, y).content;
+          if (!cell.empty() && cell != " ") painted += cell;
+        }
+      CHECK(painted == paintedOf(shrunk));
+    }
   }
 
   if (failures == 0) std::printf("wrap regression: ALL PASS\n");

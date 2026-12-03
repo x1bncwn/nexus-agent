@@ -235,10 +235,11 @@ class MbPart {
   static int measureWidget(const std::shared_ptr<nexustui::Widget>& w) {
     if (auto p = std::dynamic_pointer_cast<nexustui::Paragraph>(w)) {
       const int pw = p->width > 0 ? p->width : 1;
-      const auto lines = nexustui::Paragraph::wrap_text_static(
-          p->text, pw, p->first_line_indent, p->hanging_indent,
-          p->preserve_whitespace);
-      int h = std::max(1, (int)lines.size());
+      // The paragraph's own incremental count (2026-12-02): this used to
+      // be a SECOND full wrap per measurement, outside the render layout
+      // cache (see fitParagraph in main.cpp). line_count() shares the
+      // same wrap settings and is append-incremental.
+      int h = std::max(1, p->line_count(pw));
       if (p->fixed_height > h) h = p->fixed_height;
       p->fixed_height = h;  // render bound == measured content (see banner)
       return h;

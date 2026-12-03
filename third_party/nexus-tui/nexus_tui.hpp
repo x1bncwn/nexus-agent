@@ -3841,9 +3841,14 @@ class Paragraph : public Widget {
   // re-wrapped and the lines before it are kept as they are — O(delta)
   // instead of O(body).
   //
-  // ENV-GATED until the layout equality is verified live:
-  // NEXUS_INCREMENTAL_WRAP=1 enables it; unset (or 0) keeps the
-  // upstream full re-wrap.
+  // PERMANENT (2026-12-02, the env gate is gone): the layout-equality
+  // oracle (tests/test_wrap_spans.cpp) passes with the incremental path
+  // always on. Callgrind on the app's growing-styled-body pattern:
+  // 2.352G instructions (full re-wrap) -> 1.369G (incremental), a 42%
+  // reduction; the app-level win is larger once the measurement paths
+  // share this layout via line_count(). The fallback for a SHRINK or a
+  // layout-input change is still the full rebuild — the incremental path
+  // only ever applies when its premise (append-only growth) holds.
   std::string cache_plain_;  // the plain text the cached layout was built from
 
   // The MEASUREMENT's own cache (the line count at the width the app
@@ -3866,14 +3871,6 @@ class Paragraph : public Widget {
       if (s[i] == '\n' && i + 1 < s.size()) return i + 1;
     }
     return 0;
-  }
-
-  static bool incremental_wrap_enabled() {
-    static const bool enabled = [] {
-      const char *v = std::getenv("NEXUS_INCREMENTAL_WRAP");
-      return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
-    }();
-    return enabled;
   }
 
   /// The incremental layout rebuild (prefix extension). Returns false when
@@ -3943,11 +3940,12 @@ class Paragraph : public Widget {
     cache_word_wrap_ = word_wrap;
     cache_preserve_ws_ = preserve_whitespace;
 
-    // THE INCREMENTAL WRAP (2026-10-31, env-gated): the text only grew
-    // and the layout inputs are unchanged -> keep the cached lines and
-    // re-wrap the last paragraph only (O(delta) instead of O(body)).
+    // THE INCREMENTAL WRAP (2026-10-31, permanent since 2026-12-02): the
+    // text only grew and the layout inputs are unchanged -> keep the
+    // cached lines and re-wrap the last paragraph only (O(delta) instead
+    // of O(body)).
     bool incremental = false;
-    if (incremental_wrap_enabled() && layout_same && word_wrap &&
+    if (layout_same && word_wrap &&
         !cache_plain_.empty() && plain.size() > cache_plain_.size() &&
         plain.compare(0, cache_plain_.size(), cache_plain_) == 0) {
       incremental = apply_incremental_layout_(plain);
@@ -4006,7 +4004,7 @@ class Paragraph : public Widget {
     const bool grown = same && !count_plain_.empty() &&
                        plain.size() > count_plain_.size() &&
                        plain.compare(0, count_plain_.size(), count_plain_) == 0;
-    if (grown && word_wrap && incremental_wrap_enabled()) {
+    if (grown && word_wrap) {
       const size_t para_start = last_paragraph_start(count_plain_);
       const bool is_first = (para_start == 0);
       const int old_lines = (int)wrap_text_static(

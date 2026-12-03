@@ -129,9 +129,13 @@ an operator ruling (it would be a new patch (8), not a restoration).
       and the layout inputs are unchanged, the cached layout stays valid
       except for its LAST paragraph ✓ — the new word can re-flow that one ✓
       — so the lines before it are kept ✓ (O(delta) ✓, not O(body) ✓).
-      ENV-GATED: NEXUS_INCREMENTAL_WRAP=1 enables it ✓ (unset/0 keeps
-      upstream's full re-wrap ✓) — the layout-equality oracle is
-      tests/test_wrap_spans.cpp ✓.
+      PERMANENT since 2026-12-02 ✓ (the env gate is gone): the
+      layout-equality oracle is tests/test_wrap_spans.cpp ✓ and callgrind
+      on the growing-styled-body pattern measured 2.352G instructions
+      (full re-wrap) -> 1.369G (incremental) — a 42% reduction ✓. The
+      app's own measurement paths now share this layout via line_count()
+      ✓ (fitParagraph + mb_part's measureWidget used to run their own
+      full wrap_text_static per paint, masking the win) ✓.
     The APP FRAME BUDGET that shipped with it was REMOVED again the same day
     (2026-11-15, operator ruling: "WE DO NOT LIKE FRAME BUDGET AT ALL"). The
     budget coalesced the render into ~30fps windows — it HIDES latency

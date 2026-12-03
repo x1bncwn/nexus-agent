@@ -347,14 +347,15 @@ PaintTarget* curTarget = nullptr;
 void fitParagraph(std::shared_ptr<Paragraph> p, int width) {
   if (!p) return;
   int w = width > 4 ? width : 100;
-  // Measure with the SAME wrapping settings the renderer will use, and read
-  // preserve_whitespace + the indents off the paragraph itself so height
-  // stays in sync with how it's painted (hardcoded 0s here would
-  // under-estimate height for indented/hanging code and clip it).
-  auto lines = Paragraph::wrap_text_static(p->text, w, p->first_line_indent,
-                                           p->hanging_indent,
-                                           p->preserve_whitespace);
-  p->fixed_height = std::max(1, (int)lines.size());
+  // The paragraph's OWN incremental line count (2026-12-02): the old
+  // wrap_text_static here was a SECOND full wrap of the same text per
+  // paint, outside the render layout cache — the streaming reasoning
+  // body paid it on every delta. line_count() uses the same wrap
+  // settings (preserve_whitespace + the indent fields, both read off the
+  // paragraph) and is append-incremental, so measurement and paint share
+  // one O(delta) path instead of two O(body) ones. A shrink or a layout
+  // change falls back to a full wrap, exactly like the render.
+  p->fixed_height = std::max(1, p->line_count(w));
 }
 
 // Incremental, JSON-string-escape-aware extraction of the live user-facing
