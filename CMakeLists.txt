@@ -4,6 +4,42 @@ project(nexus-agent LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# --- Optimization default (2026-12-02) -----------------------------------
+# The canonical build passes NO CMAKE_BUILD_TYPE, and CMake then compiles
+# with no optimization flags at all. The live reasoning path measured ~2x
+# the user CPU of an optimized build. When no build type is chosen, opt
+# into the production flags; an explicit build type always wins.
+#
+# NDEBUG is applied to the RUNTIME targets only: the unit tests are plain
+# assert() mains, so they must keep their assertions even when optimized.
+set(NEXUS_DEFAULT_OPTIMIZED OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(NEXUS_DEFAULT_OPTIMIZED ON)
+  # -fno-plt is DELIBERATELY NOT global: on a shared plugin it turns the
+  # host-symbol calls into eager GLOB_DAT relocations, so dlopen resolves
+  # e.g. ContextManager::getEvents at LOAD time even under RTLD_LAZY.
+  # The plugin ABI allows a host to leave the actor-coupled setters unset
+  # (the MCP test host does) — it must still be able to load the .so. The
+  # executable gets -fno-plt below; plugins/tests do not.
+  add_compile_options(-O3)
+  add_link_options(-Wl,-O1)
+endif()
+
+set(NEXUS_RUNTIME_NDEBUG ${NEXUS_DEFAULT_OPTIMIZED})
+if(CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+  set(NEXUS_RUNTIME_NDEBUG ON)
+endif()
+
+# Opt-in extras (portability stays the default):
+#   NEXUS_NATIVE=ON  -> -march=native (host-CPU instructions; do not ship
+#                       the resulting binary to a different machine)
+#   NEXUS_LTO=ON     -> link-time optimization for the app
+option(NEXUS_NATIVE "Build for the host CPU (-march=native)" OFF)
+option(NEXUS_LTO "Enable link-time optimization for nexus-agent" OFF)
+if(NEXUS_NATIVE)
+  add_compile_options(-march=native)
+endif()
+
 find_package(CURL REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(jsoncpp REQUIRED)
@@ -53,6 +89,9 @@ function(nexus_tool_plugin name)
   target_link_libraries(tool_${name} PRIVATE jsoncpp_lib)
   if(HAVE_VALIJSON)
     target_compile_definitions(tool_${name} PRIVATE HAVE_VALIJSON)
+  endif()
+  if(NEXUS_RUNTIME_NDEBUG)
+    target_compile_definitions(tool_${name} PRIVATE NDEBUG)
   endif()
   add_custom_command(TARGET tool_${name} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -107,6 +146,17 @@ add_executable(nexus-agent
   src/agent.cpp
 )
 target_include_directories(nexus-agent PRIVATE src)
+if(NEXUS_DEFAULT_OPTIMIZED)
+  # Executable-only: safe here (nothing dlopens symbols FROM the app's
+  # call sites), and the plugin .so modules must keep lazy PLT binding.
+  target_compile_options(nexus-agent PRIVATE -fno-plt)
+endif()
+if(NEXUS_RUNTIME_NDEBUG)
+  target_compile_definitions(nexus-agent PRIVATE NDEBUG)
+endif()
+if(NEXUS_LTO)
+  set_property(TARGET nexus-agent PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+endif()
 # Plugins (dlopen'd .so modules) resolve host classes (JobRegistry,
 # SkillManager, SubagentRunner, ContextManager) at CALL time — the host
 # must export its symbols for RTLD_LAZY binding to find them
