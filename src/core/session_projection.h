@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "core/assistant_reply.h"
 #include "core/session_fold.h"
 
 namespace nexus {
@@ -32,7 +33,10 @@ struct ProjectedMessage {
   std::string content;    ///< the message's text
   std::string toolCallId; ///< the call this result answers (the pairing ✓)
   std::string name;       ///< the tool's name (the pairing ✓)
-  std::string toolCalls;  ///< the assistant's tool-call entries (JSON)
+  /// The assistant's tool calls, TYPED (parsed once from the log's
+  /// toolCall blocks by projectSurface) — the same ToolCall the live
+  /// round executes, so the request writer is shared with it.
+  std::vector<nexus::ToolCall> toolCalls;
 
   /// The SEED HANDOFF's identity (2026-11-19 — the single child path): the
   /// seed event's payload carries the handoff's descriptor ✓ — the format

@@ -23,6 +23,9 @@
 #include "tools/tool_manager.h"
 
 namespace mcp {
+
+using namespace nexus;  // JSON primitives (core/json_util.h)
+
 namespace {
 
 constexpr std::size_t kMaxLineBytes = 1 << 20;   // mirrors the Stage-1 cap
@@ -255,25 +258,31 @@ bool McpClient::readLine(int timeoutMs, bool* timedOut, bool* oversized,
 
 // One serial request/response exchange. ok=false fills `error` with an
 // "Error: ..." string (timeout / death / oversized / JSON-RPC error).
-bool McpClient::request(const std::string& method, const Json::Value& params,
-                       int timeoutMs, Json::Value* result,
-                       std::string* error) {
+bool McpClient::request(const std::string& method,
+                        const rapidjson::Value& params, int timeoutMs,
+                        rapidjson::Document* result, std::string* error) {
   if (childPid_ <= 0 || stdinFd_ < 0 || stdoutFd_ < 0) {
     *error = "Error: MCP server '" + name_ + "' is not connected";
     return false;
   }
-  Json::Value req(Json::objectValue);
-  req["jsonrpc"] = "2.0";
-  req["id"] = nextRequestId_++;
-  req["method"] = method;
-  req["params"] = params;
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "";
-  if (!writeLine(Json::writeString(wb, req))) {
+  const int sentId = nextRequestId_++;
+  rapidjson::Document req;
+  req.SetObject();
+  auto& alloc = req.GetAllocator();
+  req.AddMember("jsonrpc", makeString("2.0", alloc), alloc);
+  req.AddMember("id", makeInt(sentId), alloc);
+  req.AddMember("method", makeString(method, alloc), alloc);
+  {
+    // The params tree may come from another document; deep-copy so the
+    // request owns everything it serializes.
+    rapidjson::Value p;
+    p.CopyFrom(params, alloc);
+    req.AddMember("params", p, alloc);
+  }
+  if (!writeLine(serializeJson(req))) {
     *error = "Error: MCP server '" + name_ + "' pipe closed on write";
     return false;
   }
-  const int sentId = req["id"].asInt();
   const int64_t deadlineMs = nowMs() + timeoutMs;
   for (;;) {
     const int64_t remain = deadlineMs - nowMs();
@@ -297,39 +306,44 @@ bool McpClient::request(const std::string& method, const Json::Value& params,
       *error = "Error: MCP response line exceeds 1 MiB (connection kept)";
       return false;
     }
-    Json::CharReaderBuilder rb;
-    std::unique_ptr<Json::CharReader> rd(rb.newCharReader());
-    Json::Value msg;
-    std::string perr;
-    if (!rd->parse(line.data(), line.data() + line.size(), &msg, &perr) ||
-        !msg.isObject()) {
+    rapidjson::Document msg;
+    if (!parseJson(line, msg) || !msg.IsObject()) {
       Logger::log("[mcp] '" + name_ + "': skipping unparseable line",
                   Logger::WARN, "mcp");
       continue;
     }
-    if (!msg.isMember("id")) {
+    if (!msg.HasMember("id")) {
       // Unsolicited/notification line: skipped, connection stays.
       Logger::log("[mcp] '" + name_ + "': skipped notification '" +
-                      msg.get("method", "?").asString() + "'",
+                      getString(msg, "method", "?") + "'",
                   Logger::INFO, "mcp");
       continue;
     }
     /// M3: OUR ids are integers — any other id shape (string ids are
     /// legal JSON-RPC) is a foreign line: skip it, keep waiting.
-    if (!msg["id"].isIntegral() || msg["id"].asInt() != sentId) {
+    if (!msg["id"].IsInt() || msg["id"].GetInt() != sentId) {
       Logger::log("[mcp] '" + name_ + "': skipped non-matching id " +
-                      msg["id"].asString() + " (want " +
+                      serializeJson(msg["id"]) + " (want " +
                       std::to_string(sentId) + ")",
                   Logger::WARN, "mcp");
       continue;
     }
-    if (msg.isMember("error")) {
+    if (msg.HasMember("error")) {
+      // code may be an int or a string per JSON-RPC; render either.
+      std::string code = "0";
+      if (msg["error"].IsObject() && msg["error"].HasMember("code")) {
+        const rapidjson::Value& cv = msg["error"]["code"];
+        code = cv.IsString()
+                   ? std::string(cv.GetString(), cv.GetStringLength())
+                   : serializeJson(cv);
+      }
       *error = "Error: MCP server '" + name_ + "': " +
-               msg["error"].get("message", "").asString() + " (code " +
-               msg["error"].get("code", 0).asString() + ")";
+               getString(msg["error"], "message") + " (code " + code + ")";
       return false;
     }
-    *result = msg["result"];
+    if (result) {
+      result->CopyFrom(msg["result"], result->GetAllocator());
+    }
     return true;
   }
 }
@@ -423,14 +437,20 @@ bool McpClient::connect(int connectTimeoutMs) {
   childPid_ = pid;
 
   // Handshake.
-  Json::Value params(Json::objectValue);
-  params["protocolVersion"] = kProtocolVersion;
-  params["capabilities"] = Json::Value(Json::objectValue);
-  Json::Value info(Json::objectValue);
-  info["name"] = "nexus-agent";
-  info["version"] = "dev";
-  params["clientInfo"] = std::move(info);
-  Json::Value result;
+  rapidjson::Document params;
+  params.SetObject();
+  {
+    auto& alloc = params.GetAllocator();
+    params.AddMember("protocolVersion", makeString(kProtocolVersion, alloc),
+                     alloc);
+    params.AddMember("capabilities", rapidjson::Value(rapidjson::kObjectType),
+                     alloc);
+    rapidjson::Value info(rapidjson::kObjectType);
+    info.AddMember("name", makeString("nexus-agent", alloc), alloc);
+    info.AddMember("version", makeString("dev", alloc), alloc);
+    params.AddMember("clientInfo", info, alloc);
+  }
+  rapidjson::Document result;
   std::string error;
   if (!request("initialize", params, connectTimeoutMs, &result, &error)) {
     Logger::log("[mcp] '" + name_ + "' connect failed: " + error,
@@ -438,14 +458,18 @@ bool McpClient::connect(int connectTimeoutMs) {
     shutdown();
     return false;
   }
-  Json::Value initialized(Json::objectValue);
-  initialized["jsonrpc"] = "2.0";
-  initialized["method"] = "notifications/initialized";
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "";
+  rapidjson::Document initialized;
+  initialized.SetObject();
+  {
+    auto& alloc = initialized.GetAllocator();
+    initialized.AddMember("jsonrpc", makeString("2.0", alloc), alloc);
+    initialized.AddMember("method",
+                          makeString("notifications/initialized", alloc),
+                          alloc);
+  }
   /// M2: a server dying between its initialize response and this write
   /// must surface as connect()==false (EPIPE), not a phantom "connected".
-  if (!writeLine(Json::writeString(wb, initialized))) {
+  if (!writeLine(serializeJson(initialized))) {
     Logger::log("[mcp] '" + name_ + "' died before initialized "
                 "(pipe closed)",
                 Logger::WARN, "mcp");
@@ -458,47 +482,61 @@ bool McpClient::connect(int connectTimeoutMs) {
 
 std::vector<McpClient::ToolDef> McpClient::listTools(int timeoutMs) {
   std::vector<ToolDef> out;
-  Json::Value params(Json::objectValue);
-  Json::Value result;
+  rapidjson::Document params;
+  params.SetObject();
+  rapidjson::Document result;
   std::string error;
   if (!request("tools/list", params, timeoutMs, &result, &error)) return out;
-  const Json::Value& tools = result["tools"];
-  if (!tools.isArray()) return out;
-  for (const auto& t : tools) {
+  if (!result.IsObject() || !result.HasMember("tools") ||
+      !result["tools"].IsArray())
+    return out;
+  for (const auto& t : result["tools"].GetArray()) {
+    if (!t.IsObject()) continue;
     ToolDef d;
-    d.name = t.get("name", "").asString();
-    d.description = t.get("description", "").asString();
-    d.inputSchema = t["inputSchema"];
+    d.name = getString(t, "name");
+    d.description = getString(t, "description");
+    if (t.HasMember("inputSchema")) {
+      d.inputSchema.CopyFrom(t["inputSchema"], d.inputSchema.GetAllocator());
+    }
     if (!d.name.empty()) out.push_back(std::move(d));
   }
   return out;
 }
 
 std::string McpClient::callTool(const std::string& name,
-                                const Json::Value& args, int timeoutMs) {
+                                const rapidjson::Value& args, int timeoutMs) {
   if (!alive())
     return "Error: MCP server '" + name_ + "' is not connected";
-  Json::Value params(Json::objectValue);
-  params["name"] = name;
-  params["arguments"] = args.isObject() ? args
-                                       : Json::Value(Json::objectValue);
-  Json::Value result;
+  rapidjson::Document params;
+  params.SetObject();
+  {
+    auto& alloc = params.GetAllocator();
+    params.AddMember("name", makeString(name, alloc), alloc);
+    rapidjson::Value arguments;
+    if (args.IsObject()) {
+      arguments.CopyFrom(args, alloc);
+    } else {
+      arguments.SetObject();
+    }
+    params.AddMember("arguments", arguments, alloc);
+  }
+  rapidjson::Document result;
   std::string error;
   if (!request("tools/call", params, timeoutMs, &result, &error))
     return error;
   /// M4: the FIRST TEXT block wins (content[0] may be an image or other
   /// non-text block; the spec says first text).
   std::string text;
-  const Json::Value& content = result["content"];
-  if (content.isArray()) {
-    for (const auto& block : content) {
-      if (block.get("type", "").asString() == "text") {
-        text = block.get("text", "").asString();
+  if (result.IsObject() && result.HasMember("content") &&
+      result["content"].IsArray()) {
+    for (const auto& block : result["content"].GetArray()) {
+      if (getString(block, "type") == "text") {
+        text = getString(block, "text");
         break;
       }
     }
   }
-  if (result.get("isError", false).asBool()) {
+  if (getBool(result, "isError")) {
     if (text.rfind("Error:", 0) == 0) return text;
     return "Error: " + (text.empty() ? std::string("MCP tool failed")
                                      : text);
@@ -559,7 +597,7 @@ std::vector<ConnResult> McpClientManager::connectAll(
       if (!tm || !tm->registerVirtualTool(
                      toolName, desc, t.inputSchema,
                      [raw, toolName, callMs,
-                      name = t.name](const Json::Value& args) {
+                      name = t.name](const rapidjson::Value& args) {
                        (void)toolName;
                        return raw->callTool(name, args, callMs);
                      })) {

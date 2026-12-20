@@ -1,0 +1,36 @@
+rapidjson — vendored upstream Tencent/rapidjson (header-only).
+
+Upstream: https://github.com/Tencent/rapidjson
+Pinned commit: 297637bc0a0f00dc504dbc1a47ebdaa577f8ae19
+  ("Fix integer overflow in Writer::WriteString for long strings",
+   committed 2026-11-03; the latest upstream master at vendor time)
+Snapshot date: 2026-12-04
+Version macros in the headers still read 1.1.0 (upstream has not cut a
+release since 2016; master carries the accumulated fixes — the pinned
+commit includes the Writer::WriteString overflow fix, which the 1.1.0
+release does not).
+License: MIT (see LICENSE.txt; the upstream `bin/jsonchecker/` directory —
+the only JSON-licensed component — is NOT vendored, we only ship
+`include/rapidjson/`).
+
+Why vendored:
+- Hermetic build: no JSON system dependency (`jsoncpp` is being removed).
+- The plugin ABI crosses `rapidjson::Value`; host and plugins must compile
+  the SAME headers, so the DOM layout and default allocator are guaranteed
+  identical. A system package could differ per machine.
+- Same precedent as `third_party/nexus-tui/`: header-only, in-tree, no
+  FetchContent (a re-configure must never silently change the JSON code).
+
+Local patches: NONE. The headers are byte-identical to upstream at the
+pinned commit. One configuration switch is set by the build instead of by
+patching a header: the CMake INTERFACE target `rapidjson` defines
+`RAPIDJSON_HAS_STDSTRING=1` (upstream defaults it to 0). That enables the
+`std::string` convenience overloads on `GenericValue`/`Writer`; it adds
+member functions only and does not change the DOM layout, so the ABI is
+unaffected. Every TU that includes a RapidJSON header must link the
+`rapidjson` target.
+
+Updating: re-copy `include/rapidjson/` and `LICENSE.txt` from the new
+upstream commit, update the pin above, and re-run the clean gate. Do not
+hand-edit a vendored header — if a behavior change is ever required, log
+it here with the measured reason (the nexus-tui rule).

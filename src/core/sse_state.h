@@ -1,14 +1,14 @@
 #ifndef NEXUS_SSE_STATE_H
 #define NEXUS_SSE_STATE_H
 
-#include <json/json.h>
-
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
 
 #include "build_request_body.h"
+#include "core/cpu_probe.hpp"
+#include "core/json_util.h"
 #include "core/logger.hpp"
 #include "sse_adapter.h"
 #include "stall_clock.h"
@@ -33,8 +33,8 @@ struct SseState {
   const std::function<void(const std::string&)>* onReasoning = nullptr;
   std::string content;      // folded delta.content (envelope JSON under schema)
   std::string reasoning;    // folded delta.reasoning_content / delta.reasoning
-  Json::Value toolCalls;    // reassembled native message.tool_calls
-  Json::Value usage;        // usage object from the final chunk, if any
+  rapidjson::Document toolCalls;  // reassembled native message.tool_calls
+  rapidjson::Document usage;      // usage object from the final chunk, if any
   bool gotDone = false;
   bool hardFail = false;
   std::string finishReason;  // folded from the terminal chunk ("length" = clipped)
@@ -53,8 +53,8 @@ struct SseState {
     adapter = makeAdapter(adapterName);
     content.clear();
     reasoning.clear();
-    toolCalls = Json::Value(Json::nullValue);
-    usage = Json::Value(Json::nullValue);
+    toolCalls.SetNull();
+    usage.SetNull();
     gotDone = false;
     hardFail = false;
     finishReason.clear();
@@ -68,7 +68,15 @@ inline void foldSseEvent(SseState& s, const SseEvent& e) {
   switch (e.kind) {
     case K::content_delta:
       s.content += e.content;
-      if (s.onText && *s.onText) (*s.onText)(e.content);
+      if (s.onText && *s.onText) {
+        // THE DELTA HAND-OFF (the probe's breakdown, 2026-12-03): the
+        // sink call — the WORKER's side of the UI backflow ✓ (the agent's
+        // stream sink → the event sink → the feed append → the posted
+        // paint ✓). It runs per DELTA, so it is the one worker cost that
+        // scales with the number of chunks, not just their bytes ✓.
+        cpu_probe::ScopeProbe probeDelta("delta_handoff");
+        (*s.onText)(e.content);
+      }
       break;
     case K::reasoning_delta:
       // Observability: log the FIRST delta of each stream (sink state + byte
@@ -82,33 +90,52 @@ inline void foldSseEvent(SseState& s, const SseEvent& e) {
                     Logger::DEBUG, "llama_client");
       }
       s.reasoning += e.content;
-      if (s.onReasoning && *s.onReasoning) (*s.onReasoning)(e.content);
+      if (s.onReasoning && *s.onReasoning) {
+        cpu_probe::ScopeProbe probeDelta("delta_handoff");
+        (*s.onReasoning)(e.content);
+      }
       break;
 
     case K::tool_call_delta: {
       // Reassemble fragments per tool index: first fragment of a call carries
       // id + name; later fragments carry only an arguments continuation.
-      if (!s.toolCalls.isArray()) s.toolCalls = Json::Value(Json::arrayValue);
-      int idx = e.toolIndex;
-      while ((int)s.toolCalls.size() <= idx) {
-        Json::Value tce;
-        tce["id"] = "";
-        tce["type"] = "function";
-        tce["function"]["name"] = "";
-        tce["function"]["arguments"] = "";
-        s.toolCalls.append(tce);
+      if (!s.toolCalls.IsArray()) s.toolCalls.SetArray();
+      auto& alloc = s.toolCalls.GetAllocator();
+      const int idx = e.toolIndex;
+      while (static_cast<int>(s.toolCalls.Size()) <= idx) {
+        rapidjson::Value tce(rapidjson::kObjectType);
+        tce.AddMember("id", makeString("", alloc), alloc);
+        tce.AddMember("type", makeString("function", alloc), alloc);
+        rapidjson::Value fn(rapidjson::kObjectType);
+        fn.AddMember("name", makeString("", alloc), alloc);
+        fn.AddMember("arguments", makeString("", alloc), alloc);
+        tce.AddMember("function", fn, alloc);
+        s.toolCalls.PushBack(tce, alloc);
       }
-      Json::Value& tc = s.toolCalls[idx];
-      if (!e.toolId.empty()) tc["id"] = e.toolId;
-      if (!e.toolName.empty()) tc["function"]["name"] = e.toolName;
-      tc["function"]["arguments"] =
-          tc["function"]["arguments"].asString() + e.content;
+      rapidjson::Value& tc = s.toolCalls[idx];
+      if (!e.toolId.empty())
+        tc["id"].SetString(e.toolId.c_str(),
+                           static_cast<rapidjson::SizeType>(e.toolId.size()),
+                           alloc);
+      rapidjson::Value& fn = tc["function"];
+      if (!e.toolName.empty())
+        fn["name"].SetString(
+            e.toolName.c_str(),
+            static_cast<rapidjson::SizeType>(e.toolName.size()), alloc);
+      rapidjson::Value& argsV = fn["arguments"];
+      const std::string joined(
+          argsV.GetString(),
+          argsV.GetStringLength());
+      const std::string appended = joined + e.content;
+      argsV.SetString(appended.c_str(),
+                      static_cast<rapidjson::SizeType>(appended.size()), alloc);
       break;
     }
     case K::done:
       s.gotDone = true;
       if (!e.finishReason.empty()) s.finishReason = e.finishReason;
-      if (!e.usage.isNull()) s.usage = e.usage;
+      if (!e.usage.IsNull())
+        s.usage.CopyFrom(e.usage, s.usage.GetAllocator());
       break;
     case K::error:
       s.hardFail = true;
@@ -125,18 +152,30 @@ inline void foldSseEvent(SseState& s, const SseEvent& e) {
 /// up in the parse path, it came from a REAL non-streaming request (the
 /// stream-failure fallback) and the UI should surface it.
 inline std::string synthesizeNonStreamingBody(const SseState& s) {
-  Json::Value msg;
-  msg["role"] = "assistant";
-  msg["content"] = s.content;                    // envelope JSON (or plain prose)
-  if (s.toolCalls.isArray()) msg["tool_calls"] = s.toolCalls;
-  Json::Value choice;
-  choice["message"] = msg;
-  choice["index"] = 0;
-  if (!s.finishReason.empty()) choice["finish_reason"] = s.finishReason;
-  Json::Value root;
-  root["choices"] = Json::Value(Json::arrayValue);
-  root["choices"].append(choice);
-  if (!s.usage.isNull()) root["usage"] = s.usage;
+  rapidjson::Document root;
+  root.SetObject();
+  auto& alloc = root.GetAllocator();
+  rapidjson::Value msg(rapidjson::kObjectType);
+  msg.AddMember("role", makeString("assistant", alloc), alloc);
+  msg.AddMember("content", makeString(s.content, alloc), alloc);  // envelope JSON (or plain prose)
+  if (s.toolCalls.IsArray()) {
+    rapidjson::Value calls;
+    calls.CopyFrom(s.toolCalls, alloc);
+    msg.AddMember("tool_calls", calls, alloc);
+  }
+  rapidjson::Value choice(rapidjson::kObjectType);
+  choice.AddMember("message", msg, alloc);
+  choice.AddMember("index", makeInt(0), alloc);
+  if (!s.finishReason.empty())
+    choice.AddMember("finish_reason", makeString(s.finishReason, alloc), alloc);
+  rapidjson::Value choices(rapidjson::kArrayType);
+  choices.PushBack(choice, alloc);
+  root.AddMember("choices", choices, alloc);
+  if (!s.usage.IsNull()) {
+    rapidjson::Value usage;
+    usage.CopyFrom(s.usage, alloc);
+    root.AddMember("usage", usage, alloc);
+  }
   return nexus::serializeRequestBody(root);
 }
 

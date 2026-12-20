@@ -12,7 +12,7 @@
  *
  *  This header is dependency-free on purpose: the fold is pure logic (the
  *  same seam as `context_compaction.h`), so it can be unit-tested without
- *  SQLite and without jsoncpp. The ContextManager includes it for the
+ *  SQLite and without a JSON library. The ContextManager includes it for the
  *  event shape and hands the fold plain rows.
  */
 
@@ -35,9 +35,9 @@ struct SessionEvent {
 };
 
 /// The surface event's payload: the `surfaceOp` FIRST, then the
-/// serialized body. jsoncpp sorts an object's own keys, so the op cannot
-/// be the body's first member — and the fold reads the FIRST match (a
-/// match inside the content must never shadow the real one).
+/// serialized body. The op is emitted FIRST and the writer preserves
+/// insertion order, so the fold reads the FIRST match as the real op (a
+/// match inside the content must never shadow it).
 inline std::string surfacePayload(const std::string& bodyJson) {
   if (bodyJson.size() < 2) return "{\"surfaceOp\":\"append\"}";
   return "{\"surfaceOp\":\"append\"," + bodyJson.substr(1);

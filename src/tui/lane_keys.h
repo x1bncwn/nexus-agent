@@ -31,8 +31,10 @@ enum class ViewAction {
 /// message ✓). `ctrl+g` is the FIRST message ✓ (opencode's
 /// `session.first` ✓ — the interrupt stays on `Esc` alone ✓).
 ///
-/// THE ALT ARROW FAMILY IS GONE ✓ (`Alt+←/→/↑/↓/PgUp/PgDn/Home/End` ✓) —
+/// THE ALT ARROW FAMILY IS GONE ✓ (`Alt+←/→/↑/↓/PgUp/PgDn/End` ✓) —
 /// the plain arrows are the session keys now ✓ (see `mapPlainArrow` ✓).
+/// (`Alt+Home` is NOT a lane key: it is the view map's "first message" ✓ —
+/// see `mapViewKey` ✓.)
 inline ViewAction mapViewKey(int key, bool ctrl, bool alt) {
   if (ctrl && alt) {
     switch (key) {
@@ -115,8 +117,10 @@ inline PlainArrowAction mapSessionArrow(int key, bool laneFocused) {
 ///   2. a focused LANE owns them ✓ (the session keys ✓ — the lane's
 ///      composer is read-only ✓);
 ///   3. the MAIN owns them ✓ — the input's caret when the input can act
-///      ✓ (the vertical movement ✓), the prompt history when it cannot
-///      ✓ (the recall ✓).
+///      ✓ (the vertical movement ✓), the prompt history when the caret
+///      cannot move ✓ (the recall ✓ — the caret's refusal falls through
+///      to the history ✓, and the history's refusal falls through to the
+///      session key ✓ — see the dispatcher in src/main.cpp ✓).
 ///
 /// @param key the arrow's code (1065 up, 1066 down, 1067 right, 1068 left).
 /// @param pickerOpen is a picker open?

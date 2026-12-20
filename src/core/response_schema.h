@@ -1,9 +1,8 @@
 #ifndef NEXUS_RESPONSE_SCHEMA_H
 #define NEXUS_RESPONSE_SCHEMA_H
 
-#include <json/json.h>
+#include "core/json_util.h"
 
-#include <sstream>
 #include <string>
 
 #include "core/logger.hpp"
@@ -12,7 +11,7 @@
 #ifdef HAVE_VALIJSON
 #include <valijson/schema.hpp>
 #include <valijson/schema_parser.hpp>
-#include <valijson/adapters/jsoncpp_adapter.hpp>
+#include <valijson/adapters/rapidjson_adapter.hpp>
 #include <valijson/validation_results.hpp>
 #include <valijson/validator.hpp>
 #endif
@@ -30,63 +29,54 @@ namespace nexus {
 /// value of LlamaClient::responseFormat_ — the json_schema block from
 /// schemas/default.json). A null value means "no schema": the structural
 /// check alone decides.
-inline bool validateResponseAgainstSchema(const std::string& content,
-                                          const Json::Value& responseFormat) {
-  // Structural check: non-empty content, a valid JSON object with a messages
-  // array and a tool_calls array. An empty messages array is permitted ONLY
-  // when tool_calls is non-empty (a tool-call-only turn — the agent is doing
-  // work, not replying in prose), but a final reply must carry at least one
-  // non-empty message string.
+inline bool validateResponseAgainstSchema(
+    const std::string& content, const rapidjson::Value& responseFormat) {
+  // Structural check: the NATIVE assistant message (assistant_reply.h) —
+  // an object with a string `content` and a `tool_calls` array, valid iff
+  // the content is non-blank OR there is at least one call. The old private
+  // envelope ({"messages":[…],…}) is NOT this shape and fails here.
   auto structuralCheck = [](const std::string& s) -> bool {
     if (s.empty()) return false;
-    Json::Value v;
-    std::istringstream es(s);
-    Json::CharReaderBuilder readerBuilder;
-    std::string eErrs;
-    if (!Json::parseFromStream(readerBuilder, es, &v, &eErrs)) return false;
-    if (!v.isObject() ||
-        !v.isMember("messages") || !v["messages"].isArray() ||
-        !v.isMember("tool_calls") || !v["tool_calls"].isArray()) {
+    rapidjson::Document v;
+    if (!parseJson(s, v)) return false;
+    if (!v.IsObject() || !v.HasMember("content") || !v["content"].IsString() ||
+        !v.HasMember("tool_calls") || !v["tool_calls"].IsArray()) {
       return false;
     }
-    const bool hasToolCalls = !v["tool_calls"].empty();
-    // Non-empty messages: every entry must carry non-whitespace text.
-    bool anyMessage = false;
-    for (const auto& m : v["messages"]) {
-      std::string piece = m.get("message", "").asString();
-      if (piece.find_first_not_of(" \t\r\n") != std::string::npos) {
-        anyMessage = true;
-      }
-    }
-    // Valid iff there is at least one real message, OR the turn is a
-    // legitimate tool-call-only envelope (empty messages + tool calls).
-    return anyMessage || hasToolCalls;
+    const bool hasToolCalls = !v["tool_calls"].Empty();
+    const std::string content(v["content"].GetString(),
+                              v["content"].GetStringLength());
+    const bool hasContent =
+        content.find_first_not_of(" \t\r\n") != std::string::npos;
+    // A tool-only turn carries "content":""; a prose-only turn carries
+    // "tool_calls":[]. Both-empty is degenerate and rejected here.
+    return hasContent || hasToolCalls;
   };
 
 #ifdef HAVE_VALIJSON
   // Extract the JSON Schema from response_format.json_schema.schema
-  if (!responseFormat.isNull() && responseFormat.isMember("json_schema") &&
-      responseFormat["json_schema"].isMember("schema")) {
-    const Json::Value& schemaValue = responseFormat["json_schema"]["schema"];
-    if (schemaValue.isObject()) {
+  if (!responseFormat.IsNull() && responseFormat.IsObject() &&
+      responseFormat.HasMember("json_schema") &&
+      responseFormat["json_schema"].IsObject() &&
+      responseFormat["json_schema"].HasMember("schema")) {
+    const rapidjson::Value& schemaValue =
+        responseFormat["json_schema"]["schema"];
+    if (schemaValue.IsObject()) {
       try {
         // Parse the content as JSON
-        Json::Value contentValue;
-        std::istringstream iss(content);
-        Json::CharReaderBuilder readerBuilder;
-        std::string errs;
-        if (!Json::parseFromStream(readerBuilder, iss, &contentValue, &errs)) {
+        rapidjson::Document contentValue;
+        if (!parseJson(content, contentValue)) {
           return false;  // Not valid JSON
         }
 
         // Convert to valijson schema
         valijson::Schema valijsonSchema;
         valijson::SchemaParser parser;
-        valijson::adapters::JsonCppAdapter schemaAdapter(const_cast<Json::Value&>(schemaValue));
+        valijson::adapters::RapidJsonAdapter schemaAdapter(schemaValue);
         parser.populateSchema(schemaAdapter, valijsonSchema);
 
         // Validate content against schema
-        valijson::adapters::JsonCppAdapter contentAdapter(const_cast<Json::Value&>(contentValue));
+        valijson::adapters::RapidJsonAdapter contentAdapter(contentValue);
         valijson::ValidationResults results;
         valijson::Validator validator;
         if (!validator.validate(valijsonSchema, contentAdapter, &results)) {
@@ -99,7 +89,7 @@ inline bool validateResponseAgainstSchema(const std::string& content,
           return false;
         }
         // Schema validation passed - NOW run structural check to ensure
-        // non-empty messages array and non-empty message strings (the
+        // non-blank content or a non-empty tool_calls array (the
         // JSON Schema in schemas/default.json allows empty arrays/strings).
         return structuralCheck(content);
       } catch (const std::exception& e) {

@@ -8,8 +8,8 @@
 //
 // Cache file v2 (provider identity preserved — the same model id exists
 // under many providers with different windows):
-//   {"version":2,"fetched_at":<epoch s>,"providers":{"nvidia":{"models":
-//     {"<model-id>":{"context":N}}}}}
+//   {"version":2,"fetched_at":<epoch s>,"etag":"<server etag>",
+//    "providers":{"nvidia":{"models":{"<model-id>":{"context":N}}}}}
 // A v1 cache ("models": {id: N}) still loads into a provider-less bucket so
 // global lookups keep working, and it counts as STALE BY FORMAT: the next
 // resolution refreshes it into v2 (a flattened cache cannot be trusted to
@@ -39,9 +39,28 @@ void catalogLoad(const std::string& cachePath);
 // on network/parse failure (existing in-memory data is left intact). The test
 // seam: `urlOverride` lets tests point at a file:// fixture without a
 // network. Exposed for the /models command and on-miss auto-refresh.
+//
+// The fetch asks for gzip (the payload is ~6.9 MB raw, ~700 KB compressed)
+// and speaks ETag: a cached etag is sent back as If-None-Match and an HTTP
+// 304 means "unchanged" (a SUCCESS — the catalog survives and its age is
+// bumped). ONE refresh runs at a time: a caller that arrives during a
+// refresh waits for it instead of starting a second download.
 bool catalogRefresh(const std::string& cachePath,
                     std::string* errOut = nullptr,
                     const std::string& urlOverride = "");
+
+// Kick ONE refresh off the caller's thread and return immediately. The boot
+// path uses this: a stale catalog must never delay the UI by the fetch
+// timeout.
+//
+// THREAD CONTRACT: the worker is detached and owns everything it touches
+// (the cache path and the URL are copied by value). It writes only the cache
+// file (atomically — a temp file plus rename) and the mutex-guarded catalog
+// state; it never touches the actor mailbox, the UI, or the agent. A process
+// that exits mid-fetch leaves the previous cache file intact. Concurrent
+// kickoffs collapse into one fetch (see catalogRefresh's single-flight).
+void catalogRefreshAsync(const std::string& cachePath,
+                         const std::string& urlOverride = "");
 
 // Look up a model's context window, scoped to the configured provider's
 // models.dev entry. Order:

@@ -7,10 +7,14 @@
     "temperature": 0.2,
     "top_p": 0.9,
     "max_tokens": 8192,
+    "comment_max_tool_iterations": "The tool ROUNDS one turn may run before the engine takes the final (tool-free) step (opencode's max-steps contract): the tools are disabled for that last request and the model MUST answer with a text-only summary — work done, what remains, what to do next — never an error row. 0 = unbounded (the runaway defense is opt-out).",
+    "max_tool_iterations": 128,
     "comment_context_window": "The context window is the PROVIDER's business: the catalog resolves it from the provider's entry (nvidia's minimax-m3.1-flash is 262144; models.dev/api.json). Set inference.max_context_tokens ONLY to override that, or a provider block's max_context_tokens to state one endpoint's own window (the pool's smallest declared window wins).",
     "compaction_buffer_tokens": 0,
     "comment_stream": "stream:true requests + live SSE deltas (thinking/reply) in the UI; default false. Also requires per-provider send_stream.",
     "stream": true,
+    "comment_user_agent": "The User-Agent outgoing chat requests carry. Unset = the built-in default (nexus-agent/0.1 (+coding agent)); inherited by every provider unless it sets its own user_agent.",
+    "user_agent": "nexus-agent/0.1 (+coding agent)",
     "providers": [
       {
         "name": "nim-main",
@@ -25,7 +29,7 @@
         "reasoning_budget_tokens": 4096,
         "comment_starved": "NIM streaming: send_stream (true) + SSE adapter; native tools only if the model supports them:",
         "send_stream": true,
-        "send_native_tools": false,
+        "tool_call_mode": "schema",
         "sse_adapter": "openai"
       },
       {
@@ -38,7 +42,7 @@
         "max_context_tokens": 1000000,
         "role": "assistant",
         "send_stream": true,
-        "send_native_tools": true,
+        "tool_call_mode": "native",
         "sse_adapter": "openai"
       },
       {
@@ -51,7 +55,7 @@
         "max_context_tokens": 1048576,
         "role": "assistant",
         "send_stream": true,
-        "send_native_tools": true,
+        "tool_call_mode": "native",
         "sse_adapter": "openai"
       },
       {
@@ -102,7 +106,7 @@
     }
   },
   "subagent": {
-    "max_parallel": 3,
+    "max_parallel": 8,
     "max_depth": 1
   },
   "permissions": {

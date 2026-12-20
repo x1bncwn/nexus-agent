@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "config.h"
 #include "core/context_manager.h"
 #include "core/llama_client.h"
 #include "core/build_request_body.h"
@@ -179,10 +180,10 @@ void test_child_registry_composition() {
   auto rep = tm.loadFromFile(NEXUS_SOURCE_DIR "/tools/child-tools.json",
                              /*force=*/true);
   assert(rep.ok);
-  const Json::Value tools = tm.getToolsJson(true);
+  const rapidjson::Document tools = tm.getToolsJson(true);
   std::set<std::string> names;
-  for (const auto& t : tools)
-    names.insert(t["function"]["name"].asString());
+  for (const auto& t : tools.GetArray())
+    names.insert(getString(t["function"], "name"));
   // The child gets the working set...
   for (const char* has : {"shell", "read_file", "write_file", "edit_file",
                           "glob", "grep", "web_search", "web_fetch",
@@ -424,8 +425,9 @@ struct ChildHarness {
 };
 
 /// Drive one external turn to completion (the union pump of Task 3, in
-/// miniature for a single child).
-std::string driveTurn(LlamaClient& c) {
+/// miniature for a single child). The engine hands the result TYPED (the
+/// reply's prose + an ok flag) — never a JSON envelope.
+LlamaClient::TurnResult driveTurn(LlamaClient& c) {
   while (c.turnActive()) {
     pollfd fds[32];
     const int n = c.collectWaitFds(fds, 32);
@@ -464,22 +466,24 @@ pid_t spawnScriptedServer(int port) {
   if (bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0) _exit(1);
   if (listen(srv, 8) != 0) _exit(1);
 
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "";
   auto sseBody = [&](const std::string& content) {
-    Json::Value chunk;
-    chunk["id"] = "chatcmpl-test";
-    chunk["object"] = "chat.completion.chunk";
-    chunk["created"] = 1;
-    chunk["model"] = "loadtest/fake";
-    Json::Value delta;
-    delta["content"] = content;
-    Json::Value choice;
-    choice["index"] = 0;
-    choice["delta"] = delta;
-    choice["finish_reason"] = "stop";
-    chunk["choices"].append(choice);
-    return "data: " + Json::writeString(wb, chunk) + "\n\n";
+    rapidjson::Document chunk;
+    chunk.SetObject();
+    auto& a = chunk.GetAllocator();
+    chunk.AddMember("id", makeString("chatcmpl-test", a), a);
+    chunk.AddMember("object", makeString("chat.completion.chunk", a), a);
+    chunk.AddMember("created", makeInt(1), a);
+    chunk.AddMember("model", makeString("loadtest/fake", a), a);
+    rapidjson::Value delta(rapidjson::kObjectType);
+    delta.AddMember("content", makeString(content, a), a);
+    rapidjson::Value choice(rapidjson::kObjectType);
+    choice.AddMember("index", makeInt(0), a);
+    choice.AddMember("delta", delta, a);
+    choice.AddMember("finish_reason", makeString("stop", a), a);
+    rapidjson::Value choices(rapidjson::kArrayType);
+    choices.PushBack(choice, a);
+    chunk.AddMember("choices", choices, a);
+    return "data: " + serializeJson(chunk) + "\n\n";
   };
   auto httpResponse = [&](const std::string& contentType,
                           const std::string& body) {
@@ -554,30 +558,41 @@ pid_t spawnScriptedServer(int port) {
       // THE RECOVERY: the nudge's answer — a real native tool call ✓
       // STREAMED ✓ (the async engine's nudge request streams ✓ — the
       // engine's SSE adapter folds the tool-call delta ✓).
-      Json::Value args;
-      args["thought"] = "recovered from the nudge";
-      Json::Value fn;
-      fn["name"] = "think";
-      fn["arguments"] = Json::writeString(wb, args);
-      Json::Value tc;
-      tc["index"] = 0;
-      tc["id"] = "call_nr1";
-      tc["type"] = "function";
-      tc["function"] = fn;
-      Json::Value delta;
-      delta["tool_calls"].append(tc);
-      Json::Value choice;
-      choice["index"] = 0;
-      choice["delta"] = delta;
-      choice["finish_reason"] = "tool_calls";
-      Json::Value chunk;
-      chunk["id"] = "chatcmpl-test";
-      chunk["object"] = "chat.completion.chunk";
-      chunk["created"] = 1;
-      chunk["model"] = "loadtest/fake";
-      chunk["choices"].append(choice);
+      rapidjson::Document chunk;
+      chunk.SetObject();
+      auto& a = chunk.GetAllocator();
+      chunk.AddMember("id", makeString("chatcmpl-test", a), a);
+      chunk.AddMember("object", makeString("chat.completion.chunk", a), a);
+      chunk.AddMember("created", makeInt(1), a);
+      chunk.AddMember("model", makeString("loadtest/fake", a), a);
+      rapidjson::Value fn(rapidjson::kObjectType);
+      fn.AddMember("name", makeString("think", a), a);
+      {
+        rapidjson::Document args;
+        args.SetObject();
+        args.AddMember("thought", makeString("recovered from the nudge",
+                                             args.GetAllocator()),
+                       args.GetAllocator());
+        fn.AddMember("arguments", makeString(serializeJson(args), a), a);
+      }
+      rapidjson::Value tc(rapidjson::kObjectType);
+      tc.AddMember("index", makeInt(0), a);
+      tc.AddMember("id", makeString("call_nr1", a), a);
+      tc.AddMember("type", makeString("function", a), a);
+      tc.AddMember("function", fn, a);
+      rapidjson::Value tcArray(rapidjson::kArrayType);
+      tcArray.PushBack(tc, a);
+      rapidjson::Value delta(rapidjson::kObjectType);
+      delta.AddMember("tool_calls", tcArray, a);
+      rapidjson::Value choice(rapidjson::kObjectType);
+      choice.AddMember("index", makeInt(0), a);
+      choice.AddMember("delta", delta, a);
+      choice.AddMember("finish_reason", makeString("tool_calls", a), a);
+      rapidjson::Value choices(rapidjson::kArrayType);
+      choices.PushBack(choice, a);
+      chunk.AddMember("choices", choices, a);
       response = httpResponse("text/event-stream",
-                              "data: " + Json::writeString(wb, chunk) + "\n\n");
+                              "data: " + serializeJson(chunk) + "\n\n");
     } else if (round == 0) {
       // THE LEAK: the tool call written as brace-rooted text (the nudge
       // trigger on the native transport).
@@ -653,7 +668,7 @@ void test_nudge_recovery_executes_the_tool_call() {
                "/v1/chat/completions";
     p.apiKey = "test";
     p.model = "loadtest/fake";
-    p.sendNativeTools = true;
+    p.toolCallMode = ToolCallMode::native;
     cfg.providers = {p};
     cfg.stream = true;
     client.init(cfg);
@@ -674,16 +689,17 @@ void test_nudge_recovery_executes_the_tool_call() {
     // sync engine is gone ✓ — the nudge's coverage rides the engine the
     // parent uses ✓ (beginTurn + the union pump ✓).
     CHECK(client.beginTurn("do the thing"));
-    const std::string out = driveTurn(client);
+    const auto out = driveTurn(client);
     unsetenv("NEXUS_RECOVER_REQ_DIR");
     CHECK(toolNames.size() == 1 && "the recovered tool call must run");
     if (!toolNames.empty())
       CHECK(toolNames[0] == "think");
-    CHECK(out.find("Recovered from the nudge") != std::string::npos);
-    CHECK(out.find("turn aborted after the nudge budget") ==
+    CHECK(out.reply.content.find("Recovered from the nudge") !=
+          std::string::npos);
+    CHECK(out.reply.content.find("turn aborted after the nudge budget") ==
           std::string::npos);
     // The leak must NOT be shipped as the answer.
-    CHECK(out.find("\"background\":false") == std::string::npos);
+    CHECK(out.reply.content.find("\"background\":false") == std::string::npos);
     // THE NUDGE REQUEST MUST SHIP THE TOOLS: the nudge asks the model to
     // use the tool-calling mechanism — a request WITHOUT the tool schema
     // gives it no mechanism to recover with (the recovery was impossible
@@ -722,14 +738,17 @@ void test_external_drive() {
     std::filesystem::current_path(NEXUS_SOURCE_DIR);  // after ctor chdir deps
     CHECK(h.client.beginTurn("hello external"));
     CHECK(h.client.turnActive());
-    const std::string ext = driveTurn(h.client);
-    CHECK(ext.find("Tool ran.") != std::string::npos);
+    const auto ext = driveTurn(h.client);
+    CHECK(ext.reply.content.find("Tool ran.") != std::string::npos);
     CHECK(!h.client.turnActive());
     std::filesystem::remove(db);
   }
   killServer(srvA);
 
-  // 3. iteration cap: never-final envelopes surface the bound error.
+  // 3. iteration cap: the runaway defense still BOUNDS the loop ✓ — the
+  // turn TERMINATES ✓ — but the bound is a GRACEFUL stop now ✓ (opencode's
+  // max-steps contract, 2026-12-12): the final step is tool-free ✓ and the
+  // turn ends with the model's answer ✓ — never an error row ✓.
   pid_t srvC = spawnFakeServer(loopPort, "toolloop");
   waitServerReady(loopPort);
   {
@@ -738,11 +757,13 @@ void test_external_drive() {
                                .string();
     ChildHarness h(db, loopPort);
     CHECK(h.client.beginTurn("loop forever"));
-    const std::string r = driveTurn(h.client);
-    // takeTurnResult returns the strict-ENVELOPE string (the async Done
-    // contract); the cap error rides inside its messages[] text.
-    CHECK(r.find("Error:") != std::string::npos);
-    CHECK(r.find("maximum iterations") != std::string::npos);
+    const auto r = driveTurn(h.client);
+    // takeTurnResult returns the TYPED reply (the prose + an ok flag). The
+    // bound is a STOP, not an error ✓: ok == true ✓, the turn is closed ✓
+    // and the operator gets text ✓ (never silence ✓).
+    CHECK(r.ok);
+    CHECK(!r.reply.content.empty());
+    CHECK(!h.client.turnActive());
     std::filesystem::remove(db);
   }
   killServer(srvC);
@@ -763,6 +784,23 @@ void test_external_drive() {
 }
 
 // --- P3 Task 3: runParallel — union pump, waves, budgets, isolation -------
+
+void test_default_parallel_bound() {
+  // THE DEFAULT PARALLEL BOUND (the operator's 2026-12-13 ruling): eight
+  // concurrent children, not three. The bound is the runner's FALLBACK —
+  // Agent::setMaxParallel() carries the config's value over it ✓ — so both
+  // are pinned here.
+  SubagentRunner runner(nullptr, nullptr, LlamaConfig{});
+  CHECK(runner.maxParallel() == 8);
+  // The setter still clamps a nonsense value to one ✓ (unchanged).
+  runner.setMaxParallel(0);
+  CHECK(runner.maxParallel() == 1);
+  runner.setMaxParallel(3);
+  CHECK(runner.maxParallel() == 3);
+  // THE CONFIG'S DEFAULT (the knob the operator sets): eight ✓.
+  agent::Config cfg;
+  CHECK(cfg.subagent.maxParallel == 8);
+}
 
 void test_run_parallel() {
   const int mainPort = freePort();  // the ephemeral port (the fixed ports collide with a developer's rig ✓)
@@ -1196,9 +1234,9 @@ void test_engine_grouping() {
   parent.setSubagentRunner(runner.get());
 
   CHECK(parent.beginTurn("run the mixed round"));
-  const std::string result = driveTurn(parent);
+  const auto result = driveTurn(parent);
   // The final reply after the grouped round.
-  CHECK(result.find("Done mixed") != std::string::npos);
+  CHECK(result.reply.content.find("Done mixed") != std::string::npos);
   // Both children ran through the runner's parallel path (the runner's
   // child requests hit the same server as later passes).
   // Concurrency proof: the two child requests stamp on arrival —
@@ -1583,10 +1621,11 @@ void test_model_override_reaches_the_wire() {
 
   // The wire: the request body carries the picked provider's model.
   nexus::Provider picked = cfg.providers[1];
-  Json::Value body = nexus::buildRequestBody(
-      picked, Json::Value(Json::arrayValue), Json::Value(Json::arrayValue),
-      Json::Value(), false);
-  CHECK(body["model"].asString() == "moonshotai/kimi-k3");
+  const rapidjson::Value emptyArray(rapidjson::kArrayType);
+  const rapidjson::Value nullFormat(rapidjson::kNullType);
+  rapidjson::Document body = nexus::buildRequestBody(
+      picked, emptyArray, emptyArray, nullFormat, false);
+  CHECK(nexus::getString(body, "model") == "moonshotai/kimi-k3");
 
   // An empty override leaves the parent's routing untouched.
   nexus::LlamaConfig keep = cfg;
@@ -1622,6 +1661,35 @@ std::vector<std::string> dumpedRequests(const std::string& dir) {
     out.push_back(ss.str());
   }
   return out;
+}
+
+// THE TYPED CHILD RESULT (2026-12-04, one transport shape): the engine
+// hands the child's final reply TYPED (the prose + an explicit ok flag) —
+// there is no envelope to parse and no error-prefix heuristic. The text is
+// the reply's PROSE, never the raw JSON.
+void test_typed_child_result() {
+  LlamaClient::TurnResult ok;
+  ok.ok = true;
+  ok.reply.content = "the answer";
+  const auto good = childOutcome(ok);
+  CHECK(good.ok);
+  CHECK(good.text == "the answer");
+  CHECK(good.error.empty());
+
+  LlamaClient::TurnResult bad;
+  bad.ok = false;
+  bad.reply.content = "Error: boom";
+  const auto failed = childOutcome(bad);
+  CHECK(!failed.ok);
+  CHECK(failed.text.empty());
+  CHECK(failed.error == "Error: boom");
+
+  // A failed turn with no text at all still carries an honest marker.
+  LlamaClient::TurnResult empty;
+  empty.ok = false;
+  const auto none = childOutcome(empty);
+  CHECK(!none.ok);
+  CHECK(none.error == "Error: child produced no output");
 }
 
 void test_single_child_path() {
@@ -1680,20 +1748,17 @@ void test_single_child_path() {
     bool sawSeed = false;
     bool sawMemoryBlock = false;
     for (const auto& bodyText : dumpedRequests(dumpDir)) {
-      Json::CharReaderBuilder rb;
-      Json::Value req;
-      std::string errs;
-      std::istringstream ss(bodyText);
-      if (!Json::parseFromStream(rb, ss, &req, &errs)) continue;
-      if (!req.isMember("messages") || !req["messages"].isArray()) continue;
-      for (const auto& m : req["messages"]) {
-        const std::string content = m["content"].asString();
+      rapidjson::Document req;
+      if (!parseJson(bodyText, req) || !req.IsObject()) continue;
+      if (!req.HasMember("messages") || !req["messages"].IsArray()) continue;
+      for (const auto& m : req["messages"].GetArray()) {
+        const std::string content = getString(m, "content");
         if (content.find("the deploy script lives in") != std::string::npos)
           sawSeed = true;
         // THE CHILD GETS THE SEED ONLY ✓ — no memory block ✓ (the seed
         // already carries the selected records ✓ — a second copy would
         // duplicate them ✓ and spend the child's window ✓).
-        if (m["role"].asString() == "system" &&
+        if (getString(m, "role") == "system" &&
             (content.find("# Memory") != std::string::npos ||
              content.find("# Distilled") != std::string::npos))
           sawMemoryBlock = true;
@@ -1738,14 +1803,11 @@ void test_single_child_path() {
     // NO SEED IN THE REQUEST ✓ (the seed text is empty by contract ✓).
     bool sawSeedText = false;
     for (const auto& bodyText : dumpedRequests(dumpDir)) {
-      Json::CharReaderBuilder rb;
-      Json::Value req;
-      std::string errs;
-      std::istringstream ss(bodyText);
-      if (!Json::parseFromStream(rb, ss, &req, &errs)) continue;
-      if (!req.isMember("messages") || !req["messages"].isArray()) continue;
-      for (const auto& m : req["messages"])
-        if (m["content"].asString().find("[seed nexus-seed-v1") !=
+      rapidjson::Document req;
+      if (!parseJson(bodyText, req) || !req.IsObject()) continue;
+      if (!req.HasMember("messages") || !req["messages"].IsArray()) continue;
+      for (const auto& m : req["messages"].GetArray())
+        if (getString(m, "content").find("[seed nexus-seed-v1") !=
             std::string::npos)
           sawSeedText = true;
     }
@@ -1753,12 +1815,9 @@ void test_single_child_path() {
     // AND NO SEED EVENT ✓ (the event is absent ✓ — never empty ✓).
     bool sawSeedEvent = false;
     for (const auto& ev : ctx->getEvents("parent-sub-1")) {
-      Json::CharReaderBuilder rb;
-      Json::Value payload;
-      std::string errs;
-      std::istringstream ss(ev.data);
-      if (!Json::parseFromStream(rb, ss, &payload, &errs)) continue;
-      if (payload.isMember("seed")) sawSeedEvent = true;
+      rapidjson::Document payload;
+      if (!parseJson(ev.data, payload) || !payload.IsObject()) continue;
+      if (payload.HasMember("seed")) sawSeedEvent = true;
     }
     CHECK(!sawSeedEvent);
     killServer(srv);
@@ -1867,6 +1926,455 @@ void test_single_child_path() {
   std::filesystem::current_path(pre);
 }
 
+// --- The STATUS surface (plans/2026-12-08-subagent-status-design.md) ------
+//
+// The main agent's window into the children it launched: each child's
+// state (queued/running/settled/failed/cancelled) and a BOUNDED tail of
+// what it has streamed so far. The answer must be O(children), never
+// O(history) — so the runner keeps the state in memory, and the status
+// view never reads the database.
+
+// The progress tail is BOUNDED: a child that streamed 10 KiB keeps only
+// its LAST 4 KiB. The truncation is a free function so this needs no
+// server and no runner.
+void test_progress_tail_bound() {
+  const std::size_t cap = SubagentRunner::kStatusProgressCap;
+  CHECK(cap == 4096);
+  std::string tail;
+  // A 10 KiB append yields exactly `cap` bytes.
+  const std::string big(10000, 'x');
+  appendProgressTail(tail, big, cap);
+  CHECK(tail.size() == cap);
+  // The retained bytes are the TAIL of the input (the beginning is the
+  // least useful part).
+  CHECK(tail == big.substr(big.size() - cap));
+  // A second append keeps the tail semantics (the oldest bytes go).
+  appendProgressTail(tail, "TAIL", cap);
+  CHECK(tail.size() == cap);
+  CHECK(tail.compare(tail.size() - 4, 4, "TAIL") == 0);
+  // An empty append is a no-op.
+  const std::size_t before = tail.size();
+  appendProgressTail(tail, "", cap);
+  CHECK(tail.size() == before);
+}
+
+// The SETTLED RING's bound: the terminal rows are pruned to the newest
+// kStatusSettledRingCap — the OLDEST go first, the live rows are never
+// pruned. Pure function over the registry — no server, no runner.
+void test_settled_ring_bound() {
+  using Entry = SubagentRunner::StatusEntry;
+  std::vector<Entry> rows;
+  // 20 terminal rows (the oldest first) + 2 live rows.
+  for (int i = 0; i < 20; ++i) {
+    Entry e;
+    e.childSession = "old-" + std::to_string(i);
+    e.state = "settled";
+    rows.push_back(e);
+  }
+  for (int i = 0; i < 2; ++i) {
+    Entry e;
+    e.childSession = "live-" + std::to_string(i);
+    e.state = "running";
+    rows.push_back(e);
+  }
+  pruneSettledStatus(rows, SubagentRunner::kStatusSettledRingCap);
+  // The 2 live rows survive ✓.
+  int live = 0;
+  for (const auto& e : rows)
+    if (!isTerminalStatusState(e.state)) ++live;
+  CHECK(live == 2);
+  // The terminal rows are down to the cap ✓.
+  int terminal = 0;
+  for (const auto& e : rows)
+    if (isTerminalStatusState(e.state)) ++terminal;
+  CHECK(terminal == (int)SubagentRunner::kStatusSettledRingCap);
+  // The OLDEST went first ✓ (the survivors are the newest 16).
+  CHECK(rows.front().childSession == "old-4");
+  CHECK(rows[15].childSession == "old-19");
+  // A registry under the cap is untouched ✓.
+  std::vector<Entry> few;
+  for (int i = 0; i < 3; ++i) {
+    Entry e;
+    e.childSession = "s-" + std::to_string(i);
+    e.state = "settled";
+    few.push_back(e);
+  }
+  pruneSettledStatus(few, SubagentRunner::kStatusSettledRingCap);
+  CHECK(few.size() == 3);
+}
+
+// The status snapshot over a live child: the registry answers honestly
+// for an empty registry, a queued child, and a settled one.
+void test_status_snapshot() {
+  const int port = freePort();
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+  pid_t srv = spawnFakeServer(port, "subparallel");
+  waitServerReady(port);
+
+  const std::string db = (std::filesystem::temp_directory_path() /
+                          ("nx-status-" + std::to_string(::getpid()) + ".db"))
+                             .string();
+  std::filesystem::remove(db);
+  auto ctx = std::make_shared<ContextManager>(db);
+  ctx->touchSession("parent");
+  LlamaConfig cfg;
+  cfg.apiUrl = fakeApiUrl(port);
+  cfg.apiKey = "test";
+  cfg.model = "loadtest/fake";
+  cfg.stream = true;
+  SubagentRunner runner(ctx, nullptr, cfg);
+  runner.setSession("parent");
+  runner.setMaxParallel(1);
+  runner.setMaxDepth(1);
+  runner.setSystemPromptProvider([] { return std::string("sys"); });
+
+  // --- 1. an empty registry answers honestly ---
+  {
+    const auto rows = runner.statusSnapshot();
+    CHECK(rows.empty());
+  }
+
+  // --- 2. a registered child is QUEUED (not yet promoted) ---
+  std::string err;
+  const auto results = runner.runBackground(
+      {{"c0", "the research child", "go", fakeApiUrl(port)}}, err);
+  CHECK(!results.empty());
+  {
+    const auto rows = runner.statusSnapshot();
+    CHECK(rows.size() == 1);
+    if (!rows.empty()) {
+      CHECK(rows[0].childSession == results.front().childSession);
+      CHECK(rows[0].description == "the research child");
+      CHECK(rows[0].state == "queued" || rows[0].state == "running");
+      CHECK(rows[0].origin == "bg");
+      CHECK(rows[0].background);
+      CHECK(rows[0].progress.size() <= SubagentRunner::kStatusProgressCap);
+    }
+  }
+
+  // --- 3. the child runs and settles; the registry keeps it answerable ---
+  for (int i = 0; i < 400 && runner.hasBackground(); ++i) {
+    runner.pumpBackground();
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  {
+    const auto rows = runner.statusSnapshot();
+    bool sawSettled = false;
+    for (const auto& r : rows) {
+      if (r.childSession != results.front().childSession) continue;
+      sawSettled = true;
+      // THE SUCCESSFUL FIXTURE IS "settled" ✓ — the fake server answers
+      // with a good reply ✓, so a regression that marked a working child
+      // "failed" must FAIL here ✓ (the honest vocabulary says "settled"
+      // means the engine finished ✓ — not that the answer was good ✓ —
+      // and this fixture's engine DID finish ✓).
+      CHECK(r.state == "settled");
+      // The progress tail is BOUNDED.
+      CHECK(r.progress.size() <= SubagentRunner::kStatusProgressCap);
+      // AND it actually carries what the child streamed (the fake
+      // server's reply) — the tail is not vacuously empty ✓.
+      CHECK(r.progress.find("subchild reply") != std::string::npos);
+    }
+    CHECK(sawSettled);
+  }
+
+  std::filesystem::current_path(pre);
+  kill(srv, SIGTERM);
+  waitpid(srv, nullptr, 0);
+  std::filesystem::remove(db);
+}
+
+// The STATUS GUARD (2026-12-10): an exception in the child's drive must
+// not leave the row PERMANENTLY non-terminal. The child engine dies with
+// the stack, so the row must say "failed" — never "running" forever.
+void test_status_guard_exception_safety() {
+  const int port = freePort();
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+  pid_t srv = spawnFakeServer(port, "subparallel");
+  waitServerReady(port);
+
+  const std::string db = (std::filesystem::temp_directory_path() /
+                          ("nx-statusguard-" + std::to_string(::getpid()) + ".db"))
+                             .string();
+  std::filesystem::remove(db);
+  auto ctx = std::make_shared<ContextManager>(db);
+  ctx->touchSession("parent");
+  LlamaConfig cfg;
+  cfg.apiUrl = fakeApiUrl(port);
+  cfg.apiKey = "test";
+  cfg.model = "loadtest/fake";
+  cfg.stream = true;
+  SubagentRunner runner(ctx, nullptr, cfg);
+  runner.setSession("parent");
+  runner.setMaxParallel(1);
+  runner.setMaxDepth(1);
+  runner.setSystemPromptProvider([] { return std::string("sys"); });
+  // THE THROWING LANE ✓ — the child's stream callback raises ✓ — the
+  // unwinding path the guard exists for ✓.
+  runner.setChildEventSink(
+      [](const SubagentRunner::ChildEvent&) {
+        throw std::runtime_error("the lane exploded");
+      });
+
+  std::string err;
+  const auto results = runner.runBackground(
+      {{"c0", "the research child", "go", fakeApiUrl(port)}}, err);
+  CHECK(!results.empty());
+  const std::string childSession = results.front().childSession;
+
+  bool threw = false;
+  try {
+    for (int i = 0; i < 200 && runner.hasBackground(); ++i) {
+      runner.pumpBackground();
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  // The exception escaped the pump ✓ (the unwinding path is real ✓).
+  CHECK(threw);
+
+  // THE ROW IS TERMINAL ✓ — the guard marked it "failed" as the stack
+  // unwound ✓; it must NOT be left "running" ✓ (the engine is gone ✓).
+  const auto rows = runner.statusSnapshot();
+  bool sawRow = false;
+  for (const auto& r : rows) {
+    if (r.childSession != childSession) continue;
+    sawRow = true;
+    CHECK(isTerminalStatusState(r.state));
+    CHECK(r.state == "failed");
+  }
+  CHECK(sawRow);
+
+  std::filesystem::current_path(pre);
+  kill(srv, SIGTERM);
+  waitpid(srv, nullptr, 0);
+  std::filesystem::remove(db);
+}
+
+// The subagent_status PLUGIN, end to end: the summary form, the detail
+// form, and the honest miss (an unknown child session id).
+void test_subagent_status_plugin() {
+  const int port = freePort();
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+  pid_t srv = spawnFakeServer(port, "subparallel");
+  waitServerReady(port);
+
+  const std::string db = (std::filesystem::temp_directory_path() /
+                          ("nx-statustool-" + std::to_string(::getpid()) + ".db"))
+                             .string();
+  std::filesystem::remove(db);
+  auto ctx = std::make_shared<ContextManager>(db);
+  ctx->touchSession("parent");
+  auto tools = std::make_shared<ToolManager>();
+  tools->setContextManager(ctx);
+  tools->setPluginLibDir(NEXUS_SOURCE_DIR "/tools/lib");
+
+  LlamaConfig cfg;
+  cfg.apiUrl = fakeApiUrl(port);
+  cfg.apiKey = "test";
+  cfg.model = "loadtest/fake";
+  cfg.stream = true;
+  auto runner = std::make_shared<SubagentRunner>(ctx, nullptr, cfg);
+  runner->setSession("parent");
+  runner->setMaxParallel(1);
+  runner->setMaxDepth(1);
+  runner->setSystemPromptProvider([] { return std::string("sys"); });
+  // THE RUNNER BEFORE THE LOAD ✓ — the ToolManager hands its runner to
+  // every plugin AT LOAD TIME ✓ (the Agent's own order ✓ — agent.cpp
+  // sets the runner, THEN loads the manifest ✓). Setting it after the
+  // load would leave the plugin without one ✓.
+  tools->setSubagentRunner(runner);
+  tools->loadFromFile(NEXUS_SOURCE_DIR "/tools/tools.json", true);
+
+  std::string err;
+  const auto results = runner->runBackground(
+      {{"c0", "the research child", "go", fakeApiUrl(port)}}, err);
+  CHECK(!results.empty());
+  const std::string childSession = results.front().childSession;
+
+  // --- the SUMMARY form: every child, one line each ---
+  {
+    rapidjson::Document a(rapidjson::kObjectType);
+    const std::string out = tools->executeTool("subagent_status", a);
+    CHECK(out.find("subagents") != std::string::npos);
+    CHECK(out.find(childSession) != std::string::npos);
+    CHECK(out.find("the research child") != std::string::npos);
+  }
+
+  // --- the DETAIL form: the named child + its progress ---
+  // The child must have STREAMED first ✓ — the detail form carries the
+  // progress tail ✓, so the assertion is on the ACTUAL streamed text ✓
+  // (not merely the word "progress" ✓).
+  {
+    for (int i = 0; i < 400 && runner->hasBackground(); ++i) {
+      runner->pumpBackground();
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    rapidjson::Document a(rapidjson::kObjectType);
+    a.AddMember("child_session", rapidjson::Value(childSession.c_str(),
+                                                   static_cast<rapidjson::SizeType>(
+                                                       childSession.size())),
+                a.GetAllocator());
+    const std::string out = tools->executeTool("subagent_status", a);
+    CHECK(out.find(childSession) != std::string::npos);
+    CHECK(out.find("progress") != std::string::npos);
+    // THE STREAMED TEXT IS THERE ✓ — the detail is not a vacuous
+    // "progress:" header ✓.
+    CHECK(out.find("subchild reply") != std::string::npos);
+  }
+
+  // --- the HONEST MISS: an unknown child session id ---
+  {
+    rapidjson::Document a(rapidjson::kObjectType);
+    a.AddMember("child_session", rapidjson::Value("no-such-child"),
+                a.GetAllocator());
+    const std::string out = tools->executeTool("subagent_status", a);
+    CHECK(out.find("no such child") != std::string::npos);
+    CHECK(out.find("no-such-child") != std::string::npos);
+  }
+
+  // --- the ARGUMENT is validated by the plugin (the schema validation is
+  // OPTIONAL — valijson may be absent) ---
+  {
+    // A non-string id is an ERROR, never a silent summary.
+    rapidjson::Document a(rapidjson::kObjectType);
+    a.AddMember("child_session", rapidjson::Value(123), a.GetAllocator());
+    const std::string out = tools->executeTool("subagent_status", a);
+    CHECK(out.rfind("Error:", 0) == 0);
+    CHECK(out.find("must be a string") != std::string::npos);
+  }
+  {
+    // An explicitly EMPTY id is an ERROR too (only ABSENCE means "the
+    // summary" — an empty id would silently change the operation).
+    rapidjson::Document a(rapidjson::kObjectType);
+    a.AddMember("child_session", rapidjson::Value(""), a.GetAllocator());
+    const std::string out = tools->executeTool("subagent_status", a);
+    CHECK(out.rfind("Error:", 0) == 0);
+    CHECK(out.find("must not be empty") != std::string::npos);
+  }
+  {
+    // An OVERSIZED id is an ERROR (an id is a session name, never a
+    // paragraph) — the answer stays bounded.
+    rapidjson::Document a(rapidjson::kObjectType);
+    const std::string bigId(1024, 'x');
+    a.AddMember("child_session",
+                rapidjson::Value(bigId.c_str(),
+                                 static_cast<rapidjson::SizeType>(bigId.size())),
+                a.GetAllocator());
+    const std::string out = tools->executeTool("subagent_status", a);
+    CHECK(out.rfind("Error:", 0) == 0);
+    CHECK(out.find("too long") != std::string::npos);
+  }
+
+  std::filesystem::current_path(pre);
+  kill(srv, SIGTERM);
+  waitpid(srv, nullptr, 0);
+  std::filesystem::remove(db);
+}
+
+// The STATUS ANSWER'S BOUNDS (the review's finding): the honest miss must
+// name the id even when the registry is EMPTY, and the summary must be
+// bounded (the newest rows only + an honest count of the rest).
+void test_subagent_status_bounds() {
+  const int port = freePort();
+  const std::string pre = std::filesystem::current_path().string();
+  std::filesystem::current_path(NEXUS_SOURCE_DIR);
+  pid_t srv = spawnFakeServer(port, "subparallel");
+  waitServerReady(port);
+
+  const std::string db = (std::filesystem::temp_directory_path() /
+                          ("nx-statusbounds-" + std::to_string(::getpid()) + ".db"))
+                             .string();
+  std::filesystem::remove(db);
+  auto ctx = std::make_shared<ContextManager>(db);
+  ctx->touchSession("parent");
+  auto tools = std::make_shared<ToolManager>();
+  tools->setContextManager(ctx);
+  tools->setPluginLibDir(NEXUS_SOURCE_DIR "/tools/lib");
+
+  LlamaConfig cfg;
+  cfg.apiUrl = fakeApiUrl(port);
+  cfg.apiKey = "test";
+  cfg.model = "loadtest/fake";
+  cfg.stream = true;
+  auto runner = std::make_shared<SubagentRunner>(ctx, nullptr, cfg);
+  runner->setSession("parent");
+  runner->setMaxParallel(1);
+  runner->setMaxDepth(1);
+  runner->setSystemPromptProvider([] { return std::string("sys"); });
+  tools->setSubagentRunner(runner);
+  tools->loadFromFile(NEXUS_SOURCE_DIR "/tools/tools.json", true);
+
+  // --- 1. the HONEST MISS against an EMPTY registry ---
+  // The model asked for a SPECIFIC child; "no subagents" would not say
+  // whether the id was wrong or the registry was — the miss must name
+  // the id either way.
+  {
+    rapidjson::Document a(rapidjson::kObjectType);
+    a.AddMember("child_session", rapidjson::Value("never-launched"),
+                a.GetAllocator());
+    const std::string out = tools->executeTool("subagent_status", a);
+    CHECK(out.find("no such child") != std::string::npos);
+    CHECK(out.find("never-launched") != std::string::npos);
+  }
+  // The summary form against an empty registry is the honest "none".
+  {
+    rapidjson::Document a(rapidjson::kObjectType);
+    const std::string out = tools->executeTool("subagent_status", a);
+    CHECK(out.find("no subagents") != std::string::npos);
+  }
+
+  // --- 2. the summary is BOUNDED: 40 children -> the newest 32 rows ---
+  {
+    std::vector<SubagentRunner::ChildRequest> reqs;
+    for (int i = 0; i < 40; ++i) {
+      SubagentRunner::ChildRequest r;
+      r.callId = "c" + std::to_string(i);
+      // A LONG description: the stored one is capped (the registry's row
+      // stays bounded) and the rendered one is capped again.
+      r.description = "child " + std::to_string(i) + " " + std::string(500, 'd');
+      r.prompt = "go";
+      r.background = true;
+      r.testApiUrl = fakeApiUrl(port);
+      reqs.push_back(r);
+    }
+    std::string err;
+    const auto results = runner->runBackground(reqs, err);
+    CHECK(results.size() == 40);
+  }
+  {
+    rapidjson::Document a(rapidjson::kObjectType);
+    const std::string out = tools->executeTool("subagent_status", a);
+    CHECK(out.find("newest 32") != std::string::npos);
+    CHECK(out.find("8 older child(ren)") != std::string::npos);
+    // The ROW COUNT is bounded: 32 rendered rows + the header + the tail
+    // line — the answer does NOT grow with the registry.
+    int rows = 0;
+    std::size_t pos = 0;
+    while (pos < out.size()) {
+      const std::size_t nl = out.find('\n', pos);
+      const std::string line =
+          out.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+      if (line.find('\t') != std::string::npos) ++rows;
+      if (nl == std::string::npos) break;
+      pos = nl + 1;
+    }
+    CHECK(rows == 32);
+    // The rendered description is capped (the long tail is cut).
+    CHECK(out.find(std::string(200, 'd')) == std::string::npos);
+    CHECK(out.find("...") != std::string::npos);
+  }
+
+  std::filesystem::current_path(pre);
+  kill(srv, SIGTERM);
+  waitpid(srv, nullptr, 0);
+  std::filesystem::remove(db);
+}
+
 }  // namespace
 
 int main() {
@@ -1882,6 +2390,7 @@ int main() {
   RUN(test_depth_gate_and_naming);
   RUN(test_child_registry_composition);
   RUN(test_external_drive);
+  RUN(test_default_parallel_bound);
   RUN(test_run_parallel);
   RUN(test_engine_grouping);
   RUN(test_attribution_prefix);
@@ -1890,7 +2399,14 @@ int main() {
   RUN(test_run_background);
   RUN(test_nudge_recovery_executes_the_tool_call);
   RUN(test_model_override_reaches_the_wire);
+  RUN(test_typed_child_result);
   RUN(test_single_child_path);
+  RUN(test_progress_tail_bound);
+  RUN(test_settled_ring_bound);
+  RUN(test_status_snapshot);
+  RUN(test_status_guard_exception_safety);
+  RUN(test_subagent_status_plugin);
+  RUN(test_subagent_status_bounds);
   if (failures > 0) {
     std::printf("subagent: %d failure(s)\n", failures);
     return 1;

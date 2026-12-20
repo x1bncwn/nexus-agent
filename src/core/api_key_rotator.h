@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstddef>
 #include <ctime>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -11,6 +13,82 @@
 #include "provider.h"
 
 namespace nexus {
+
+// ================================================================
+// THE PROCESS-WIDE LEASE (the operator's rule, 2026-12-17)
+// ================================================================
+//
+// A provider is HELD for the worker that took it, until that worker
+// releases it. The NEXT worker never gets the same provider while it is
+// held — two concurrent workers never share one endpoint/key.
+//
+// WHY (the live evidence, read from the operator's own DB): the agent and
+// its SIX subagent children each build their OWN LlamaClient + rotator
+// from the SAME config, so every child started on pool index 0 — ALL SIX
+// hit "nim-pool-2" (the three-provider chat pool's first entry) at once.
+// The endpoint's concurrency limit answered 429, every child walked the
+// pool on its own, and the turn died with "stream stalled (no data for
+// 240s); all providers exhausted".
+//
+// THE LEASE IS PROCESS-WIDE: every rotator built from the SAME pool shares
+// ONE lease, so a child NEVER takes the provider another worker is using.
+// The pool is therefore the CONCURRENCY BOUND: a worker that finds every
+// provider held WAITS (kNoProvider) until one is released.
+class ProviderPoolLease {
+ public:
+  /// The "no provider available" sentinel (every provider is held).
+  static constexpr std::size_t kNoProvider = static_cast<std::size_t>(-1);
+
+  /// Build a lease over a pool of `poolSize` providers.
+  explicit ProviderPoolLease(std::size_t poolSize);
+
+  /// Take a provider for a worker that is about to run.
+  ///
+  /// @param preferred the index the caller wants (a rotated provider after a
+  ///        429) — taken when it is FREE; otherwise the next FREE provider
+  ///        from the hand-out cursor.
+  /// @return the held index, or kNoProvider when every provider is held.
+  ///         The caller must then WAIT for a release (the pool is the
+  ///         concurrency bound).
+  ///
+  /// THE ONE-PROVIDER POOL: there is no "next provider index" to advance to
+  /// — the workers keep the old shared behavior ✓ (the parallel subagent
+  /// waves stay parallel ✓).
+  ///
+  /// Thread-safe: the lease's mutex guards the held set and the cursor.
+  std::size_t acquire(std::size_t preferred = kNoProvider);
+
+  /// Release a held provider (the worker's request left the wire).
+  /// A no-op for an index that is not held.
+  void release(std::size_t index);
+
+  /// Whether the provider at `index` is currently held by a worker.
+  bool isHeld(std::size_t index) const;
+
+  /// How many providers are currently held.
+  std::size_t heldCount() const;
+
+  /// The pool size this lease covers.
+  std::size_t poolSize() const;
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<char> held_;
+  // The hand-out cursor: the next provider a worker gets when it does not
+  // insist on a specific one. It advances past every hand-out, so the
+  // workers take the pool in order (the operator: "it should advance to
+  // next provider index").
+  std::size_t cursor_ = 0;
+};
+
+/// The PROCESS-WIDE lease for `pool` — shared by every rotator built from
+/// the same pool (the agent, its subagent children, the sync calls).
+///
+/// The pool's identity is its ordered (endpoint, key) pairs: the MODEL is
+/// excluded on purpose — the same endpoint with a different model is the
+/// same endpoint for concurrency purposes, and the index mapping must stay
+/// valid across a model override.
+std::shared_ptr<ProviderPoolLease> sharedPoolLease(const std::vector<Provider>& pool);
 
 // Pure, thread-safe logic for rotating through a pool of LLM providers on
 // transient (especially 429) failures, and for deciding how long to wait
@@ -97,6 +175,49 @@ public:
   // Call this once after performWithRotation returns a successful result.
   void advanceForNextRequest();
 
+  // ================================================================
+  // THE RESERVATION (the operator's rule, 2026-12-17)
+  // ================================================================
+  //
+  // A provider is HELD for the worker that took it, until that worker
+  // releases it. The NEXT worker never gets the same provider while it is
+  // held — two concurrent workers never share one endpoint/key.
+  //
+  // The hold lives in the PROCESS-WIDE lease (see ProviderPoolLease) — every
+  // rotator built from the same pool shares it, so the agent's children
+  // (each with their own rotator) never collide on one provider.
+
+  /// The "no provider available" sentinel (every provider is held).
+  static constexpr std::size_t kNoProvider = ProviderPoolLease::kNoProvider;
+
+  /// Take a provider for a worker that is about to run.
+  ///
+  /// @param preferred the index the caller wants (the per-request rotator's
+  ///        current position) — taken when it is FREE; otherwise the next
+  ///        FREE provider from the hand-out cursor.
+  /// @return the held index, or kNoProvider when every provider is held.
+  ///         The caller must then WAIT for a release (the pool is the
+  ///         concurrency bound).
+  ///
+  /// Thread-safe: the lease's mutex guards the held set and the cursor.
+  std::size_t acquireProviderIndex(std::size_t preferred = kNoProvider);
+
+  /// Release a held provider (the worker's request left the wire).
+  /// A no-op for an index that is not held.
+  void releaseProviderIndex(std::size_t index);
+
+  /// Whether the provider at `index` is currently held by a worker.
+  bool isProviderHeld(std::size_t index) const;
+
+  /// The process-wide lease this rotator draws from (the pool's shared
+  /// reservation). A caller that holds a provider releases it through THIS
+  /// lease — never through a rotator whose pool may have been reloaded.
+  std::shared_ptr<ProviderPoolLease> lease() const { return lease_; }
+
+  /// Re-point this rotator at `index` (the global pool handed the worker a
+  /// different provider than the rotator wanted). Out-of-range → ignored.
+  void setCurrentIndex(std::size_t index);
+
 private:
   void rotateLocked();
 
@@ -107,6 +228,8 @@ private:
   // (or 1 when keys_ is empty), the pool is considered exhausted.
   std::size_t triedSinceReset_ = 0;
   std::optional<std::chrono::seconds> lastRetryAfter_;
+  // THE PROCESS-WIDE LEASE over this pool (the reservation).
+  std::shared_ptr<ProviderPoolLease> lease_;
 };
 
 } // namespace nexus

@@ -1,6 +1,5 @@
 build/
-build-asan/
-build-fix/
+build-*/
 .cache/
 compile_commands.json
 config.local.json
@@ -19,7 +18,14 @@ nexus-agent-*.log
 
 # models.dev context catalog cache (fetched at runtime)
 nexus-agent.db.models.json
+scripts/loadtest/*.models.json
 __pycache__/
+
+# gprof profile output (build-prof/)
+gmon.out
+
+# scratch analysis output — never tracked (no repo documentation lives here)
+docs/
 
 # session exports (local transcripts, e.g. session-ses_*.md) — never commit
 session-*.md

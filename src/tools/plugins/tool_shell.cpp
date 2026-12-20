@@ -6,7 +6,6 @@
 #include "tools/job_registry.h"
 #include "tools/child_exit_fd.h"
 
-#include <json/json.h>
 
 #include <algorithm>
 #include <cctype>
@@ -33,7 +32,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -44,7 +43,11 @@ extern char** environ;
 
 namespace {
 
-std::shared_ptr<nexus::JobRegistry> g_jobs;
+// The injected job registry — published/consumed through the atomic
+// helpers (the plugin-global race; tool_abi.h). The PluginOwner type has
+// NO operator->, so a call straight through the injected owner does not
+// compile (the trap is a compile error, not a runtime race).
+nexus::PluginOwner<nexus::JobRegistry> g_jobs;
 
 using namespace nexus;  // schema helpers + policy types
 constexpr int kShellTimeoutSeconds = 60;
@@ -402,10 +405,10 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
 
 class ShellTool {
 public:
-  std::string execute(const Json::Value& args) {
+  std::string execute(const rapidjson::Value& args) {
     // Legacy single-string shell form is REJECTED — that rejection IS the
     // no-shell security model.
-    if (args.isMember("command")) {
+    if (args.IsObject() && args.HasMember("command")) {
       return "Error: shell tool does not accept a free-form `command` string "
              "(no shell). Emit {\"bin\":...,\"args\":[...]} or {\"pipeline\":[[...]]}";
     }
@@ -413,37 +416,38 @@ public:
     // TWO (e.g. bin+args AND pipeline both in one call) which either
     // silently dropped half or double-ran parts of the command; now it
     // fails loudly instead of guessing.
-    const bool hasBin = args.isMember("bin");
-    const bool hasPipeline = args.isMember("pipeline");
-    const bool hasSequence = args.isMember("sequence");
+    const bool hasBin = args.IsObject() && args.HasMember("bin");
+    const bool hasPipeline = args.IsObject() && args.HasMember("pipeline");
+    const bool hasSequence = args.IsObject() && args.HasMember("sequence");
     if ((int)hasBin + (int)hasPipeline + (int)hasSequence > 1) {
       return "Error: shell tool takes exactly one of `bin`(+`args`), "
              "`pipeline`, or `sequence` — multiple shapes were sent; split "
              "them into separate tool calls.";
     }
     std::vector<Stage> stages;
-    if (args.isMember("pipeline")) {
-      if (!args["pipeline"].isArray() || args["pipeline"].empty())
+    if (hasPipeline) {
+      if (!args["pipeline"].IsArray() || args["pipeline"].Empty())
         return "Error: `pipeline` must be a non-empty JSON array of arrays";
-      for (const auto& stg : args["pipeline"]) {
+      for (const auto& stg : args["pipeline"].GetArray()) {
         Stage s;
-        if (!stg.isArray() || stg.empty())
+        if (!stg.IsArray() || stg.Empty())
           return "Error: each pipeline stage must be a non-empty JSON array";
-        for (const auto& e : stg) {
-          if (!e.isString()) return "Error: each argv element must be a string";
-          s.argv.push_back(e.asString());
+        for (const auto& e : stg.GetArray()) {
+          if (!e.IsString()) return "Error: each argv element must be a string";
+          s.argv.emplace_back(e.GetString(), e.GetStringLength());
         }
         stages.push_back(std::move(s));
       }
-    } else if (args.isMember("bin")) {
-      if (!args["bin"].isString() || args["bin"].asString().empty())
+    } else if (hasBin) {
+      if (!args["bin"].IsString() || args["bin"].GetStringLength() == 0)
         return "Error: `bin` must be a non-empty string";
       Stage s;
-      s.argv.push_back(args["bin"].asString());
-      if (args.isMember("args") && args["args"].isArray())
-        for (const auto& a : args["args"]) {
-          if (!a.isString()) return "Error: each `args` element must be a string";
-          s.argv.push_back(a.asString());
+      s.argv.emplace_back(args["bin"].GetString(),
+                          args["bin"].GetStringLength());
+      if (args.HasMember("args") && args["args"].IsArray())
+        for (const auto& a : args["args"].GetArray()) {
+          if (!a.IsString()) return "Error: each `args` element must be a string";
+          s.argv.emplace_back(a.GetString(), a.GetStringLength());
         }
       stages.push_back(std::move(s));
     } else if (!hasSequence) {
@@ -454,17 +458,22 @@ public:
     // background:true — register a background job instead of running the
     // foreground pipeline (dsh tool-bash background parity). Returns the
     // job id immediately; output flows through job_output.
-    if (args.isMember("background") && args["background"].isBool() &&
-        args["background"].asBool()) {
+    if (getBool(args, "background")) {
       std::vector<std::vector<std::string>> stageArgv;
       for (const auto& stg : stages)
         stageArgv.push_back(stg.argv);
       if (stageArgv.empty())
         return "Error: background requires one of bin+args / pipeline";
-      if (!g_jobs)
+      // THE ACQUIRED COPY (the plugin-ABI race, 2026-12-08): the host
+      // re-publishes the registry on the UI thread while this call runs
+      // on the worker. A method call straight through the global holds NO
+      // reference — the registry could be freed under the call. The
+      // acquired copy holds one.
+      auto jobs = g_jobs.acquire();
+      if (!jobs)
         return "Error: background jobs are not available in this session";
       std::string jerr;
-      std::string id = g_jobs->startShellJob(stageArgv, std::string(), jerr);
+      std::string id = jobs->startShellJob(stageArgv, std::string(), jerr);
       if (id.empty()) return "Error: " + jerr;
       std::ostringstream guid;
       // Output-surfacing contract (2026-10-08 spec): the launch result
@@ -480,20 +489,20 @@ public:
       // (job_id ✓) — the engine reads it from here (parsed, never matched
       // as text ✓) and the transcript ties the launch row to the job ✓
       // (the settle event carries the same id ✓).
-      Json::Value env;
-      env["background"] = true;
-      env["job_id"] = id;
-      env["status"] = "running";
-      env["message"] = guid.str();
-      Json::StreamWriterBuilder wb;
-      wb["indentation"] = "";
-      return Json::writeString(wb, env);
+      rapidjson::Document env;
+      env.SetObject();
+      auto& alloc = env.GetAllocator();
+      env.AddMember("background", makeBool(true), alloc);
+      env.AddMember("job_id", makeString(id, alloc), alloc);
+      env.AddMember("status", makeString("running", alloc), alloc);
+      env.AddMember("message", makeString(guid.str(), alloc), alloc);
+      return serializeJson(env);
     }
 
     // unix `&&`: run each stage to completion, in order, and stop at the
     // first non-zero exit — each stage runs independently (no pipes between
     // them). Output concatenates with a dim-ish per-stage banner.
-    Json::Value seqCodes(Json::arrayValue);
+    std::vector<int> seqCodes;
     std::string aggOut, aggErr;
     std::vector<std::string> outSpills, errSpills;
     bool timedOut = false;
@@ -501,19 +510,19 @@ public:
     std::string signalName;  // first non-empty stage signal wins
     int finalCode = 0;
     if (hasSequence) {
-      for (const auto& stg : args["sequence"]) {
+      for (const auto& stg : args["sequence"].GetArray()) {
         Stage s;
-        if (!stg.isArray() || stg.empty())
+        if (!stg.IsArray() || stg.Empty())
           return "Error: each `sequence` stage must be a non-empty JSON array";
-        for (const auto& e : stg) {
-          if (!e.isString())
+        for (const auto& e : stg.GetArray()) {
+          if (!e.IsString())
             return "Error: each `sequence` argv element must be a string";
-          s.argv.push_back(e.asString());
+          s.argv.emplace_back(e.GetString(), e.GetStringLength());
         }
         auto res = runPipeline({s});
         int code = (res.stageExitCodes.empty() ? res.exit_code
                                                : res.stageExitCodes.front());
-        seqCodes.append(code);
+        seqCodes.push_back(code);
         // In-band truncation notices per stage (streamText parity) + spill
         // path collection so the sequence envelope exposes recovery info.
         if (res.outTruncated && !res.outSpill.empty())
@@ -547,85 +556,121 @@ public:
         if (res.timed_out) { finalCode = code; break; }
       }
       if (hasSequence) {
-        Json::StreamWriterBuilder wb;
-        wb["indentation"] = "";
-        Json::Value out(Json::objectValue);
-        out["exit_code"] = finalCode;
-        out["stage_exit_codes"] = Json::Value(Json::arrayValue);
-        for (const auto& c : seqCodes) out["stage_exit_codes"].append(c);
-        out["stdout"] = aggOut;
-        out["stderr"] = aggErr;
-        out["timed_out"] = timedOut;
-        out["timed_out_ms"] = timedOutMs;
-        out["signal"] = signalName;
+        rapidjson::Document out;
+        out.SetObject();
+        auto& alloc = out.GetAllocator();
+        out.AddMember("exit_code", makeInt(finalCode), alloc);
+        {
+          rapidjson::Value codes(rapidjson::kArrayType);
+          for (int c : seqCodes) codes.PushBack(makeInt(c), alloc);
+          out.AddMember("stage_exit_codes", codes, alloc);
+        }
+        out.AddMember("stdout", makeString(aggOut, alloc), alloc);
+        out.AddMember("stderr", makeString(aggErr, alloc), alloc);
+        out.AddMember("timed_out", makeBool(timedOut), alloc);
+        out.AddMember("timed_out_ms", makeInt64(timedOutMs), alloc);
+        out.AddMember("signal", makeString(signalName, alloc), alloc);
         if (!outSpills.empty()) {
           std::string joined;
           for (const auto& sp : outSpills) joined += (joined.empty() ? "" : ", ") + sp;
-          out["stdout_spill"] = joined;
+          out.AddMember("stdout_spill", makeString(joined, alloc), alloc);
         }
         if (!errSpills.empty()) {
           std::string joined;
           for (const auto& sp : errSpills) joined += (joined.empty() ? "" : ", ") + sp;
-          out["stderr_spill"] = joined;
+          out.AddMember("stderr_spill", makeString(joined, alloc), alloc);
         }
-        out["shape"] = "sequence (&&-like: stages stop at first failure)";
-        return Json::writeString(wb, out);
+        out.AddMember(
+            "shape",
+            makeString("sequence (&&-like: stages stop at first failure)",
+                       alloc),
+            alloc);
+        return serializeJson(out);
       }
     }
 
     auto res = runPipeline(stages);
     if (!res.error.empty()) return "Error: " + res.error;
-    Json::StreamWriterBuilder wb;
-    wb["indentation"] = "";
-    Json::Value out(Json::objectValue);
-    out["exit_code"] = res.exit_code;
+    rapidjson::Document out;
+    out.SetObject();
+    auto& alloc = out.GetAllocator();
+    out.AddMember("exit_code", makeInt(res.exit_code), alloc);
     // Per-stage codes: index i -> stage i's exit. The model can then tell
     // which stage of a pipeline failed/succeeded rather than inferring from
     // the final stage only (the no-feedback gap).
-    Json::Value stageCodes(Json::arrayValue);
-    for (int code : res.stageExitCodes) stageCodes.append(code);
-    out["stage_exit_codes"] = std::move(stageCodes);
+    {
+      rapidjson::Value stageCodes(rapidjson::kArrayType);
+      for (int code : res.stageExitCodes) stageCodes.PushBack(makeInt(code), alloc);
+      out.AddMember("stage_exit_codes", stageCodes, alloc);
+    }
     // First-cause fields (dsh ShellRunResult parity): timedOut/signal/exit
     // are independent; a command that trapped TERM and exited 0 still
     // reports timed_out + signal so a cut-short run never reads as clean.
-    out["timed_out"] = res.timed_out;
-    out["timed_out_ms"] = res.timed_out_ms;
-    out["signal"] = res.signalName;
-    out["stdout_truncated"] = res.outTruncated;
-    out["stderr_truncated"] = res.errTruncated;
-    if (!res.outSpill.empty()) out["stdout_spill"] = res.outSpill;
-    if (!res.errSpill.empty()) out["stderr_spill"] = res.errSpill;
+    out.AddMember("timed_out", makeBool(res.timed_out), alloc);
+    out.AddMember("timed_out_ms", makeInt64(res.timed_out_ms), alloc);
+    out.AddMember("signal", makeString(res.signalName, alloc), alloc);
+    out.AddMember("stdout_truncated", makeBool(res.outTruncated), alloc);
+    out.AddMember("stderr_truncated", makeBool(res.errTruncated), alloc);
+    if (!res.outSpill.empty())
+      out.AddMember("stdout_spill", makeString(res.outSpill, alloc), alloc);
+    if (!res.errSpill.empty())
+      out.AddMember("stderr_spill", makeString(res.errSpill, alloc), alloc);
     // streamText parity: append the in-band truncation notice so the
     // model sees the recovery path without parsing envelope fields.
-    out["stdout"] = res.outTruncated
-        ? res.out + "\n[output truncated; full output: " +
-              (res.outSpill.empty() ? std::string("(unavailable)") : res.outSpill) + "]"
-        : res.out;
-    out["stderr"] = res.errTruncated
-        ? res.err + "\n[output truncated; full output: " +
-              (res.errSpill.empty() ? std::string("(unavailable)") : res.errSpill) + "]"
-        : res.err;
+    out.AddMember(
+        "stdout",
+        makeString(res.outTruncated
+                       ? res.out + "\n[output truncated; full output: " +
+                             (res.outSpill.empty()
+                                  ? std::string("(unavailable)")
+                                  : res.outSpill) +
+                             "]"
+                       : res.out,
+                   alloc),
+        alloc);
+    out.AddMember(
+        "stderr",
+        makeString(res.errTruncated
+                       ? res.err + "\n[output truncated; full output: " +
+                             (res.errSpill.empty()
+                                  ? std::string("(unavailable)")
+                                  : res.errSpill) +
+                             "]"
+                       : res.err,
+                   alloc),
+        alloc);
     // render.ts marker parity (no sandbox/stopped here): timeout marker
     // first, signal marker, then the exit marker LAST.
-    Json::Value markers(Json::arrayValue);
-    if (res.timed_out)
-      markers.append("[timed out after " + std::to_string(res.timed_out_ms) + "ms]");
-    if (!res.signalName.empty()) {
-      markers.append("[killed by signal: " + res.signalName + "]");
-    } else if (res.exit_code != 0) {
-      markers.append("[exit code: " + std::to_string(res.exit_code) + "]");
+    {
+      rapidjson::Value markers(rapidjson::kArrayType);
+      if (res.timed_out)
+        markers.PushBack(
+            makeString("[timed out after " +
+                           std::to_string(res.timed_out_ms) + "ms]",
+                       alloc),
+            alloc);
+      if (!res.signalName.empty()) {
+        markers.PushBack(
+            makeString("[killed by signal: " + res.signalName + "]", alloc),
+            alloc);
+      } else if (res.exit_code != 0) {
+        markers.PushBack(
+            makeString("[exit code: " + std::to_string(res.exit_code) + "]",
+                       alloc),
+            alloc);
+      }
+      out.AddMember("markers", markers, alloc);
     }
-    out["markers"] = std::move(markers);
-    return Json::writeString(wb, out);
+    return serializeJson(out);
   }
 };
 
 }  // namespace
 
 extern "C" void tool_set_job_registry(std::shared_ptr<nexus::JobRegistry> jobs) {
-  g_jobs = std::move(jobs);
+  g_jobs.publish(std::move(jobs));
 }
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return ShellTool().execute(args);
 }

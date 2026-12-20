@@ -119,8 +119,8 @@ void test_usage_chunk_captured() {
   feedAll(*a, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n", out);
   CHECK_EQ(out.size(), 1u);
   CHECK(out[0].kind == nexus::SseEvent::Kind::done);
-  CHECK(out[0].usage.isObject());
-  CHECK_EQ(out[0].usage["prompt_tokens"].asInt(), 12);
+  CHECK(out[0].usage.IsObject());
+  CHECK_EQ(out[0].usage["prompt_tokens"].GetInt(), 12);
 }
 
 void test_finish_flushes_trailing_partial_frame() {

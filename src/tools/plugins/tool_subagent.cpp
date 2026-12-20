@@ -27,7 +27,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -38,31 +38,38 @@ extern char** environ;
 
 namespace {
 
-std::shared_ptr<nexus::SubagentRunner> g_runner;
+// The runner — published/consumed through the atomic helpers (the
+// plugin-global race; tool_abi.h).
+// The injected subagent runner — published/consumed through the atomic
+// helpers (the plugin-global race; tool_abi.h). The PluginOwner type has
+// NO operator->, so a call straight through the injected owner does not
+// compile (the trap is a compile error, not a runtime race).
+nexus::PluginOwner<nexus::SubagentRunner> g_runner;
 
 using namespace nexus;  // schema helpers + policy types
 class SubagentTool {
  public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("description") || !args["description"].isString() ||
-        !args.isMember("prompt") || !args["prompt"].isString())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("description") ||
+        !args["description"].IsString() || !args.HasMember("prompt") ||
+        !args["prompt"].IsString())
       return "Error: description and prompt parameters required";
-    if (!g_runner) return "Error: subagent runtime unavailable";
+    // THE COPY HOLDS THE REFERENCE ✓ (the plugin-global race ✓) — the
+    // runner cannot be freed while this call runs.
+    auto runner = g_runner.acquire();
+    if (!runner) return "Error: subagent runtime unavailable";
     const std::string model =
-        args.isMember("model") && args["model"].isString()
-            ? args["model"].asString() : std::string();
+        getString(args, "model");
     // BACKGROUND spawn (the 2026-10-26 plan, Task 2/3): the child is
     // registered and driven by the registry's pump — the tool returns
     // IMMEDIATELY and the child settles later as a notice. The parent's
     // turn closes while the child keeps working.
-    const bool background = args.isMember("background") &&
-                            args["background"].isBool() &&
-                            args["background"].asBool();
+    const bool background = getBool(args, "background");
     std::string err;
     if (background) {
       SubagentRunner::ChildRequest req;
-      req.description = args["description"].asString();
-      req.prompt = args["prompt"].asString();
+      req.description = getString(args, "description");
+      req.prompt = getString(args, "prompt");
       req.model = model;
       // The BACKGROUND flag rides the request: the lane's events carry it,
       // and the parent's transcript paints the "↳ <desc> — running"
@@ -73,12 +80,12 @@ class SubagentTool {
       // returns ONE body per child ✓ — the plugin launches exactly ONE
       // child ✓, so its body is that child's own ✓ (its description + its
       // session + the notification promise ✓).
-      const auto results = g_runner->runBackground({req}, err);
+      const auto results = runner->runBackground({req}, err);
       if (results.empty()) return "Error: " + err;
       return results.front().body;
     }
-    const std::string result = g_runner->run(args["description"].asString(),
-                                      args["prompt"].asString(), model, err);
+    const std::string result = runner->run(getString(args, "description"),
+                                           getString(args, "prompt"), model, err);
     if (result.empty()) return "Error: " + err;
     return result;
   }
@@ -86,13 +93,10 @@ class SubagentTool {
 
 }  // namespace
 
-namespace {
-}  // namespace
-
 extern "C" void tool_set_subagent_runner(std::shared_ptr<nexus::SubagentRunner> runner) {
-  g_runner = std::move(runner);
+  g_runner.publish(std::move(runner));
 }
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return SubagentTool().execute(args);
 }

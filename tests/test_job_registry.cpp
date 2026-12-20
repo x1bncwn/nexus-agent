@@ -305,6 +305,69 @@ void test_settle_notice_and_wait_suppression() {
     assert(bodies[0].find("status: killed") != std::string::npos);
     assert(bodies[0].find("test") != std::string::npos);
   }
+  // 6. I3 (2026-12-12) — THE BINARY SETTLE NOTICE: a job whose STDOUT is
+  //    binary (7 C0 control bytes ✓ — the ELF-header class ✓) must not
+  //    ship those bytes to the model ✓ (the 422 of 2026-12-11 ✓) — the
+  //    notice carries the honest marker ✓ while the EXIT STATUS ✓ and the
+  //    STDERR text ✓ survive ✓ (the notice stays readable ✓).
+  {
+    JobRegistry reg6;
+    reg6.setOwnerSession("s");
+    std::vector<std::string> bodies;
+    reg6.setSettleSink([&](const JobSettle& settle) {
+      bodies.push_back(nexus::formatJobSettleBody(settle));
+    });
+    JobId h = reg6.startShellJob(
+        {std::vector<std::string>{"sh", "-c",
+                                  "printf '\\001\\001\\001\\001\\001\\001\\001';"
+                                  " echo notice-stderr >&2; exit 3"}},
+        "", err);
+    (void)h;
+    pumpUntilIdle(reg6);
+    assert(bodies.size() == 1);
+    // The binary tail becomes the honest marker ✓.
+    assert(bodies[0].find("[binary output omitted") != std::string::npos &&
+           "the binary tail is gated");
+    // The RAW control bytes never ride the notice ✓.
+    assert(bodies[0].find('\001') == std::string::npos &&
+           "the raw control bytes never reach the model");
+    // The exit status survives ✓ (the outcome is still readable ✓).
+    assert(bodies[0].find("status: completed") != std::string::npos);
+    assert(bodies[0].find("exit code: 3") != std::string::npos);
+    // The stderr text survives ✓ (the reason is still inline ✓).
+    assert(bodies[0].find("notice-stderr") != std::string::npos &&
+           "the stderr tail rides the notice");
+  }
+  // 6b. A LEGITIMATE UTF-8 stderr tail must SURVIVE the byte slice ✓ (the
+  //     2026-12-12 review's MINOR ✓): the last-1024-byte slice can start
+  //     MID-GLYPH ✓ — the slice is then invalid UTF-8 ✓ and the binary
+  //     gate would replace the WHOLE tail with the omission marker ✓ (a
+  //     false positive ✓). Fixture: 1200 stderr bytes ✓ — 175 'a', a
+  //     3-byte € at offsets 175..177 (the slice starts at 176 — its second
+  //     byte), then 1022 'b'. The boundary trim drops the two orphaned
+  //     continuation bytes ✓ and the 'b' run rides the notice ✓.
+  {
+    JobRegistry reg7;
+    reg7.setOwnerSession("s");
+    std::vector<JobSettle> settles7;
+    reg7.setSettleSink([&](const JobSettle& settle) {
+      settles7.push_back(settle);
+    });
+    JobId k = reg7.startShellJob(
+        {std::vector<std::string>{
+            "sh", "-c",
+            "{ printf 'a%.0s' $(seq 1 175); printf '\\342\\202\\254'; "
+            "printf 'b%.0s' $(seq 1 1022); } >&2"}},
+        "", err);
+    (void)k;
+    pumpUntilIdle(reg7);
+    assert(settles7.size() == 1);
+    const std::string expected(1022, 'b');
+    assert(settles7[0].errTail == expected &&
+           "the text tail survives the glyph-split slice");
+    assert(settles7[0].errTail.find("[binary output omitted") ==
+           std::string::npos);
+  }
 }
 
 void test_wait_timeout_keeps_running() {

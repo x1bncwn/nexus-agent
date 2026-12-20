@@ -11,8 +11,6 @@
 #include <algorithm>
 #include <set>
 
-#include <json/json.h>
-
 #include <istream>
 #include <ostream>
 
@@ -30,29 +28,34 @@ const char* kLatestKnownVersion = "2025-06-18";
 const std::set<std::string> kKnownVersions = {
     "2025-06-18", "2025-03-26", "2024-11-05"};
 
-std::string serialize(const Json::Value& v) {
-  Json::StreamWriterBuilder b;
-  b["indentation"] = "";
-  b["commentStyle"] = "None";
-  return Json::writeString(b, v);
-}
-
 // Method extraction that tolerates non-string `method` members (a
-// non-string method is a malformed request, never a throw site — jsoncpp
-// asString() throws on array/object).
-std::string methodAsString(const Json::Value& msg) {
-  const Json::Value m = msg.get("method", Json::Value(""));
-  return m.isString() ? m.asString() : std::string();
+// non-string method is a malformed request, never an exception site).
+std::string methodAsString(const rapidjson::Value& msg) {
+  return nexus::getString(msg, "method");
 }
 
-Json::Value errorResult(Json::Value id, int code, const std::string& msg) {
-  Json::Value err;
-  err["code"] = code;
-  err["message"] = msg;
-  Json::Value resp;
-  resp["jsonrpc"] = "2.0";
-  resp["id"] = std::move(id);
-  resp["error"] = std::move(err);
+/// A response skeleton with jsonrpc + a DEEP COPY of the request's id (the
+/// id node belongs to the parsed request document; the response owns its
+/// own tree).
+rapidjson::Document baseResponse(const rapidjson::Value& id) {
+  rapidjson::Document resp;
+  resp.SetObject();
+  auto& alloc = resp.GetAllocator();
+  resp.AddMember("jsonrpc", nexus::makeString("2.0", alloc), alloc);
+  rapidjson::Value idCopy;
+  idCopy.CopyFrom(id, alloc);
+  resp.AddMember("id", idCopy, alloc);
+  return resp;
+}
+
+rapidjson::Document errorResult(const rapidjson::Value& id, int code,
+                                const std::string& msg) {
+  rapidjson::Document resp = baseResponse(id);
+  auto& alloc = resp.GetAllocator();
+  rapidjson::Value err(rapidjson::kObjectType);
+  err.AddMember("code", nexus::makeInt(code), alloc);
+  err.AddMember("message", nexus::makeString(msg, alloc), alloc);
+  resp.AddMember("error", err, alloc);
   return resp;
 }
 
@@ -60,9 +63,9 @@ Json::Value errorResult(Json::Value id, int code, const std::string& msg) {
 
 const std::vector<std::string>& McpServer::defaultExpose() {
   static const std::vector<std::string> kDefault = {
-      "edit_file",  "glob",      "grep",      "history",   "job_kill",  "job_list",
-      "job_output", "read_file", "remember",  "shell",     "think",      "todo",
-      "web_fetch",  "web_search", "write_file"};
+      "edit_file",  "glob",      "grep",      "job_kill",  "job_list",
+      "job_output", "read_file", "remember",  "shell",     "think",
+      "todo",       "web_fetch", "web_search", "write_file"};
   return kDefault;
 }
 
@@ -110,22 +113,19 @@ McpServer::McpServer(std::shared_ptr<nexus::ToolManager> tm,
 }
 
 std::optional<std::string> McpServer::handleLine(const std::string& line) {
-  Json::CharReaderBuilder rb;
-  std::unique_ptr<Json::CharReader> reader(rb.newCharReader());
-  Json::Value msg;
-  std::string errs;
-  if (!reader->parse(line.data(), line.data() + line.size(), &msg, &errs) ||
-      !msg.isObject()) {
+  rapidjson::Document msg;
+  if (!nexus::parseJson(line, msg) || !msg.IsObject()) {
     // Malformed / non-object line: answer with id null, keep the session.
-    return serialize(errorResult(Json::Value(), -32600, "Invalid Request"));
+    return nexus::serializeJson(
+        errorResult(rapidjson::Value(), -32600, "Invalid Request"));
   }
 
-  // Backstop: ANY residual jsoncpp throw (a malformed shape we failed to
+  // Backstop: ANY residual exception (a malformed shape we failed to
   // pre-guard) degrades to -32600 instead of aborting the serve process —
   // one bad line must never take the server down.
   try {
   // JSON-RPC: no `id` member -> notification; never answered.
-  if (!msg.isMember("id")) {
+  if (!msg.HasMember("id")) {
     const std::string method = methodAsString(msg);
     if (method == "notifications/initialized") {
       // The client's half of the handshake; initialize already flipped
@@ -136,108 +136,124 @@ std::optional<std::string> McpServer::handleLine(const std::string& line) {
     return std::nullopt;
   }
 
-  const Json::Value id = msg["id"];
+  const rapidjson::Value& id = msg["id"];
   const std::string method = methodAsString(msg);
   // Non-object params (number/array/string/bool) degrade to {} — the
   // request then fails schema-shaped (e.g. tools/call -32602 name
-  // missing), never a throw. Mirrors the arguments coercion.
-  Json::Value params = msg.get("params", Json::Value(Json::objectValue));
-  if (!params.isObject()) params = Json::Value(Json::objectValue);
+  // missing), never an exception. Mirrors the arguments coercion.
+  rapidjson::Value emptyParams(rapidjson::kObjectType);
+  const rapidjson::Value& params =
+      (msg.HasMember("params") && msg["params"].IsObject()) ? msg["params"]
+                                                            : emptyParams;
 
   if (method == "initialize") {
     initialized_ = true;
     std::string version = kLatestKnownVersion;
-    const Json::Value requested = params.get("protocolVersion", "");
-    if (requested.isString() &&
-        kKnownVersions.count(requested.asString()) > 0) {
-      version = requested.asString();
+    const std::string requested =
+        nexus::getString(params, "protocolVersion");
+    if (kKnownVersions.count(requested) > 0) version = requested;
+    rapidjson::Document resp = baseResponse(id);
+    auto& alloc = resp.GetAllocator();
+    rapidjson::Value result(rapidjson::kObjectType);
+    result.AddMember("protocolVersion", nexus::makeString(version, alloc),
+                     alloc);
+    {
+      rapidjson::Value caps(rapidjson::kObjectType);
+      caps.AddMember("tools", rapidjson::Value(rapidjson::kObjectType), alloc);
+      result.AddMember("capabilities", caps, alloc);
     }
-    Json::Value caps;
-    caps["tools"] = Json::Value(Json::objectValue);
-    Json::Value info;
-    info["name"] = "nexus-agent";
-    info["version"] = "dev";
-    Json::Value result;
-    result["protocolVersion"] = version;
-    result["capabilities"] = std::move(caps);
-    result["serverInfo"] = std::move(info);
-    Json::Value resp;
-    resp["jsonrpc"] = "2.0";
-    resp["id"] = id;
-    resp["result"] = std::move(result);
-    return serialize(resp);
+    {
+      rapidjson::Value info(rapidjson::kObjectType);
+      info.AddMember("name", nexus::makeString("nexus-agent", alloc), alloc);
+      info.AddMember("version", nexus::makeString("dev", alloc), alloc);
+      result.AddMember("serverInfo", info, alloc);
+    }
+    resp.AddMember("result", result, alloc);
+    return nexus::serializeJson(resp);
   }
 
   if (method == "ping") {
-    Json::Value resp;
-    resp["jsonrpc"] = "2.0";
-    resp["id"] = id;
-    resp["result"] = Json::Value(Json::objectValue);
-    return serialize(resp);
+    rapidjson::Document resp = baseResponse(id);
+    auto& alloc = resp.GetAllocator();
+    resp.AddMember("result", rapidjson::Value(rapidjson::kObjectType), alloc);
+    return nexus::serializeJson(resp);
   }
 
   if (method == "tools/list") {
     if (!initialized_) {
-      return serialize(
+      return nexus::serializeJson(
           errorResult(id, -32002, "Server not initialized"));
     }
-    Json::Value tools(Json::arrayValue);
+    rapidjson::Document resp = baseResponse(id);
+    auto& alloc = resp.GetAllocator();
+    rapidjson::Value tools(rapidjson::kArrayType);
     for (const auto& name : exposed_) {
       const nexus::ToolDefinition* def = tm_ ? tm_->getTool(name) : nullptr;
       if (!def || !tm_->isToolLoaded(name))
         continue;  // dropped or unloadable after construction
-      Json::Value entry;
-      entry["name"] = def->name;
-      entry["description"] = def->description;
-      entry["inputSchema"] = def->parameters;  // verbatim JSON-Schema
-      tools.append(std::move(entry));
+      rapidjson::Value entry(rapidjson::kObjectType);
+      entry.AddMember("name", nexus::makeString(def->name, alloc), alloc);
+      entry.AddMember("description", nexus::makeString(def->description, alloc),
+                      alloc);
+      // verbatim JSON-Schema (a missing schema advertises an empty object,
+      // never a null the client cannot parse)
+      rapidjson::Value schema;
+      if (def->parameters.IsObject()) {
+        schema.CopyFrom(def->parameters, alloc);
+      } else {
+        schema.SetObject();
+      }
+      entry.AddMember("inputSchema", schema, alloc);
+      tools.PushBack(entry, alloc);
     }
-    Json::Value result;
-    result["tools"] = std::move(tools);
-    Json::Value resp;
-    resp["jsonrpc"] = "2.0";
-    resp["id"] = id;
-    resp["result"] = std::move(result);
-    return serialize(resp);
+    rapidjson::Value result(rapidjson::kObjectType);
+    result.AddMember("tools", tools, alloc);
+    resp.AddMember("result", result, alloc);
+    return nexus::serializeJson(resp);
   }
 
   if (method == "tools/call") {
     if (!initialized_) {
-      return serialize(errorResult(id, -32002, "Server not initialized"));
+      return nexus::serializeJson(
+          errorResult(id, -32002, "Server not initialized"));
     }
-    const Json::Value name = params.get("name", Json::Value());
-    if (!name.isString() || name.asString().empty()) {
-      return serialize(errorResult(id, -32602, "Invalid params: name"));
+    const std::string name = nexus::getString(params, "name");
+    if (name.empty()) {
+      return nexus::serializeJson(
+          errorResult(id, -32602, "Invalid params: name"));
     }
     // arguments is optional per MCP; anything absent or non-object
     // becomes {} and flows into schema validation (which produces the
     // model-facing "Error:" for missing required fields).
-    Json::Value args = params.get("arguments", Json::Value(Json::objectValue));
-    if (!args.isObject()) args = Json::Value(Json::objectValue);
+    rapidjson::Value emptyArgs(rapidjson::kObjectType);
+    const rapidjson::Value& args =
+        (params.HasMember("arguments") && params["arguments"].IsObject())
+            ? params["arguments"]
+            : emptyArgs;
 
-    const std::string result = tm_->executeTool(name.asString(), args);
+    const std::string result = tm_->executeTool(name, args);
     const bool isError = result.rfind("Error:", 0) == 0;
 
-    Json::Value textBlock;
-    textBlock["type"] = "text";
-    textBlock["text"] = result;  // envelope JSON or "Error: ..." — verbatim
-    Json::Value content(Json::arrayValue);
-    content.append(std::move(textBlock));
-    Json::Value out;
-    out["content"] = std::move(content);
-    out["isError"] = isError;
-    Json::Value resp;
-    resp["jsonrpc"] = "2.0";
-    resp["id"] = id;
-    resp["result"] = std::move(out);
-    return serialize(resp);
+    rapidjson::Document resp = baseResponse(id);
+    auto& alloc = resp.GetAllocator();
+    rapidjson::Value textBlock(rapidjson::kObjectType);
+    textBlock.AddMember("type", nexus::makeString("text", alloc), alloc);
+    // envelope JSON or "Error: ..." — verbatim
+    textBlock.AddMember("text", nexus::makeString(result, alloc), alloc);
+    rapidjson::Value content(rapidjson::kArrayType);
+    content.PushBack(textBlock, alloc);
+    rapidjson::Value out(rapidjson::kObjectType);
+    out.AddMember("content", content, alloc);
+    out.AddMember("isError", nexus::makeBool(isError), alloc);
+    resp.AddMember("result", out, alloc);
+    return nexus::serializeJson(resp);
   }
 
-  return serialize(errorResult(id, -32601, "Method not found: " + method));
-  } catch (const Json::Exception&) {
-    return serialize(errorResult(Json::Value(), -32600, "Invalid Request"));
+  return nexus::serializeJson(
+      errorResult(id, -32601, "Method not found: " + method));
   } catch (...) {
-    return serialize(errorResult(Json::Value(), -32600, "Invalid Request"));
+    return nexus::serializeJson(
+        errorResult(rapidjson::Value(), -32600, "Invalid Request"));
   }
 }
 
@@ -264,8 +280,9 @@ int McpServer::run(std::istream& in, std::ostream& out) {
     if (line.empty() && !oversized && sawEof) break;  // clean EOF
 
     if (oversized) {
-      out << serialize(errorResult(Json::Value(), -32600,
-                                   "Invalid Request: line exceeds 1 MiB"))
+      out << nexus::serializeJson(
+                 errorResult(rapidjson::Value(), -32600,
+                             "Invalid Request: line exceeds 1 MiB"))
           << '\n';
       out.flush();
     } else {

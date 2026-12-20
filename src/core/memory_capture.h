@@ -45,11 +45,11 @@
 #include <thread>
 #include <vector>
 
-#include <json/json.h>
-
 #include "core/context_compaction.h"
+#include "core/json_util.h"
 #include "core/provider_pool.h"
 #include "core/session_fold.h"
+#include "core/tool_output.h"
 
 namespace nexus {
 
@@ -103,35 +103,40 @@ inline long long distillWatermark(const std::vector<SessionEvent>& events) {
 /// the work log keeps the tool calls' names and arguments ✓, which the
 /// model's surface does not carry as text ✓).
 inline std::string captureEventText(const SessionEvent& ev) {
-  Json::CharReaderBuilder rb;
-  Json::Value root;
-  std::string errs;
-  std::istringstream is(ev.data);
-  if (!Json::parseFromStream(rb, is, &root, &errs) || !root.isObject())
-    return std::string();
+  rapidjson::Document root;
+  if (!parseJson(ev.data, root) || !root.IsObject()) return std::string();
   if (ev.type == "tool/call") {
-    return root.get("name", "").asString() + "(" +
-           root.get("arguments", "").asString() + ")";
+    return getString(root, "name") + "(" + getString(root, "arguments") + ")";
   }
-  const Json::Value& msg = root.isMember("message") ? root["message"] : root;
+  const rapidjson::Value& msg =
+      root.HasMember("message") ? root["message"] : root;
   if (ev.type == "tool/result") {
-    const std::string name = msg.get("name", "").asString();
-    const std::string content = msg.get("content", "").asString();
+    const std::string name = getString(msg, "name");
+    // THE MODEL'S COPY ✓ — the distiller is a model too ✓: the tool
+    // result's BOUNDED ✓ and TEXT-ONLY ✓ shape ✓ (the binary bytes never
+    // reach an LLM ✓ — the 422 of 2026-12-11 ✓). The LOG keeps every
+    // byte ✓.
+    const std::string content =
+        nexus::truncateToolResult(getString(msg, "content"));
     return name.empty() ? content : name + ": " + content;
   }
-  const Json::Value& content = msg["content"];
-  if (content.isString()) return content.asString();
-  if (content.isArray()) {
+  if (!msg.IsObject() || !msg.HasMember("content")) return std::string();
+  const rapidjson::Value& content = msg["content"];
+  if (content.IsString())
+    return std::string(content.GetString(), content.GetStringLength());
+  if (content.IsArray()) {
     std::string out;
-    for (const auto& block : content) {
-      if (!block.isObject()) continue;
-      if (block.isMember("text")) {
-        out += block["text"].asString();
-      } else if (block.isMember("toolCall")) {
-        const Json::Value& call = block["toolCall"];
-        const Json::Value& fn =
-            call.isMember("function") ? call["function"] : call;
-        out += "[tool " + fn.get("name", "").asString() + "]";
+    for (const auto& block : content.GetArray()) {
+      if (!block.IsObject()) continue;
+      if (block.HasMember("text") && block["text"].IsString()) {
+        out += std::string(block["text"].GetString(),
+                           block["text"].GetStringLength());
+      } else if (block.HasMember("toolCall")) {
+        const rapidjson::Value& call = block["toolCall"];
+        const rapidjson::Value& fn =
+            (call.IsObject() && call.HasMember("function")) ? call["function"]
+                                                            : call;
+        out += "[tool " + getString(fn, "name") + "]";
       }
     }
     return out;
@@ -315,28 +320,27 @@ inline bool parseDistillRecords(const std::string& raw,
     if (body.size() >= 4 && body.compare(0, 4, "json") == 0)
       body = captureTrim(body.substr(4));
   }
-  Json::CharReaderBuilder rb;
-  Json::Value root;
-  std::string errs;
-  std::istringstream is(body);
-  if (!Json::parseFromStream(rb, is, &root, &errs)) return false;  // layer 1
-  if (!root.isArray()) return false;                              // layer 1
+  rapidjson::Document root;
+  if (!parseJson(body, root)) return false;  // layer 1
+  if (!root.IsArray()) return false;         // layer 1
   std::vector<DistilledRecord> recs;
-  for (const auto& item : root) {
-    if (!item.isObject()) return false;                           // layer 2
-    if (item.getMemberNames().size() != 3) return false;          // layer 2
-    if (!item.isMember("fact") || !item["fact"].isString()) return false;
-    if (!item.isMember("confidence") || !item["confidence"].isNumeric())
+  for (const auto& item : root.GetArray()) {
+    if (!item.IsObject()) return false;                           // layer 2
+    if (item.MemberCount() != 3) return false;                    // layer 2
+    if (!item.HasMember("fact") || !item["fact"].IsString()) return false;
+    if (!item.HasMember("confidence") || !item["confidence"].IsNumber())
       return false;
-    if (!item.isMember("status") || !item["status"].isString()) return false;
-    const double confidence = item["confidence"].asDouble();
+    if (!item.HasMember("status") || !item["status"].IsString()) return false;
+    const double confidence = item["confidence"].GetDouble();
     if (confidence < 0.0 || confidence > 1.0) return false;
-    const std::string status = item["status"].asString();
+    const std::string status(item["status"].GetString(),
+                             item["status"].GetStringLength());
     if (status != "open" && status != "investigating" && status != "blocked" &&
         status != "resolved")
       return false;
     DistilledRecord rec;
-    rec.fact = item["fact"].asString();
+    rec.fact = std::string(item["fact"].GetString(),
+                           item["fact"].GetStringLength());
     rec.confidence = confidence;
     rec.status = status;
     if (captureAlnumCount(rec.fact) < 2) continue;  // the quality gate ✓

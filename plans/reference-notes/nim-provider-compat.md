@@ -67,3 +67,64 @@ curl -sS -X POST "$NVIDIA_URL" \
 Then bisect by hand: remove one top-level field per request until the 400
 disappears. Rotate keys between probes (NIM rate-limits per key: 429
 `{"status":429,"title":"Too Many Requests"}`).
+
+## Both tool-call carriers work on NIM (verified live 2026-12-06)
+
+`minimaxai/minimax-m3.1-flash` through `integrate.api.nvidia.com` was the
+live proving ground for the one-transport-shape unification:
+
+* **native carrier** (no `response_format`): NIM structures the call —
+  `delta.tool_calls` deltas carrying the NESTED entry
+  (`{"id","type":"function","function":{"name","arguments"}}`, the
+  `arguments` value a JSON-encoded string). The engine parses it into the
+  typed reply (`[llm-branch] iter=0 mode=native outcome=toolCalls calls=2`).
+* **schema carrier** (`response_format` = the native assistant-message
+  schema): NIM returns 200 and the MODEL writes the same message as TEXT
+  (`[llm-branch] iter=0 mode=schema outcome=toolCalls calls=2`). The
+  entries it produced were the nested ones — the schema teaches the shape.
+* The 19-tool catalog ships in BOTH carriers and NIM accepts it (200).
+
+The practical consequence for a NIM-backed rotation: the carrier is a
+per-provider knob, not a per-model fork. `tool_call_mode` picks who
+WRITES the message; the history, the log and the UI are identical
+afterwards.
+
+## `function.arguments` must be a JSON OBJECT string — `""` is a 400 (verified live 2026-12-08)
+
+NVIDIA's request validator rejects the WHOLE request when a tool call
+ships `arguments: ""` (the empty string):
+
+```
+HTTP/1.1 400
+{"message":"Invalid request","type":"Bad Request","code":400}
+```
+
+The OpenAI-native wire form requires `arguments` to be a JSON-encoded
+OBJECT. A no-argument tool (e.g. `job_list`) must ship `"{}"` — the
+empty string is not a JSON document and the gateway rejects the whole
+conversation, not just the offending call.
+
+The symptom is deceptive: the FIRST request of a session succeeds, then
+EVERY subsequent request 400s, because the poisoned call is now part of
+the replayed history. It also rotates across the provider pool (the
+keys and models are innocent), and it survives a compaction.
+
+Proven by bisection on the captured body (`LLAMA_DUMP_REQUEST_DIR`):
+
+| body | result |
+|---|---|
+| `msgs[:39]` (ends before the call) | 200 |
+| `msgs[:40]` (adds the call with `arguments: ""`) | **400** |
+| `msgs[:41]` with `arguments: "{}"` | 200 |
+
+The fix belongs in the ONE history writer (`src/core/history_message.h`):
+an empty args object serializes to `"{}"`, never to `""`. The live round
+and the replay projection share that writer, so one change covers both.
+
+Things that were RULED OUT (all 200 with the same body): the User-Agent
+(`curl/8.5.0`, `opencode/2.2.7/cli`, `nexus-agent/0.1 (+coding agent)`),
+HTTP/2 vs HTTP/1.1 (libcurl defaults to h2 and NIM accepts it),
+`max_tokens` (8k…262144), every request parameter individually and
+combined, `role:"developer"`, and all four API keys. NIM is NOT
+blocking the agent on any of those — the 400 is payload validation.
+

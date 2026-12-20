@@ -78,6 +78,10 @@
         "model": {
           "type": "string"
         },
+        "user_agent": {
+          "type": "string",
+          "description": "User-Agent for outgoing chat requests. Empty = the built-in default (nexus-agent/0.1 (+coding agent)); inherited by every provider unless it sets its own user_agent."
+        },
         "catalog_provider": {
           "type": "string"
         },
@@ -98,6 +102,11 @@
         "max_tokens": {
           "type": "integer",
           "minimum": 1
+        },
+        "max_tool_iterations": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The tool ROUNDS one turn may run before the engine takes the final (tool-free) step: the tools are disabled for that last request and the model MUST answer with a text-only summary (work done, what remains, what to do next) — never an error row. 0 = unbounded."
         },
         "presence_penalty": {
           "type": "number"
@@ -146,7 +155,16 @@
           "minimum": 1
         },
         "send_native_tools": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "DEPRECATED (2026-12-04): mapped to tool_call_mode (true=native, false=schema). Kept so stale local configs still validate."
+        },
+        "tool_call_mode": {
+          "type": "string",
+          "description": "native | schema. Who WRITES the tool call, not its shape: native = the server structures message.tool_calls; schema = the model writes the SAME native assistant message inside response_format. Both ship the tools catalog and produce the same history. An unknown value falls back to native with a WARN (never a load failure), so this is deliberately NOT an enum."
+        },
+        "send_tools": {
+          "type": "boolean",
+          "description": "Ship the tools catalog + tool_choice in BOTH modes (default true). Escape hatch for a provider that 400s on the field."
         },
         "reasoning_budget_tokens": {
           "type": "integer",
@@ -190,6 +208,10 @@
               },
               "model": {
                 "type": "string"
+              },
+              "user_agent": {
+                "type": "string",
+                "description": "User-Agent for this endpoint's requests. Overrides inference.user_agent; empty = the built-in default."
               },
               "catalog_provider": {
                 "type": "string"
@@ -282,6 +304,14 @@
                 "type": "boolean"
               },
               "send_native_tools": {
+                "type": "boolean",
+                "description": "DEPRECATED (2026-12-04): mapped to tool_call_mode (true=native, false=schema)."
+              },
+              "tool_call_mode": {
+                "type": "string",
+                "description": "native | schema (unknown values fall back to native with a WARN; deliberately not an enum)"
+              },
+              "send_tools": {
                 "type": "boolean"
               },
               "insecure_skip_tls_verify": {
@@ -313,7 +343,8 @@
       "properties": {
         "max_parallel": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "default": 8
         },
         "max_depth": {
           "type": "integer",

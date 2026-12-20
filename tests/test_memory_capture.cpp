@@ -61,6 +61,62 @@ static std::string toolResult(const std::string& name,
          "\",\"content\":\"" + text + "\"}}";
 }
 
+/// A tool/result event whose content is a shell envelope with an
+/// ELF-tainted stderr ✓ — built the way the LOG builds it ✓ (RapidJSON
+/// escapes the control bytes ✓ and keeps the invalid UTF-8 raw ✓).
+static std::string toolResultWithBinaryStderr() {
+  const unsigned char kElf[] = {
+      0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x03, 0xb7, 0x01,
+      0xc0, 0x10, 0x40, 0x98, 0x49, 0x02, 0x40, 0x38};
+  std::string stderr = "./probe: 1: ";
+  stderr.append(reinterpret_cast<const char*>(kElf), sizeof(kElf));
+  stderr += ": not found\n";
+
+  rapidjson::Document env;
+  env.SetObject();
+  auto& a = env.GetAllocator();
+  env.AddMember("exit_code", nexus::makeInt(2), a);
+  env.AddMember("stderr", nexus::makeString(stderr, a), a);
+  const std::string envelope = nexus::serializeJson(env);
+
+  rapidjson::Document event;
+  event.SetObject();
+  auto& ea = event.GetAllocator();
+  rapidjson::Value msg(rapidjson::kObjectType);
+  msg.AddMember("role", nexus::makeString("tool", ea), ea);
+  msg.AddMember("toolCallId", nexus::makeString("c1", ea), ea);
+  msg.AddMember("name", nexus::makeString("shell", ea), ea);
+  msg.AddMember("content", nexus::makeString(envelope, ea), ea);
+  event.AddMember("message", msg, ea);
+  return nexus::serializeJson(event);
+}
+
+/// A tool/result event whose content is a shell envelope with a binary
+/// payload in an UN-INSPECTED field ✓ ("data" ✓ — the old field-name
+/// whitelist did not cover it ✓ — the 2026-12-12 I1 hole ✓).
+static std::string toolResultWithBinaryUninspectedField() {
+  std::string data;
+  for (int i = 0; i < 7; ++i) data.push_back(static_cast<char>(0x01));
+
+  rapidjson::Document env;
+  env.SetObject();
+  auto& a = env.GetAllocator();
+  env.AddMember("exit_code", nexus::makeInt(0), a);
+  env.AddMember("data", nexus::makeString(data, a), a);
+  const std::string envelope = nexus::serializeJson(env);
+
+  rapidjson::Document event;
+  event.SetObject();
+  auto& ea = event.GetAllocator();
+  rapidjson::Value msg(rapidjson::kObjectType);
+  msg.AddMember("role", nexus::makeString("tool", ea), ea);
+  msg.AddMember("toolCallId", nexus::makeString("c1", ea), ea);
+  msg.AddMember("name", nexus::makeString("shell", ea), ea);
+  msg.AddMember("content", nexus::makeString(envelope, ea), ea);
+  event.AddMember("message", msg, ea);
+  return nexus::serializeJson(event);
+}
+
 int main() {
   using namespace nexus;
 
@@ -259,6 +315,38 @@ int main() {
     CHECK(recs.size() == 1);
     if (!recs.empty())
       CHECK(recs[0].fact == "the operator prefers dark mode");
+  }
+
+  // 4c. THE DISTILLER NEVER SEES THE RAW BYTES ✓ (2026-12-11 ✓) — the
+  //     distiller is a model too ✓: the tool result reaches it in its
+  //     TEXT-ONLY shape ✓ (the binary bytes would trigger the provider's
+  //     content screening ✓ — the 422 of 2026-12-11 ✓). The LOG keeps
+  //     every byte ✓.
+  {
+    std::vector<SessionEvent> events;
+    events.push_back(ev(1, "user/message", userMsg("run the probe")));
+    events.push_back(ev(2, "tool/result", toolResultWithBinaryStderr()));
+    const std::string prompt = buildDistillPrompt(events, /*watermark=*/0);
+    CHECK(prompt.find("[binary output omitted") != std::string::npos);
+    CHECK(prompt.find("ELF") == std::string::npos);
+    CHECK(prompt.find(std::string("\x7f", 1)) == std::string::npos);
+    CHECK(prompt.find(std::string("\xb7", 1)) == std::string::npos);
+  }
+
+  // 4d. THE DISTILLER NEVER SEES THE RAW BYTES — NOT EVEN FROM AN
+  //     UN-INSPECTED FIELD ✓ (2026-12-12, the I1 hole ✓): the decoded
+  //     walk judges EVERY string member ✓ — the field's NAME is irrelevant
+  //     ✓ (the content decides ✓ — the operator's rule ✓). The OLD
+  //     whitelist let this payload through ✓ (the raw text looked clean ✓
+  //     because the writer escapes the control bytes ✓).
+  {
+    std::vector<SessionEvent> events;
+    events.push_back(ev(1, "user/message", userMsg("run the probe")));
+    events.push_back(
+        ev(2, "tool/result", toolResultWithBinaryUninspectedField()));
+    const std::string prompt = buildDistillPrompt(events, /*watermark=*/0);
+    CHECK(prompt.find("[binary output omitted") != std::string::npos);
+    CHECK(prompt.find(std::string("\x01", 1)) == std::string::npos);
   }
 
   if (failures == 0) std::printf("memory_capture: all passed\n");

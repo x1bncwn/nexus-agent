@@ -14,7 +14,8 @@
 //     stability but are ignored.
 #include "../src/core/build_request_body.h"
 
-#include <json/json.h>
+#include "core/assistant_reply.h"
+
 #include <cstdio>
 #include <string>
 
@@ -55,55 +56,73 @@ nexus::Provider defaultProvider() {
   return p;
 }
 
-Json::Value sampleMessages() {
-  Json::Value msgs(Json::arrayValue);
-  Json::Value m1;
-  m1["role"] = "system";
-  m1["content"] = "hi";
-  msgs.append(m1);
-  Json::Value m2;
-  m2["role"] = "user";
-  m2["content"] = "yo";
-  msgs.append(m2);
+/// The SCHEMA carrier: the model writes the same native assistant message
+/// inside response_format. Everything else is identical to the default.
+nexus::Provider schemaProvider() {
+  nexus::Provider p = defaultProvider();
+  p.toolCallMode = nexus::ToolCallMode::schema;
+  return p;
+}
+
+rapidjson::Document sampleMessages() {
+  rapidjson::Document msgs;
+  msgs.SetArray();
+  auto& a = msgs.GetAllocator();
+  rapidjson::Value m1(rapidjson::kObjectType);
+  m1.AddMember("role", nexus::makeString("system", a), a);
+  m1.AddMember("content", nexus::makeString("hi", a), a);
+  msgs.PushBack(m1, a);
+  rapidjson::Value m2(rapidjson::kObjectType);
+  m2.AddMember("role", nexus::makeString("user", a), a);
+  m2.AddMember("content", nexus::makeString("yo", a), a);
+  msgs.PushBack(m2, a);
   return msgs;
 }
 
-Json::Value sampleTools() {
-  Json::Value tools(Json::arrayValue);
-  Json::Value t;
-  t["type"] = "function";
-  t["function"]["name"] = "ping";
-  tools.append(t);
+rapidjson::Document sampleTools() {
+  rapidjson::Document tools;
+  tools.SetArray();
+  auto& a = tools.GetAllocator();
+  rapidjson::Value t(rapidjson::kObjectType);
+  t.AddMember("type", nexus::makeString("function", a), a);
+  rapidjson::Value fn(rapidjson::kObjectType);
+  fn.AddMember("name", nexus::makeString("ping", a), a);
+  t.AddMember("function", fn, a);
+  tools.PushBack(t, a);
   return tools;
 }
 
-Json::Value sampleResponseFormat() {
-  Json::Value rf;
-  rf["type"] = "json_schema";
-  rf["json_schema"]["name"] = "reply";
+rapidjson::Document sampleResponseFormat() {
+  rapidjson::Document rf;
+  rf.SetObject();
+  auto& a = rf.GetAllocator();
+  rf.AddMember("type", nexus::makeString("json_schema", a), a);
+  rapidjson::Value js(rapidjson::kObjectType);
+  js.AddMember("name", nexus::makeString("reply", a), a);
+  rf.AddMember("json_schema", js, a);
   return rf;
 }
 
 // Convenience: serialize for debug-print equality isn't worth it. We probe
-// fields by isMember + value.
-bool hasField(const Json::Value& v, const std::string& k) {
-  return v.isMember(k);
+// fields by HasMember + value.
+bool hasField(const rapidjson::Value& v, const std::string& k) {
+  return v.IsObject() && v.HasMember(k.c_str());
 }
 
 } // namespace
 
 static void test_default_provider_emits_all_fields() {
   auto p = defaultProvider();
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/true);
-  CHECK_EQ(req["model"].asString(), std::string("test-model"));
+  CHECK_EQ(req["model"].GetString(), std::string("test-model"));
   CHECK(hasField(req, "messages"));
-  CHECK_EQ(req["messages"].size(), 2u);
-  // Manual tool design: tools/tool_choice are NEVER emitted, regardless of
-  // the `tools` array or `sendToolChoice` passed in.
-  CHECK(!hasField(req, "tools"));
-  CHECK(!hasField(req, "tool_choice"));
+  CHECK_EQ(req["messages"].Size(), 2u);
+  // ONE request, two carriers: the tools catalog + tool_choice ship in BOTH
+  // modes whenever sendTools allows and the array is non-empty.
+  CHECK(hasField(req, "tools"));
+  CHECK(nexus::getString(req, "tool_choice") == "auto");
   CHECK(hasField(req, "temperature"));
   CHECK(hasField(req, "top_p"));
   CHECK(!hasField(req, "top_k"));   // DEFAULT OFF (operator ruling 2026-10-20)
@@ -117,27 +136,26 @@ static void test_default_provider_emits_all_fields() {
   // whose schema would reject seed need it gated off by default.
   CHECK(!hasField(req, "seed"));
   CHECK(hasField(req, "stream"));
-  // response_format ALWAYS ships when configured + non-null — even when a
-  // non-empty tools array was passed in. The envelope has room for both
-  // channels (messages + tool_calls).
-  CHECK(hasField(req, "response_format"));
+  // The default mode is NATIVE: response_format (the schema carrier's one
+  // extra field) is suppressed.
+  CHECK(!hasField(req, "response_format"));
 }
 
-static void test_send_tool_choice_ignored_no_field_emitted() {
+static void test_send_tool_choice_false_emits_none() {
   auto p = defaultProvider();
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/false);
-  // sendToolChoice is now ignored; tool_choice is never emitted.
-  CHECK(!hasField(req, "tool_choice"));
-  CHECK(!hasField(req, "tools"));
+  // sendToolChoice=false selects tool_choice "none"; the catalog still ships.
+  CHECK(hasField(req, "tools"));
+  CHECK(nexus::getString(req, "tool_choice") == "none");
 }
 
 static void test_no_tools_array_implies_no_tool_choice_field() {
   auto p = defaultProvider();
-  Json::Value noTools; // null
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), noTools,
-                                          Json::Value{}, /*sendToolChoice=*/true);
+  rapidjson::Value noTools;  // null
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), noTools,
+                                          rapidjson::Value{}, /*sendToolChoice=*/true);
   // tools/tool_choice are never emitted regardless of input shape.
   CHECK(!hasField(req, "tools"));
   CHECK(!hasField(req, "tool_choice"));
@@ -145,14 +163,14 @@ static void test_no_tools_array_implies_no_tool_choice_field() {
 
 static void test_native_tools_ships_tools_and_drops_envelope() {
   auto p = defaultProvider();
-  p.sendNativeTools = true;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+  p.toolCallMode = nexus::ToolCallMode::native;
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/true);
   // Industry-standard native path: the server structures tool_calls.
   CHECK(hasField(req, "tools"));
-  CHECK(req["tools"].size() == 1);
-  CHECK(req["tool_choice"].asString() == "auto");
+  CHECK(req["tools"].Size() == 1);
+  CHECK(nexus::getString(req, "tool_choice") == "auto");
   // THE no-envelope rule: response_format is the manual-mode contract —
   // shipping it alongside native tools would force the model's prose
   // reply back through the JSON envelope the native path just removed.
@@ -161,48 +179,48 @@ static void test_native_tools_ships_tools_and_drops_envelope() {
 
 static void test_native_tools_sendToolChoice_none() {
   auto p = defaultProvider();
-  p.sendNativeTools = true;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+  p.toolCallMode = nexus::ToolCallMode::native;
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/false);
-  CHECK(req["tool_choice"].asString() == "none");
+  CHECK(nexus::getString(req, "tool_choice") == "none");
 }
 
-static void test_native_without_tools_array_keeps_envelope() {
+static void test_native_without_tools_array_drops_envelope() {
   auto p = defaultProvider();
-  p.sendNativeTools = true;
-  Json::Value noTools;  // no ToolManager / a summary call
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), noTools,
+  p.toolCallMode = nexus::ToolCallMode::native;
+  rapidjson::Value noTools;  // no ToolManager / a summary call
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), noTools,
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/true);
   CHECK(!hasField(req, "tools"));
   CHECK(!hasField(req, "tool_choice"));
-  // No tools shipped = NOT a native attempt: the manual envelope contract
-  // governs the reply (structured summaries etc. rely on it).
-  CHECK(hasField(req, "response_format"));
+  // The mode decides the carrier, not the presence of tools: a native-mode
+  // request NEVER ships response_format (the reply is prose/native calls).
+  CHECK(!hasField(req, "response_format"));
 }
 
 static void test_send_top_k_false_suppresses_top_k() {
   auto p = defaultProvider();
   p.sendTopK = false;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(!hasField(req, "top_k"));
 }
 
 static void test_send_repetition_penalty_false_suppresses_field() {
   auto p = defaultProvider();
   p.sendRepetitionPenalty = false;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(!hasField(req, "repetition_penalty"));
 }
 
 static void test_send_presence_penalty_false_suppresses_field() {
   auto p = defaultProvider();
   p.sendPresencePenalty = false;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(!hasField(req, "presence_penalty"));
 }
 
@@ -214,8 +232,8 @@ static void test_send_frequency_penalty_false_suppresses_field() {
   auto p = defaultProvider();
   p.sendFrequencyPenalty = false;
   p.frequencyPenalty = 0.5f;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(!hasField(req, "frequency_penalty"));
 }
 
@@ -223,11 +241,11 @@ static void test_frequency_penalty_value_propagates() {
   auto p = defaultProvider();
   p.sendFrequencyPenalty = true;  // DEFAULT OFF — opt in for the value pin
   p.frequencyPenalty = 0.75f;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(hasField(req, "frequency_penalty"));
-  // jsoncpp stores 0.75f with enough precision for asFloat round-trip.
-  CHECK_EQ(req["frequency_penalty"].asFloat(), 0.75f);
+  // The knob is a double on the wire; the read-back round-trips exactly.
+  CHECK_EQ(req["frequency_penalty"].GetDouble(), 0.75);
 }
 
 // seed is OpenAI-standard and GLM-5.2 supports it; some OpenAI-compatible
@@ -237,36 +255,36 @@ static void test_send_seed_true_with_seed_set_emits_field() {
   auto p = defaultProvider();
   p.sendSeed = true;
   p.seed = 42;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(hasField(req, "seed"));
-  CHECK_EQ(req["seed"].asInt(), 42);
+  CHECK_EQ(req["seed"].GetInt(), 42);
 }
 
 static void test_send_seed_true_but_seed_neg1_suppresses_field() {
   auto p = defaultProvider();
   p.sendSeed = true;
   p.seed = -1; // conventional "let server pick" sentinel
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(!hasField(req, "seed"));
 }
 
 static void test_max_tokens_param_completion_tokens() {
   auto p = defaultProvider();
   p.maxTokensParam = "max_completion_tokens";
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(!hasField(req, "max_tokens"));
   CHECK(hasField(req, "max_completion_tokens"));
-  CHECK_EQ(req["max_completion_tokens"].asInt(), 8192);
+  CHECK_EQ(req["max_completion_tokens"].GetInt(), 8192);
 }
 
 static void test_max_tokens_param_output_tokens() {
   auto p = defaultProvider();
   p.maxTokensParam = "max_output_tokens";
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(!hasField(req, "max_tokens"));
   CHECK(!hasField(req, "max_completion_tokens"));
   CHECK(hasField(req, "max_output_tokens"));
@@ -275,60 +293,59 @@ static void test_max_tokens_param_output_tokens() {
 static void test_empty_max_tokens_param_falls_back_to_max_tokens() {
   auto p = defaultProvider();
   p.maxTokensParam = ""; // degenerate but defensive
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(hasField(req, "max_tokens"));
 }
 
 static void test_send_response_format_false_suppresses_field_even_when_provided() {
-  auto p = defaultProvider();
+  auto p = schemaProvider();
   p.sendResponseFormat = false;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/false);
   CHECK(!hasField(req, "response_format"));
 }
 
 static void test_send_response_format_true_with_null_input_suppresses_field() {
-  auto p = defaultProvider();
+  auto p = schemaProvider();
   p.sendResponseFormat = true;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   CHECK(!hasField(req, "response_format"));
 }
 
-// Manual tool-call design: response_format is ALWAYS shipped when configured
-// and non-null, even when a non-empty `tools` array is passed in. The strict
-// envelope {messages, tool_calls} has room for both channels, so there is no
-// longer a need to suppress response_format on tool-capable turns.
+// The SCHEMA carrier ships response_format AND the tools catalog: the model
+// writes the same native assistant message the server would have structured,
+// so it needs the same catalog the native carrier sends.
 static void test_response_format_ships_when_tools_present() {
-  auto p = defaultProvider();
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+  auto p = schemaProvider();
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/true);
-  // tools/tool_choice never emit, response_format always ships.
-  CHECK(!hasField(req, "tools"));
-  CHECK(!hasField(req, "tool_choice"));
+  // Both channels ship: the catalog AND the reply schema.
+  CHECK(hasField(req, "tools"));
+  CHECK(nexus::getString(req, "tool_choice") == "auto");
   CHECK(hasField(req, "response_format"));
 }
 
-// Same rule with sendToolChoice=false: the parameter is ignored entirely,
-// response_format still ships.
+// Same carrier with sendToolChoice=false: tool_choice "none", the schema
+// still ships.
 static void test_response_format_ships_when_tools_present_choice_none() {
-  auto p = defaultProvider();
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+  auto p = schemaProvider();
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/false);
-  CHECK(!hasField(req, "tools"));
-  CHECK(!hasField(req, "tool_choice"));
+  CHECK(hasField(req, "tools"));
+  CHECK(nexus::getString(req, "tool_choice") == "none");
   CHECK(hasField(req, "response_format"));
 }
 
 // Plain-chat turn (no tools): response_format ships when configured. This is
-// the follow-up / nudge contract under the manual tool-call design.
+// the follow-up / nudge contract under the schema carrier.
 static void test_response_format_ships_when_no_tools_and_schema_active() {
-  auto p = defaultProvider();
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
+  auto p = schemaProvider();
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/false);
   CHECK(!hasField(req, "tools"));
@@ -336,12 +353,51 @@ static void test_response_format_ships_when_no_tools_and_schema_active() {
   CHECK(hasField(req, "response_format"));
 }
 
-// Empty `tools` array behaves the same as null tools or non-empty tools —
-// tools/tool_choice are never emitted regardless of input.
+// An empty `tools` array ships no catalog, but the reply schema still ships:
+// it describes the reply shape whether or not tools exist.
 static void test_response_format_ships_when_tools_array_is_empty() {
-  auto p = defaultProvider();
-  Json::Value emptyTools(Json::arrayValue);
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), emptyTools,
+  auto p = schemaProvider();
+  rapidjson::Value emptyTools(rapidjson::kArrayType);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), emptyTools,
+                                          sampleResponseFormat(),
+                                          /*sendToolChoice=*/true);
+  CHECK(!hasField(req, "tools"));
+  CHECK(!hasField(req, "tool_choice"));
+  CHECK(hasField(req, "response_format"));
+}
+
+// The schema carrier's response_format IS the native assistant-message
+// schema (assistant_reply.h) — the builder passes it through untouched.
+static void test_schema_mode_response_format_is_native_message_schema() {
+  auto p = schemaProvider();
+  rapidjson::Document rf;
+  rf.SetObject();
+  auto& a = rf.GetAllocator();
+  rf.AddMember("type", nexus::makeString("json_schema", a), a);
+  rapidjson::Value js(rapidjson::kObjectType);
+  js.AddMember("name", nexus::makeString("default", a), a);
+  rapidjson::Value sch;
+  sch.CopyFrom(nexus::assistantMessageSchema(), a);
+  js.AddMember("schema", sch, a);
+  rf.AddMember("json_schema", js, a);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+                                          rf, /*sendToolChoice=*/true);
+  CHECK(hasField(req, "response_format"));
+  const auto& got = req["response_format"]["json_schema"]["schema"];
+  CHECK(nexus::serializeJson(got) ==
+        nexus::serializeJson(nexus::assistantMessageSchema()));
+  CHECK(got["properties"].HasMember("content"));
+  CHECK(got["properties"].HasMember("tool_calls"));
+  // The old private envelope is GONE from the reply schema.
+  CHECK(!got["properties"].HasMember("messages"));
+}
+
+// send_tools=false in SCHEMA mode: no catalog, but the reply schema still
+// ships (it describes the reply shape, not the tools).
+static void test_send_tools_false_schema_mode_keeps_response_format() {
+  auto p = schemaProvider();
+  p.sendTools = false;
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                           sampleResponseFormat(),
                                           /*sendToolChoice=*/true);
   CHECK(!hasField(req, "tools"));
@@ -352,9 +408,9 @@ static void test_response_format_ships_when_tools_array_is_empty() {
 static void test_provider_model_propagates() {
   auto p = defaultProvider();
   p.model = "nim-llama-3-70b";
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
-  CHECK_EQ(req["model"].asString(), std::string("nim-llama-3-70b"));
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
+  CHECK_EQ(req["model"].GetString(), std::string("nim-llama-3-70b"));
 }
 
 // `stream` ships true only when BOTH the call-site asks (stream param) and
@@ -364,32 +420,32 @@ static void test_provider_model_propagates() {
 static void test_stream_follows_param_and_provider_gate() {
   auto p = defaultProvider();
   // wire-time default: no streaming requested -> false even though provider allows it
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                            Json::Value{}, /*sendToolChoice=*/false,
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                            rapidjson::Value{}, /*sendToolChoice=*/false,
                                             /*stream=*/false);
-  CHECK_EQ(req["stream"].asBool(), false);
-  CHECK(!req.isMember("stream_options"));
+  CHECK_EQ(req["stream"].GetBool(), false);
+  CHECK(!req.HasMember("stream_options"));
   // request it: gate allows (default true) -> true
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                Json::Value{}, /*sendToolChoice=*/false,
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, /*sendToolChoice=*/false,
                                 /*stream=*/true);
-  CHECK_EQ(req["stream"].asBool(), true);
-  CHECK(req["stream_options"]["include_usage"].asBool());
+  CHECK_EQ(req["stream"].GetBool(), true);
+  CHECK(req["stream_options"]["include_usage"].GetBool());
   // provider gate closed -> never streams even when requested
   p.sendStream = false;
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                Json::Value{}, /*sendToolChoice=*/false,
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, /*sendToolChoice=*/false,
                                 /*stream=*/true);
-  CHECK_EQ(req["stream"].asBool(), false);
-  CHECK(!req.isMember("stream_options"));
+  CHECK_EQ(req["stream"].GetBool(), false);
+  CHECK(!req.HasMember("stream_options"));
 }
 
-// Native tools: off by default (tools/tool_choice never ship); on -> they
-// ship WITHOUT response_format when a tools array is present (the
-// industry-standard path; the envelope is the manual-mode contract).
-static void test_native_tools_off_by_default_suppresses_fields() {
+// send_tools=false is the escape hatch for a provider that 400s on the
+// catalog: no tools, no tool_choice — in EITHER mode.
+static void test_send_tools_false_suppresses_fields() {
   auto p = defaultProvider();
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+  p.sendTools = false;
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                             sampleResponseFormat(),
                                             /*sendToolChoice=*/true);
   CHECK(!hasField(req, "tools"));
@@ -398,14 +454,14 @@ static void test_native_tools_off_by_default_suppresses_fields() {
 
 static void test_native_tools_on_emits_tools_and_auto_choice() {
   auto p = defaultProvider();
-  p.sendNativeTools = true;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+  p.toolCallMode = nexus::ToolCallMode::native;
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                             sampleResponseFormat(),
                                             /*sendToolChoice=*/true);
   CHECK(hasField(req, "tools"));
-  CHECK_EQ(req["tools"].size(), 1u);
-  CHECK_EQ(req["tools"][0]["type"].asString(), std::string("function"));
-  CHECK_EQ(req["tool_choice"].asString(), std::string("auto"));
+  CHECK_EQ(req["tools"].Size(), 1u);
+  CHECK_EQ(req["tools"][0]["type"].GetString(), std::string("function"));
+  CHECK_EQ(req["tool_choice"].GetString(), std::string("auto"));
   // The envelope is DROPPED under native tools (superseded by
   // test_native_tools_ships_tools_and_drops_envelope — 2026-10-16 ruling:
   // no model-specific envelope machinery; prose is the final reply).
@@ -414,18 +470,18 @@ static void test_native_tools_on_emits_tools_and_auto_choice() {
 
 static void test_native_tools_choice_false_means_none() {
   auto p = defaultProvider();
-  p.sendNativeTools = true;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
+  p.toolCallMode = nexus::ToolCallMode::native;
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), sampleTools(),
                                             sampleResponseFormat(),
                                             /*sendToolChoice=*/false);
-  CHECK_EQ(req["tool_choice"].asString(), std::string("none"));
+  CHECK_EQ(req["tool_choice"].GetString(), std::string("none"));
 }
 
 static void test_native_tools_empty_tools_array_emits_nothing() {
   auto p = defaultProvider();
-  p.sendNativeTools = true;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(),
-                                            Json::Value(Json::arrayValue),
+  p.toolCallMode = nexus::ToolCallMode::native;
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(),
+                                            rapidjson::Value(rapidjson::kArrayType),
                                             sampleResponseFormat(),
                                             /*sendToolChoice=*/true);
   CHECK(!hasField(req, "tools"));
@@ -436,12 +492,12 @@ static void test_native_tools_empty_tools_array_emits_nothing() {
 // widened to double on serialization produced decimal artifacts like
 // top_p=0.949999988079071, which the upstream rejected with HTTP 400
 // "Provider returned error". Knobs are double now AND the wire serializer
-// pins 6 significant digits (jsoncpp's default 17 would render even a clean
-// double 0.95 as "0.94999999999999996"). Assert on the exact wire string via
-// serializeRequestBody — the artifact only appears at write time.
+// emits the shortest round-trip form (a 17-digit writer would render even a
+// clean double 0.95 as "0.94999999999999996"). Assert on the exact wire
+// string via serializeRequestBody — the artifact only appears at write time.
 static void test_knob_serialization_has_no_float_artifacts() {
   auto p = defaultProvider();
-  p.temperature = 1.0;
+  p.temperature = 0.95;
   p.topP = 0.95;
   p.frequencyPenalty = 1.0;
   p.repetitionPenalty = 0.8;
@@ -450,9 +506,10 @@ static void test_knob_serialization_has_no_float_artifacts() {
   // serialization pin still verifies precision — opt in for the test.
   p.sendFrequencyPenalty = true;
   p.sendRepetitionPenalty = true;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
   std::string wire = nexus::serializeRequestBody(req);
+  CHECK(wire.find("\"temperature\":0.95") != std::string::npos);
   CHECK(wire.find("\"top_p\":0.95") != std::string::npos);
   CHECK(wire.find("\"repetition_penalty\":0.8") != std::string::npos);
   CHECK(wire.find("0.94999") == std::string::npos);
@@ -465,23 +522,23 @@ static void test_knob_serialization_has_no_float_artifacts() {
 // default, and flip to false when disable_thinking is set.
 static void test_disable_thinking_ships_chat_template_kwargs() {
   auto p = defaultProvider();
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
-  CHECK(req.isMember("chat_template_kwargs"));  // default ON
-  CHECK_EQ(req["chat_template_kwargs"]["enable_thinking"].asBool(), true);
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
+  CHECK(req.HasMember("chat_template_kwargs"));  // default ON
+  CHECK_EQ(req["chat_template_kwargs"]["enable_thinking"].GetBool(), true);
 
   p.disableThinking = true;
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                              Json::Value{}, /*sendToolChoice=*/false);
-  CHECK(req.isMember("chat_template_kwargs"));
-  CHECK(req["chat_template_kwargs"].isObject());
-  CHECK_EQ(req["chat_template_kwargs"]["enable_thinking"].asBool(), false);
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                              rapidjson::Value{}, /*sendToolChoice=*/false);
+  CHECK(req.HasMember("chat_template_kwargs"));
+  CHECK(req["chat_template_kwargs"].IsObject());
+  CHECK_EQ(req["chat_template_kwargs"]["enable_thinking"].GetBool(), false);
 
   p.disableThinking = false;
   p.enableThinking = false;
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                              Json::Value{}, /*sendToolChoice=*/false);
-  CHECK(!req.isMember("chat_template_kwargs"));  // both off -> absent
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                              rapidjson::Value{}, /*sendToolChoice=*/false);
+  CHECK(!req.HasMember("chat_template_kwargs"));  // both off -> absent
 }
 
 // Reasoning knobs: reasoning_effort ships when set (free-form string). The
@@ -492,15 +549,15 @@ static void test_disable_thinking_ships_chat_template_kwargs() {
 static void test_reasoning_knobs() {
   auto p = defaultProvider();
   pid_t orig = 0; (void)orig;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                          Json::Value{}, /*sendToolChoice=*/false);
-  CHECK(!req.isMember("reasoning_effort"));
-  CHECK(!req.isMember("reasoning_budget"));
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                          rapidjson::Value{}, /*sendToolChoice=*/false);
+  CHECK(!req.HasMember("reasoning_effort"));
+  CHECK(!req.HasMember("reasoning_budget"));
 
   p.reasoningEffort = "high";
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                Json::Value{}, false);
-  CHECK(req["reasoning_effort"].asString() == "high");
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, false);
+  CHECK(nexus::getString(req, "reasoning_effort") == "high");
 
   // Budget with NO param: value alone must NOT emit any field. Clear the
   // thinking flags first — enableThinking defaults true and would create
@@ -509,32 +566,32 @@ static void test_reasoning_knobs() {
   p.enableThinking = false;
   p.disableThinking = false;
   p.reasoningBudgetTokens = 16384;
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                Json::Value{}, false);
-  CHECK(!req.isMember("reasoning_budget"));
-  CHECK(!req.isMember("chat_template_kwargs"));
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, false);
+  CHECK(!req.HasMember("reasoning_budget"));
+  CHECK(!req.HasMember("chat_template_kwargs"));
 
   // Value + param but GATE OFF (default): models without budget support
   // must not see the field AT ALL (glm-5.3 400s on it, verified live).
   p.reasoningBudgetParam = "reasoning_budget";
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                Json::Value{}, false);
-  CHECK(!req.isMember("reasoning_budget"));
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, false);
+  CHECK(!req.HasMember("reasoning_budget"));
 
   // Flat path: bare name ships top-level (gate on).
   p.sendReasoningBudget = true;
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                Json::Value{}, false);
-  CHECK(req["reasoning_budget"].asInt64() == 16384);
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, false);
+  CHECK(req["reasoning_budget"].GetInt64() == 16384);
 
   // Dotted path: nests without clobbering enable_thinking (which may have
   // created the parent first — the GLM case: budget + thinking on).
   p.reasoningBudgetParam = "chat_template_kwargs.thinking_budget";
   p.enableThinking = true;
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                Json::Value{}, false);
-  CHECK(req["chat_template_kwargs"]["thinking_budget"].asInt64() == 16384);
-  CHECK(req["chat_template_kwargs"]["enable_thinking"].asBool() == true);
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, false);
+  CHECK(req["chat_template_kwargs"]["thinking_budget"].GetInt64() == 16384);
+  CHECK(req["chat_template_kwargs"]["enable_thinking"].GetBool() == true);
 }
 
 // clearThinking (GLM-5.x model card: "In the chat template clear_thinking
@@ -547,35 +604,35 @@ static void test_clear_thinking() {
   // flag set, nothing ships unless the provider opts in.
   auto p = defaultProvider();
   p.clearThinking = true;
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                            Json::Value{}, false);
-  CHECK(!req.isMember("chat_template_kwargs") ||
-        !req["chat_template_kwargs"].isMember("clear_thinking"));
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                            rapidjson::Value{}, false);
+  CHECK(!req.HasMember("chat_template_kwargs") ||
+        !req["chat_template_kwargs"].HasMember("clear_thinking"));
 
   // The gate ON + the value ON: the kwarg ships, and it does not clobber
   // the sibling enable_thinking.
   auto q = defaultProvider();
   q.clearThinking = true;
   q.sendClearThinking = true;
-  req = nexus::buildRequestBody(q, sampleMessages(), Json::Value{},
-                                Json::Value{}, false);
-  CHECK(req["chat_template_kwargs"]["clear_thinking"].asBool() == true);
-  CHECK(req["chat_template_kwargs"].isMember("enable_thinking"));
+  req = nexus::buildRequestBody(q, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, false);
+  CHECK(req["chat_template_kwargs"]["clear_thinking"].GetBool() == true);
+  CHECK(req["chat_template_kwargs"].HasMember("enable_thinking"));
 
   // Default off: the GLM template default (false) applies server-side.
   auto r = defaultProvider();
-  req = nexus::buildRequestBody(r, sampleMessages(), Json::Value{},
-                                Json::Value{}, false);
-  CHECK(!req.isMember("chat_template_kwargs") ||
-        !req["chat_template_kwargs"].isMember("clear_thinking"));
+  req = nexus::buildRequestBody(r, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, false);
+  CHECK(!req.HasMember("chat_template_kwargs") ||
+        !req["chat_template_kwargs"].HasMember("clear_thinking"));
 
   // Gate OFF (per-provider escape hatch): value set but nothing ships.
   r.clearThinking = true;
   r.sendClearThinking = false;
-  req = nexus::buildRequestBody(r, sampleMessages(), Json::Value{},
-                                Json::Value{}, false);
-  CHECK(!req.isMember("chat_template_kwargs") ||
-        !req["chat_template_kwargs"].isMember("clear_thinking"));
+  req = nexus::buildRequestBody(r, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, false);
+  CHECK(!req.HasMember("chat_template_kwargs") ||
+        !req["chat_template_kwargs"].HasMember("clear_thinking"));
 }
 
 // The output-budget clamp (2026-10-30): max_tokens is the OUTPUT budget and
@@ -597,6 +654,81 @@ static void test_output_budget_clamp() {
   CHECK_EQ(nexus::clampOutputBudget(0, 262144, 100), 0);
 }
 
+// THE PROMPT ESTIMATE (2026-12-11): the clamp's prompt occupancy must be
+// the request's REAL wire occupancy. The old estimate summed only the
+// message `content` strings (+ the tools array), so it missed every
+// assistant message's tool_calls arguments — the measured gap was 13% of
+// the whole prompt (estimate 113,105 vs the provider's 127,756 for the same
+// request), which is SIX TIMES the clamp's 2048-token margin. The clamp
+// therefore granted an output budget ~12,500 tokens larger than the window
+// allowed, and NIM rejects that with HTTP 400 "context_length".
+static void test_wire_prompt_estimate() {
+  // A transcript whose assistant messages carry tool_calls with big
+  // arguments — the shape that hid from the content-only estimate.
+  rapidjson::Document msgs;
+  msgs.SetArray();
+  auto& a = msgs.GetAllocator();
+  {
+    rapidjson::Value m(rapidjson::kObjectType);
+    m.AddMember("role", nexus::makeString("system", a), a);
+    m.AddMember("content", nexus::makeString("you are a coding agent", a), a);
+    msgs.PushBack(m, a);
+  }
+  {
+    rapidjson::Value m(rapidjson::kObjectType);
+    m.AddMember("role", nexus::makeString("user", a), a);
+    m.AddMember("content", nexus::makeString("run the tests", a), a);
+    msgs.PushBack(m, a);
+  }
+  {
+    rapidjson::Value m(rapidjson::kObjectType);
+    m.AddMember("role", nexus::makeString("assistant", a), a);
+    m.AddMember("content", nexus::makeString("", a), a);
+    rapidjson::Value calls(rapidjson::kArrayType);
+    rapidjson::Value call(rapidjson::kObjectType);
+    call.AddMember("id", nexus::makeString("call-1", a), a);
+    call.AddMember("type", nexus::makeString("function", a), a);
+    rapidjson::Value fn(rapidjson::kObjectType);
+    fn.AddMember("name", nexus::makeString("shell", a), a);
+    // 40 KB of arguments: the payload the content-only estimate never saw.
+    fn.AddMember("arguments",
+                 nexus::makeString(std::string(40000, 'x'), a), a);
+    call.AddMember("function", fn, a);
+    calls.PushBack(call, a);
+    m.AddMember("tool_calls", calls, a);
+    msgs.PushBack(m, a);
+  }
+  nexus::Provider p = defaultProvider();
+  rapidjson::Document req = nexus::buildRequestBody(
+      p, msgs, sampleTools(), rapidjson::Value{}, true);
+  const std::string body = nexus::serializeRequestBody(req);
+
+  // The estimate is the wire occupancy.
+  const int wire = nexus::estimateWirePromptTokens(body);
+  CHECK_EQ(wire, static_cast<int>(body.size() / 4));
+
+  // The OLD estimate: the message contents only.
+  int contentOnly = 0;
+  for (const auto& m : msgs.GetArray()) {
+    if (m.IsObject() && m.HasMember("content") && m["content"].IsString())
+      contentOnly += static_cast<int>(std::string(m["content"].GetString()).size() / 4);
+  }
+  // The gap is the tool_calls arguments — and it is FAR larger than the
+  // clamp's margin, which is why the content-only estimate was not safe.
+  CHECK(wire > contentOnly + 2000);
+  CHECK(wire - contentOnly > 2000);
+
+  // The clamp that follows from the wire estimate leaves the whole request
+  // (prompt + output + margin) inside the window.
+  const int window = 262144;
+  const int budget = nexus::clampOutputBudget(262144, window, wire);
+  CHECK(static_cast<long long>(wire) + budget + 2048 <= window);
+  // The content-only estimate would have granted MORE than the window
+  // allows — the defect this estimate closes.
+  const int budgetOld = nexus::clampOutputBudget(262144, window, contentOnly);
+  CHECK(budgetOld > budget);
+}
+
 // THINKING OFF ⇒ NO REASONING KNOBS (2026-11-18 — the live distiller).
 // A provider with `disable_thinking: true` must NOT ship `reasoning_effort`
 // NOR a reasoning budget: the two contradict each other ("reason as hard as
@@ -615,18 +747,18 @@ static void test_disable_thinking_suppresses_reasoning_knobs() {
   p.sendReasoningBudget = true;
   p.reasoningBudgetTokens = 16384;
   p.reasoningBudgetParam = "reasoning_budget";
-  Json::Value req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                            Json::Value{}, /*sendToolChoice=*/false);
-  CHECK(req.isMember("chat_template_kwargs"));
-  CHECK_EQ(req["chat_template_kwargs"]["enable_thinking"].asBool(), false);
-  CHECK(!req.isMember("reasoning_effort"));
-  CHECK(!req.isMember("reasoning_budget"));
+  rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                            rapidjson::Value{}, /*sendToolChoice=*/false);
+  CHECK(req.HasMember("chat_template_kwargs"));
+  CHECK_EQ(req["chat_template_kwargs"]["enable_thinking"].GetBool(), false);
+  CHECK(!req.HasMember("reasoning_effort"));
+  CHECK(!req.HasMember("reasoning_budget"));
   // The DOTTED budget path must not leak either (it nests under
   // chat_template_kwargs — the same object enable_thinking created).
   p.reasoningBudgetParam = "chat_template_kwargs.thinking_budget";
-  req = nexus::buildRequestBody(p, sampleMessages(), Json::Value{},
-                                Json::Value{}, /*sendToolChoice=*/false);
-  CHECK(!req["chat_template_kwargs"].isMember("thinking_budget"));
+  req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, /*sendToolChoice=*/false);
+  CHECK(!req["chat_template_kwargs"].HasMember("thinking_budget"));
   // REGRESSION GUARD: thinking ON keeps the knobs exactly as before — the
   // suppression is scoped to the thinking-off provider, not a global change.
   auto q = defaultProvider();
@@ -634,19 +766,19 @@ static void test_disable_thinking_suppresses_reasoning_knobs() {
   q.sendReasoningBudget = true;
   q.reasoningBudgetTokens = 16384;
   q.reasoningBudgetParam = "reasoning_budget";
-  req = nexus::buildRequestBody(q, sampleMessages(), Json::Value{},
-                                Json::Value{}, /*sendToolChoice=*/false);
-  CHECK_EQ(req["reasoning_effort"].asString(), std::string("max"));
-  CHECK_EQ(req["reasoning_budget"].asInt64(), 16384);
+  req = nexus::buildRequestBody(q, sampleMessages(), rapidjson::Value{},
+                                rapidjson::Value{}, /*sendToolChoice=*/false);
+  CHECK_EQ(req["reasoning_effort"].GetString(), std::string("max"));
+  CHECK_EQ(req["reasoning_budget"].GetInt64(), 16384);
 }
 
 int main() {
   test_default_provider_emits_all_fields();
-  test_send_tool_choice_ignored_no_field_emitted();
+  test_send_tool_choice_false_emits_none();
   test_no_tools_array_implies_no_tool_choice_field();
   test_native_tools_ships_tools_and_drops_envelope();
   test_native_tools_sendToolChoice_none();
-  test_native_without_tools_array_keeps_envelope();
+  test_native_without_tools_array_drops_envelope();
   test_send_top_k_false_suppresses_top_k();
   test_send_repetition_penalty_false_suppresses_field();
   test_send_presence_penalty_false_suppresses_field();
@@ -663,9 +795,11 @@ int main() {
   test_response_format_ships_when_tools_present_choice_none();
   test_response_format_ships_when_no_tools_and_schema_active();
   test_response_format_ships_when_tools_array_is_empty();
+  test_schema_mode_response_format_is_native_message_schema();
+  test_send_tools_false_schema_mode_keeps_response_format();
   test_provider_model_propagates();
   test_stream_follows_param_and_provider_gate();
-  test_native_tools_off_by_default_suppresses_fields();
+  test_send_tools_false_suppresses_fields();
   test_native_tools_on_emits_tools_and_auto_choice();
   test_native_tools_choice_false_means_none();
   test_native_tools_empty_tools_array_emits_nothing();
@@ -674,6 +808,7 @@ int main() {
   test_reasoning_knobs();
   test_clear_thinking();
   test_output_budget_clamp();
+  test_wire_prompt_estimate();
   test_disable_thinking_suppresses_reasoning_knobs();
 
   if (g_failures == 0) {

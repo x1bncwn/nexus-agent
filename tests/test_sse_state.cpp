@@ -10,7 +10,7 @@
  */
 #include "core/sse_state.h"
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include <cstdio>
 #include <functional>
@@ -98,14 +98,15 @@ void test_fold_tool_calls_reassemble() {
   e.content = "{}";
   nexus::foldSseEvent(s, e);
 
-  CHECK(s.toolCalls.isArray());
-  CHECK(s.toolCalls.size() == 2);
-  CHECK(s.toolCalls[0]["id"].asString() == "call_1");
-  CHECK(s.toolCalls[0]["function"]["name"].asString() == "shell");
-  CHECK(s.toolCalls[0]["function"]["arguments"].asString() == "{\"cmd\":\"ls\"}");
-  CHECK(s.toolCalls[1]["id"].asString() == "call_2");
-  CHECK(s.toolCalls[1]["function"]["name"].asString() == "read_file");
-  CHECK(s.toolCalls[1]["function"]["arguments"].asString() == "{}");
+  CHECK(s.toolCalls.IsArray());
+  CHECK(s.toolCalls.Size() == 2);
+  CHECK(nexus::getString(s.toolCalls[0], "id") == "call_1");
+  CHECK(nexus::getString(s.toolCalls[0]["function"], "name") == "shell");
+  CHECK(nexus::getString(s.toolCalls[0]["function"], "arguments") ==
+        "{\"cmd\":\"ls\"}");
+  CHECK(nexus::getString(s.toolCalls[1], "id") == "call_2");
+  CHECK(nexus::getString(s.toolCalls[1]["function"], "name") == "read_file");
+  CHECK(nexus::getString(s.toolCalls[1]["function"], "arguments") == "{}");
 }
 
 /// The terminal frame carries the finish reason and the usage.
@@ -114,11 +115,13 @@ void test_fold_done() {
   nexus::SseEvent e;
   e.kind = nexus::SseEvent::Kind::done;
   e.finishReason = "length";
-  e.usage["total_tokens"] = 42;
+  e.usage.SetObject();
+  e.usage.AddMember("total_tokens", nexus::makeInt(42),
+                    e.usage.GetAllocator());
   nexus::foldSseEvent(s, e);
   CHECK(s.gotDone);
   CHECK(s.finishReason == "length");
-  CHECK(s.usage["total_tokens"].asInt() == 42);
+  CHECK(s.usage["total_tokens"].GetInt() == 42);
 }
 
 /// A hard error marks the attempt unusable.
@@ -135,19 +138,20 @@ void test_synthesize_body() {
   nexus::SseState s;
   s.content = "the answer";
   s.finishReason = "stop";
-  s.usage["total_tokens"] = 7;
+  s.usage.SetObject();
+  s.usage.AddMember("total_tokens", nexus::makeInt(7),
+                    s.usage.GetAllocator());
 
   const std::string body = nexus::synthesizeNonStreamingBody(s);
-  Json::Value v;
-  std::istringstream is(body);
-  std::string errs;
-  CHECK(Json::parseFromStream(Json::CharReaderBuilder(), is, &v, &errs));
-  CHECK(v["choices"].isArray());
-  CHECK(v["choices"].size() == 1);
-  CHECK(v["choices"][0]["message"]["role"].asString() == "assistant");
-  CHECK(v["choices"][0]["message"]["content"].asString() == "the answer");
-  CHECK(v["choices"][0]["finish_reason"].asString() == "stop");
-  CHECK(v["usage"]["total_tokens"].asInt() == 7);
+  rapidjson::Document v;
+  CHECK(nexus::parseJson(body, v));
+  CHECK(v["choices"].IsArray());
+  CHECK(v["choices"].Size() == 1);
+  CHECK(nexus::getString(v["choices"][0]["message"], "role") == "assistant");
+  CHECK(nexus::getString(v["choices"][0]["message"], "content") ==
+        "the answer");
+  CHECK(nexus::getString(v["choices"][0], "finish_reason") == "stop");
+  CHECK(v["usage"]["total_tokens"].GetInt() == 7);
 }
 
 /// The finalizer flushes the adapter's trailing partial frame — a server

@@ -27,7 +27,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -38,7 +38,11 @@ extern char** environ;
 
 namespace {
 
-std::shared_ptr<nexus::JobRegistry> g_jobs;
+// The injected job registry — published/consumed through the atomic
+// helpers (the plugin-global race; tool_abi.h). The PluginOwner type has
+// NO operator->, so a call straight through the injected owner does not
+// compile (the trap is a compile error, not a runtime race).
+nexus::PluginOwner<nexus::JobRegistry> g_jobs;
 
 using namespace nexus;  // schema helpers + policy types
 std::string joinVisibleDelta(const std::vector<nexus::JobChunk>& chunks,
@@ -60,25 +64,31 @@ std::string jobStatusLine(const nexus::JobView& v) {
 
 class JobKillTool {
  public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("job_id") || !args["job_id"].isString())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("job_id") ||
+        !args["job_id"].IsString())
       return "Error: job_id parameter required";
-    if (!g_jobs) return "Error: job registry unavailable";
+    // THE ACQUIRED COPY (the plugin-ABI race, 2026-12-08): the host
+    // re-publishes the registry on the UI thread while this call runs on
+    // the worker. A method call straight through the global holds NO
+    // reference — the registry could be freed under the call. The
+    // acquired copy holds one.
+    auto jobs = g_jobs.acquire();
+    if (!jobs) return "Error: job registry unavailable";
     std::string err;
-    std::string reason = args.isMember("reason") && args["reason"].isString()
-                             ? args["reason"].asString() : std::string();
-    std::string res = g_jobs->killJob(g_jobs->ownerSession(),
-                                      args["job_id"].asString(), reason, err);
+    std::string reason = getString(args, "reason");
+    std::string res = jobs->killJob(jobs->ownerSession(),
+                                    getString(args, "job_id"), reason, err);
     if (res.empty()) return "Error: " + err;
     if (res == "already-finished") {
       nexus::JobRead rd;
-      if (g_jobs->readJob(g_jobs->ownerSession(), args["job_id"].asString(),
-                         rd, err))
+      if (jobs->readJob(jobs->ownerSession(), getString(args, "job_id"), rd,
+                        err))
         return "job " + rd.job.id + " had already finished " +
                jobStatusLine(rd.job);
-      return "job " + args["job_id"].asString() + " had already finished";
+      return "job " + getString(args, "job_id") + " had already finished";
     }
-    return "requested cancellation of job " + args["job_id"].asString();
+    return "requested cancellation of job " + getString(args, "job_id");
   }
 };
 
@@ -88,9 +98,9 @@ namespace {
 }  // namespace
 
 extern "C" void tool_set_job_registry(std::shared_ptr<nexus::JobRegistry> jobs) {
-  g_jobs = std::move(jobs);
+  g_jobs.publish(std::move(jobs));
 }
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return JobKillTool().execute(args);
 }

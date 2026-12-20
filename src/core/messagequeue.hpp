@@ -302,12 +302,31 @@ public:
       Tid tid(std::this_thread::get_id());
       MQ_LOG("spawned thread starting: " << tid.id);
 
-      // Fulfill the promise with our thread ID
-      idPromise->set_value(tid.id);
-
-      // Create mailbox for this thread
+      // Create mailbox for this thread — BEFORE the promise that releases
+      // the parent ✓.
+      //
+      // WHY THE ORDER MATTERS (the 2026-12-11 lost-wakeup race ✓): the
+      // parent returns from spawn() the moment the promise is fulfilled ✓,
+      // and it then sends to the child's mailbox ✓. If the mailbox does not
+      // exist yet ✓, `send()` finds no mailbox ✓ and **DROPS the message**
+      // ✓ (silently ✓ — it returns false ✓ and the caller usually ignores
+      // it ✓). The prompt never arrived ✓ → the worker waited forever ✓ →
+      // the turn never started ✓ ("requests=0, busy edges=0" ✓ — the
+      // steer_rearm flake ✓).
+      //
+      // The window was not theoretical: `create()` takes the queue's GLOBAL
+      // mutex ✓, so under contention (a parallel build ✓) the child could
+      // sit in that window for a long time ✓ — measured: **54% of the
+      // sends were dropped** ✓ in a 9,000-round stress run ✓.
+      //
+      // THE CONTRACT: after spawn() returns ✓, the child's mailbox EXISTS
+      // ✓ and a send() can never be lost ✓. The pin:
+      // `tests/test_steer_rearm.cpp` (the mailbox-admission contract ✓).
       this->create(tid, spawnerTid);
       MQ_LOG("spawned thread created mailbox, owner: " << spawnerTid.id);
+
+      // Fulfill the promise with our thread ID (the mailbox now exists ✓)
+      idPromise->set_value(tid.id);
 
       // Execute the user's function
       MQ_LOG("spawned thread executing user function");

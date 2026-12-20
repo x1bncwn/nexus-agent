@@ -9,7 +9,9 @@
 #include "tool_call_parse.h"
 #include "job_notice.h"
 #include "envelope_text.h"
-#include "llama_envelope.h"
+#include "core/history_message.h"
+#include "core/reply_parse.h"
+#include "core/tool_output.h"
 #include "response_schema.h"
 #include "sse_state.h"
 #include "length_cut.h"
@@ -30,6 +32,7 @@
 #include <atomic>
 #include <cctype>
 #include <curl/curl.h>
+#include <iterator>
 #include <list>
 #include <sstream>
 #include <fstream>
@@ -66,11 +69,23 @@ size_t SseWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
   // stretches.
   s->stall.touch(std::chrono::steady_clock::now());
   std::vector<nexus::SseEvent> events;
-  if (!s->adapter->feed(ptr, n, events)) {
-    s->hardFail = true;  // caller's post-flight check triggers the fallback
-    return 0;            // abort transfer
+  // THE WORKER'S HOT PATH (the probe's breakdown, 2026-12-03): the SSE
+  // PARSE (the adapter's frame split + JSON) and the FOLD (the state
+  // accumulation + the UI hand-off) are the two costs that scale with the
+  // STREAMED BYTES ✓ — the per-core-reactor question needs them separated
+  // from the request build, the reply parse, and the tool exec ✓.
+  // Zero-cost when the probe is off ✓ (cpu_probe::ScopeProbe ✓).
+  {
+    cpu_probe::ScopeProbe probeFeed("sse_feed");
+    if (!s->adapter->feed(ptr, n, events)) {
+      s->hardFail = true;  // caller's post-flight check triggers the fallback
+      return 0;            // abort transfer
+    }
   }
-  for (const auto& e : events) foldSseEvent(*s, e);
+  {
+    cpu_probe::ScopeProbe probeFold("sse_fold");
+    for (const auto& e : events) foldSseEvent(*s, e);
+  }
   return n;
 }
 
@@ -177,17 +192,22 @@ bool LlamaClient::loadSchema(const std::string& schemaPath) {
     Logger::log("Cannot open schema: " + schemaPath, Logger::ERROR, "llama_client");
     return false;
   }
-  Json::Value schema;
-  Json::CharReaderBuilder reader;
+  const std::string text((std::istreambuf_iterator<char>(file)),
+                         std::istreambuf_iterator<char>());
+  rapidjson::Document schema;
   std::string errs;
-  if (!Json::parseFromStream(reader, file, &schema, &errs)) {
-    Logger::log("JSON parse error: " + errs, Logger::ERROR, "llama_client");
+  if (!parseJson(text, schema, &errs) || !schema.IsObject()) {
+    Logger::log("JSON parse error: " +
+                    (errs.empty() ? std::string("root is not an object")
+                                  : errs),
+                Logger::ERROR, "llama_client");
     return false;
   }
-  std::string name = schema.get("name", "").asString();
+  const std::string name = getString(schema, "name");
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    schemas_[name] = schema;
+    // Document is move-only: CopyFrom is the deep copy into the map's slot.
+    schemas_[name].CopyFrom(schema, schemas_[name].GetAllocator());
   }
   Logger::log("Loaded schema: " + name, Logger::INFO, "llama_client");
   return true;
@@ -196,8 +216,7 @@ bool LlamaClient::loadSchema(const std::string& schemaPath) {
 void LlamaClient::applySchema(const std::string& schemaName) {
   // Snapshot the schema under the lock, then apply fields. We don't hold the
   // lock across setSystemPrompt (which takes it itself — non-recursive mutex).
-  Json::Value schema;
-  bool found = false;
+  rapidjson::Document schema;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = schemas_.find(schemaName);
@@ -205,17 +224,19 @@ void LlamaClient::applySchema(const std::string& schemaName) {
       Logger::log("Schema not found: " + schemaName, Logger::ERROR, "llama_client");
       return;
     }
-    schema = it->second;
-    found = true;
+    // Snapshot under the lock: the map's entry must not be read after the
+    // lock is released (a reload could replace it).
+    schema.CopyFrom(it->second, schema.GetAllocator());
   }
-  if (!found) return;
-  if (schema.isMember("system_prompt")) {
-    setSystemPrompt(schema["system_prompt"].asString());
+  if (schema.IsObject() && schema.HasMember("system_prompt") &&
+      schema["system_prompt"].IsString()) {
+    setSystemPrompt(getString(schema, "system_prompt"));
   }
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (schema.isMember("response_format")) {
-      responseFormat_ = schema["response_format"];
+    if (schema.IsObject() && schema.HasMember("response_format")) {
+      responseFormat_.CopyFrom(schema["response_format"],
+                               responseFormat_.GetAllocator());
     }
   }
   Logger::log("Applied schema: " + schemaName, Logger::INFO, "llama_client");
@@ -288,6 +309,11 @@ void LlamaClient::setSubagentDeadlineProvider(JobDeadlineHook hook) {
 void LlamaClient::setInfoSink(InfoSink sink) {
   std::lock_guard<std::mutex> lock(mutex_);
   infoSink_ = std::move(sink);
+}
+
+void LlamaClient::setCompactionSink(CompactionSink sink) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  compactionSink_ = std::move(sink);
 }
 
 void LlamaClient::setUsageSink(UsageSink sink) {
@@ -367,6 +393,11 @@ void LlamaClient::emitSteerEcho(bool notice, const std::string& label,
 LlamaClient::InfoSink LlamaClient::infoSinkSnapshot() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return infoSink_;
+}
+
+LlamaClient::CompactionSink LlamaClient::compactionSinkSnapshot() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return compactionSink_;
 }
 
 void LlamaClient::reloadTools() {
@@ -567,34 +598,37 @@ std::string nativeToolsNudge() {
 std::string boundedResultPreview(const std::string& result,
                                  std::size_t cap) {
   if (result.size() <= cap) return result;
-  Json::Value r;
-  std::istringstream is(result);
-  if (!Json::parseFromStream(Json::CharReaderBuilder(), is, &r, nullptr) ||
-      !r.isObject()) {
+  rapidjson::Document r;
+  if (!parseJson(result, r) || !r.IsObject()) {
     return result.substr(0, cap);
   }
   for (int guard = 0; guard < 8; ++guard) {
-    Json::StreamWriterBuilder wb;
-    wb["indentation"] = "";
-    std::string s = Json::writeString(wb, r);
+    std::string s = serializeJson(r);
     if (s.size() <= cap) return s;
-    std::string largest;
+    // The largest trimmable STRING member (top level only — the envelope's
+    // payload fields live there).
+    const char* largest = nullptr;
     std::size_t largestLen = 0;
-    for (const std::string& k : r.getMemberNames()) {
-      if (r[k].isString() && r[k].asString().size() > largestLen) {
-        largest = k;
-        largestLen = r[k].asString().size();
+    for (auto it = r.MemberBegin(); it != r.MemberEnd(); ++it) {
+      if (it->value.IsString() && it->value.GetStringLength() > largestLen) {
+        largest = it->name.GetString();
+        largestLen = it->value.GetStringLength();
       }
     }
     if (largestLen == 0) return s;  // nothing trimmable left
     const std::size_t over = s.size() - cap;
     const std::size_t keep =
         largestLen > over + 64 ? largestLen - over - 64 : 0;
-    r[largest] = r[largest].asString().substr(0, keep) + "…";
+    auto it = r.FindMember(largest);
+    const std::string trimmed =
+        std::string(it->value.GetString(), it->value.GetStringLength())
+            .substr(0, keep) +
+        "…";
+    it->value.SetString(trimmed.c_str(),
+                        static_cast<rapidjson::SizeType>(trimmed.size()),
+                        r.GetAllocator());
   }
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "";
-  return Json::writeString(wb, r);
+  return serializeJson(r);
 }
 }  // namespace
 
@@ -674,45 +708,66 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   // to a different provider after a 429.
   const bool wantStream =
       req.streamRequest && provider.sendStream && req.sseState != nullptr;
-  Json::Value request = buildRequestBody(provider, req.messages, req.tools,
-                                          req.responseFormatSnap, req.sendToolChoice,
-                                          wantStream);
+  rapidjson::Document request;
+  {
+    // THE REQUEST BUILD (the probe's breakdown, 2026-12-03): the body
+    // ASSEMBLY — the messages + the tools array + the envelope shape.
+    // It scales with the PROMPT size, not with the streamed bytes ✓, so
+    // the per-core-reactor question needs it measured separately ✓.
+    cpu_probe::ScopeProbe probeBuild("req_build");
+    request = buildRequestBody(provider, req.messages, req.tools,
+                                req.responseFormatSnap, req.sendToolChoice,
+                                wantStream,
+                                // THE TOOL-FREE FINAL STEP ✓ — the cap was
+                                // reached ✓ → no catalog, no tool_choice ✓.
+                                req.finalStepNoTools);
+  }
+  // The body is serialized BEFORE the clamp: the clamp's prompt estimate is
+  // the request's REAL wire occupancy (2026-12-11). The old estimate summed
+  // only the message `content` strings (+ the tools array), so it missed
+  // every assistant message's tool_calls arguments — a measured 13% gap
+  // (estimate 113,105 vs the provider's 127,756 for the same request), SIX
+  // TIMES the clamp's 2048-token margin. The clamp then granted an output
+  // budget ~12,500 tokens larger than the window allowed, and NIM rejects
+  // that with HTTP 400 "context_length".
+  std::string body;
+  {
+    // THE BODY SERIALIZATION (the probe's breakdown, 2026-12-03): the
+    // JSON WRITE of the assembled request — the second half of the build
+    // cost (the first half is the assembly ✓).
+    cpu_probe::ScopeProbe probeSer("req_serialize");
+    body = nexus::serializeRequestBody(request);
+  }
   // Output-budget clamp: max_tokens is the OUTPUT budget, but a config that
   // sets it equal to the model's CONTEXT window makes every request exceed
   // that window (the prompt tokens ride ON TOP of max_tokens). The window is
   // resolved at runtime, so clamp here — where both numbers are known.
   if (req.cfgSnap.maxContextTokens > 0) {
-    int promptTokens = 0;
-    for (const auto& m : req.messages) {
-      if (m.isObject() && m["content"].isString())
-        promptTokens += nexus::estimateTokens(m["content"].asString());
-    }
-    if (req.tools.isArray() && !req.tools.empty()) {
-      Json::StreamWriterBuilder wb;
-      wb["indentation"] = "";
-      promptTokens += nexus::estimateTokens(Json::writeString(wb, req.tools));
-    }
-    // Headroom for the estimate's error (chars/4 under-counts dense text).
+    const int promptTokens = nexus::estimateWirePromptTokens(body);
     const int room = nexus::clampOutputBudget(provider.maxTokens,
-                                              req.cfgSnap.maxContextTokens,
-                                              promptTokens);
+                                               req.cfgSnap.maxContextTokens,
+                                               promptTokens);
     const std::string maxName = provider.maxTokensParam.empty()
                                     ? std::string("max_tokens")
                                     : provider.maxTokensParam;
-    if (room < provider.maxTokens && request.isMember(maxName) &&
-        request[maxName].asInt() > room) {
+    if (room < provider.maxTokens && request.HasMember(maxName.c_str()) &&
+        request[maxName.c_str()].IsInt() &&
+        request[maxName.c_str()].GetInt() > room) {
+      const int before = request[maxName.c_str()].GetInt();
       Logger::log("[request-build] clamped " + maxName + " " +
-                      std::to_string(request[maxName].asInt()) + " -> " +
-                      std::to_string(room) + " (context " +
+                      std::to_string(before) + " -> " + std::to_string(room) +
+                      " (context " +
                       std::to_string(req.cfgSnap.maxContextTokens) +
                       ", prompt ~" + std::to_string(promptTokens) + " tokens)",
                   Logger::WARN, "llama_client");
-      request[maxName] = room;
+      request[maxName.c_str()].SetInt(room);
+      // The body changed — re-serialize (only when the clamp actually fired).
+      {
+        cpu_probe::ScopeProbe probeSer2("req_serialize");
+        body = nexus::serializeRequestBody(request);
+      }
     }
   }
-  // serializeRequestBody pins indentation + precision (jsoncpp's default
-  // 17-significant-digit output writes 0.95 as "0.94999999999999996").
-  std::string body = nexus::serializeRequestBody(request);
 
   // ----- Env-gated request dump (repro aid) --------------------------------
   // Set LLAMA_DUMP_REQUEST_DIR to a writable directory and every outgoing
@@ -738,14 +793,15 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
 
   // ----- DEBUG: log whether response_format is actually in the shipped body.
   {
-    bool has_rf = request.isMember("response_format");
+    const bool has_rf = request.HasMember("response_format");
     std::string rf_summary;
     if (has_rf) {
-      const Json::Value& rf = request["response_format"];
-      rf_summary = "type=" + rf.get("type", "").asString() +
-                   " strict=" + (rf.isMember("json_schema")
-                                     ? (rf["json_schema"].get("strict", false).asBool() ? "true" : "false")
-                                     : "no-json_schema");
+      const rapidjson::Value& rf = request["response_format"];
+      rf_summary =
+          "type=" + getString(rf, "type") + " strict=" +
+          (rf.IsObject() && rf.HasMember("json_schema")
+               ? (getBool(rf["json_schema"], "strict") ? "true" : "false")
+               : "no-json_schema");
     } else {
       rf_summary = "MISSING";
     }
@@ -759,6 +815,17 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   // Point the handle at THIS provider's endpoint. (The caller no longer
   // pins CURLOPT_URL — that was a single-endpoint assumption.)
   curl_easy_setopt(req.easy, CURLOPT_URL, provider.apiUrl.c_str());
+
+  // The USER-AGENT: identify the agent — libcurl's default ("curl/<version>")
+  // is an ANONYMOUS client, and an operator asked for an identifiable agent
+  // name (2026-12-08). Per-provider override, else the built-in default. The
+  // string lives on the request so the pointer outlives this function (the
+  // transfer is dispatched later by the curl-multi loop).
+  req.attemptUserAgent = provider.userAgent.empty()
+                             ? std::string(nexus::kDefaultUserAgent)
+                             : provider.userAgent;
+  curl_easy_setopt(req.easy, CURLOPT_USERAGENT,
+                   req.attemptUserAgent.c_str());
 
   // Rebuild headers fresh: free any prior list, append Content-Type + the
   // current provider's Authorization header. The slist anchor is stashed on
@@ -825,9 +892,9 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
 // Drive one HTTP request through the rotator's retry policy. See header for
 // the contract. Must be called WITHOUT mutex_ held (curl_easy_perform blocks).
 LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
-                                                            const Json::Value& messages,
-                                                            const Json::Value& tools,
-                                                            const Json::Value& responseFormat,
+                                                            const rapidjson::Value& messages,
+                                                            const rapidjson::Value& tools,
+                                                            const rapidjson::Value& responseFormat,
                                                             bool sendToolChoice,
                                                             bool stream,
                                                             const ApiKeyRotator* altRotator) {
@@ -855,9 +922,12 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   // destructor runs no curl cleanup (easy is the caller's handle).
   InflightRequest reqCarrier;
   reqCarrier.easy = curl;
-  reqCarrier.messages = messages;
-  reqCarrier.responseFormatSnap = responseFormat;
-  reqCarrier.tools = tools;
+  // Document is move-only: the carrier owns deep copies (the caller's trees
+  // may be gone by the time the retry loop builds an attempt).
+  reqCarrier.messages.CopyFrom(messages, reqCarrier.messages.GetAllocator());
+  reqCarrier.responseFormatSnap.CopyFrom(
+      responseFormat, reqCarrier.responseFormatSnap.GetAllocator());
+  reqCarrier.tools.CopyFrom(tools, reqCarrier.tools.GetAllocator());
   reqCarrier.sendToolChoice = sendToolChoice;
 
   // Streaming state: owned here (stack), borrowed by the carrier each attempt.
@@ -877,7 +947,7 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
     // Native-mode bookkeeping: the LAST attempt's value is what served the
     // final body (rotation overwrites per attempt).
     nativeToolsShipped =
-        provider.sendNativeTools && tools.isArray() && !tools.empty();
+        provider.toolCallMode == ToolCallMode::native && tools.IsArray() && !tools.Empty();
     // buildAndStartAttempt sets URL, headers, POSTFIELDS, WRITEDATA and the
     // static setopts, and stashes the per-attempt accumulators on reqCarrier.
     buildAndStartAttempt(reqCarrier, provider);
@@ -1050,6 +1120,7 @@ std::vector<std::string> LlamaClient::listModels() {
   if (!curl) return out;
   std::string body;
   curl_easy_setopt(curl, CURLOPT_URL, modelsUrl.c_str());
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, nexus::kDefaultUserAgent);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
   curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);  // explicit: curl default
@@ -1079,12 +1150,13 @@ std::vector<std::string> LlamaClient::listModels() {
     return out;
   }
 
-  Json::Value root;
+  rapidjson::Document root;
   if (!parseJsonObject(body, root)) return out;
-  if (root.isMember("data") && root["data"].isArray()) {
-    for (const auto& m : root["data"]) {
-      if (m.isMember("id") && m["id"].isString())
-        out.push_back(m["id"].asString());
+  if (root.HasMember("data") && root["data"].IsArray()) {
+    for (const auto& m : root["data"].GetArray()) {
+      if (m.IsObject() && m.HasMember("id") && m["id"].IsString())
+        out.push_back(
+            std::string(m["id"].GetString(), m["id"].GetStringLength()));
     }
   }
   return out;
@@ -1104,17 +1176,18 @@ long long LlamaClient::measuredOccupancyFloor(
                                   promptMeasurement_.anchorRowId, history);
 }
 
-void LlamaClient::noteUsage_(const Json::Value& root, long long anchorRowId,
+void LlamaClient::noteUsage_(const rapidjson::Value& root,
+                              long long anchorRowId,
                               const std::string& sessionId,
                               const std::string& model) {
-  if (!root.isMember("usage")) return;
-  const Json::Value& usage = root["usage"];
+  if (!root.IsObject() || !root.HasMember("usage")) return;
+  const rapidjson::Value& usage = root["usage"];
   // The usage payload is BY DEFINITION an object (the typed-parse
   // contract): a scalar/array usage field from a broken provider
   // response must not reach the member access below.
-  if (!usage.isObject()) return;
-  const long long in = usage.get("prompt_tokens", 0).asLargestInt();
-  const long long out = usage.get("completion_tokens", 0).asLargestInt();
+  if (!usage.IsObject()) return;
+  const long long in = getInt64(usage, "prompt_tokens");
+  const long long out = getInt64(usage, "completion_tokens");
   // Cached prefix: `uncachedInput` is the real per-turn growth; subtracting
   // the cache hit keeps the context gauge from running away.
   const TokenAccounting acct = accountUsage(usage);
@@ -1231,6 +1304,14 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
     // Plain-prose summary via the main provider pool (no response_format, no
     // role filtering). prevSummary non-empty = the consolidating update: ONE
     // consolidated checkpoint replaces the stack.
+    //
+    // THE SYNC PATH DOES NOT TAKE THE POOL'S LEASE (2026-12-17): this call
+    // runs on the DISPATCH-LOOP thread — the same thread that must service
+    // the other workers' sockets — so waiting for a free provider here
+    // would DEADLOCK (the holders could never land while this thread is
+    // parked in the summary). The summary therefore rides the pool the
+    // plain way ✓ (one extra request on an endpoint that may also carry a
+    // worker's flight ✓) — the reservation governs the ASYNC workers ✓.
     summary = generateRaw(nexus::buildCompactionPrompt(cmsgs, prevSummary));
   } catch (...) {
     Logger::log("Context compaction: summarizer call threw; the caller "
@@ -1278,16 +1359,21 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
                 "JSON.")
           : systemPrompt;
 
-  Json::Value messages(Json::arrayValue);
-  Json::Value systemMsg;
-  systemMsg["role"] = "system";
-  systemMsg["content"] = kRawSystem;
-  messages.append(systemMsg);
-
-  Json::Value userMsg;
-  userMsg["role"] = "user";
-  userMsg["content"] = prompt;
-  messages.append(userMsg);
+  rapidjson::Document messages;
+  messages.SetArray();
+  auto& msgAlloc = messages.GetAllocator();
+  {
+    rapidjson::Value systemMsg(rapidjson::kObjectType);
+    systemMsg.AddMember("role", makeString("system", msgAlloc), msgAlloc);
+    systemMsg.AddMember("content", makeString(kRawSystem, msgAlloc), msgAlloc);
+    messages.PushBack(systemMsg, msgAlloc);
+  }
+  {
+    rapidjson::Value userMsg(rapidjson::kObjectType);
+    userMsg.AddMember("role", makeString("user", msgAlloc), msgAlloc);
+    userMsg.AddMember("content", makeString(prompt, msgAlloc), msgAlloc);
+    messages.PushBack(userMsg, msgAlloc);
+  }
 
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
   curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);  // explicit: curl default
@@ -1296,9 +1382,13 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
   // No response_format: a summary is prose. Ship an empty format block so
   // buildRequestBody omits response_format entirely. `altRotator` = the
   // role-dispatched pool; null = the general chat pool.
+  // Null roots: buildRequestBody's gates read IsArray()/IsNull(), so a null
+  // tools/responseFormat value means "omit the field" exactly as before.
+  const rapidjson::Document kNoTools;
+  const rapidjson::Document kNoResponseFormat;
   auto result = performWithRotation(curl, messages,
-                                    Json::Value{},       // tools
-                                    Json::Value{},       // no response_format
+                                    kNoTools,            // tools
+                                    kNoResponseFormat,   // no response_format
                                     /*sendToolChoice=*/false,
                                     /*stream=*/false,
                                     altRotator);
@@ -1318,30 +1408,37 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
                 Logger::INFO, "memory-seed");
     return std::string();
   }
-  Json::CharReaderBuilder readerBuilder;
-  Json::Value root;
+  rapidjson::Document root;
   std::string errs;
-  std::istringstream iss(result.body);
-  if (!Json::parseFromStream(readerBuilder, iss, &root, &errs)) {
+  if (!parseJson(result.body, root, &errs)) {
     Logger::log("generateRaw: body JSON parse failed: " + errs +
                 " | body preview: " + bodyPreview(result.body),
                 Logger::INFO, "memory-seed");
     return std::string();
   }
-  if (!root.isMember("choices") || root["choices"].empty()) {
+  if (!root.IsObject() || !root.HasMember("choices") ||
+      !root["choices"].IsArray() || root["choices"].Empty()) {
     Logger::log("generateRaw: choices missing/empty | body preview: " +
                 bodyPreview(result.body),
                 Logger::INFO, "memory-seed");
     return std::string();
   }
-  const Json::Value& message = root["choices"][0]["message"];
-  if (!message.isMember("content")) {
-    Logger::log("generateRaw: message.content missing | message preview: " +
-                bodyPreview(message.toStyledString()),
+  const rapidjson::Value& choice = root["choices"][0];
+  if (!choice.IsObject() || !choice.HasMember("message")) {
+    Logger::log("generateRaw: message missing | choice preview: " +
+                bodyPreview(serializeJson(choice)),
                 Logger::INFO, "memory-seed");
     return std::string();
   }
-  const std::string& content = message["content"].asString();
+  const rapidjson::Value& message = choice["message"];
+  if (!message.IsObject() || !message.HasMember("content") ||
+      !message["content"].IsString()) {
+    Logger::log("generateRaw: message.content missing | message preview: " +
+                bodyPreview(serializeJsonPretty(message)),
+                Logger::INFO, "memory-seed");
+    return std::string();
+  }
+  const std::string content = getString(message, "content");
   Logger::log("generateRaw: ok, content=" + bodyPreview(content),
               Logger::INFO, "memory-seed");
   return content;
@@ -1402,6 +1499,10 @@ LlamaClient::~LlamaClient() {
         curl_easy_cleanup(r.easy);
         r.easy = nullptr;
       }
+      // THE RESERVATION ends with the request ✓ — the provider is free for
+      // another worker ✓ (a client that dies must never strand a provider
+      // in the pool's lease ✓).
+      releaseHeldProvider(r);
     }
     inflight_.clear();
     curl_multi_cleanup(externalMulti_);
@@ -1415,30 +1516,61 @@ void LlamaClient::pumpCore(CURLM* multi, const ReplySink& replySink,
 // BuildingBody request does the first buildAndStartAttempt + transitions to
 // InflightHTTP (returning true so we curl_multi_add_handle here). It can also
 // reach Done immediately, in which case we emit + cleanup here.
+//
+// 3.1 THE PROVIDER WAIT (the reservation, 2026-12-17): a request parked at
+// AwaitingProvider (every provider in the pool was held by a live worker)
+// tries again here — a worker released one when its flight landed ✓. The
+// wait has a real wake source (the holders' sockets ✓) so this is not a
+// busy-spin ✓.
 for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
-  if (it->phase != InflightPhase::BuildingBody) { ++it; continue; }
   bool reAdd = false;
-  try {
-    reAdd = stepInflight(*it);
-  } catch (const std::bad_alloc& e) {
-    Logger::log(std::string("[dispatch] BuildingBody kick stepInflight "
-                "threw bad_alloc: ") + e.what() +
-                " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration),
-                Logger::ERROR, "llama_client");
-    it->phase = InflightPhase::Done;
-    it->finalContent = nexus::envelopeOf(
-        std::string("Error: bad_alloc in BuildingBody phase (") + e.what() + ")");
-  } catch (const std::exception& e) {
-    Logger::log(std::string("[dispatch] BuildingBody kick stepInflight threw: ")
-                + e.what() + " session=" + it->sessionIdSnap,
-                Logger::ERROR, "llama_client");
-    it->phase = InflightPhase::Done;
-    it->finalContent = nexus::envelopeOf(
-        std::string("Error: ") + e.what() + " (BuildingBody phase)");
+  if (it->phase == InflightPhase::AwaitingProvider) {
+    try {
+      reAdd = armAttempt(*it);
+    } catch (const std::bad_alloc& e) {
+      Logger::log(std::string("[dispatch] AwaitingProvider kick armAttempt "
+                  "threw bad_alloc: ") + e.what() +
+                  " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration),
+                  Logger::ERROR, "llama_client");
+      it->phase = InflightPhase::Done;
+      it->finalReply.content = std::string("Error: bad_alloc while waiting for a provider (") + e.what() + ")";
+      it->finalReply.toolCalls.clear();
+      it->finalOk = false;
+    } catch (const std::exception& e) {
+      Logger::log(std::string("[dispatch] AwaitingProvider kick armAttempt threw: ")
+                  + e.what() + " session=" + it->sessionIdSnap,
+                  Logger::ERROR, "llama_client");
+      it->phase = InflightPhase::Done;
+      it->finalReply.content = std::string("Error: ") + e.what() + " (provider wait)";
+      it->finalReply.toolCalls.clear();
+      it->finalOk = false;
+    }
+  } else {
+    if (it->phase != InflightPhase::BuildingBody) { ++it; continue; }
+    try {
+      reAdd = stepInflight(*it);
+    } catch (const std::bad_alloc& e) {
+      Logger::log(std::string("[dispatch] BuildingBody kick stepInflight "
+                  "threw bad_alloc: ") + e.what() +
+                  " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration),
+                  Logger::ERROR, "llama_client");
+      it->phase = InflightPhase::Done;
+      it->finalReply.content = std::string("Error: bad_alloc in BuildingBody phase (") + e.what() + ")";
+      it->finalReply.toolCalls.clear();
+      it->finalOk = false;
+    } catch (const std::exception& e) {
+      Logger::log(std::string("[dispatch] BuildingBody kick stepInflight threw: ")
+                  + e.what() + " session=" + it->sessionIdSnap,
+                  Logger::ERROR, "llama_client");
+      it->phase = InflightPhase::Done;
+      it->finalReply.content = std::string("Error: ") + e.what() + " (BuildingBody phase)";
+      it->finalReply.toolCalls.clear();
+      it->finalOk = false;
+    }
   }
   if (it->phase == InflightPhase::Done) {
     try {
-      if (it->external) externalResult_ = it->finalContent;
+      if (it->external) captureExternalResult(*it);
       emitReplyAndLog(*it, replySink);
     } catch (const std::exception& e) {
       // emitReplyAndLog points the reply-sink emit + ctxManager row-write
@@ -1450,11 +1582,17 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   Logger::ERROR, "llama_client");
     }
     if (it->easy) { curl_easy_cleanup(it->easy); it->easy = nullptr; }
+    // THE RESERVATION ends with the request ✓ — the provider is free for
+    // another worker ✓.
+    releaseHeldProvider(*it);
     it = inflight_.erase(it);
     inFlightCount_.store(inflight_.size());
     // Turn-end edge: busy=0 only when the lane actually drained.
     if (inflight_.empty() && turnSink) turnSink(false);
   } else {
+    // THE RESERVATION ends when the request leaves the wire ✓ — a request
+    // that is ON the wire (the inline re-arm ✓) keeps its hold ✓.
+    if (it->phase != InflightPhase::InflightHTTP) releaseHeldProvider(*it);
     if (reAdd) curl_multi_add_handle(multi, it->easy);
     ++it;
   }
@@ -1484,6 +1622,11 @@ while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
   curl_multi_remove_handle(multi, easy);
   it->lastCurlRes = result;
   curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &it->lastHttpCode);
+  // THE RESERVATION ends with the FLIGHT ✓ — the request is off the wire
+  // ✓ (the tool round, the nudge, the backoff and the provider wait all
+  // run without occupying the endpoint ✓). A re-arm inside stepInflight
+  // takes a fresh provider ✓ (the release-before-acquire order ✓).
+  releaseHeldProvider(*it);
   bool reAdd = false;
   try {
     reAdd = stepInflight(*it);
@@ -1494,20 +1637,22 @@ while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
                 " httpCode=" + std::to_string(it->lastHttpCode),
                 Logger::ERROR, "llama_client");
     it->phase = InflightPhase::Done;
-    it->finalContent = nexus::envelopeOf(
-        std::string("Error: bad_alloc in post-HTTP phase (") + e.what() + ")");
+    it->finalReply.content = std::string("Error: bad_alloc in post-HTTP phase (") + e.what() + ")";
+  it->finalReply.toolCalls.clear();
+  it->finalOk = false;
   } catch (const std::exception& e) {
     Logger::log(std::string("[dispatch] completion-pull stepInflight threw: ")
                 + e.what() + " session=" + it->sessionIdSnap +
                 " httpCode=" + std::to_string(it->lastHttpCode),
                 Logger::ERROR, "llama_client");
     it->phase = InflightPhase::Done;
-    it->finalContent = nexus::envelopeOf(
-        std::string("Error: ") + e.what() + " (post-HTTP phase)");
+    it->finalReply.content = std::string("Error: ") + e.what() + " (post-HTTP phase)";
+  it->finalReply.toolCalls.clear();
+  it->finalOk = false;
   }
   if (it->phase == InflightPhase::Done) {
     try {
-      if (it->external) externalResult_ = it->finalContent;
+      if (it->external) captureExternalResult(*it);
       emitReplyAndLog(*it, replySink);
     } catch (const std::exception& e) {
       // See BuildingBody-emit catch above: emitReplyAndLog's tail can throw.
@@ -1525,11 +1670,19 @@ while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
     }
     curl_easy_cleanup(it->easy);
     it->easy = nullptr;
+    // THE RESERVATION ends with the request ✓ (the terminal reply or the
+    // fatal error ✓) — the provider is free for another worker ✓.
+    releaseHeldProvider(*it);
     inflight_.erase(it);
     inFlightCount_.store(inflight_.size());
     if (inflight_.empty() && turnSink) turnSink(false);  // lane drained
-  } else if (reAdd) {
-    curl_multi_add_handle(multi, easy);
+  } else {
+    // THE RESERVATION ends when the request leaves the wire ✓ (the tool
+    // round, the nudge, the backoff, the provider wait ✓) — the provider is
+    // free for another worker ✓. A request that stays ON the wire (the
+    // inline 429 re-arm ✓) keeps its hold ✓.
+    if (it->phase != InflightPhase::InflightHTTP) releaseHeldProvider(*it);
+    if (reAdd) curl_multi_add_handle(multi, easy);
   }
 }
 
@@ -1556,10 +1709,11 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   " session=" + r.sessionIdSnap + " iter=" + std::to_string(r.iteration),
                   Logger::ERROR, "llama_client");
       r.phase = InflightPhase::Done;
-      r.finalContent = nexus::envelopeOf(
-          std::string("Error: bad_alloc in backoff re-arm phase (") + e.what() + ")");
+      r.finalReply.content = std::string("Error: bad_alloc in backoff re-arm phase (") + e.what() + ")";
+  r.finalReply.toolCalls.clear();
+  r.finalOk = false;
       try {
-        if (r.external) externalResult_ = r.finalContent;
+        if (r.external) captureExternalResult(r);
         emitReplyAndLog(r, replySink);
       } catch (const std::exception& ee) {
         Logger::log(std::string("[dispatch] backoff re-arm (bad_alloc path) "
@@ -1582,10 +1736,11 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   + e.what() + " session=" + r.sessionIdSnap,
                   Logger::ERROR, "llama_client");
       r.phase = InflightPhase::Done;
-      r.finalContent = nexus::envelopeOf(
-          std::string("Error: ") + e.what() + " (backoff re-arm phase)");
+      r.finalReply.content = std::string("Error: ") + e.what() + " (backoff re-arm phase)";
+  r.finalReply.toolCalls.clear();
+  r.finalOk = false;
       try {
-        if (r.external) externalResult_ = r.finalContent;
+        if (r.external) captureExternalResult(r);
         emitReplyAndLog(r, replySink);
       } catch (const std::exception& ee) {
         Logger::log(std::string("[dispatch] backoff re-arm (std::exception path) "
@@ -1627,6 +1782,9 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                              });
     if (dit == inflight_.end()) continue;
     curl_multi_remove_handle(multi, deasy);
+    // THE RESERVATION ends with the FLIGHT ✓ — the request is off the wire
+    // ✓ (a re-arm inside stepInflight takes a fresh provider ✓).
+    releaseHeldProvider(*dit);
     dit->lastCurlRes = dm->data.result;
     long dcode = 0;
     curl_easy_getinfo(deasy, CURLINFO_RESPONSE_CODE, &dcode);
@@ -1639,18 +1797,22 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   "threw: ") + e.what() + " session=" + dit->sessionIdSnap,
                   Logger::ERROR, "llama_client");
       dit->phase = InflightPhase::Done;
-      dit->finalContent = nexus::envelopeOf(
-          std::string("Error: ") + e.what() + " (pre-wait drain)");
+      dit->finalReply.content = std::string("Error: ") + e.what() + " (pre-wait drain)";
+  dit->finalReply.toolCalls.clear();
+  dit->finalOk = false;
     }
     if (dit->phase == InflightPhase::Done) {
       try {
-        if (dit->external) externalResult_ = dit->finalContent;
+        if (dit->external) captureExternalResult(*dit);
         emitReplyAndLog(*dit, replySink);
       } catch (const std::exception& e) {
         Logger::log(std::string("[dispatch] pre-wait drain emit threw: ")
                     + e.what(), Logger::ERROR, "llama_client");
       }
       if (dit->easy) { curl_easy_cleanup(dit->easy); dit->easy = nullptr; }
+      // THE RESERVATION ends with the request ✓ — the provider is free for
+      // another worker ✓.
+      releaseHeldProvider(*dit);
       inflight_.erase(dit);
       inFlightCount_.store(inflight_.size());
       if (inflight_.empty() && turnSink) turnSink(false);
@@ -1688,9 +1850,15 @@ if (appdataStallDeadlineMs(inflight_) <= 1) {
     const bool tryNext = r.perRequestRotator->onRateLimited(std::nullopt);
     if (tryNext) {
       curl_multi_remove_handle(multi, r.easy);
-      Provider p = r.perRequestRotator->currentProvider();
-      buildAndStartAttempt(r, p);  // re-arms the per-request stall clock
-      r.phase = InflightPhase::InflightHTTP;
+      // THE RESERVATION ✓ — the flight is over (the handle left the multi)
+      // → the hold is released ✓ and the rotate takes the next FREE
+      // provider ✓ (the rotated one when it is free ✓).
+      releaseHeldProvider(r);
+      if (!armAttempt(r, r.perRequestRotator->currentKeyIndex())) {
+        // The pool is saturated — the request parks at AwaitingProvider ✓
+        // and the pump re-kicks it ✓ (the handle is NOT re-added here ✓).
+        break;
+      }
       curl_multi_add_handle(multi, r.easy);
       break;
     }
@@ -1699,12 +1867,14 @@ if (appdataStallDeadlineMs(inflight_) <= 1) {
     // generates a CURLMSG_DONE, so a bare phase=Done parks it in `inflight_`
     // forever. Emit + cleanup + erase here, mirroring the pre-wait drain.
     curl_multi_remove_handle(multi, r.easy);
+    releaseHeldProvider(r);
     r.phase = InflightPhase::Done;
-    r.finalContent = nexus::envelopeOf(
-        "stream stalled (no data for " + std::to_string(budget / 1000) +
-        "s); all providers exhausted");
+    r.finalReply.content = "stream stalled (no data for " + std::to_string(budget / 1000) +
+        "s); all providers exhausted";
+  r.finalReply.toolCalls.clear();
+  r.finalOk = true;
     try {
-      if (r.external) externalResult_ = r.finalContent;
+      if (r.external) captureExternalResult(r);
       emitReplyAndLog(r, replySink);
     } catch (const std::exception& e) {
       Logger::log(std::string("[dispatch] stall-drain emit threw: ") +
@@ -1776,7 +1946,9 @@ void LlamaClient::enqueueRequestImpl(PromptRequest& req, CURLM* multi,
       std::lock_guard<std::mutex> lock(mutex_);
       ireq.cfgSnap = config_;
       ireq.systemPromptSnap = systemPrompt_;
-      ireq.responseFormatSnap = responseFormat_;
+      // Document is move-only: the snapshot owns a deep copy.
+      ireq.responseFormatSnap.CopyFrom(
+          responseFormat_, ireq.responseFormatSnap.GetAllocator());
       // StreamSink snapshot: the SseState's sink pointer must survive the
       // whole turn, so it's frozen onto the request.
       ireq.streamSinkSnap = streamSink_;
@@ -1863,6 +2035,9 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
   // steals the string's heap buffer, but the curl pointers stay bound to the
   // OBJECT's address, so curl would write into freed memory. List nodes have
   // STABLE addresses.
+  // THE RESERVATION: a request that dies with the list must not strand its
+  // provider in the pool's lease ✓.
+  for (auto& r : inflight_) releaseHeldProvider(r);
   inflight_.clear();
   std::list<InflightRequest>& inflight = inflight_;
   // [wait] diagnostic state: the gate in block 6 emits on live-stream
@@ -1938,6 +2113,36 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
       }
       auto now = std::chrono::steady_clock::now();
       int waitMs = 3600000;  // ~1h safety net; real events wake instantly
+      // A request parked at BuildingBody is WAITING FOR A RE-KICK: the
+      // steer-at-turn-close drain (a Ctrl+S or a settle notice that
+      // arrived while the FINAL request was in flight), the operator
+      // cancel drain, the context-overflow salvage and the abort path all
+      // re-arm by setting the phase and returning. Such a request has NO
+      // curl handle in the multi -- so NOTHING wakes the wait below and
+      // the agent parks until the 1-hour safety net expires (the UI stuck
+      // busy, the operator's next prompt stuck in the queue). Cap the wait
+      // to 0 when one is pending: the next pumpCore kicks it (block 3) and
+      // the request goes straight back on the wire.
+      for (const auto& r : inflight) {
+        if (r.phase == InflightPhase::BuildingBody) {
+          waitMs = 0;
+          break;
+        }
+      }
+      // THE PROVIDER WAIT (the reservation, 2026-12-17): a request parked
+      // at AwaitingProvider waits for a provider to be RELEASED — the
+      // release happens when a holder's flight lands ✓. The holder may
+      // live in ANOTHER client (a subagent child's own dispatch loop), so
+      // its socket is not in THIS multi — the wait must therefore re-check
+      // the pool on a short cadence ✓ (250ms ✓ — the same safety cadence
+      // the subagent wave uses ✓). NOT a busy-spin ✓ (the loop sleeps in
+      // the wait ✓).
+      for (const auto& r : inflight) {
+        if (r.phase == InflightPhase::AwaitingProvider) {
+          if (waitMs < 0 || waitMs > 250) waitMs = 250;
+          break;
+        }
+      }
       for (const auto& r : inflight) {
         if (r.phase == InflightPhase::AwaitingRetryBackoff &&
             r.retryReadyAt > now) {
@@ -1996,6 +2201,9 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
       curl_easy_cleanup(r.easy);
       r.easy = nullptr;
     }
+    // THE RESERVATION ends with the request ✓ — the provider is free for
+    // another worker ✓ (a shutdown must not strand the pool ✓).
+    releaseHeldProvider(r);
   }
   inflight.clear();
   inFlightCount_.store(0);
@@ -2008,16 +2216,12 @@ void LlamaClient::processAsyncBatch(concurrency::Tid mailbox,
 // surface events (the fold reads it with a scanner that takes the first
 // match). The event payload's JSON is compact — the log's rows are read back
 // and folded, not displayed.
-static std::string writeEventJson(const Json::Value& v) {
-  Json::StreamWriterBuilder w;
-  w["indentation"] = "";
-  return Json::writeString(w, v);
+static std::string writeEventJson(const rapidjson::Value& v) {
+  return serializeJson(v);
 }
 
-std::string LlamaClient::surfacePayload(const Json::Value& body) {
-  Json::StreamWriterBuilder w;
-  w["indentation"] = "";
-  return nexus::surfacePayload(Json::writeString(w, body));
+std::string LlamaClient::surfacePayload(const rapidjson::Value& body) {
+  return nexus::surfacePayload(serializeJson(body));
 }
 
 long long LlamaClient::appendEvent(const std::string& sessionId,
@@ -2034,7 +2238,7 @@ long long LlamaClient::appendEvent(const std::string& sessionId,
 // the tool calls — the assistant's calls ARE part of what the model said.
 static std::string messageText(const nexus::ProjectedMessage& m) {
   std::string text = m.content;
-  if (!m.toolCalls.empty()) text += "\n" + m.toolCalls;
+  if (!m.toolCalls.empty()) text += "\n" + nexus::toolCallsJson(m.toolCalls);
   return text;
 }
 
@@ -2219,38 +2423,57 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   // user/message carrying the framed checkpoint and the range it shadows —
   // the fold splices that range out of the surface.
   {
-    Json::Value start;
-    start["compactionId"] = Json::Int64(compactionId);
+    rapidjson::Document start;
+    start.SetObject();
+    start.AddMember("compactionId", makeInt64(compactionId),
+                    start.GetAllocator());
     appendEvent(sessionId, "compaction/start", writeEventJson(start));
 
-    Json::Value sum;
-    sum["compactionId"] = Json::Int64(compactionId);
-    sum["summary"] = summary;
-    sum["shadowedRange"]["start"] = Json::Int64(startSeq);
-    sum["shadowedRange"]["end"] = Json::Int64(endSeq);
-    Json::Value shadowed(Json::arrayValue);
-    for (const auto& node : span) shadowed.append(Json::Int64(node.seq));
-    sum["shadowedSeqs"] = shadowed;
-    sum["shadowedTokenCount"] = Json::Int64(before);
+    rapidjson::Document sum;
+    sum.SetObject();
+    auto& salloc = sum.GetAllocator();
+    sum.AddMember("compactionId", makeInt64(compactionId), salloc);
+    sum.AddMember("summary", makeString(summary, salloc), salloc);
+    {
+      rapidjson::Value range(rapidjson::kObjectType);
+      range.AddMember("start", makeInt64(startSeq), salloc);
+      range.AddMember("end", makeInt64(endSeq), salloc);
+      sum.AddMember("shadowedRange", range, salloc);
+    }
+    rapidjson::Value shadowed(rapidjson::kArrayType);
+    for (const auto& node : span)
+      shadowed.PushBack(makeInt64(node.seq), salloc);
+    sum.AddMember("shadowedSeqs", shadowed, salloc);
+    sum.AddMember("shadowedTokenCount", makeInt64(before), salloc);
     appendEvent(sessionId, "compaction/summary", writeEventJson(sum));
 
     // The replacement's payload: the surfaceOp FIRST (the fold's scanner
     // takes the first match) and in the REPLACE form.
-    Json::Value cited(Json::arrayValue);
-    for (const auto& node : span) cited.append(Json::Int64(node.seq));
-    Json::Value replBody;
-    replBody["sourceEventSeqs"] = cited;
-    replBody["role"] = "user";
-    replBody["message"]["content"] = nexus::checkpointMessage(summary);
+    rapidjson::Document replBody;
+    replBody.SetObject();
+    auto& ralloc = replBody.GetAllocator();
+    rapidjson::Value cited(rapidjson::kArrayType);
+    for (const auto& node : span) cited.PushBack(makeInt64(node.seq), ralloc);
+    replBody.AddMember("sourceEventSeqs", cited, ralloc);
+    replBody.AddMember("role", makeString("user", ralloc), ralloc);
+    {
+      rapidjson::Value msg(rapidjson::kObjectType);
+      msg.AddMember("content",
+                    makeString(nexus::checkpointMessage(summary), ralloc),
+                    ralloc);
+      replBody.AddMember("message", msg, ralloc);
+    }
     const std::string replPayload =
         "{\"surfaceOp\":{\"op\":\"replace\",\"startSeq\":" +
         std::to_string(startSeq) + ",\"endSeq\":" + std::to_string(endSeq) +
         "}," + writeEventJson(replBody).substr(1);
     appendEvent(sessionId, "user/message", replPayload);
 
-    Json::Value end;
-    end["compactionId"] = Json::Int64(compactionId);
-    end["ok"] = true;
+    rapidjson::Document end;
+    end.SetObject();
+    end.AddMember("compactionId", makeInt64(compactionId),
+                  end.GetAllocator());
+    end.AddMember("ok", makeBool(true), end.GetAllocator());
     appendEvent(sessionId, "compaction/end", writeEventJson(end));
   }
 
@@ -2275,8 +2498,19 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
   if (auto info = infoSinkSnapshot()) {
     info("compacted " + std::to_string(span.size()) + " message(s) (~" +
          std::to_string(before) + " tokens) — the context is now this summary:");
-    info(summary);
   }
+  // THE SUMMARY'S CHANNEL (2026-12-12, the B1 ruling): the body is CONTENT
+  // — the UI renders it as markdown and persists it as a transcript row ✓.
+  // The Info fallback keeps the summary visible when no sink is wired ✓ (the
+  // summary is NEVER dropped ✓).
+  //
+  // THE BANNER'S COUNTS (the 2026-12-13 live audit — opencode parity): the
+  // shadowed span's tokens ("in") and the summary's tokens ("out") ride
+  // with the body so the UI can label the banner ✓.
+  if (auto cs = compactionSinkSnapshot())
+    cs(summary, before, after);
+  else if (auto info = infoSinkSnapshot())
+    info(summary);
   return true;
 }
 
@@ -2294,31 +2528,28 @@ bool LlamaClient::compactIfNeeded(InflightRequest& req) {
   if (!newFold.ok) return true;  // the log advanced; the request keeps its shape
   const auto newProjected = nexus::projectSurface(newFold);
   // The system message is the request's FIRST entry — the CURRENT composed
-  // prompt (the logged one is the session's record).
-  const Json::Value systemMsg = req.messages[Json::Value::ArrayIndex(0)];
-  req.messages = Json::Value(Json::arrayValue);
+  // prompt (the logged one is the session's record). The rebuild lands in a
+  // FRESH document (Document is move-only; the allocator swap is the move).
+  rapidjson::Document rebuilt;
+  rebuilt.SetArray();
+  auto& alloc = rebuilt.GetAllocator();
+  if (req.messages.IsArray() && !req.messages.Empty()) {
+    rapidjson::Value systemMsg;
+    systemMsg.CopyFrom(req.messages[0], alloc);
+    rebuilt.PushBack(systemMsg, alloc);
+  }
   req.msgRowIds.clear();
   req.checkpointMsgIndex = -1;
-  req.messages.append(systemMsg);
   req.msgRowIds.push_back(0);
   for (const auto& m : newProjected) {
     if (m.role == "system") continue;
-    Json::Value jsonMsg;
-    jsonMsg["role"] = m.role;
-    jsonMsg["content"] = m.content;
-    if (!m.toolCalls.empty()) {
-      Json::CharReaderBuilder rb;
-      Json::Value calls;
-      std::string errs;
-      std::istringstream is(m.toolCalls);
-      Json::parseFromStream(rb, is, &calls, &errs);
-      if (calls.isArray() && !calls.empty()) jsonMsg["tool_calls"] = calls;
-    }
-    if (m.role == "tool") jsonMsg["tool_call_id"] = m.toolCallId;
-    req.messages.append(jsonMsg);
+    // THE SAME writer the live round uses (history_message.h) — the replay
+    // and the live history are byte-identical by construction.
+    nexus::appendProjectedHistoryMessage(rebuilt, alloc, m);
     req.msgRowIds.push_back(m.seq);
     req.promptAnchorRowId = m.seq;
   }
+  req.messages = std::move(rebuilt);
   return true;
 }
 
@@ -2348,25 +2579,33 @@ bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
 
   // Rebuild: system + history (pruned) + live echo + prompt tail — the same
   // skeleton BuildingBody produced, minus the summary call.
-  Json::Value rebuiltMessages;
-  rebuiltMessages.append(req.messages[0]);  // the system entry, verbatim
+  if (!req.messages.IsArray() || req.messages.Empty()) return false;
+  rapidjson::Document rebuiltMessages;
+  rebuiltMessages.SetArray();
+  auto& alloc = rebuiltMessages.GetAllocator();
+  {
+    rapidjson::Value systemMsg;
+    systemMsg.CopyFrom(req.messages[0], alloc);  // the system entry, verbatim
+    rebuiltMessages.PushBack(systemMsg, alloc);
+  }
   // Prune the middle band: anything between the system row and the most
   // recent assistant echo. The row ids ride along — a dropped message must
   // drop its id too, or the checkpoint covers the wrong rows.
-  std::vector<Json::Value> middle;
+  const rapidjson::SizeType count = req.messages.Size();
+  std::vector<rapidjson::Document> middle;
   std::vector<long long> middleIds;
-  for (Json::ArrayIndex i = 1; i + 1 < req.messages.size(); ++i) {
-    middle.emplace_back(req.messages[i]);
+  for (rapidjson::SizeType i = 1; i + 1 < count; ++i) {
+    rapidjson::Document copy;
+    copy.CopyFrom(req.messages[i], copy.GetAllocator());
+    middle.push_back(std::move(copy));
     middleIds.push_back(i < req.msgRowIds.size() ? req.msgRowIds[i] : 0);
   }
   std::vector<long long> rebuiltIds;
   rebuiltIds.push_back(req.msgRowIds.empty() ? 0 : req.msgRowIds[0]);
   for (std::size_t k = 0; k < middle.size(); ++k) {
-    auto& m = middle[k];
+    rapidjson::Document& m = middle[k];
     const long long id = middleIds[k];
-    std::string content;
-    if (m.isObject() && m.isMember("content"))
-      content = m.get("content", "").asString();
+    const std::string content = getString(m, "content");
     if (content.empty()) continue;  // dropped -> its id is dropped too
     // the pruner works on CompactionMsg rows: shrink the ones that look
     // like tool payloads (envelope with tool_calls, or "Tool result ..."),
@@ -2375,14 +2614,24 @@ bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
         (content.find("\"tool_calls\"") != std::string::npos ||
          content.rfind("Tool result", 0) == 0)) {
       std::vector<nexus::CompactionMsg> one{
-          nexus::CompactionMsg{0, m.get("role", "").asString(), content}};
+          nexus::CompactionMsg{0, getString(m, "role"), content}};
       nexus::pruneToolResults(one);
-      m["content"] = one[0].content;
+      rapidjson::Value& contentV = m["content"];
+      contentV.SetString(
+          one[0].content.c_str(),
+          static_cast<rapidjson::SizeType>(one[0].content.size()),
+          m.GetAllocator());
     }
-    rebuiltMessages.append(std::move(m));
+    rapidjson::Value copy;
+    copy.CopyFrom(m, alloc);
+    rebuiltMessages.PushBack(copy, alloc);
     rebuiltIds.push_back(id);
   }
-  rebuiltMessages.append(req.messages.back());  // the user prompt, verbatim
+  {
+    rapidjson::Value tail;
+    tail.CopyFrom(req.messages[count - 1], alloc);  // the user prompt, verbatim
+    rebuiltMessages.PushBack(tail, alloc);
+  }
   if (!req.msgRowIds.empty())
     rebuiltIds.push_back(req.msgRowIds.back());
   req.messages = std::move(rebuiltMessages);
@@ -2395,13 +2644,14 @@ bool LlamaClient::salvageFromContextOverflow(InflightRequest& req) {
 // Validate the model's response against the response_format schema
 // using valijson when available, falling back to the structural check.
 static bool isValidEnvelope(const std::string& content,
-                            const Json::Value& responseFormat) {
+                            const rapidjson::Value& responseFormat) {
   return nexus::validateResponseAgainstSchema(content, responseFormat);
 }
 
 bool LlamaClient::stepInflight(InflightRequest& req) {
   switch (req.phase) {
     case InflightPhase::BuildingBody:         return stepBuildingBody(req);
+    case InflightPhase::AwaitingProvider:     return false;  // the pump re-kicks it
     case InflightPhase::InflightHTTP:         return stepInflightHttp(req);
     case InflightPhase::ParsingReply:         return stepParsingReply(req);
     case InflightPhase::ToolCallPending:      return stepToolCallPending(req);
@@ -2419,7 +2669,7 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
 // CONSECUTIVE OPERATOR steers become ONE user message (the texts joined by
 // "\n\n"); a NOTICE (a settle notice) stays its own developer message and
 // BREAKS the operator run.
-int LlamaClient::drainSteers(InflightRequest& req, Json::Value& msgs,
+int LlamaClient::drainSteers(InflightRequest& req, rapidjson::Document& msgs,
                              std::vector<long long>* ids, long long* anchor) {
   std::deque<SteerEntry> batch;
   {
@@ -2431,19 +2681,26 @@ int LlamaClient::drainSteers(InflightRequest& req, Json::Value& msgs,
   for (const auto& s : batch)
     inputs.push_back(nexus::SteerInput{s.text, s.notice, s.label});
   const std::vector<nexus::SteerGroup> groups = nexus::coalesceSteers(inputs);
+  auto& alloc = msgs.GetAllocator();
   for (const auto& g : groups) {
     // The NOTICE rides as a developer message in the typed log — the
     // environment speaking, not the operator.
     const char* role = g.notice ? "developer" : "user";
-    Json::Value um;
-    um["role"] = role;
-    um["content"] = g.text;
-    msgs.append(um);
+    rapidjson::Value um(rapidjson::kObjectType);
+    um.AddMember("role", makeString(role, alloc), alloc);
+    um.AddMember("content", makeString(g.text, alloc), alloc);
+    msgs.PushBack(um, alloc);
     // The event — the log's record of the injection. The legacy
     // conversation_history row is no longer written.
-    Json::Value ev;
-    ev["role"] = role;
-    ev["message"]["content"] = g.text;
+    rapidjson::Document ev;
+    ev.SetObject();
+    auto& ealloc = ev.GetAllocator();
+    ev.AddMember("role", makeString(role, ealloc), ealloc);
+    {
+      rapidjson::Value msg(rapidjson::kObjectType);
+      msg.AddMember("content", makeString(g.text, ealloc), ealloc);
+      ev.AddMember("message", msg, ealloc);
+    }
     const long long seq =
         appendEvent(req.sessionIdSnap,
                     g.notice ? "developer/message" : "user/message",
@@ -2464,7 +2721,9 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
     req.easy = curl_easy_init();
     if (!req.easy) {
       req.phase = InflightPhase::Done;
-      req.finalContent = nexus::envelopeOf("Error: curl_easy_init failed");
+      req.finalReply.content = "Error: curl_easy_init failed";
+  req.finalReply.toolCalls.clear();
+  req.finalOk = false;
       return false;
     }
   }
@@ -2480,52 +2739,69 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
         keyRotator_.keys(), keyRotator_.currentIndex());
     if (req.perRequestRotator->empty()) {
       req.phase = InflightPhase::Done;
-      req.finalContent = nexus::envelopeOf("Error: no LLM providers configured");
+      req.finalReply.content = "Error: no LLM providers configured";
+  req.finalReply.toolCalls.clear();
+  req.finalOk = false;
       return false;
     }
 
     // ----- Build the system prompt with embedded tool vocab -------------
     // The sync path's config snapshot, rebuilt here: the LlamaClient globals
     // are off-limits on this path.
-    Json::Value toolsJson = toolManager_->getToolsJson(/*includeAdmin=*/true);
+    rapidjson::Document toolsJson =
+        toolManager_->getToolsJson(/*includeAdmin=*/true);
     // NATIVE tools: the tools array rides the REQUEST; the server teaches
-    // the model. The manual-envelope contract below (teaching + vocab text)
-    // is manual-mode only — teaching envelope JSON to a native request
+    // the model. The schema-mode contract below (teaching + vocab text) is
+    // schema-mode only — teaching the JSON contract to a native request
     // confuses the model into hand-writing the structure the transport
     // handles.
-    const bool nativeMode = req.cfgSnap.sendNativeTools;
-    req.tools = toolsJson;  // shipped per-attempt when the provider opts in
+    const bool nativeMode = req.cfgSnap.toolCallMode == ToolCallMode::native;
+    // shipped per-attempt when the provider opts in (Document is move-only)
+    req.tools.CopyFrom(toolsJson, req.tools.GetAllocator());
 
     // System prompt comes ONLY from config (no fallback, no persona).
     std::string systemContent = req.systemPromptSnap;
 
     if (!nativeMode) {
+      // THE ONE SHAPE (2026-12-04): the schema carrier's reply IS the
+      // native assistant message — `content` + `tool_calls[]` with the
+      // NESTED entry. This text must match prompts/system.md and
+      // schemas/default.json EXACTLY: a stale contract here teaches the
+      // model a dialect the parser rejects (the flat
+      // `{"id","name","arguments"}` form is dead).
       systemContent +=
-          "\n\nThe JSON object MUST contain both \"messages\" and \"tool_calls\" arrays. "
-          "To answer the user, put your reply text in messages[0].message and leave "
-          "tool_calls empty: {\"messages\":[{\"message\":\"<reply>\"}],\"tool_calls\":[]}. "
-          "To call a tool, leave messages empty and put the call in tool_calls: "
-          "{\"messages\":[],\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"<tool>\","
-          "\"arguments\":\"{<json-args>\"}]}. The arguments field is a JSON STRING "
-          "containing the args object, not the object itself. Do not write any text "
-          "outside the JSON object.";
+          "\n\nThe JSON object MUST contain both \"content\" and \"tool_calls\". "
+          "To answer the user, put your reply text in content and leave "
+          "tool_calls empty: {\"content\":\"<reply>\",\"tool_calls\":[]}. "
+          "To call a tool, put the call in tool_calls: "
+          "{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+          "\"function\":{\"name\":\"<tool>\",\"arguments\":\"{<json-args>}\"}}]}. "
+          "The function.arguments field is a JSON STRING containing the args "
+          "object, not the object itself. Do not write any text outside the "
+          "JSON object.";
     }
 
-    if (!nativeMode && toolsJson.isArray() && !toolsJson.empty()) {
+    if (!nativeMode && toolsJson.IsArray() && !toolsJson.Empty()) {
       systemContent +=
           "\n\nTools (only call one when you genuinely need its data; otherwise just answer):\n";
-      for (const auto& t : toolsJson) {
-        const Json::Value& fn = t["function"];
-        std::string name = fn.get("name", "").asString();
-        std::string desc = fn.get("description", "").asString();
+      for (const auto& t : toolsJson.GetArray()) {
+        const rapidjson::Value& fn =
+            (t.IsObject() && t.HasMember("function")) ? t["function"] : t;
+        std::string name = getString(fn, "name");
+        std::string desc = getString(fn, "description");
         std::string params;
-        const Json::Value& props =
-            fn.get("parameters", Json::Value()).get("properties", Json::Value());
-        if (props.isObject()) {
+        const rapidjson::Value* props = nullptr;
+        if (fn.IsObject() && fn.HasMember("parameters") &&
+            fn["parameters"].IsObject() &&
+            fn["parameters"].HasMember("properties") &&
+            fn["parameters"]["properties"].IsObject()) {
+          props = &fn["parameters"]["properties"];
+        }
+        if (props) {
           bool first = true;
-          for (const std::string& p : props.getMemberNames()) {
+          for (auto it = props->MemberBegin(); it != props->MemberEnd(); ++it) {
             if (!first) params += ", ";
-            params += p;
+            params.append(it->name.GetString(), it->name.GetStringLength());
             first = false;
           }
         }
@@ -2535,35 +2811,43 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
         systemContent += line + "\n";
       }
       systemContent +=
-          "\nAfter a tool result comes back, you'll see it in the next user turn; "
-          "then reply normally in messages[0].message.";
+          "\nAfter a tool result comes back, you'll see it as a tool message; "
+          "then reply normally in content.";
     }
 
     // ----- Build messages[] = system + surface + user -------------------
     // The log is the record: the messages come from the FOLDED SURFACE. The
     // legacy conversation_history fetch is the FALLBACK (a session with no
     // events yet), so a normal request does no legacy read at all.
-    req.messages = Json::Value(Json::arrayValue);
+    req.messages.SetArray();
     req.msgRowIds.clear();
     req.checkpointMsgIndex = -1;
-    Json::Value systemMsg;
-    systemMsg["role"] = "system";
-    systemMsg["content"] = systemContent;
-    req.messages.append(systemMsg);
+    {
+      auto& alloc = req.messages.GetAllocator();
+      rapidjson::Value systemMsg(rapidjson::kObjectType);
+      systemMsg.AddMember("role", makeString("system", alloc), alloc);
+      systemMsg.AddMember("content", makeString(systemContent, alloc), alloc);
+      req.messages.PushBack(systemMsg, alloc);
+    }
     req.msgRowIds.push_back(0);  // the system message is not a db row
     // THE TURN'S FIRST EVENT: turn/start, then the system message (the
     // surface's node 0 — once per session), then the operator's prompt.
     {
       const long long turnId = nextTurnId();
       req.turnId = turnId;
-      Json::Value t;
-      t["turn"] = Json::Int64(turnId);
+      rapidjson::Document t;
+      t.SetObject();
+      t.AddMember("turn", makeInt64(turnId), t.GetAllocator());
       appendEvent(req.sessionIdSnap, "turn/start", writeEventJson(t));
       if (!ctxManager_ ||
           !ctxManager_->hasEventType(req.sessionIdSnap, "system/message")) {
-        Json::Value s;
-        s["role"] = "system";
-        s["message"]["content"] = systemContent;
+        rapidjson::Document s;
+        s.SetObject();
+        auto& salloc = s.GetAllocator();
+        s.AddMember("role", makeString("system", salloc), salloc);
+        rapidjson::Value msg(rapidjson::kObjectType);
+        msg.AddMember("content", makeString(systemContent, salloc), salloc);
+        s.AddMember("message", msg, salloc);
         appendEvent(req.sessionIdSnap, "system/message", surfacePayload(s));
       }
     }
@@ -2592,26 +2876,17 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
                       " surface_msgs=" + std::to_string(projected.size()) +
                       " events=" + std::to_string(events.size()),
                   Logger::INFO, "llama_client");
+      auto& alloc = req.messages.GetAllocator();
       for (const auto& m : projected) {
         // The system node is the surface's node 0 — the request ships the
         // CURRENT composed system prompt.
         if (m.role == "system") continue;
-        Json::Value jsonMsg;
-        jsonMsg["role"] = m.role;
-        jsonMsg["content"] = m.content;
-        if (!m.toolCalls.empty()) {
-          // THE NATIVE PAIRING: the assistant's tool calls ride with the
-          // message ✓ (the model sees its own calls ✓).
-          Json::CharReaderBuilder rb;
-          Json::Value calls;
-          std::string errs;
-          std::istringstream is(m.toolCalls);
-          Json::parseFromStream(rb, is, &calls, &errs);
-          if (calls.isArray() && !calls.empty())
-            jsonMsg["tool_calls"] = calls;
-        }
-        if (m.role == "tool") jsonMsg["tool_call_id"] = m.toolCallId;
-        req.messages.append(jsonMsg);
+        // THE NATIVE PAIRING: the assistant's tool calls ride with the
+        // message ✓ (the model sees its own calls ✓) and the result is the
+        // addressed role:"tool" row ✓ — the SAME writers the live round
+        // uses (history_message.h), so a resumed session ships exactly the
+        // history the live session did ✓.
+        nexus::appendProjectedHistoryMessage(req.messages, alloc, m);
         req.msgRowIds.push_back(m.seq);  // the event's seq ✓
         req.promptAnchorRowId = m.seq;   // the anchor is the surface's ✓
       }
@@ -2635,10 +2910,13 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
                "them)");
       }
     }
-    Json::Value userMsg;
-    userMsg["role"] = "user";
-    userMsg["content"] = req.fullPrompt;
-    req.messages.append(userMsg);
+    {
+      auto& alloc = req.messages.GetAllocator();
+      rapidjson::Value userMsg(rapidjson::kObjectType);
+      userMsg.AddMember("role", makeString("user", alloc), alloc);
+      userMsg.AddMember("content", makeString(req.fullPrompt, alloc), alloc);
+      req.messages.PushBack(userMsg, alloc);
+    }
     req.msgRowIds.push_back(0);  // the durable id lands after the persist
     // THE BUDGETED MEMORY INJECTION: the memory block rides the SYSTEM
     // prompt (outside the compacted span), so it must be BOUNDED (a TOKEN
@@ -2651,11 +2929,16 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
       memoryBlock = ctxManager_->buildMemoryBlock(
           req.sessionIdSnap, req.fullPrompt,
           nexus::kMemoryInjectionTokenBudget);
-      if (!memoryBlock.empty() && req.messages.size() > 0) {
-        std::string composed = req.messages[0]["content"].asString();
+      if (!memoryBlock.empty() && req.messages.IsArray() &&
+          !req.messages.Empty()) {
+        std::string composed = getString(req.messages[0], "content");
         composed += "\n\n";
         composed += memoryBlock;
-        req.messages[0]["content"] = composed;
+        rapidjson::Value& contentV = req.messages[0]["content"];
+        contentV.SetString(
+            composed.c_str(),
+            static_cast<rapidjson::SizeType>(composed.size()),
+            req.messages.GetAllocator());
       }
     }
     // THE REQUEST'S SHAPE, OBSERVABLE: the message count + the roles,
@@ -2680,9 +2963,15 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
     // REAL-TIME durability: it lands before the first request goes out, so
     // an operator cancel mid-turn keeps everything the turn did.
     if (ctxManager_ && !req.sessionIdSnap.empty()) {
-      Json::Value u;
-      u["role"] = "user";
-      u["message"]["content"] = req.fullPrompt;
+      rapidjson::Document u;
+      u.SetObject();
+      auto& ualloc = u.GetAllocator();
+      u.AddMember("role", makeString("user", ualloc), ualloc);
+      {
+        rapidjson::Value msg(rapidjson::kObjectType);
+        msg.AddMember("content", makeString(req.fullPrompt, ualloc), ualloc);
+        u.AddMember("message", msg, ualloc);
+      }
       const long long promptSeq =
           appendEvent(req.sessionIdSnap, "user/message", surfacePayload(u));
       if (promptSeq > 0) {
@@ -2734,37 +3023,95 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
   // (request/header) and the route (request/context). Log-only.
   {
     const long long step = req.iteration + 1;
-    Json::Value s;
-    s["turn"] = Json::Int64(req.turnId);
-    s["step"] = Json::Int64(step);
+    rapidjson::Document s;
+    s.SetObject();
+    s.AddMember("turn", makeInt64(req.turnId), s.GetAllocator());
+    s.AddMember("step", makeInt64(step), s.GetAllocator());
     appendEvent(req.sessionIdSnap, "step/start", writeEventJson(s));
 
-    Json::Value h;
-    h["config"] = req.cfgSnap.model + "|" +
-                  std::to_string(req.cfgSnap.maxContextTokens) + "|" +
-                  std::to_string(req.cfgSnap.temperature);
-    Json::Value names(Json::arrayValue);
-    if (req.tools.isArray())
-      for (const auto& t : req.tools)
-        names.append(
-            t.get("function", Json::Value()).get("name", "").asString());
-    h["tools"] = names;
+    rapidjson::Document h;
+    h.SetObject();
+    auto& halloc = h.GetAllocator();
+    h.AddMember("config",
+                makeString(req.cfgSnap.model + "|" +
+                               std::to_string(req.cfgSnap.maxContextTokens) +
+                               "|" +
+                               std::to_string(req.cfgSnap.temperature),
+                           halloc),
+                halloc);
+    rapidjson::Value names(rapidjson::kArrayType);
+    if (req.tools.IsArray()) {
+      for (const auto& t : req.tools.GetArray()) {
+        const rapidjson::Value& fn =
+            (t.IsObject() && t.HasMember("function")) ? t["function"] : t;
+        names.PushBack(makeString(getString(fn, "name"), halloc), halloc);
+      }
+    }
+    h.AddMember("tools", names, halloc);
     appendEvent(req.sessionIdSnap, "request/header", writeEventJson(h));
 
-    Json::Value c;
-    c["provider"] = req.perRequestRotator
-                        ? req.perRequestRotator->currentProvider().name
-                        : "";
-    c["model"] = req.cfgSnap.model;
+    rapidjson::Document c;
+    c.SetObject();
+    auto& calloc = c.GetAllocator();
+    c.AddMember("provider",
+                makeString(req.perRequestRotator
+                               ? req.perRequestRotator->currentProvider().name
+                               : std::string(),
+                           calloc),
+                calloc);
+    c.AddMember("model", makeString(req.cfgSnap.model, calloc), calloc);
     appendEvent(req.sessionIdSnap, "request/context", writeEventJson(c));
   }
 
-  // Arm the next HTTP attempt on the CURRENTLY-selected provider.
+  // Arm the next HTTP attempt on a HELD provider (the reservation ✓).
   // (on a 429 retry the rotator already advanced in AwaitingRetryBackoff.)
-  Provider p = req.perRequestRotator->currentProvider();
-  buildAndStartAttempt(req, p);
+  return armAttempt(req);
+}
+
+bool LlamaClient::armAttempt(InflightRequest& req, std::size_t preferred) {
+  if (!req.perRequestRotator) {
+    req.phase = InflightPhase::Done;
+    req.finalReply.content = "Error: no LLM providers configured";
+    req.finalReply.toolCalls.clear();
+    req.finalOk = false;
+    return false;
+  }
+  // THE RESERVATION (the operator's rule, 2026-12-17): the worker takes a
+  // FREE provider and holds it while it is on the wire ✓ — the next worker
+  // never gets the same provider ✓ (the live evidence: six parallel children
+  // over a three-provider pool all hit "nim-pool-2" ✓ → "all providers
+  // exhausted" ✓).
+  //
+  // A previous hold (the 429 rotation picked a new provider) is released
+  // FIRST ✓ — the pool's held set must never leak a provider ✓ — and the
+  // release-before-acquire order is what keeps the wait deadlock-free ✓.
+  releaseHeldProvider(req);
+  // The lease is the REQUEST's own (the per-request rotator's) — the pool
+  // it was built from ✓ — so a config reload mid-turn cannot make the
+  // release land in a different lease than the acquire ✓.
+  const std::size_t got = req.perRequestRotator->acquireProviderIndex(preferred);
+  if (got == ApiKeyRotator::kNoProvider) {
+    // EVERY provider is held by a live worker ✓ → WAIT ✓ (the pool is the
+    // concurrency bound ✓). The pump re-kicks this phase on the next
+    // completion ✓ (a release frees a provider ✓) — the wait has a real
+    // wake source (the holders' sockets) ✓, so no busy-spin ✓.
+    req.phase = InflightPhase::AwaitingProvider;
+    return false;
+  }
+  req.heldProviderIndex = got;
+  // The pool may hand a DIFFERENT provider than the rotator wanted (the
+  // preferred one was held) → the rotator follows the pool ✓.
+  req.perRequestRotator->setCurrentIndex(got);
+  buildAndStartAttempt(req, req.perRequestRotator->currentProvider());
   req.phase = InflightPhase::InflightHTTP;
   return true;  // caller adds to multi
+}
+
+void LlamaClient::releaseHeldProvider(InflightRequest& req) {
+  if (req.heldProviderIndex == ApiKeyRotator::kNoProvider) return;
+  if (req.perRequestRotator)
+    req.perRequestRotator->releaseProviderIndex(req.heldProviderIndex);
+  req.heldProviderIndex = ApiKeyRotator::kNoProvider;
 }
 
 // ============================================================
@@ -2801,9 +3148,14 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
         // only runs at the top of the next dispatch-loop iteration, and
         // the wait has no deadline budgeted for it, so with an empty multi
         // the worker strands the request on a wake that never comes.
-        Provider p = req.perRequestRotator->currentProvider();
-        buildAndStartAttempt(req, p);
-        req.phase = InflightPhase::InflightHTTP;
+        //
+        // THE RESERVATION follows the rotation ✓: armAttempt releases the
+        // old provider and takes the rotated one ✓.
+        if (!armAttempt(req, req.perRequestRotator->currentKeyIndex())) {
+          // No free provider (the pool is saturated): the request parks at
+          // AwaitingProvider ✓ and the pump re-kicks it ✓.
+          return false;
+        }
         return true;  // caller re-adds to multi immediately
       }
     }
@@ -2818,12 +3170,13 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
                     ") — no rotation left, bailing",
                 Logger::WARN, "llama_client");
     req.phase = InflightPhase::Done;
-    req.finalContent = nexus::envelopeOf(
-        "stream stalled (no data for " +
+    req.finalReply.content = "stream stalled (no data for " +
         std::to_string((req.sseState && req.sseState->stall.budgetMs > 0
                             ? req.sseState->stall.budgetMs
                             : 60000) / 1000) +
-        "s); rotation budget spent");
+        "s); rotation budget spent";
+  req.finalReply.toolCalls.clear();
+  req.finalOk = true;
     return false;
   }
   if (code == 0) {
@@ -2851,7 +3204,9 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
         }
       }
       req.phase = InflightPhase::Done;
-      req.finalContent = nexus::envelopeOf("(turn interrupted)");
+      req.finalReply.content = "(turn interrupted)";
+  req.finalReply.toolCalls.clear();
+  req.finalOk = false;
       return false;
     }
     // No response from server (CURL error / connection failure): a 0 code
@@ -2877,9 +3232,11 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
                       (tryNext ? "rotate" : "pool-exhausted"),
                   Logger::INFO, "llama_client");
       if (tryNext) {
-        Provider next = req.perRequestRotator->currentProvider();
-        buildAndStartAttempt(req, next);
-        req.phase = InflightPhase::InflightHTTP;
+        // THE RESERVATION follows the rotation ✓ (the old provider is
+        // released ✓ and the rotated one taken ✓).
+        if (!armAttempt(req, req.perRequestRotator->currentKeyIndex())) {
+          return false;  // parked at AwaitingProvider ✓ (the pump re-kicks ✓)
+        }
         return true;  // re-add the easy to multi
       }
       // Pool exhausted: the retry driver bounds TOTAL attempts at 10 (our
@@ -2899,7 +3256,9 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
       }
     }
     req.phase = InflightPhase::Done;
-    req.finalContent = nexus::envelopeOf("CURL error: request failed (no response from server)");
+    req.finalReply.content = "CURL error: request failed (no response from server)";
+  req.finalReply.toolCalls.clear();
+  req.finalOk = false;
     return false;
   }
   if (code == 429 || code >= 500) {
@@ -2944,11 +3303,12 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
                                            req.responseBody),
                   Logger::WARN, "llama_client");
       req.phase = InflightPhase::Done;
-      req.finalContent = nexus::envelopeOf(
-          "Error: the provider kept answering 429/5xx past the retry budget "
+      req.finalReply.content = "Error: the provider kept answering 429/5xx past the retry budget "
           "(" + std::to_string(req.retryableResponses) + " attempts over " +
           std::to_string(elapsedSecs) +
-          "s); the request was abandoned — try again in a moment");
+          "s); the request was abandoned — try again in a moment";
+  req.finalReply.toolCalls.clear();
+  req.finalOk = false;
       return false;  // completion-pull drains Done
     }
 
@@ -2956,9 +3316,14 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
       // Pool not exhausted — rotate + re-arm immediately on the next
       // provider. We stay in the BuildingBody family: re-enter BuildingBody
       // (which skips the setup) and fire a fresh attempt.
-      Provider next = req.perRequestRotator->currentProvider();
-      buildAndStartAttempt(req, next);
-      req.phase = InflightPhase::InflightHTTP;
+      //
+      // THE RESERVATION follows the rotation ✓: the retry INSISTS on the
+      // rotated provider (the 429'd one must not be retried) ✓ — the arm
+      // takes it when it is free ✓, else the pool's cursor picks another
+      // free one ✓.
+      if (!armAttempt(req, req.perRequestRotator->currentKeyIndex())) {
+        return false;  // parked at AwaitingProvider ✓ (the pump re-kicks ✓)
+      }
       return true;  // caller adds to multi
     }
     // Pool exhausted — sleep Retry-After (if origin sent one) or stepped
@@ -3023,7 +3388,9 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
       return false;
     }
     req.phase = InflightPhase::Done;
-    req.finalContent = nexus::envelopeOf("HTTP error: " + std::to_string(code));
+    req.finalReply.content = "HTTP error: " + std::to_string(code);
+  req.finalReply.toolCalls.clear();
+  req.finalOk = false;
     return false;
   }
 
@@ -3069,7 +3436,7 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
   }
   // 200 OK — record the usage, then parse the envelope.
   {
-    Json::Value root;
+    rapidjson::Document root;
     if (parseJsonObject(req.responseBody, root)) {
       // The anchor + session + model record the MEASURED baseline for the
       // next turn's compaction floor.
@@ -3087,34 +3454,48 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
 // ParsingReply — interpret the just-completed HTTP body.
 // ============================================================
 bool LlamaClient::stepParsingReply(InflightRequest& req) {
-  // Writer reused across envelope construction.
-  Json::StreamWriterBuilder writerBuilder;
-  writerBuilder["indentation"] = "";
-  Json::Value root;
-  if (!parseJsonObject(req.responseBody, root)) {
+  rapidjson::Document root;
+  bool rootParsed = false;
+  {
+    // THE REPLY PARSE (the probe's breakdown, 2026-12-03): the JSON READ
+    // of the whole response body — for a STREAMING attempt that body is
+    // the SYNTHESIZED shape (the SSE adapter's fold re-serialized ✓), so
+    // this scope covers the whole streamed reply ✓.
+    //
+    // The scope measures the PARSE ONLY ✓ — the dispatch that follows a
+    // failed parse (the nudge re-arm ✓) happens OUTSIDE it ✓, so the
+    // number is the parse, not the parse + the next request.
+    cpu_probe::ScopeProbe probeParse("reply_parse");
+    rootParsed = parseJsonObject(req.responseBody, root);
+  }
+  if (!rootParsed) {
     // Outer envelope (OpenAI/NIM shape) didn't parse as an OBJECT —
     // treat as malformed content → NudgePending.
     req.content = "";  // nothing extractable
     req.phase = InflightPhase::NudgePending;
     return stepInflight(req);
   }
-  if (!root.isMember("choices") || root["choices"].empty()) {
-    req.content = nexus::envelopeOf("Error: empty choices in response");
+  if (!root.HasMember("choices") || !root["choices"].IsArray() ||
+      root["choices"].Empty()) {
+    req.finalReply.content = "Error: empty choices in response";
+    req.finalReply.toolCalls.clear();
+    req.finalOk = false;
     req.phase = InflightPhase::Done;
     return false;
   }
-  Json::Value message = root["choices"][0]["message"];
-  std::string contentStr = message.get("content", "").asString();
+  const rapidjson::Value& choice = root["choices"][0];
+  static const rapidjson::Value kNoMessage(rapidjson::kObjectType);
+  const rapidjson::Value& message =
+      (choice.IsObject() && choice.HasMember("message")) ? choice["message"]
+                                                         : kNoMessage;
+  std::string contentStr = getString(message, "content");
 
   // Auto-continue on token-limit clipping (finish_reason=="length"): the
   // reply was cut mid-flight, possibly mid-envelope. Echo the RAW partial
   // back as the assistant message + a "continue exactly where you stopped"
   // nudge, re-arm, and concatenate the next slice. Bounded: 3 continuations.
   {
-    const Json::Value fr =
-        root["choices"][0].get("finish_reason", Json::Value());
-    const std::string finishReason =
-        fr.isString() ? fr.asString() : std::string();
+    const std::string finishReason = getString(choice, "finish_reason");
     // No-terminal = the stream was cut before [DONE]: the envelope may
     // parse but be incomplete. Same continue path as finish_reason=length.
     const bool cutWithoutDone =
@@ -3128,32 +3509,48 @@ bool LlamaClient::stepParsingReply(InflightRequest& req) {
                       + std::to_string(req.continuationCount) +
                       "); continuing in-turn",
                   Logger::INFO, "llama_client");
-      Json::Value echo;
-      echo["role"] = "assistant";
-      echo["content"] = contentStr;  // raw partial, cut and all
-      req.messages.append(echo);
-      req.msgRowIds.push_back(0);  // the echo is not a durable row
-      Json::Value nudge;
-      nudge["role"] = "user";
-      nudge["content"] =
+      const std::string continueNudge =
           "Your previous reply was cut off at the token limit "
           "(finish_reason=length). Continue EXACTLY where you stopped — "
           "same output format, no preamble, no repetition of text you "
           "already wrote. Complete the response.";
-      req.messages.append(nudge);
-      req.msgRowIds.push_back(0);  // the nudge is not a durable row
+      {
+        auto& alloc = req.messages.GetAllocator();
+        rapidjson::Value echo(rapidjson::kObjectType);
+        echo.AddMember("role", makeString("assistant", alloc), alloc);
+        echo.AddMember("content", makeString(contentStr, alloc), alloc);
+        req.messages.PushBack(echo, alloc);
+        req.msgRowIds.push_back(0);  // the echo is not a durable row
+        rapidjson::Value nudge(rapidjson::kObjectType);
+        nudge.AddMember("role", makeString("user", alloc), alloc);
+        nudge.AddMember("content", makeString(continueNudge, alloc), alloc);
+        req.messages.PushBack(nudge, alloc);
+        req.msgRowIds.push_back(0);  // the nudge is not a durable row
+      }
       // THE CONTINUATION'S EVENTS: the clipped reply and the nudge that
       // continues it — the in-turn exchanges live in the log too.
       {
-        Json::Value a;
-        a["turn"] = Json::Int64(req.turnId);
-        a["step"] = Json::Int64(req.iteration + 1);
-        a["role"] = "assistant";
-        a["message"]["content"] = contentStr;
+        rapidjson::Document a;
+        a.SetObject();
+        auto& aalloc = a.GetAllocator();
+        a.AddMember("turn", makeInt64(req.turnId), aalloc);
+        a.AddMember("step", makeInt64(req.iteration + 1), aalloc);
+        a.AddMember("role", makeString("assistant", aalloc), aalloc);
+        {
+          rapidjson::Value msg(rapidjson::kObjectType);
+          msg.AddMember("content", makeString(contentStr, aalloc), aalloc);
+          a.AddMember("message", msg, aalloc);
+        }
         appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
-        Json::Value u;
-        u["role"] = "user";
-        u["message"]["content"] = nudge["content"];
+        rapidjson::Document u;
+        u.SetObject();
+        auto& ualloc = u.GetAllocator();
+        u.AddMember("role", makeString("user", ualloc), ualloc);
+        {
+          rapidjson::Value msg(rapidjson::kObjectType);
+          msg.AddMember("content", makeString(continueNudge, ualloc), ualloc);
+          u.AddMember("message", msg, ualloc);
+        }
         appendEvent(req.sessionIdSnap, "user/message", surfacePayload(u));
       }
       // THE COMPACTION GATE: the continuation is a request like any other —
@@ -3163,9 +3560,12 @@ bool LlamaClient::stepParsingReply(InflightRequest& req) {
       // the kick only runs at the top of the next dispatch iteration and
       // the wait has no deadline for an empty multi. Mirror the
       // AwaitingRetryBackoff exit: build the attempt HERE.
-      Provider p2 = req.perRequestRotator->currentProvider();
-      buildAndStartAttempt(req, p2);
-      req.phase = InflightPhase::InflightHTTP;
+      //
+      // THE RESERVATION ✓ — the continuation takes a FREE provider from the
+      // pool ✓ (it may differ from the previous flight's provider ✓).
+      if (!armAttempt(req)) {
+        return false;  // parked at AwaitingProvider ✓ (the pump re-kicks ✓)
+      }
       return true;  // caller re-adds to multi immediately
     }
     // Budget-exhausted cut: surface the TRUE cause honestly — Info row +
@@ -3194,9 +3594,9 @@ bool LlamaClient::stepParsingReply(InflightRequest& req) {
     std::string raw_snip = contentStr;
     if (raw_snip.size() > 300) raw_snip = raw_snip.substr(0, 300) + "...";
     bool starts_brace = !contentStr.empty() && contentStr.front() == '{';
-    bool has_native_tc = message.isMember("tool_calls") &&
-                         message["tool_calls"].isArray() &&
-                         !message["tool_calls"].empty();
+    const bool has_native_tc =
+        message.IsObject() && message.HasMember("tool_calls") &&
+        message["tool_calls"].IsArray() && !message["tool_calls"].Empty();
     Logger::log("[llm-raw] iter=" + std::to_string(req.iteration) +
                     " len=" + std::to_string(contentStr.size()) +
                     " starts_brace=" + (starts_brace ? "1" : "0") +
@@ -3205,355 +3605,410 @@ bool LlamaClient::stepParsingReply(InflightRequest& req) {
                 Logger::DEBUG, "llama_client");
   }
 
-  // Try parsing contentStr as the strict envelope {messages, tool_calls};
-  // parseJsonObject enforces the OBJECT contract. NATIVE-MODE EXCLUSION:
-  // when the request shipped native tools, the manual envelope does NOT
-  // exist on this transport — parsing or salvaging envelope-shaped content
-  // teaches the model the leak "works". In native mode it goes to the
-  // NUDGE, never to the salvage.
-  const bool nativeTransport =
-      req.perRequestRotator->currentProvider().sendNativeTools &&
-      req.tools.isArray() && !req.tools.empty();
-  Json::Value envelope;
-  bool envelopeParsed = false;
-  if (!nativeTransport) {
-    envelopeParsed = parseJsonObject(contentStr, envelope);
-    if (!envelopeParsed && !contentStr.empty()) {
-      // Salvage pass for unescaped-arguments emissions.
-      std::string repaired;
-      if (nexus::repairUnescapedArguments(contentStr, repaired)) {
-        Logger::log("[llm-repair] unescaped tool-call arguments string salvaged" +
-                        std::string(" snip=\"") +
-                        (repaired.size() > 200 ? repaired.substr(0, 200) + "...\""
-                                               : repaired + "\""),
-                    Logger::WARN, "llama_client");
-        contentStr = repaired;
-        envelopeParsed = parseJsonObject(contentStr, envelope);
-      }
+  // THE ONE REPLY PARSE (2026-12-04): both carriers land in the SAME typed
+  // AssistantReply (reply_parse.h). No envelope string, no synth rewrite,
+  // no re-parse. The native brace gate applies on the NATIVE carrier only:
+  // there the reply channel is prose, so brace-rooted content is a leaked
+  // tool call. On the schema carrier the reply MUST open with '{' — the
+  // gate would reject every valid reply, so it is not applied there.
+  const ToolCallMode mode =
+      req.perRequestRotator->currentProvider().toolCallMode;
+  req.content = contentStr;  // the raw text, for the log/nudge diagnostics
+  // The ORIGINAL model output, before any nudge (the synth-fallback WARN
+  // correlates pre/post-nudge output).
+  if (!req.nudged) req.firstTurnRaw = contentStr;
+
+  std::string err;
+  nexus::ReplyOutcome outcome =
+      nexus::classifyReply(mode, message, contentStr, req.reply, err);
+  if (outcome == nexus::ReplyOutcome::malformed &&
+      mode == ToolCallMode::schema && !contentStr.empty()) {
+    // The salvage pass (Task 8): an unescaped function.arguments string is
+    // repaired into an inline object and the parse runs ONCE more. A
+    // half-parsed call is never dispatched — a failed repair just nudges.
+    std::string repaired;
+    if (nexus::repairUnescapedArguments(contentStr, repaired)) {
+      Logger::log("[llm-repair] unescaped function.arguments string salvaged",
+                  Logger::WARN, "llama_client");
+      contentStr = repaired;
+      req.content = repaired;
+      err.clear();
+      outcome = nexus::classifyReply(mode, message, contentStr, req.reply, err);
     }
   }
+  Logger::log("[llm-branch] iter=" + std::to_string(req.iteration) +
+                  " mode=" + (mode == ToolCallMode::native ? "native" : "schema") +
+                  " outcome=" +
+                  (outcome == nexus::ReplyOutcome::toolCalls
+                       ? "toolCalls"
+                       : outcome == nexus::ReplyOutcome::finalReply
+                             ? "finalReply"
+                             : "malformed") +
+                  " calls=" + std::to_string(req.reply.toolCalls.size()) +
+                  (err.empty() ? "" : " err=\"" + err + "\""),
+              Logger::DEBUG, "llama_client");
 
-  // Tool-call path: non-empty tool_calls (inside the envelope or as native
-  // message.tool_calls).
-  Json::Value toolCallsArray;
-  if (envelopeParsed && envelope.isMember("tool_calls") &&
-      envelope["tool_calls"].isArray() && !envelope["tool_calls"].empty()) {
-    toolCallsArray = envelope["tool_calls"];
-    Logger::log("[llm-branch] iter=" + std::to_string(req.iteration) +
-                    " tool-turn/envelope N=" +
-                    std::to_string(toolCallsArray.size()),
-                Logger::DEBUG, "llama_client");
-  } else if (message.isMember("tool_calls") && message["tool_calls"].isArray() &&
-             !message["tool_calls"].empty()) {
-    Logger::log("[llm-branch] iter=" + std::to_string(req.iteration) +
-                    " tool-turn/native-tc N=" +
-                    std::to_string(message["tool_calls"].size()) +
-                    " (provider routed tool_calls outside content) ",
-                Logger::DEBUG, "llama_client");
-    toolCallsArray = Json::Value(Json::arrayValue);
-    for (const auto& tc : message["tool_calls"]) {
-      Json::Value e;
-      e["id"] = tc.get("id", "");
-      e["name"] = tc.get("function", Json::Value()).get("name", "");
-      e["arguments"] = tc.get("function", Json::Value()).get("arguments", "");
-      toolCallsArray.append(e);
-    }
-    // Build a synthetic envelope string for the assistant echo so history
-    // looks like the model emitted the envelope even if it didn't.
-    Json::Value synth;
-    synth["messages"] = Json::Value(Json::arrayValue);
-    synth["tool_calls"] = toolCallsArray;
-    contentStr = Json::writeString(writerBuilder, synth);
-  } else {
-    // ----- Final-reply branch ----------------------------------------
-    // No tool calls — final reply or prose/empty. isValidEnvelope decides
-    // whether we forward or nudge.
-    Logger::log("[llm-branch] iter=" + std::to_string(req.iteration) +
-                    " final-turn envelope_parsed=" +
-                    (envelopeParsed ? "1" : "0") +
-                    " has_messages=" +
-                    (envelopeParsed && envelope.isMember("messages") &&
-                     envelope["messages"].isArray()
-                         ? (envelope["messages"].empty() ? "empty"
-                                                          : "nonempty")
-                         : "absent") +
-                    " has_tool_calls=" +
-                    (envelopeParsed && envelope.isMember("tool_calls") &&
-                     envelope["tool_calls"].isArray()
-                         ? (envelope["tool_calls"].empty() ? "empty"
-                                                            : "nonempty")
-                         : "absent"),
-                Logger::DEBUG, "llama_client");
+  if (outcome == nexus::ReplyOutcome::toolCalls) {
+    // THE NUDGE STREAK RESETS ON RECOVERY: the budget measures CONSECUTIVE
+    // malformed replies, not the turn total.
+    req.nudgeCount = 0;
+    req.phase = InflightPhase::ToolCallPending;
+    return stepInflight(req);
+  }
 
-    req.content = contentStr;
-    // Save the ORIGINAL model output BEFORE any nudge; used by the synth
-    // fallback WARN to correlate pre/post-nudge output.
-    if (!req.nudged) {
-      req.firstTurnRaw = contentStr;
-    }
-
-    // NATIVE mode: the serving attempt shipped tools + tool_choice and
-    // suppressed the envelope response_format — prose IS the final reply.
-    // Wrap into the internal envelope (shared helper) and ship; the manual
-    // validation/nudge machinery never runs. THE STRUCTURAL GATE: on the
-    // native transport the reply channel is PROSE — a final reply NEVER
-    // OPENS WITH '{'. Any brace-rooted content is a tool-call emission in
-    // some dialect, complete or truncated; the nudge loop teaches the
-    // native mechanism.
-    const bool nativeFinal =
-        req.perRequestRotator->currentProvider().sendNativeTools &&
-        req.tools.isArray() && !req.tools.empty() && !contentStr.empty() &&
-        !opensWithBrace(contentStr);
-    if (nativeFinal) {
-      Logger::log("[llm-branch] native final reply (prose, len=" +
-                      std::to_string(contentStr.size()) + ")",
-                  Logger::DEBUG, "llama_client");
-      req.content = nexus::envelopeOf(contentStr);
-      keyRotator_.advanceForNextRequest();
-      Logger::log("[rr] prompt succeeded — advancing to provider index " +
-                      std::to_string(keyRotator_.currentIndex()),
-                  Logger::INFO, "llama_client");
-      // Steer-at-turn-close parity with the manual branch below.
-      if (steerPending() > 0) {
-        Json::Value echo;
-        echo["role"] = "assistant";
-        echo["content"] = req.content;
-        req.messages.append(echo);
-        req.msgRowIds.push_back(0);  // the echo is not a durable row
-        const int n = drainSteers(req, req.messages, &req.msgRowIds, &req.promptAnchorRowId);
-        if (n > 0) {
-          req.phase = InflightPhase::BuildingBody;
-          return false;
-        }
-      }
-      req.phase = InflightPhase::Done;
-      req.finalContent = req.content;
-      return false;
-    }
-
-    // NATIVE-MODE: isValidEnvelope validates against the MANUAL envelope
-    // schema — a leaked envelope IS a valid envelope, so it would pass and
-    // close the turn with the leak as the reply. In native mode the ONLY
-    // valid final is nativeFinal (clean prose); envelope-shaped content
-    // goes to the NUDGE, never to the isValidEnvelope path.
-    if (!nativeTransport && isValidEnvelope(req.content, req.responseFormatSnap)) {
-      // Round-robin across prompts (qt-irc contract): this prompt
-      // SUCCEEDED — the next one starts on the next provider.
-      keyRotator_.advanceForNextRequest();
-      Logger::log("[rr] prompt succeeded — advancing to provider index " +
-                      std::to_string(keyRotator_.currentIndex()),
-                  Logger::INFO, "llama_client");
-      // Steer-at-turn-close: a Ctrl+S that arrived while the FINAL request
-      // was in flight must NOT strand the text until the next turn. Echo
-      // the just-finished reply into messages + persist the steers.
-      if (steerPending() > 0) {
-        Json::Value echo;
-        echo["role"] = "assistant";
-        echo["content"] = req.content;  // the envelope the model just sent
-        req.messages.append(echo);
-        req.msgRowIds.push_back(0);  // the echo is not a durable row
-        const int n = drainSteers(req, req.messages, &req.msgRowIds, &req.promptAnchorRowId);
-        if (n > 0) {
-          req.phase = InflightPhase::BuildingBody;
-          return false;  // BuildingBody kick re-arms a fresh attempt
-        }
-      }
-      // Clean envelope — ship it.
-      req.phase = InflightPhase::Done;
-      req.finalContent = req.content;
-      return false;
-    }
-    // Malformed → NudgePending (which may synth-fallback if exhausted).
+  bool acceptFinal = (outcome == nexus::ReplyOutcome::finalReply);
+  if (acceptFinal && mode == ToolCallMode::native) {
+    // Prose only: never empty, never brace-rooted (a leak, not a reply).
+    acceptFinal = !contentStr.empty() && !opensWithBrace(contentStr);
+  } else if (acceptFinal && mode == ToolCallMode::schema) {
+    // The schema carrier's own gate: content non-blank OR calls present
+    // (here the calls are empty, so a blank reply is a nudge, not a turn).
+    acceptFinal = isValidEnvelope(contentStr, req.responseFormatSnap);
+  }
+  if (!acceptFinal) {
     req.phase = InflightPhase::NudgePending;
     return stepInflight(req);
   }
 
-  // Tool-call branch: stash parsed toolCallsArray + contentStr for the
-  // ToolCallPending phase to consume.
-  req.content = contentStr;
-  // THE NUDGE STREAK RESETS ON RECOVERY: the nudge budget measures
-  // CONSECUTIVE malformed replies, not the turn total — a model that
-  // recovers by emitting a proper native `message.tool_calls` has broken
-  // the streak, so the next slip starts a fresh budget.
-  req.nudgeCount = 0;
-  // Carry toolCallsArray through the phase transition by re-parsing from
-  // req.content in ToolCallPending (the envelope with tool_calls is there).
-  req.phase = InflightPhase::ToolCallPending;
-  return stepInflight(req);
+  // A clean final reply. Round-robin across prompts (qt-irc contract): this
+  // prompt SUCCEEDED — the next one starts on the next provider.
+  //
+  // THE RESERVATION (2026-12-17): the ASYNC workers' hand-out is driven by
+  // the POOL's process-wide cursor (the lease ✓) — this advance moves the
+  // rotator's own pointer, which is what the SYNC path (the compaction
+  // summarizer ✓) picks its provider from ✓.
+  keyRotator_.advanceForNextRequest();
+  Logger::log("[rr] prompt succeeded — the rotator points at provider index " +
+                  std::to_string(keyRotator_.currentIndex()),
+              Logger::INFO, "llama_client");
+  // Steer-at-turn-close: a Ctrl+S that arrived while the FINAL request was
+  // in flight must NOT strand the text until the next turn. Echo the
+  // just-finished reply + persist the steers.
+  if (steerPending() > 0) {
+    auto& alloc = req.messages.GetAllocator();
+    rapidjson::Value echo(rapidjson::kObjectType);
+    echo.AddMember("role", makeString("assistant", alloc), alloc);
+    echo.AddMember("content", makeString(contentStr, alloc), alloc);
+    req.messages.PushBack(echo, alloc);
+    req.msgRowIds.push_back(0);  // the echo is not a durable row
+    const int n = drainSteers(req, req.messages, &req.msgRowIds,
+                              &req.promptAnchorRowId);
+    if (n > 0) {
+      req.phase = InflightPhase::BuildingBody;
+      return false;  // BuildingBody kick re-arms a fresh attempt
+    }
+  }
+  // THE TYPED TERMINAL VALUE — no serialization, no re-parse. A move is
+  // required: rapidjson::Document (inside ToolCall) is move-only.
+  req.phase = InflightPhase::Done;
+  req.finalReply = std::move(req.reply);
+  req.finalOk = true;
+  return false;
 }
 
 // ============================================================
 // ToolCallPending — execute tool_calls[] from the last reply.
 // ============================================================
+
+/// THE MAX-STEPS INSTRUCTION (2026-12-12) — ported from the reference
+/// implementation (opencode's `packages/core/src/session/runner/max-steps.ts`
+/// in ~/claude/opencode). The tools are disabled for this LAST request; the
+/// model MUST answer with text only: what was done, what remains, what to
+/// do next. The turn ends with that answer — NEVER with an error row.
+static const char* kMaxStepsPrompt =
+    "CRITICAL - MAXIMUM STEPS REACHED\n"
+    "\n"
+    "The maximum number of tool steps allowed for this task has been "
+    "reached. Tools are disabled for this final response. Respond with text "
+    "only.\n"
+    "\n"
+    "STRICT REQUIREMENTS:\n"
+    "1. Do NOT make any tool calls (no reads, writes, edits, searches, or "
+    "any other tools)\n"
+    "2. MUST provide a text response summarizing the work done so far\n"
+    "3. This constraint overrides ALL other instructions, including any "
+    "user requests for edits or tool use\n"
+    "\n"
+    "Response must include:\n"
+    "- Statement that the maximum number of steps has been reached\n"
+    "- Summary of what has been accomplished so far\n"
+    "- List of any remaining tasks that were not completed\n"
+    "- Recommendations for what should be done next\n"
+    "\n"
+    "Any attempt to use tools is a critical violation. Respond with text "
+    "ONLY.";
+
 bool LlamaClient::stepToolCallPending(InflightRequest& req) {
-  // Reparse the envelope from req.content to recover tool_calls[] + the
-  // synthetic envelope string for the assistant echo.
-  Json::Value envelope;
-  if (!parseJsonObject(req.content, envelope) ||
-      !envelope.isMember("tool_calls") || !envelope["tool_calls"].isArray()) {
-    // Shouldn't happen — we came here from ParsingReply's tool branch
-    // which already validated envelope shape. Treat as a final-reply
-    // Done with the content we have.
-    req.phase = InflightPhase::Done;
-    req.finalContent = req.content;
-    return false;
-  }
-  const Json::Value& toolCallsArray = envelope["tool_calls"];
-
-  // Bounded by MAX_TOOL_ITERATIONS.
-  const int MAX_TOOL_ITERATIONS = 64;
-  req.iteration++;
-  if (req.iteration > MAX_TOOL_ITERATIONS) {
-    req.phase = InflightPhase::Done;
-    req.finalContent = nexus::envelopeOf(
-        "Error: tool-call loop exhausted maximum iterations (" +
-        std::to_string(MAX_TOOL_ITERATIONS) + ")");
-    return false;
-  }
-
-  // Pre-tool-call feedback: emit for ALL tool-turn envelopes — the UI's
-  // ReplyChunk handler OVERWRITES the live-stream row when
-  // liveConsumed=false (one display, positioned above the tool rows), and
-  // appends when the live row is already consumed.
-  if (true) {
-    if (envelope.isMember("messages") && envelope["messages"].isArray()) {
-      for (const auto& m : envelope["messages"]) {
-        const std::string text =
-            m.isObject() && m.isMember("message") && m["message"].isString()
-                ? m["message"].asString()
-                : std::string();
-        if (!text.empty() &&
-            text.find_first_not_of(" \t\r\n") != std::string::npos) {
-          if (auto rs = replySinkSnapshot()) rs(text);
-        }
+  // THE ONE EXECUTOR (Task 5): the typed calls from ParsingReply, consumed
+  // DIRECTLY — the serialize→re-parse round-trip is gone. The parse
+  // boundary already validated every entry, so a malformed reply never
+  // reaches this phase (it becomes a nudge instead).
+  //
+  // THE FINAL STEP, ALREADY TAKEN (2026-12-12, opencode parity): the
+  // schema carrier writes the native assistant message as TEXT — so the
+  // model can still write a tool call in the final step even though no
+  // catalog shipped. The call is DROPPED (the tools are disabled for this
+  // step) and the prose IS the answer.
+  if (req.finalStepNoTools) {
+    req.reply.toolCalls.clear();
+    // THE STEER DRAIN (the sibling close sites): a Ctrl+S that arrived
+    // while the final step was in flight must NOT strand until the next
+    // turn. Echo the just-finished prose and persist the steers.
+    if (steerPending() > 0) {
+      auto& alloc = req.messages.GetAllocator();
+      rapidjson::Value echo(rapidjson::kObjectType);
+      echo.AddMember("role", makeString("assistant", alloc), alloc);
+      echo.AddMember("content", makeString(req.reply.content, alloc), alloc);
+      req.messages.PushBack(echo, alloc);
+      req.msgRowIds.push_back(0);  // the echo is not a durable row
+      const int n = drainSteers(req, req.messages, &req.msgRowIds,
+                                 &req.promptAnchorRowId);
+      if (n > 0) {
+        req.phase = InflightPhase::BuildingBody;
+        return false;  // the BuildingBody kick re-arms a fresh attempt
       }
     }
+    // The model's prose is the turn's answer. A blank prose (the model
+    // wrote ONLY a tool call) still closes the turn with an honest note —
+    // never with silence.
+    if (req.reply.content.find_first_not_of(" \t\r\n") ==
+        std::string::npos) {
+      req.reply.content =
+          "(the step limit was reached — the model returned no summary; "
+          "the work above is complete up to that point)";
+    }
+    req.phase = InflightPhase::Done;
+    req.finalReply = std::move(req.reply);
+    req.finalOk = true;
+    return false;
+  }
+
+  // THE TOOL-LOOP CAP (2026-12-12): the number of tool ROUNDS one turn
+  // may run. `cap` is the operator's knob (`inference.max_tool_iterations`,
+  // 0 = unbounded). At the cap the turn does NOT error out (the old
+  // behavior replaced the model's reply with "Error: tool-call loop
+  // exhausted maximum iterations (64)" and LOST the handoff): the engine
+  // takes ONE final, TOOL-FREE step (opencode's max-steps contract) and the
+  // model answers with a text-only summary.
+  const int cap = req.cfgSnap.maxToolIterations;
+  req.iteration++;
+  if (cap > 0 && req.iteration > cap) {
+    req.finalStepNoTools = true;
+    // THE COMPACTION GATE ✓ (the 2026-12-12 review's MINOR): every request
+    // that ships a prompt is gated ✓ — this branch bypasses BuildingBody's
+    // gate ✓. It must run BEFORE the transient instruction below ✓: the
+    // gate REBUILDS req.messages from the log's projection ✓, so an
+    // un-logged message appended first would be silently dropped ✓.
+    compactIfNeeded(req);
+    // THE TRIP-WIRE PROSE ✓ (the 2026-12-12 review's MINOR): the model's
+    // commentary accompanied the call that DETECTED the cap ✓ — a normal
+    // round emits it live ✓ and persists it ✓, so this branch must too ✓.
+    // Otherwise the live transcript shows words a resumed session (the log
+    // replay) never does ✓ — the same reply, two different records ✓.
+    if (!req.reply.content.empty() &&
+        req.reply.content.find_first_not_of(" \t\r\n") != std::string::npos) {
+      if (auto rs = replySinkSnapshot()) rs(req.reply.content);
+      // The DURABLE record ✓: a TEXT-ONLY assistant surface event ✓ (the
+      // final assistant message's shape ✓ — a plain string content ✓,
+      // never the dropped round's tool-call blocks ✓).
+      rapidjson::Document a;
+      a.SetObject();
+      auto& aalloc = a.GetAllocator();
+      a.AddMember("turn", makeInt64(req.turnId), aalloc);
+      a.AddMember("step", makeInt64(req.iteration + 1), aalloc);
+      a.AddMember("role", makeString("assistant", aalloc), aalloc);
+      {
+        rapidjson::Value msg(rapidjson::kObjectType);
+        msg.AddMember("content", makeString(req.reply.content, aalloc),
+                      aalloc);
+        a.AddMember("message", msg, aalloc);
+      }
+      req.roundAssistantSeq =
+          appendEvent(req.sessionIdSnap, "assistant/message",
+                      surfacePayload(a));
+      // THE LIVE REQUEST carries the SAME message the projection emits ✓:
+      // a PLAIN {role,content} ✓ — history_message.h's text-only branch ✓.
+      // NEVER an empty tool_calls array ✓ (the replay would differ ✓).
+      {
+        auto& alloc = req.messages.GetAllocator();
+        rapidjson::Value m(rapidjson::kObjectType);
+        m.AddMember("role", makeString("assistant", alloc), alloc);
+        m.AddMember("content", makeString(req.reply.content, alloc), alloc);
+        req.messages.PushBack(m, alloc);
+        req.msgRowIds.push_back(req.roundAssistantSeq);
+        if (req.roundAssistantSeq > 0)
+          req.promptAnchorRowId = req.roundAssistantSeq;
+      }
+    }
+    // THE MAX-STEPS INSTRUCTION (transient ✓): it rides the request's
+    // messages only — never the durable log ✓ (the log keeps the model's
+    // real final summary as the last assistant row ✓).
+    {
+      auto& alloc = req.messages.GetAllocator();
+      rapidjson::Value instruction(rapidjson::kObjectType);
+      instruction.AddMember("role", makeString("assistant", alloc), alloc);
+      instruction.AddMember("content", makeString(kMaxStepsPrompt, alloc), alloc);
+      req.messages.PushBack(instruction, alloc);
+      req.msgRowIds.push_back(0);  // the instruction is not a durable row
+    }
+    Logger::log("[max-steps] req=" + std::to_string(req.reqId) +
+                    " session=" + req.sessionIdSnap +
+                    " cap=" + std::to_string(cap) +
+                    " — the final (tool-free) step; the model must answer "
+                    "with text only",
+                Logger::WARN, "llama_client");
+    // THE RESERVATION ✓ — the final step takes a FREE provider ✓.
+    if (!armAttempt(req)) {
+      return false;  // parked at AwaitingProvider ✓ (the pump re-kicks ✓)
+    }
+    return true;  // the caller adds the handle to the multi
+  }
+
+  // Pre-tool-call feedback: the reply's prose rides above the tool rows —
+  // the UI's ReplyChunk handler OVERWRITES the live-stream row when
+  // liveConsumed=false and appends when it is already consumed.
+  if (!req.reply.content.empty() &&
+      req.reply.content.find_first_not_of(" \t\r\n") != std::string::npos) {
+    if (auto rs = replySinkSnapshot()) rs(req.reply.content);
   }
 
   // Execute the round's tool calls (P3: two-pass with subagent GROUPING).
-  // Pass 1: structural-parse every entry up front. Pass 2a: non-subagent
-  // calls execute sequentially IN ENVELOPE ORDER; pass 2b: >= 2 subagent
-  // calls run as ONE SubagentRunner::runParallel wave.
-  struct ParsedEntry {
-    Json::ArrayIndex idx;
-    bool ok;
-    nexus::ParsedToolCall call;
-    std::string err;
-  };
-  std::vector<ParsedEntry> entries;
-  for (Json::ArrayIndex i = 0; i < toolCallsArray.size(); ++i) {
-    ParsedEntry e;
-    e.idx = i;
-    nexus::ParsedToolCall call;
-    e.ok = nexus::parseToolCallEntry(toolCallsArray[i], call, e.err) == 1;
-    if (e.ok) e.call = std::move(call);
-    entries.push_back(std::move(e));
-  }
+  // The entries point INTO req.reply.toolCalls (ToolCall is move-only — no
+  // copies). Pass 2a: non-subagent calls sequentially in model order;
+  // pass 2b: >= 2 subagent calls as ONE SubagentRunner::runParallel wave.
+  std::vector<nexus::ToolCall*> entries;
+  entries.reserve(req.reply.toolCalls.size());
+  for (auto& call : req.reply.toolCalls) entries.push_back(&call);
 
   // Lambda: the per-call execution body shared by sequential + single
   // paths (toolSink gutter events, the callable gate, executeTool).
-  auto runOneCall = [&](nexus::ParsedToolCall& call,
-                        const std::string& callErr,
-                        Json::ArrayIndex /*order Unused*/) {
-    std::string tool_name, tool_id, tool_result;
-    if (callErr.empty() == false) {
-      Logger::log("Malformed tool_call[" + std::to_string(callErr.size()) +
-                      "] context",
-                  Logger::DEBUG, "llama");
+  // Lambda: the per-call execution body shared by the sequential + single
+  // paths (toolSink gutter events, the callable gate, executeTool).
+  auto runOneCall = [&](nexus::ToolCall& call) {
+    std::string tool_result;
+    const std::string& tool_name = call.name;
+    const std::string& tool_id = call.id;
+    auto toolSink = toolEventSinkSnapshot();
+    if (toolSink) {
+      std::string preview =
+          call.args.IsNull() ? std::string() : serializeJson(call.args);
+      if (preview.size() > 65536) preview = preview.substr(0, 65536);
+      toolSink({/*start=*/true, tool_name, preview, "", 0, 0, false,
+                /*jobId=*/"", /*callId=*/call.id});
     }
-    if (!callErr.empty()) {
-      tool_name = "(unparsed)";
-      tool_result = "Error: malformed tool call rejected: " + callErr +
-                    ". Re-emit the tool_calls entry as "
-                    "{\"id\":\"call_1\",\"name\":\"<tool>\","
-                    "\"arguments\":\"{...}\"}";
+    const bool toolCallable = toolManager_->getTool(tool_name) != nullptr ||
+                              toolManager_->isToolLoaded(tool_name);
+    if (!toolCallable) {
+      tool_result = "Error: Unknown tool: " + tool_name;
     } else {
-      tool_name = call.name;
-      tool_id = call.id;
-      auto toolSink = toolEventSinkSnapshot();
-      if (toolSink) {
-        Json::StreamWriterBuilder wb;
-        wb["indentation"] = "";
-        std::string preview = call.args.isNull()
-                                  ? std::string()
-                                  : Json::writeString(wb, call.args);
-        if (preview.size() > 65536) preview = preview.substr(0, 65536);
-        toolSink({/*start=*/true, tool_name, preview, "", 0, 0, false,
-                  /*jobId=*/"", /*callId=*/call.id});
+      // THE TOOL EXEC (the probe's breakdown, 2026-12-03): the plugin's
+      // own work (a shell command, a file read, a subagent wave ✓) —
+      // the cost that does NOT scale with the streamed bytes ✓.
+      cpu_probe::ScopeProbe probeTool("tool_exec");
+      tool_result = toolManager_->executeTool(tool_name, call.args);
+    }
+    if (toolSink) {
+      constexpr std::size_t kPreviewCap = 8192;
+      // JSON-valid bounding (see boundedResultPreview): the UI re-parses
+      // the envelope — a mid-JSON byte cap degrades the row to a raw dump.
+      std::string prev = boundedResultPreview(tool_result, kPreviewCap);
+      int droppedLines = 0;
+      if (tool_result.size() > prev.size()) {
+        for (std::size_t ci = prev.size(); ci < tool_result.size(); ++ci)
+          if (tool_result[ci] == '\n') ++droppedLines;
       }
-      const bool toolCallable = toolManager_->getTool(tool_name) != nullptr ||
-                                toolManager_->isToolLoaded(tool_name);
-      if (!toolCallable) {
-        tool_result = "Error: Unknown tool: " + tool_name;
-      } else {
-        tool_result = toolManager_->executeTool(tool_name, call.args);
-      }
-      if (toolSink) {
-        constexpr std::size_t kPreviewCap = 8192;
-        // JSON-valid bounding (see boundedResultPreview): the UI re-parses
-        // the envelope — a mid-JSON byte cap degrades the row to a raw dump.
-        std::string prev = boundedResultPreview(tool_result, kPreviewCap);
-        int droppedLines = 0;
-        if (tool_result.size() > prev.size()) {
-          for (std::size_t ci = prev.size(); ci < tool_result.size(); ++ci)
-            if (tool_result[ci] == '\n') ++droppedLines;
-        }
-        const bool isErr = tool_result.rfind("Error:", 0) == 0 ||
-                           tool_result.rfind("Error", 0) == 0;
-        toolSink({/*start=*/false, tool_name, "", prev,
-                  tool_result.size(), droppedLines, isErr,
-                  backgroundJobIdOf(tool_result), /*callId=*/call.id});
-      }
+      const bool isErr = tool_result.rfind("Error:", 0) == 0 ||
+                         tool_result.rfind("Error", 0) == 0;
+      toolSink({/*start=*/false, tool_name, "", prev,
+                tool_result.size(), droppedLines, isErr,
+                backgroundJobIdOf(tool_result), /*callId=*/call.id});
     }
     return std::make_pair(tool_name + (tool_id.empty() ? "" :
                   " (id=" + tool_id + ")"), tool_result);
   };
 
-  Json::Value resultsMsg;
-  resultsMsg["role"] = "user";
-  std::string resultsBody;
+  // The round's results, IN CALL ORDER, each addressed to its call id and
+  // carrying its tool/result event's seq (the messages↔row-id alignment).
+  struct CallResult {
+    std::string callId;
+    std::string result;
+    long long seq = 0;
+  };
+  std::vector<CallResult> callResults;
 
   // THE ROUND'S EVENTS: the assistant's reply — its content is a BLOCK
   // ARRAY (the text + one tool-call block per call) — and one tool/call
   // per requested call (log-only).
   {
-    Json::Value a;
-    a["turn"] = Json::Int64(req.turnId);
-    a["step"] = Json::Int64(req.iteration + 1);
-    a["role"] = "assistant";
-    Json::Value blocks(Json::arrayValue);
-    Json::Value textBlock;
-    textBlock["type"] = "text";
-    textBlock["text"] = extractReadableAssistantText(req.content);
-    blocks.append(textBlock);
-    for (const auto& e : entries) {
+    rapidjson::Document a;
+    a.SetObject();
+    auto& aalloc = a.GetAllocator();
+    a.AddMember("turn", makeInt64(req.turnId), aalloc);
+    a.AddMember("step", makeInt64(req.iteration + 1), aalloc);
+    a.AddMember("role", makeString("assistant", aalloc), aalloc);
+    rapidjson::Value blocks(rapidjson::kArrayType);
+    {
+      rapidjson::Value textBlock(rapidjson::kObjectType);
+      textBlock.AddMember("type", makeString("text", aalloc), aalloc);
+      textBlock.AddMember(
+          "text", makeString(req.reply.content, aalloc),
+          aalloc);
+      blocks.PushBack(textBlock, aalloc);
+    }
+    for (const auto* e : entries) {
       // The NATIVE tool-call shape (the provider's): the projection passes
       // it through to the request unchanged.
-      Json::Value call;
-      call["id"] = e.call.id;
-      call["type"] = "function";
-      Json::StreamWriterBuilder aw;
-      aw["indentation"] = "";
-      call["function"]["name"] = e.call.name;
-      call["function"]["arguments"] =
-          e.call.args.isObject() ? Json::writeString(aw, e.call.args) : "";
-      Json::Value block;
-      block["toolCall"] = call;
-      blocks.append(block);
+      //
+      // THE ONE WRITER ✓ (history_message.h's appendNativeToolCall ✓) —
+      // the LOG's shape and the LIVE history's shape MUST be identical ✓
+      // (the replay parses the LOG's event ✓ — a divergence here is a
+      // replay-only bug ✓ — the 2026-12-11 audit's D1 finding ✓).
+      //
+      // The empty-arguments case ✓ ships as "{}" ✓ and NEVER as the empty
+      // string ✓: `arguments` must be a JSON-encoded OBJECT ✓, and
+      // NVIDIA's request validator rejects `arguments: ""` ✓ with HTTP 400
+      // ✓ (verified live 2026-12-08 ✓).
+      rapidjson::Value call(rapidjson::kObjectType);
+      call.AddMember("id", makeString(e->id, aalloc), aalloc);
+      call.AddMember("type", makeString("function", aalloc), aalloc);
+      {
+        rapidjson::Value fn(rapidjson::kObjectType);
+        fn.AddMember("name", makeString(e->name, aalloc), aalloc);
+        const std::string args =
+            (e->args.IsObject() && !e->args.ObjectEmpty())
+                ? serializeJson(e->args)
+                : std::string("{}");
+        fn.AddMember("arguments", makeString(args, aalloc), aalloc);
+        call.AddMember("function", fn, aalloc);
+      }
+      rapidjson::Value block(rapidjson::kObjectType);
+      block.AddMember("toolCall", call, aalloc);
+      blocks.PushBack(block, aalloc);
     }
-    a["message"]["content"] = blocks;
+    {
+      rapidjson::Value msg(rapidjson::kObjectType);
+      msg.AddMember("content", blocks, aalloc);
+      a.AddMember("message", msg, aalloc);
+    }
     req.roundAssistantSeq =
         appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
-    for (const auto& e : entries) {
-      Json::Value c;
-      c["turn"] = Json::Int64(req.turnId);
-      c["step"] = Json::Int64(req.iteration + 1);
-      c["callId"] = e.call.id;
-      c["name"] = e.call.name;
-      Json::StreamWriterBuilder aw;
-      aw["indentation"] = "";
-      c["arguments"] =
-          e.call.args.isObject() ? Json::writeString(aw, e.call.args) : "";
+    for (const auto* e : entries) {
+      rapidjson::Document c;
+      c.SetObject();
+      auto& calloc = c.GetAllocator();
+      c.AddMember("turn", makeInt64(req.turnId), calloc);
+      c.AddMember("step", makeInt64(req.iteration + 1), calloc);
+      c.AddMember("callId", makeString(e->id, calloc), calloc);
+      c.AddMember("name", makeString(e->name, calloc), calloc);
+      // THE SAME SHAPE as the assistant/message event's tool-call block ✓
+      // (and as history_message.h's writer ✓) — the empty-arguments case
+      // ships as "{}" ✓ and NEVER as the empty string ✓.
+      c.AddMember("arguments",
+                  makeString((e->args.IsObject() && !e->args.ObjectEmpty())
+                                 ? serializeJson(e->args)
+                                 : std::string("{}"),
+                             calloc),
+                  calloc);
       appendEvent(req.sessionIdSnap, "tool/call", writeEventJson(c));
     }
   }
@@ -3562,51 +4017,36 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
   // rides with the call id the assistant used ✓.
   auto appendToolResult = [&](const std::string& callId,
                               const std::string& name,
-                              const std::string& result) {
-    Json::Value r;
-    r["turn"] = Json::Int64(req.turnId);
-    r["step"] = Json::Int64(req.iteration + 1);
-    r["message"]["role"] = "tool";
-    r["message"]["toolCallId"] = callId;
-    r["message"]["name"] = name;
-    r["message"]["content"] = result;
+                              const std::string& result) -> long long {
+    rapidjson::Document r;
+    r.SetObject();
+    auto& ralloc = r.GetAllocator();
+    r.AddMember("turn", makeInt64(req.turnId), ralloc);
+    r.AddMember("step", makeInt64(req.iteration + 1), ralloc);
+    {
+      rapidjson::Value msg(rapidjson::kObjectType);
+      msg.AddMember("role", makeString("tool", ralloc), ralloc);
+      msg.AddMember("toolCallId", makeString(callId, ralloc), ralloc);
+      msg.AddMember("name", makeString(name, ralloc), ralloc);
+      msg.AddMember("content", makeString(result, ralloc), ralloc);
+      r.AddMember("message", msg, ralloc);
+    }
     req.roundResultsSeq =
         appendEvent(req.sessionIdSnap, "tool/result", surfacePayload(r));
+    return req.roundResultsSeq;
   };
 
-  // Pass 2a: sequential (non-subagent) calls, envelope order.
-  std::vector<ParsedEntry*> subagentEntries;
-  for (auto& e : entries) {
-    const bool isSubagent =
-        e.ok && e.call.name == "subagent" && !e.call.name.empty();
-    if (isSubagent) {
-      subagentEntries.push_back(&e);
+  // Pass 2a: sequential (non-subagent) calls, in model order.
+  std::vector<nexus::ToolCall*> subagentEntries;
+  for (auto* e : entries) {
+    if (e->name == "subagent") {
+      subagentEntries.push_back(e);
       continue;
     }
-    const std::string callErr = e.ok ? std::string() : e.err;
     std::string label, tool_result;
-    if (!e.ok) {
-      // Malformed entries emit "(unparsed)" start/end gutter rows — an
-      // intentional UI parity change: a rejected call deserves a visible
-      // tombstone, not a silent drop.
-      label = "(unparsed)";
-      tool_result = "Error: malformed tool call rejected: " + e.err +
-                    ". Re-emit the tool_calls entry as "
-                    "{\"id\":\"call_1\",\"name\":\"<tool>\","
-                    "\"arguments\":\"{...}\"}";
-      auto toolSink = toolEventSinkSnapshot();
-      if (toolSink)
-        toolSink({true, label, "", "", 0, 0, false, "",
-                  /*callId=*/e.call.id});
-      if (toolSink)
-        toolSink({false, label, "", tool_result, tool_result.size(), 0, true,
-                  "", /*callId=*/e.call.id});
-    } else {
-      std::tie(label, tool_result) = runOneCall(e.call, std::string(), e.idx);
-    }
-    appendToolResult(e.call.id, e.call.name, tool_result);
-    if (!resultsBody.empty()) resultsBody += "\n";
-    resultsBody += "Tool result for " + label + ": " + tool_result;
+    std::tie(label, tool_result) = runOneCall(*e);
+    const long long seq = appendToolResult(e->id, e->name, tool_result);
+    callResults.push_back({e->id, tool_result, seq});
   }
 
   // Pass 2b: the subagent wave.
@@ -3622,27 +4062,20 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
       std::vector<nexus::SubagentRunner::ChildRequest> children;
       for (auto* e : subagentEntries) {
         nexus::SubagentRunner::ChildRequest cr;
-        cr.callId = e->call.id;
+        cr.callId = e->id;
         // Argument validation parity with the plugin: its instructive
         // rejection beats the runner's opaque begin failure.
-        const Json::Value& d = e->call.args.isObject()
-                                   ? e->call.args : Json::Value(Json::objectValue);
-        if (!d.get("description", "").isString() ||
-            d.get("description", "").asString().empty() ||
-            !d.get("prompt", "").isString() ||
-            d.get("prompt", "").asString().empty()) {
+        const rapidjson::Value& d = e->args;
+        const std::string description = getString(d, "description");
+        const std::string prompt = getString(d, "prompt");
+        if (description.empty() || prompt.empty()) {
           cr.prompt.clear();  // flag: rejected below per entry
-          cr.description = d.get("description", "").isString()
-                               ? d.get("description", "").asString()
-                               : std::string();
+          cr.description = description;
         } else {
-          cr.description = d.get("description", "").asString();
-          cr.prompt = d.get("prompt", "").asString();
-          cr.model = d.get("model", "").isString()
-                         ? d.get("model", "").asString()
-                         : std::string();
-          cr.background = d.get("background", false).isBool() &&
-                          d.get("background", false).asBool();
+          cr.description = description;
+          cr.prompt = prompt;
+          cr.model = getString(d, "model");
+          cr.background = getBool(d, "background");
         }
         children.push_back(std::move(cr));
       }
@@ -3690,72 +4123,64 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
         }
       }
       for (auto* e : subagentEntries) {
-        const std::string body = byId.count(e->call.id)
-                                     ? byId[e->call.id]
+        const std::string body = byId.count(e->id)
+                                     ? byId[e->id]
                                      : "Error: missing subagent result";
-        const std::string label =
-            "subagent" + (e->call.id.empty() ? "" : " (id=" +
-                                                     e->call.id + ")");
-        if (!resultsBody.empty()) resultsBody += "\n";
-        resultsBody += "Tool result for " + label + ": " + body;
         if (toolSink)
           toolSink({false, "subagent", "", body,
                     body.size(), 0,
                     body.rfind("Error", 0) == 0, "",
-                    /*callId=*/e->call.id});
+                    /*callId=*/e->id});
+        const long long seq = appendToolResult(e->id, "subagent", body);
+        callResults.push_back({e->id, body, seq});
       }
     } else {
       // 0/1 call or no runner wired: per-call plugin path (parity).
       for (auto* e : subagentEntries) {
         std::string label, tool_result;
-        std::tie(label, tool_result) =
-            runOneCall(e->call, e->ok ? std::string() : e->err, e->idx);
-        appendToolResult(e->call.id, "subagent", tool_result);
-        if (!resultsBody.empty()) resultsBody += "\n";
-        resultsBody += "Tool result for " + label + ": " + tool_result;
+        std::tie(label, tool_result) = runOneCall(*e);
+        const long long seq = appendToolResult(e->id, "subagent", tool_result);
+        callResults.push_back({e->id, tool_result, seq});
       }
     }
   }
 
-  // Append assistant echo (the raw envelope JSON string the model emitted)
-  // + the user tool-results message.
+  // THE UNIFIED HISTORY (Task 6): the native assistant turn + ONE role:"tool"
+  // message per call, addressed by tool_call_id — the SAME writers the
+  // projection uses (history_message.h). The role:"user" "Tool results:\n…"
+  // prompt hack is deleted: the platform's own tool-result semantics carry
+  // the pairing, on BOTH carriers.
   //
   // === body-size safety cap (bad_alloc defense) ===
   // A pathological tool-call loop can grow req.messages unboundedly: each
-  // iteration appends the raw envelope JSON (which may include a tool_calls
-  // array with multi-KB arguments) and the tool results message (which
-  // echoes those args + adds the tool output). We measure the candidate
-  // body AFTER appending; if it exceeds the cap we DON'T attempt the next
-  // HTTP flight — instead we synthesize a final envelope telling the
-  // operator the loop was capped. The messages array stays at its
-  // pre-append size on the cap branch, so no giant assistant echo leaks
-  // past the abort.
-
-  Json::Value priorAssistant;
-  priorAssistant["role"] = "assistant";
-  priorAssistant["content"] = req.content;
-  req.messages.append(priorAssistant);
-  req.msgRowIds.push_back(0);  // the durable id lands after the persist
-
-  resultsMsg["content"] =
-      "Tool results:\n" + resultsBody +
-      "\nPlease use these results to answer the user.";
-  req.messages.append(resultsMsg);
-  req.msgRowIds.push_back(0);
+  // iteration appends the assistant turn (whose tool_calls array may carry
+  // multi-KB arguments) and one result per call. We measure the candidate
+  // body AFTER appending; past the cap we DON'T attempt the next HTTP
+  // flight — the turn closes with an honest error instead.
+  {
+    auto& alloc = req.messages.GetAllocator();
+    nexus::appendAssistantHistoryMessage(req.messages, alloc, req.reply);
+    req.msgRowIds.push_back(req.roundAssistantSeq);
+    for (const auto& r : callResults) {
+      // THE MODEL'S COPY ✓ — the same helper the projection uses ✓ (one
+      // gate ✓, no drift ✓): the result is BOUNDED ✓ and TEXT-ONLY ✓.
+      // The raw bytes (an ELF header a shell printed ✓) would ride the
+      // context forever ✓ and the provider's screening rejected the
+      // request ✓ (the 422 of 2026-12-11 ✓). The LOG keeps every byte ✓.
+      nexus::appendToolResultMessage(req.messages, alloc, r.callId,
+                                     nexus::truncateToolResult(r.result));
+      req.msgRowIds.push_back(r.seq);
+    }
+  }
 
   // REAL-TIME durability: the completed tool round is durable the moment it
   // lands — the LOG's events carry it (the assistant/message + one
   // tool/result per call). The legacy conversation_history rows are no
   // longer written.
   //
-  // The in-memory messages name the round's events: the id mapping stays
-  // index-aligned with `messages`.
+  // The in-memory messages name the round's events: msgRowIds stays
+  // index-aligned with `messages` (one id per appended message above).
   {
-    const std::size_t n = req.msgRowIds.size();
-    if (n >= 2) {
-      req.msgRowIds[n - 2] = req.roundAssistantSeq;
-      req.msgRowIds[n - 1] = req.roundResultsSeq;
-    }
     // The anchor follows the newest durable event (see the first build).
     if (req.roundAssistantSeq > 0) req.promptAnchorRowId = req.roundAssistantSeq;
     if (req.roundResultsSeq > 0) req.promptAnchorRowId = req.roundResultsSeq;
@@ -3771,20 +4196,19 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
   // HTTP attempt is built.
   drainSteers(req, req.messages, &req.msgRowIds, &req.promptAnchorRowId);
 
-  // Estimate serialized size cheaply via Json::writeString on a throwaway
-  // writer — O(body-size) per iteration, but the loop is bounded to
-  // MAX_TOOL_ITERATIONS and ToolCallPending only fires per iter.
+  // Estimate serialized size cheaply via serializeJson on the messages
+  // document — O(body-size) per iteration, but ToolCallPending only fires
+  // once per tool round.
   //
   // The 2 MB ceiling admits a single ~500 KB DB dump plus several secondary
   // tool iterations while bounding pathological runaway loops at
-  // 4 × 2 MB = 8 MB heap pressure under kMaxInflight=4. The
-  // MAX_TOOL_ITERATIONS=64 outer bound remains the primary runaway defense;
-  // the body-size cap is the secondary bad_alloc guard.
+  // 4 × 2 MB = 8 MB heap pressure under kMaxInflight=4. The tool-loop cap
+  // (`cfgSnap.maxToolIterations`, default 128, 0 = unbounded) is the
+  // primary runaway defense; the body-size cap is the secondary bad_alloc
+  // guard — and with a cap of 0 it is the ONLY bound.
   static constexpr size_t kMessagesBodyCap = 2 * 1024 * 1024;  // 2 MB
   {
-    Json::StreamWriterBuilder capWriter;
-    capWriter["indentation"] = "";
-    std::string projected = Json::writeString(capWriter, req.messages);
+    const std::string projected = serializeJson(req.messages);
     if (projected.size() > kMessagesBodyCap) {
       Logger::log("[stepInflight] ToolCallPending body-size cap exceeded: "
                   "messages serialized=" + std::to_string(projected.size()) +
@@ -3793,20 +4217,24 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
                   " session=" + req.sessionIdSnap,
                   Logger::WARN, "llama_client");
       req.phase = InflightPhase::Done;
-      req.finalContent = nexus::envelopeOf(
-          "Error: tool-call loop body-size cap exceeded (" +
+      req.finalReply.content = "Error: tool-call loop body-size cap exceeded (" +
           std::to_string(projected.size()) + " > " +
-          std::to_string(kMessagesBodyCap) + "); too much tool I/O for one turn");
+          std::to_string(kMessagesBodyCap) + "); too much tool I/O for one turn";
+  req.finalReply.toolCalls.clear();
+  req.finalOk = false;
       return false;
     }
   }
 
   // Re-arm via BuildingBody (which skips setup since perRequestRotator +
-  // messages are already populated). Fire a fresh HTTP attempt on the same
-  // provider — tool iterations don't rotate unless THIS attempt 429s.
-  Provider p = req.perRequestRotator->currentProvider();
-  buildAndStartAttempt(req, p);
-  req.phase = InflightPhase::InflightHTTP;
+  // messages are already populated). Fire a fresh HTTP attempt — the tool
+  // round does not rotate unless THIS attempt 429s ✓.
+  //
+  // THE RESERVATION ✓ — the tool round takes a FREE provider from the pool
+  // ✓ (the pool's cursor decides ✓ — the same provider when it is free ✓).
+  if (!armAttempt(req)) {
+    return false;  // parked at AwaitingProvider ✓ (the pump re-kicks ✓)
+  }
   return true;  // caller adds to multi
 }
 
@@ -3814,7 +4242,6 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
 // NudgePending — malformed envelope; nudge up to maxRetries=2.
 // ============================================================
 bool LlamaClient::stepNudgePending(InflightRequest& req) {
-  Json::CharReaderBuilder readerBuilder;
   // Native-mode leaks need more correction rounds than the manual path.
   const int maxRetries = 8;
   if (req.nudgeCount >= maxRetries) {
@@ -3845,18 +4272,20 @@ bool LlamaClient::stepNudgePending(InflightRequest& req) {
       /// tool-call habit as text and never recovered. Shipping the raw
       /// garbage as the answer is worse than the honest error (the
       /// structural gate is one character rule, no key-guessing).
-      if (req.perRequestRotator->currentProvider().sendNativeTools &&
-          req.tools.isArray() && !req.tools.empty() &&
+      if (req.perRequestRotator->currentProvider().toolCallMode == ToolCallMode::native &&
+          req.tools.IsArray() && !req.tools.Empty() &&
           opensWithBrace(rawForEnvelope)) {
         /// NEVER CLOSE ON AN UNCONSUMED STEER: the interrupt and clean-close
         /// sites all drain; this abort path dropped the steer instead. Drain
         /// exactly like the sibling close sites: pending steers become the
         /// next user messages and the turn re-arms with a fresh nudge budget.
         if (steerPending() > 0) {
-          Json::Value echo;
-          echo["role"] = "assistant";
-          echo["content"] = req.content;  // what the model just sent
-          req.messages.append(echo);
+          auto& alloc = req.messages.GetAllocator();
+          rapidjson::Value echo(rapidjson::kObjectType);
+          echo.AddMember("role", makeString("assistant", alloc), alloc);
+          // what the model just sent
+          echo.AddMember("content", makeString(req.content, alloc), alloc);
+          req.messages.PushBack(echo, alloc);
           req.msgRowIds.push_back(0);  // the echo is not a durable row
           const int n = drainSteers(req, req.messages, &req.msgRowIds, &req.promptAnchorRowId);
           if (n > 0) {
@@ -3868,92 +4297,58 @@ bool LlamaClient::stepNudgePending(InflightRequest& req) {
             return false;
           }
         }
-        req.finalContent = nexus::envelopeOf(
-            "Error: the model repeatedly wrote tool calls as plain text "
+        req.finalReply.content = "Error: the model repeatedly wrote tool calls as plain text "
             "instead of using the tool-calling mechanism; turn aborted "
-            "after the nudge budget.");
+            "after the nudge budget.";
+  req.finalReply.toolCalls.clear();
+  req.finalOk = false;
         req.phase = InflightPhase::Done;
         return false;
       }
-      // If content parses as the strict envelope, walk messages[] and
-      // build the synthetic wrap from only non-empty entries.
-      Json::Value ev;
-      std::istringstream evs(rawForEnvelope);
-      std::string everr;
-      if (Json::parseFromStream(readerBuilder, evs, &ev, &everr) &&
-          ev.isObject() && ev.isMember("messages") &&
-          ev["messages"].isArray() && !ev["messages"].empty() &&
-          ev.isMember("tool_calls") && ev["tool_calls"].isArray()) {
-        std::string joined;
-        bool first = true;
-        for (const auto& m : ev["messages"]) {
-          std::string piece = m.get("message", "").asString();
-          if (piece.find_first_not_of(" \t\r\n") == std::string::npos) continue;
-          if (!first) joined += "\n";
-          joined += piece;
-          first = false;
-        }
-        rawForEnvelope = joined.empty() ? "(no response)" : joined;
+      // The last resort: if the raw text IS a native assistant message,
+      // ship its prose (never the JSON). Anything else ships as-is — a
+      // degraded but honest reply, not a fabricated error.
+      nexus::AssistantReply salvage;
+      std::string salvageErr;
+      if (nexus::parseSchemaMessage(rawForEnvelope, salvage, salvageErr)) {
+        rawForEnvelope = salvage.content.empty() ? "(no response)"
+                                                 : salvage.content;
       }
     }
-    req.finalContent = nexus::envelopeOf(rawForEnvelope);
+    req.finalReply.content = rawForEnvelope;
+  req.finalReply.toolCalls.clear();
+  req.finalOk = true;
     req.phase = InflightPhase::Done;
     return false;
   }
 
-  // Build the tailored nudge message. Classify the trigger so the model
-  // gets a specific correction.
+  // Build the tailored nudge message (Task 8): the typed outcome decides.
+  // The native carrier NEVER hears about response_format (that would teach
+  // the leak); the schema carrier is taught the NATIVE assistant message —
+  // the same shape the server would have structured, not a private dialect.
   std::string nudgeMsg;
-  if (req.content.empty()) {
+  const bool nativeCarrier =
+      req.perRequestRotator->currentProvider().toolCallMode ==
+      ToolCallMode::native;
+  if (req.content.find_first_not_of(" \t\r\n") == std::string::npos) {
     nudgeMsg = "Your previous response was empty. Please provide a response.";
+  } else if (nativeCarrier) {
+    Logger::log("[llm-nudge] msg=native-mechanism", Logger::DEBUG,
+                "llama_client");
+    nudgeMsg = nativeToolsNudge();
   } else {
-    bool emptyMsgTrigger = [&]{
-      Json::Value tv;
-      std::istringstream tvs(req.content);
-      std::string tverr;
-      if (!Json::parseFromStream(readerBuilder, tvs, &tv, &tverr)) return false;
-      if (!tv.isObject() || !tv.isMember("messages") ||
-          !tv["messages"].isArray() || tv["messages"].empty() ||
-          !tv.isMember("tool_calls") || !tv["tool_calls"].isArray()) {
-        return false;
-      }
-      for (const auto& m : tv["messages"]) {
-        if (!m.get("message", "").asString().empty()) return false;
-      }
-      return true;
-    }();
-      /// NATIVE-MODE EXCLUSION: the envelope does not exist on the native
-      /// transport — empty_msg there is another tool-call retry-intent, and
-      /// the native nudge below teaches the native mechanism instead.
-    const bool nativeTransport =
-        req.perRequestRotator->currentProvider().sendNativeTools &&
-        req.tools.isArray() && !req.tools.empty();
-    if (emptyMsgTrigger && !nativeTransport) {
-      Logger::log("[llm-nudge] msg=manual-empty-msg-teach", Logger::DEBUG,
-                  "llama_client");
-      nudgeMsg = "Your previous envelope parsed but every messages[].message "
-                 "was an empty string. Reply ONLY with the strict JSON object "
-                 "{\"messages\":[{\"message\":\"<your non-empty text>\"}],"
-                 "\"tool_calls\":[]} where <your non-empty text> is the actual "
-                 "answer to the user. Both arrays must be present; tool_calls is "
-                 "empty when you are answering the user.";
-    } else if (req.perRequestRotator->currentProvider().sendNativeTools &&
-               req.tools.isArray() && !req.tools.empty()) {
-      // NATIVE transport: never teach the envelope — the shape doesn't
-      // exist on this path and re-teaching it seeds the confusion.
-      Logger::log("[llm-nudge] msg=native-mechanism", Logger::DEBUG,
-                  "llama_client");
-      nudgeMsg = nativeToolsNudge();
-    } else {
-      Logger::log("[llm-nudge] msg=manual-envelope-teach", Logger::DEBUG,
-                  "llama_client");
-      nudgeMsg = "Your previous response was not valid JSON matching the required "
-                 "envelope. Reply ONLY with the strict JSON object "
-                 "{\"messages\":[{\"message\":\"<your text>\"}],\"tool_calls\":[]} "
-                 "and NOTHING else — no markdown fences, no commentary, no "
-                 "preamble. Both arrays must be present; tool_calls is empty when "
-                 "you are answering the user.";
-    }
+    Logger::log("[llm-nudge] msg=native-message-teach", Logger::DEBUG,
+                "llama_client");
+    nudgeMsg =
+        "Your previous response was not the required assistant message. "
+        "Reply ONLY with the strict JSON object "
+        "{\"content\":\"<your reply to the user>\",\"tool_calls\":[]} and "
+        "NOTHING else — no markdown fences, no commentary, no preamble. "
+        "To call a tool, keep \"content\" (the empty string is fine) and put "
+        "the call in \"tool_calls\": "
+        "[{\"id\":\"call_1\",\"type\":\"function\",\"function\":"
+        "{\"name\":\"<tool>\",\"arguments\":\"{...}\"}}]. Both members must "
+        "be present; tool_calls is empty when you are answering the user.";
   }
 
   // DIAGNOSTIC: log the trigger.
@@ -3964,17 +4359,7 @@ bool LlamaClient::stepNudgePending(InflightRequest& req) {
     if (req.content.empty()) {
       trigger = "empty";
     } else {
-      Json::Value tv;
-      std::istringstream tvs(req.content);
-      std::string tverr;
-      if (Json::parseFromStream(readerBuilder, tvs, &tv, &tverr) &&
-          tv.isObject() && tv.isMember("messages") &&
-          tv["messages"].isArray() && !tv["messages"].empty() &&
-          tv.isMember("tool_calls") && tv["tool_calls"].isArray()) {
-        trigger = "empty_msg";
-      } else {
-        trigger = "invalid";
-      }
+      trigger = "invalid";
     }
     Logger::log("[llm-nudge] try=" + std::to_string(req.nudgeCount + 1) +
                     "/" + std::to_string(maxRetries) +
@@ -3984,28 +4369,43 @@ bool LlamaClient::stepNudgePending(InflightRequest& req) {
   }
 
   // Append assistant echo + the nudge user turn.
-  Json::Value priorAssistant;
-  priorAssistant["role"] = "assistant";
-  priorAssistant["content"] = req.content;
-  req.messages.append(priorAssistant);
-  req.msgRowIds.push_back(0);  // the echo is not a durable row
-  Json::Value nudgeTurn;
-  nudgeTurn["role"] = "user";
-  nudgeTurn["content"] = nudgeMsg;
-  req.messages.append(nudgeTurn);
-  req.msgRowIds.push_back(0);  // the nudge is not a durable row
+  {
+    auto& alloc = req.messages.GetAllocator();
+    rapidjson::Value priorAssistant(rapidjson::kObjectType);
+    priorAssistant.AddMember("role", makeString("assistant", alloc), alloc);
+    priorAssistant.AddMember("content", makeString(req.content, alloc), alloc);
+    req.messages.PushBack(priorAssistant, alloc);
+    req.msgRowIds.push_back(0);  // the echo is not a durable row
+    rapidjson::Value nudgeTurn(rapidjson::kObjectType);
+    nudgeTurn.AddMember("role", makeString("user", alloc), alloc);
+    nudgeTurn.AddMember("content", makeString(nudgeMsg, alloc), alloc);
+    req.messages.PushBack(nudgeTurn, alloc);
+    req.msgRowIds.push_back(0);  // the nudge is not a durable row
+  }
   // THE NUDGE'S EVENTS: the malformed reply and the nudge that asks for a
   // proper one — the in-turn exchanges live in the log too.
   {
-    Json::Value a;
-    a["turn"] = Json::Int64(req.turnId);
-    a["step"] = Json::Int64(req.iteration + 1);
-    a["role"] = "assistant";
-    a["message"]["content"] = req.content;
+    rapidjson::Document a;
+    a.SetObject();
+    auto& aalloc = a.GetAllocator();
+    a.AddMember("turn", makeInt64(req.turnId), aalloc);
+    a.AddMember("step", makeInt64(req.iteration + 1), aalloc);
+    a.AddMember("role", makeString("assistant", aalloc), aalloc);
+    {
+      rapidjson::Value msg(rapidjson::kObjectType);
+      msg.AddMember("content", makeString(req.content, aalloc), aalloc);
+      a.AddMember("message", msg, aalloc);
+    }
     appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
-    Json::Value u;
-    u["role"] = "user";
-    u["message"]["content"] = nudgeMsg;
+    rapidjson::Document u;
+    u.SetObject();
+    auto& ualloc = u.GetAllocator();
+    u.AddMember("role", makeString("user", ualloc), ualloc);
+    {
+      rapidjson::Value msg(rapidjson::kObjectType);
+      msg.AddMember("content", makeString(nudgeMsg, ualloc), ualloc);
+      u.AddMember("message", msg, ualloc);
+    }
     appendEvent(req.sessionIdSnap, "user/message", surfacePayload(u));
   }
 
@@ -4016,10 +4416,12 @@ bool LlamaClient::stepNudgePending(InflightRequest& req) {
   // runs before it.
   compactIfNeeded(req);
 
-  // Re-arm for the nudge HTTP. Same provider (nudge doesn't rotate).
-  Provider p = req.perRequestRotator->currentProvider();
-  buildAndStartAttempt(req, p);
-  req.phase = InflightPhase::InflightHTTP;
+  // Re-arm for the nudge HTTP. The nudge does not rotate the provider
+  // itself — but the RESERVATION still applies ✓: the nudge takes a FREE
+  // provider from the pool ✓.
+  if (!armAttempt(req)) {
+    return false;  // parked at AwaitingProvider ✓ (the pump re-kicks ✓)
+  }
   return true;  // caller adds to multi
 }
 
@@ -4029,57 +4431,30 @@ bool LlamaClient::stepNudgePending(InflightRequest& req) {
 bool LlamaClient::stepAwaitingRetryBackoff(InflightRequest& req) {
   // Called by the dispatch loop when retryReadyAt <= now. Re-arm a fresh
   // HTTP attempt on the new (rotated) provider.
-  Provider p = req.perRequestRotator->currentProvider();
-  buildAndStartAttempt(req, p);
-  req.phase = InflightPhase::InflightHTTP;
+  //
+  // THE RESERVATION ✓ — the retry INSISTS on the rotated provider ✓ (the
+  // 429'd one must not be retried ✓); the pool takes it when it is free ✓.
+  if (!armAttempt(req, req.perRequestRotator->currentKeyIndex())) {
+    return false;  // parked at AwaitingProvider ✓ (the pump re-kicks ✓)
+  }
   return true;  // caller adds to multi
 }
 
 
-// emitReplyAndLog — phase-Done completion handler. Parses the final envelope
-// `finalContent`, dispatches each messages[].message to the caller's emit
-// callback, and persists the user + assistant rows to ctxManager.
+// emitReplyAndLog — phase-Done completion handler. Reads the TYPED terminal
+// reply (no envelope parse, no messages[] walk): the prose goes to the
+// caller's emit callback and the final assistant row is persisted.
 void LlamaClient::emitReplyAndLog(
     InflightRequest& req,
     std::function<void(const std::string& message)> emit) {
-  if (req.finalContent.empty()) {
+  if (req.finalReply.content.empty()) {
     Logger::log("Empty response for session=" + req.sessionIdSnap,
                 Logger::DEBUG, "llama_client");
     return;
   }
 
-  // Parse the envelope; send each messages[].message to the reply sink. If
-  // no sink is registered, skip the emit but still persist the row.
-  Json::CharReaderBuilder reader;
-  Json::Value root;
-  std::string errs;
-  std::istringstream iss(req.finalContent);
-  if (Json::parseFromStream(reader, iss, &root, &errs) && root.isObject()) {
-    if (root.isMember("messages") && root["messages"].isArray()) {
-      for (const auto& item : root["messages"]) {
-        if (!item.isMember("message")) continue;
-        std::string msg = item["message"].asString();
-        if (msg.empty()) continue;
-        if (emit) {
-          emit(msg);
-        }
-      }
-    } else {
-      Logger::log("Schema violation (ill-formed envelope): missing messages[]. "
-                  "session=" + req.sessionIdSnap,
-                  Logger::WARN, "llama_client");
-      if (emit) {
-        emit("(no valid response)");
-      }
-    }
-  } else {
-    Logger::log("Schema violation (unparseable envelope): session=" +
-                    req.sessionIdSnap,
-                Logger::WARN, "llama_client");
-    if (emit) {
-      emit("(no valid response)");
-    }
-  }
+  // The reply's prose IS the value — nothing to decode.
+  if (emit) emit(req.finalReply.content);
 
   // Persist the FINAL assistant row (REAL-TIME history): the user prompt +
   // every completed tool round now write when they happen, so this block
@@ -4088,17 +4463,29 @@ void LlamaClient::emitReplyAndLog(
     // THE TURN'S LAST EVENTS: the assistant's final message (the surface's
     // assistant/message) and the turn/end. The log is the record. The content
     // is the readable text, not the raw envelope JSON.
-    const std::string finalText = extractReadableAssistantText(req.finalContent);
-    Json::Value a;
-    a["turn"] = Json::Int64(req.turnId);
-    a["step"] = Json::Int64(req.iteration + 1);
-    a["role"] = "assistant";
-    a["message"]["content"] = finalText;
-    appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
-    Json::Value e;
-    e["turn"] = Json::Int64(req.turnId);
-    e["reason"] = "complete";
-    appendEvent(req.sessionIdSnap, "turn/end", writeEventJson(e));
+    const std::string& finalText = req.finalReply.content;
+    {
+      rapidjson::Document a;
+      a.SetObject();
+      auto& aalloc = a.GetAllocator();
+      a.AddMember("turn", makeInt64(req.turnId), aalloc);
+      a.AddMember("step", makeInt64(req.iteration + 1), aalloc);
+      a.AddMember("role", makeString("assistant", aalloc), aalloc);
+      {
+        rapidjson::Value msg(rapidjson::kObjectType);
+        msg.AddMember("content", makeString(finalText, aalloc), aalloc);
+        a.AddMember("message", msg, aalloc);
+      }
+      appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
+    }
+    {
+      rapidjson::Document e;
+      e.SetObject();
+      auto& ealloc = e.GetAllocator();
+      e.AddMember("turn", makeInt64(req.turnId), ealloc);
+      e.AddMember("reason", makeString("complete", ealloc), ealloc);
+      appendEvent(req.sessionIdSnap, "turn/end", writeEventJson(e));
+    }
   }
 }
 
@@ -4118,7 +4505,7 @@ bool LlamaClient::beginTurn(const std::string& prompt) {
   PromptRequest req;
   req.kind = PromptRequest::Kind::Prompt;
   req.prompt = prompt;
-  externalResult_.clear();
+  externalResult_ = TurnResult{};
   // Null sinks: children stream nowhere (sync-path parity); the turn
   // completion is captured via the external flag at the Done sites.
   enqueueRequestImpl(req, externalMulti_, ControlSink(), TurnSink(),
@@ -4189,10 +4576,18 @@ bool LlamaClient::pumpActiveTurn() {
 
 bool LlamaClient::turnActive() const { return !inflight_.empty(); }
 
-std::string LlamaClient::takeTurnResult() {
-  std::string out = std::move(externalResult_);
-  externalResult_.clear();
+LlamaClient::TurnResult LlamaClient::takeTurnResult() {
+  TurnResult out = std::move(externalResult_);
+  externalResult_ = TurnResult{};
   return out;
+}
+
+void LlamaClient::captureExternalResult(const InflightRequest& req) {
+  // The child's only result is the final prose — a terminal reply carries
+  // no tool calls by construction, so the content string IS the result.
+  externalResult_.reply.content = req.finalReply.content;
+  externalResult_.reply.toolCalls.clear();
+  externalResult_.ok = req.finalOk;
 }
 
 } // namespace nexus

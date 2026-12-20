@@ -2,7 +2,7 @@
 
 #include <openssl/sha.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -1317,13 +1317,11 @@ bool ContextManager::latestCheckpointSummary(const std::string& sessionId,
   if (sqlite3_step(st) == SQLITE_ROW) {
     const unsigned char* data = sqlite3_column_text(st, 0);
     const std::string payload = data ? reinterpret_cast<const char*>(data) : "";
-    Json::CharReaderBuilder rb;
-    Json::Value root;
-    std::string errs;
-    std::istringstream is(payload);
-    if (Json::parseFromStream(rb, is, &root, &errs) && root.isObject() &&
-        root.isMember("summary") && root["summary"].isString()) {
-      out = root["summary"].asString();
+    rapidjson::Document root;
+    if (parseJson(payload, root) && root.IsObject() &&
+        root.HasMember("summary") && root["summary"].IsString()) {
+      out = std::string(root["summary"].GetString(),
+                        root["summary"].GetStringLength());
       found = true;
     }
   }

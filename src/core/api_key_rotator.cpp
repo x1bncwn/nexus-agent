@@ -7,8 +7,113 @@
 #include <cstring>
 #include <ctime>
 #include <iterator>
+#include <map>
 
 namespace nexus {
+
+// ================================================================
+// THE PROCESS-WIDE LEASE
+// ================================================================
+
+ProviderPoolLease::ProviderPoolLease(std::size_t poolSize)
+    : held_(poolSize, 0) {}
+
+std::size_t ProviderPoolLease::acquire(std::size_t preferred) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (held_.empty()) return kNoProvider;
+
+  // THE ONE-PROVIDER POOL: the rule is about ADVANCING to the next provider
+  // index ("it should advance to next provider index") — a pool of ONE has
+  // no next index, so there is nothing to reserve ✓. The workers keep the
+  // old shared behavior there ✓ (the rotation cannot help a single endpoint
+  // anyway ✓ — it would just walk to the same provider ✓) and the parallel
+  // subagent waves stay parallel ✓ (the overlap contract ✓).
+  if (held_.size() == 1) {
+    return (preferred == kNoProvider || preferred >= held_.size()) ? 0 : preferred;
+  }
+
+  // The PREFERRED provider, when it is free — the caller's rotation choice
+  // wins (a 429 rotation points at a specific provider).
+  if (preferred != kNoProvider && preferred < held_.size() && !held_[preferred]) {
+    held_[preferred] = 1;
+    // The cursor moves PAST the handed-out provider: the next worker starts
+    // at the NEXT one (the operator's rule — "advance to next provider
+    // index"), so two workers never start on the same provider.
+    cursor_ = (preferred + 1) % held_.size();
+    return preferred;
+  }
+
+  // Otherwise: the next FREE provider from the hand-out cursor.
+  for (std::size_t step = 0; step < held_.size(); ++step) {
+    const std::size_t idx = (cursor_ + step) % held_.size();
+    if (held_[idx]) continue;
+    held_[idx] = 1;
+    cursor_ = (idx + 1) % held_.size();
+    return idx;
+  }
+  // EVERY provider is held by a live worker → the caller waits.
+  return kNoProvider;
+}
+
+void ProviderPoolLease::release(std::size_t index) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (index >= held_.size()) return;  // not held (or out of range) → no-op
+  held_[index] = 0;
+}
+
+bool ProviderPoolLease::isHeld(std::size_t index) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (index >= held_.size()) return false;
+  return held_[index] != 0;
+}
+
+std::size_t ProviderPoolLease::heldCount() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::size_t n = 0;
+  for (char c : held_) {
+    if (c) ++n;
+  }
+  return n;
+}
+
+std::size_t ProviderPoolLease::poolSize() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return held_.size();
+}
+
+namespace {
+
+// The registry of process-wide leases, keyed by the pool's signature.
+// WEAK refs: a lease dies with the last rotator that drew from it.
+std::mutex g_poolRegistryMutex;
+std::map<std::size_t, std::weak_ptr<ProviderPoolLease>> g_poolRegistry;
+
+// The pool's identity: its ordered (endpoint, key) pairs. The MODEL is
+// excluded on purpose — the same endpoint with a different model is the
+// same endpoint for concurrency purposes, and the index mapping must stay
+// valid across a model override.
+std::size_t poolSignature(const std::vector<Provider>& pool) {
+  std::string sig;
+  for (const auto& p : pool) {
+    sig += p.apiUrl;
+    sig += '\x1f';
+    sig += p.apiKey;
+    sig += '\x1e';
+  }
+  return std::hash<std::string>{}(sig);
+}
+
+} // namespace
+
+std::shared_ptr<ProviderPoolLease> sharedPoolLease(const std::vector<Provider>& pool) {
+  const std::size_t sig = poolSignature(pool);
+  std::lock_guard<std::mutex> lock(g_poolRegistryMutex);
+  auto& slot = g_poolRegistry[sig];
+  if (auto existing = slot.lock()) return existing;
+  auto fresh = std::make_shared<ProviderPoolLease>(pool.size());
+  slot = fresh;
+  return fresh;
+}
 
 namespace {
 
@@ -104,17 +209,25 @@ ApiKeyRotator::ApiKeyRotator(std::vector<Provider> providers) {
 }
 
 void ApiKeyRotator::setKeys(std::vector<Provider> providers) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  keys_.clear();
-  keys_.reserve(providers.size());
-  // Drop providers with no URL — a provider without an endpoint is unusable.
-  // Empty keys are kept: some local endpoints genuinely need no auth.
-  for (auto& p : providers) {
-    if (!p.apiUrl.empty()) keys_.push_back(std::move(p));
+  std::shared_ptr<ProviderPoolLease> lease;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    keys_.clear();
+    keys_.reserve(providers.size());
+    // Drop providers with no URL — a provider without an endpoint is unusable.
+    // Empty keys are kept: some local endpoints genuinely need no auth.
+    for (auto& p : providers) {
+      if (!p.apiUrl.empty()) keys_.push_back(std::move(p));
+    }
+    currentIndex_ = 0;
+    triedSinceReset_ = 0;
+    lastRetryAfter_.reset();
+    // THE PROCESS-WIDE LEASE over this pool: every rotator built from the
+    // same pool (the agent + its subagent children) shares it, so the
+    // reservation spans the whole process.
+    lease = sharedPoolLease(keys_);
   }
-  currentIndex_ = 0;
-  triedSinceReset_ = 0;
-  lastRetryAfter_.reset();
+  lease_ = std::move(lease);
 }
 
 std::vector<Provider> ApiKeyRotator::keys() const {
@@ -184,6 +297,45 @@ void ApiKeyRotator::advanceForNextRequest() {
 void ApiKeyRotator::rotateLocked() {
   if (keys_.empty()) return;
   currentIndex_ = (currentIndex_ + 1) % keys_.size();
+}
+
+std::size_t ApiKeyRotator::acquireProviderIndex(std::size_t preferred) {
+  // THE RESERVATION lives in the process-wide lease — the rotator's own
+  // mutex does NOT guard it (two rotators from the same pool must share the
+  // held set).
+  std::shared_ptr<ProviderPoolLease> lease;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lease = lease_;
+  }
+  if (!lease) return kNoProvider;
+  return lease->acquire(preferred);
+}
+
+void ApiKeyRotator::releaseProviderIndex(std::size_t index) {
+  std::shared_ptr<ProviderPoolLease> lease;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lease = lease_;
+  }
+  if (!lease) return;
+  lease->release(index);
+}
+
+bool ApiKeyRotator::isProviderHeld(std::size_t index) const {
+  std::shared_ptr<ProviderPoolLease> lease;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lease = lease_;
+  }
+  if (!lease) return false;
+  return lease->isHeld(index);
+}
+
+void ApiKeyRotator::setCurrentIndex(std::size_t index) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (keys_.empty() || index >= keys_.size()) return;
+  currentIndex_ = index;
 }
 
 } // namespace nexus

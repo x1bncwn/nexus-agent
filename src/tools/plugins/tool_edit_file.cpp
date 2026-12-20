@@ -26,7 +26,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -40,20 +40,21 @@ namespace {
 using namespace nexus;  // schema helpers + policy types
 class EditFileTool {
 public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("path") || !args["path"].isString() ||
-        !args.isMember("old_string") || !args["old_string"].isString() ||
-        !args.isMember("new_string") || !args["new_string"].isString())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("path") ||
+        !args["path"].IsString() || !args.HasMember("old_string") ||
+        !args["old_string"].IsString() || !args.HasMember("new_string") ||
+        !args["new_string"].IsString())
       return "Error: `path`, `old_string`, `new_string` required";
-    const std::string path = args["path"].asString();
+    const std::string path = getString(args, "path");
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return "Error: cannot open " + path;
     std::string content((std::istreambuf_iterator<char>(f)),
                         std::istreambuf_iterator<char>());
     f.close();
 
-    const std::string& oldS = args["old_string"].asString();
-    const std::string& newS = args["new_string"].asString();
+    const std::string oldS = getString(args, "old_string");
+    const std::string newS = getString(args, "new_string");
     if (oldS.empty()) return "Error: `old_string` must not be empty";
 
     std::size_t pos = 0;
@@ -68,8 +69,7 @@ public:
       return "Error: old_string not found in " + path +
              " (must match exactly, including whitespace)";
     const bool replaceAll =
-        args.isMember("replace_all") && args["replace_all"].isBool() &&
-        args["replace_all"].asBool();
+        getBool(args, "replace_all");
     if (hits > 1 && !replaceAll)
       return "Error: old_string matched " + std::to_string(hits) +
              " times; provide more surrounding context or set replace_all=true";
@@ -120,6 +120,6 @@ public:
 
 }  // namespace
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return EditFileTool().execute(args);
 }

@@ -1,6 +1,6 @@
 #include "agent.h"
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include "core/context_compaction.h"
 #include "core/logger.hpp"
@@ -15,6 +15,8 @@
 #include <chrono>
 
 namespace agent {
+
+using namespace nexus;  // JSON primitives (core/json_util.h)
 
 std::string Agent::newSessionId() {
   using clock = std::chrono::system_clock;
@@ -33,9 +35,15 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   nexus::catalogLoad(cfg_.dbPath + ".models.json");
   // A first run has no cache: pay ONE small fetch here (LLM-later paths all
   // resolve through the catalog and would otherwise all be dead).
+  //
+  // The refresh runs OFF the boot path (2026-12-11): it used to be a
+  // SYNCHRONOUS fetch on this thread with a 20 s curl timeout, so every
+  // start with a stale cache paid the FULL timeout before the TUI appeared
+  // (the models.dev payload outgrew what the timeout could transfer). The
+  // catalog is already loaded from disk; the refresh now runs in the
+  // background and its outcome is logged there.
   if (nexus::catalogIsStale()) {
-    std::string err;
-    nexus::catalogRefresh(cfg_.dbPath + ".models.json", &err);  // best-effort
+    nexus::catalogRefreshAsync(cfg_.dbPath + ".models.json");
   }
   ctx_ = std::make_shared<nexus::ContextManager>(cfg_.dbPath);
   tools_ = std::make_shared<nexus::ToolManager>();
@@ -213,7 +221,7 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   /// parent, and the child's lane tints the blocked command meanwhile.
   subagents_->setGatedTools(cfg_.permissionGatedTools);
   subagents_->setPermissionForwarder(
-      [this](const std::string& toolName, const Json::Value& args,
+      [this](const std::string& toolName, const rapidjson::Value& args,
              const std::string& childSession, const std::string& description) {
         return requestChildToolPermission(toolName, args, childSession,
                                            description);
@@ -297,7 +305,7 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   tools_->setGatedTools(cfg_.permissionGatedTools);
   tools_->setPermissionHandler(
       [this](const std::string& name,
-             const Json::Value& args) -> nexus::ToolManager::Permission {
+             const rapidjson::Value& args) -> nexus::ToolManager::Permission {
         return requestToolPermission(name, args);
       });
   // self_prompt channel: the plugin enqueues a follow-up turn onto this
@@ -336,6 +344,24 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   llama_->setInfoSink([this](const std::string& s) {
     if (sink_) sink_({AgentEvent::Info, s});
   });
+  // THE COMPACTION SUMMARY (the 2026-12-12 B1 ruling): the summary is
+  // CONTENT, not a status note — it rides its OWN event so the UI can
+  // render it as markdown and persist it as a transcript row ✓ (the Info
+  // channel above keeps the header note ✓ — the body never rides there ✓).
+  //
+  // THE BANNER'S COUNTS (the 2026-12-13 live audit — opencode parity): the
+  // shadowed span's tokens ("in") and the summary's tokens ("out") ride
+  // with the body so the UI can label the banner ✓.
+  llama_->setCompactionSink(
+      [this](const std::string& s, long long inTok, long long outTok) {
+        if (!sink_) return;
+        AgentEvent ev;
+        ev.type = AgentEvent::CompactionSummary;
+        ev.text = s;
+        ev.compactionInTokens = inTok;
+        ev.compactionOutTokens = outTok;
+        sink_(ev);
+      });
   // Structured tool events: the UI paints gutter-bullet rows directly from
   // these (see main.cpp ToolRow); they do NOT round-trip through Info text.
   // The SAME lane carries forked-subagent child tool events (the runner's
@@ -393,7 +419,7 @@ void Agent::answerAsk(const std::string& answer) {
 // (case-insensitive); anything else denies — the DENY direction is the
 // safe default for an unattended/ambiguous answer.
 nexus::ToolManager::Permission Agent::requestToolPermission(
-    const std::string& toolName, const Json::Value& args) {
+    const std::string& toolName, const rapidjson::Value& args) {
   return askPermission(toolName, args, "");
 }
 
@@ -403,7 +429,7 @@ nexus::ToolManager::Permission Agent::requestToolPermission(
 /// blocked command while the request is pending (opencode's warning
 /// color); the tint is cleared when the verdict arrives.
 nexus::ToolManager::Permission Agent::requestChildToolPermission(
-    const std::string& toolName, const Json::Value& args,
+    const std::string& toolName, const rapidjson::Value& args,
     const std::string& childSession, const std::string& description) {
   // The pending marker goes out BEFORE the ask: the child's lane tints
   // the blocked command while the operator decides.
@@ -425,7 +451,7 @@ nexus::ToolManager::Permission Agent::requestChildToolPermission(
 /// operator's UI paints the AskQuestion event, their next keystroke
 /// resolves it), parses the verdict.
 nexus::ToolManager::Permission Agent::askPermission(
-    const std::string& toolName, const Json::Value& args,
+    const std::string& toolName, const rapidjson::Value& args,
     const std::string& context) {
   // Mode gates (config permissions.mode): yolo never consults; session
   // honors prior grants (the operator approved once; edits flow until
@@ -436,18 +462,18 @@ nexus::ToolManager::Permission Agent::askPermission(
   // Key argument for the prompt: path first, then the command-ish fields,
   // else the first string value — the operator needs WHAT, not the schema.
   std::string what;
-  if (args.isObject()) {
+  if (args.IsObject()) {
     for (const char* k : {"path", "file", "command", "sequence",
                           "pipeline", "pattern"}) {
-      if (args.isMember(k) && args[k].isString()) {
-        what = args[k].asString();
+      if (args.HasMember(k) && args[k].IsString()) {
+        what = getString(args, k);
         break;
       }
     }
     if (what.empty()) {
-      for (const auto& key : args.getMemberNames()) {
-        if (args[key].isString()) {
-          what = args[key].asString();
+      for (auto it = args.MemberBegin(); it != args.MemberEnd(); ++it) {
+        if (it->value.IsString()) {
+          what.assign(it->value.GetString(), it->value.GetStringLength());
           break;
         }
       }
@@ -698,7 +724,7 @@ void Agent::refreshMemorySystemBlock() {
   // contract this transport never asks for — swap it for the native
   // contract (prompts/native-output-format.md). TRANSPORT-mode-specific,
   // not model-specific: manual-envelope providers keep system.md intact.
-  if (cfg_.llama.sendNativeTools) {
+  if (cfg_.llama.toolCallMode == nexus::ToolCallMode::native) {
     const std::string::size_type h =
         sys.find("\n# Output Format");
     if (h != std::string::npos) {

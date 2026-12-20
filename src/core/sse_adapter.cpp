@@ -1,24 +1,28 @@
 #include "sse_adapter.h"
 
-#include <sstream>
+#include "core/json_util.h"
 
 namespace nexus {
 
 namespace {
 
+/// The string value's bytes, or "" for a non-string (the adapter reads
+/// EXTERNAL wire data — never assume a type).
+inline std::string textOf(const rapidjson::Value& v) {
+  if (!v.IsString()) return std::string();
+  return std::string(v.GetString(), v.GetStringLength());
+}
+
 // Parse one `data:` payload. "[DONE]" sets isDone. Non-JSON payloads are
 // skipped by returning false (caller just moves on).
-bool parseDataLine(const std::string& payload, bool& isDone, Json::Value& out) {
+bool parseDataLine(const std::string& payload, bool& isDone,
+                   rapidjson::Document& out) {
   isDone = false;
   if (payload == "[DONE]") {
     isDone = true;
     return true;
   }
-  Json::CharReaderBuilder rb;
-  std::string errs;
-  std::istringstream ss(payload);
-  if (!Json::parseFromStream(rb, ss, &out, &errs)) return false;
-  return true;
+  return parseJson(payload, out);
 }
 
 // OpenAI baseline: content_delta from choices[0].delta.content;
@@ -56,7 +60,7 @@ class OpenAiSseAdapter : public SseAdapter {
       std::string payload = line.substr(5);
       while (!payload.empty() && payload.front() == ' ') payload.erase(0, 1);
       bool isDone = false;
-      Json::Value root;
+      rapidjson::Document root;
       if (!parseDataLine(payload, isDone, root)) continue;
       if (isDone) {
         SseEvent e;
@@ -64,6 +68,7 @@ class OpenAiSseAdapter : public SseAdapter {
         out.push_back(std::move(e));
         continue;
       }
+      if (!root.IsObject()) continue;
       // Finish reason: the terminal chunk carries choices[0].finish_reason
       // ("stop" | "length" | ...). "length" means the reply was clipped at
       // the token limit — the engine auto-continues on it, so the reason
@@ -78,52 +83,53 @@ class OpenAiSseAdapter : public SseAdapter {
       // reason here, fall THROUGH to the delta extraction below, and emit
       // the done event AFTER the chunk's content has been processed.
       std::string finishReason;
-      if (root.isMember("choices") && root["choices"].isArray() &&
-          !root["choices"].empty()) {
-        const Json::Value& fr = root["choices"][0].get("finish_reason", Json::Value());
-        if (fr.isString() && !fr.asString().empty()) finishReason = fr.asString();
+      if (root.HasMember("choices") && root["choices"].IsArray() &&
+          !root["choices"].Empty()) {
+        finishReason = getString(root["choices"][0], "finish_reason");
       }
       // Usage pass-through (final chunk on some providers carries it).
-      if (root.isMember("usage") && !root["usage"].isNull()) {
+      if (root.HasMember("usage") && !root["usage"].IsNull()) {
         SseEvent e;
         e.kind = SseEvent::Kind::done;  // conventionally the last chunk
-        e.usage = root["usage"];
+        e.usage.CopyFrom(root["usage"], e.usage.GetAllocator());
         if (!finishReason.empty()) e.finishReason = finishReason;
         out.push_back(std::move(e));
-        finishReason = "";  // already delivered with this done event
+        finishReason.clear();  // already delivered with this done event
       } else if (!finishReason.empty()) {
         SseEvent e;
         e.kind = SseEvent::Kind::done;
         e.finishReason = finishReason;
         out.push_back(std::move(e));
       }
-      const Json::Value& choices = root["choices"];
-      if (!choices.isArray() || choices.empty()) continue;
-      const Json::Value& delta = choices[0]["delta"];
-      if (!delta.isObject()) continue;
+      if (!root.HasMember("choices") || !root["choices"].IsArray() ||
+          root["choices"].Empty())
+        continue;
+      const rapidjson::Value& choice = root["choices"][0];
+      if (!choice.IsObject() || !choice.HasMember("delta")) continue;
+      const rapidjson::Value& delta = choice["delta"];
+      if (!delta.IsObject()) continue;
 
-      if (delta.isMember("content") && delta["content"].isString() &&
-          !delta["content"].asString().empty()) {
+      if (delta.HasMember("content") && delta["content"].IsString() &&
+          delta["content"].GetStringLength() > 0) {
         SseEvent e;
         e.kind = SseEvent::Kind::content_delta;
-        e.content = delta["content"].asString();
+        e.content = textOf(delta["content"]);
         out.push_back(std::move(e));
       }
       // Reasoning: DeepSeek's reasoning_content OR the shim-frequent
       // delta.reasoning.
-      if (delta.isMember("reasoning_content") &&
-          delta["reasoning_content"].isString() &&
-          !delta["reasoning_content"].asString().empty()) {
+      if (delta.HasMember("reasoning_content") &&
+          delta["reasoning_content"].IsString() &&
+          delta["reasoning_content"].GetStringLength() > 0) {
         SseEvent e;
         e.kind = SseEvent::Kind::reasoning_delta;
-        e.content = delta["reasoning_content"].asString();
+        e.content = textOf(delta["reasoning_content"]);
         out.push_back(std::move(e));
-      } else if (delta.isMember("reasoning") &&
-                 delta["reasoning"].isString() &&
-                 !delta["reasoning"].asString().empty()) {
+      } else if (delta.HasMember("reasoning") && delta["reasoning"].IsString() &&
+                 delta["reasoning"].GetStringLength() > 0) {
         SseEvent e;
         e.kind = SseEvent::Kind::reasoning_delta;
-        e.content = delta["reasoning"].asString();
+        e.content = textOf(delta["reasoning"]);
         out.push_back(std::move(e));
       }
       // Native tool-call fragments. id/name arrive on the first fragment of
@@ -131,26 +137,40 @@ class OpenAiSseAdapter : public SseAdapter {
       // TYPE-SAFE: the adapter parses EXTERNAL wire data — every field is
       // type-checked before conversion. A malformed fragment (non-string id,
       // non-int index) is logged and skipped, never crashes the curl thread
-      // (the live abort: Json::LogicError 'Type is not convertible to string'
-      // from a non-string id killed the whole process).
-      if (delta.isMember("tool_calls") && delta["tool_calls"].isArray()) {
-        for (const auto& tc : delta["tool_calls"]) {
-          SseEvent e;
-          e.kind = SseEvent::Kind::tool_call_delta;
-          const Json::Value& idx = tc.get("index", Json::Value(0));
-          const Json::Value& idv = tc.get("id", Json::Value(""));
-          if (!idx.isNumeric() || !idv.isString()) {
+      // (the live abort: a non-string id killed the whole process).
+      if (delta.HasMember("tool_calls") && delta["tool_calls"].IsArray()) {
+        for (const auto& tc : delta["tool_calls"].GetArray()) {
+          if (!tc.IsObject()) continue;
+          int index = 0;
+          bool indexOk = true;
+          auto it = tc.FindMember("index");
+          if (it != tc.MemberEnd()) {
+            if (it->value.IsNumber())
+              index = it->value.GetInt();
+            else
+              indexOk = false;
+          }
+          std::string id;
+          bool idOk = true;
+          it = tc.FindMember("id");
+          if (it != tc.MemberEnd()) {
+            if (it->value.IsString())
+              id = textOf(it->value);
+            else
+              idOk = false;
+          }
+          if (!indexOk || !idOk) {
             // Malformed fragment: skip it (the fold tolerates gaps).
             continue;
           }
-          e.toolIndex = idx.asInt();
-          e.toolId = idv.asString();
-          const Json::Value& fn = tc["function"];
-          if (fn.isObject()) {
-            const Json::Value& nm = fn.get("name", Json::Value(""));
-            const Json::Value& ar = fn.get("arguments", Json::Value(""));
-            if (nm.isString()) e.toolName = nm.asString();
-            if (ar.isString()) e.content = ar.asString();
+          SseEvent e;
+          e.kind = SseEvent::Kind::tool_call_delta;
+          e.toolIndex = index;
+          e.toolId = id;
+          it = tc.FindMember("function");
+          if (it != tc.MemberEnd() && it->value.IsObject()) {
+            e.toolName = getString(it->value, "name");
+            e.content = getString(it->value, "arguments");
           }
           out.push_back(std::move(e));
         }
@@ -170,28 +190,31 @@ class OpenAiSseAdapter : public SseAdapter {
       while (!payload.empty() && payload.front() == ' ') payload.erase(0, 1);
       while (!payload.empty() && payload.back() == '\n') payload.pop_back();
       bool isDone = false;
-      Json::Value root;
+      rapidjson::Document root;
       if (parseDataLine(payload, isDone, root)) {
         if (isDone) {
           SseEvent e;
           e.kind = SseEvent::Kind::done;
           out.push_back(std::move(e));
-        } else if (root.isMember("choices") && root["choices"].isArray() &&
-                   !root["choices"].empty()) {
-          const Json::Value& delta = root["choices"][0]["delta"];
-          if (delta.isObject()) {
-            if (delta.isMember("content") && !delta["content"].isNull()) {
-              SseEvent e;
-              e.kind = SseEvent::Kind::content_delta;
-              e.content = delta["content"].asString();
-              out.push_back(std::move(e));
-            }
-            if (delta.isMember("reasoning_content") &&
-                !delta["reasoning_content"].isNull()) {
-              SseEvent e;
-              e.kind = SseEvent::Kind::reasoning_delta;
-              e.content = delta["reasoning_content"].asString();
-              out.push_back(std::move(e));
+        } else if (root.IsObject() && root.HasMember("choices") &&
+                   root["choices"].IsArray() && !root["choices"].Empty()) {
+          const rapidjson::Value& choice = root["choices"][0];
+          if (choice.IsObject() && choice.HasMember("delta")) {
+            const rapidjson::Value& delta = choice["delta"];
+            if (delta.IsObject()) {
+              if (delta.HasMember("content") && delta["content"].IsString()) {
+                SseEvent e;
+                e.kind = SseEvent::Kind::content_delta;
+                e.content = textOf(delta["content"]);
+                out.push_back(std::move(e));
+              }
+              if (delta.HasMember("reasoning_content") &&
+                  delta["reasoning_content"].IsString()) {
+                SseEvent e;
+                e.kind = SseEvent::Kind::reasoning_delta;
+                e.content = textOf(delta["reasoning_content"]);
+                out.push_back(std::move(e));
+              }
             }
           }
         }

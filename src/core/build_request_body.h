@@ -1,7 +1,9 @@
 #ifndef NEXUS_BUILD_REQUEST_BODY_H
 #define NEXUS_BUILD_REQUEST_BODY_H
 
-#include <json/json.h>
+#include <string>
+
+#include "core/json_util.h"
 #include "provider.h"
 
 namespace nexus {
@@ -11,17 +13,27 @@ namespace nexus {
 // unit-testable seam between the rotator (which picks a Provider) and
 // curl_easy_perform (which sends the body): no curl, no mutex, no i/o.
 //
-//   `messages`        — pre-built message array (system + user + tool history)
-//   `tools`           — OpenAI native tools array. Emitted ONLY when
-//                        p.sendNativeTools is true AND the array is non-empty
-//                        (see below). Ignored otherwise.
-//   `responseFormat`  — loaded JSON-schema response_format, or null when
-//                        no schema is active. Shipped on EVERY turn
-//                        (initial, follow-up, nudge) when configured +
-//                        non-null; the strict envelope {messages, tool_calls}
-//                        has room for both channels.
-//   `sendToolChoice`  — under p.sendNativeTools, selects tool_choice
-//                        "auto" (true) vs "none" (false). Ignored otherwise.
+//   `messages`        — pre-built message array (system + user + tool history).
+//                        Must be an ARRAY value; it is deep-copied into the
+//                        returned document (the caller keeps ownership).
+//   `tools`           — OpenAI native tools array. Emitted whenever
+//                        p.sendTools is true AND the array is non-empty —
+//                        in BOTH tool_call_modes (the schema carrier needs
+//                        the same catalog the native carrier sends).
+//   `responseFormat`  — the native assistant-message schema's
+//                        response_format (assistant_reply.h), or null.
+//                        Shipped ONLY in ToolCallMode::schema, when
+//                        p.sendResponseFormat holds and it is non-null:
+//                        that one field IS the difference between the
+//                        carriers. The native carrier never ships it.
+//   `sendToolChoice`  — selects tool_choice "auto" (true) vs "none"
+//                        (false) whenever the catalog ships.
+//   `suppressTools`   — the TOOL-FREE request (2026-12-12, the max-steps
+//                        final step): the catalog AND the tool_choice are
+//                        omitted, so the model cannot name a tool at all
+//                        (opencode's `toolChoice: "none"` + no catalog).
+//                        A tool_choice without a catalog is rejected by
+//                        some providers — both members go together.
 //   `stream`          — this call wants SSE streaming. `stream:true` only
 //                        ships when BOTH this is true AND p.sendStream (the
 //                        per-provider capability gate) holds.
@@ -38,26 +50,30 @@ namespace nexus {
 //   - p.sendResponseFormat     : if false, suppresses response_format even
 //                         when one is provided (provider schema rejects it).
 //   - p.sendStream             : if false, stream:true never ships.
-//   - p.sendNativeTools        : if false (default), tools/tool_choice are
-//                         never emitted (manual envelope contract).
-Json::Value buildRequestBody(const Provider& p,
-                             const Json::Value& messages,
-                             const Json::Value& tools,
-                             const Json::Value& responseFormat,
-                             bool sendToolChoice,
-                             bool stream = false);
+//   - p.sendTools          : if false, tools/tool_choice never ship (the
+//                         escape hatch for a provider that 400s on them).
+//   - p.toolCallMode       : native (default) = the server writes the call;
+//                         schema = the model writes the SAME native message
+//                         inside response_format. One shape, two carriers.
+rapidjson::Document buildRequestBody(const Provider& p,
+                                     const rapidjson::Value& messages,
+                                     const rapidjson::Value& tools,
+                                     const rapidjson::Value& responseFormat,
+                                     bool sendToolChoice,
+                                     bool stream = false,
+                                     bool suppressTools = false);
 
 // Serialize a request body to its exact wire form. Single source of truth
 // for how LLM request JSON becomes bytes — callers (llama_client's attempt
-// arming) MUST use this instead of a local StreamWriterBuilder.
+// arming) MUST use this instead of a local writer.
 //
-// Why precision matters here: jsoncpp's default is 17 significant digits,
-// which writes the double 0.95 as "0.94999999999999996". That's numerically
-// faithful but at least one upstream (OpenRouter's Stealth provider, HTTP 400
-// "Provider returned error", diagnosed 2026-08-22) rejects such values.
-// 6 significant digits round-trips every knob this codebase uses cleanly
-// ("0.95", "0.8", "1") while staying far inside any knob's meaningful range.
-std::string serializeRequestBody(const Json::Value& req);
+// Why precision matters here: a double written with 17 significant digits
+// turns 0.95 into "0.94999999999999996" — numerically faithful but at least
+// one upstream (OpenRouter's Stealth provider, HTTP 400 "Provider returned
+// error", diagnosed 2026-08-22) rejects such values. RapidJSON's Writer
+// emits the SHORTEST round-trip form ("0.95"), which is both faithful and
+// accepted; the pin lives in tests/test_build_request_body.cpp.
+std::string serializeRequestBody(const rapidjson::Value& req);
 
 /// Clamp the OUTPUT token budget so the request fits the model's context
 /// window. max_tokens is the OUTPUT budget and the prompt tokens ride ON
@@ -81,6 +97,26 @@ inline int clampOutputBudget(int maxTokens,
       static_cast<long long>(contextWindow) - promptTokens - margin;
   if (room <= 0) return maxTokens;  // the prompt alone already overflows
   return room < maxTokens ? static_cast<int>(room) : maxTokens;
+}
+
+/// The prompt occupancy of a request, estimated from the EXACT bytes that
+/// go on the wire.
+///
+/// Why the wire bytes and not the message contents (2026-12-11): the
+/// content-only estimate missed every assistant message's `tool_calls`
+/// arguments — the measured gap was 13% of the whole prompt (estimate
+/// 113,105 vs the provider's 127,756 for the same request), SIX TIMES the
+/// clamp's 2048-token margin. The clamp then granted an output budget
+/// ~12,500 tokens larger than the window allowed, and NIM rejects that with
+/// HTTP 400 {"details":{"type":"context_length"}}.
+///
+/// The heuristic is the same chars/4 as estimateTokens() (context_compaction.h)
+/// — applied to the whole request instead of to a content string. The
+/// provider's own count for an OpenAI-shaped request matches the wire bytes
+/// to within ~1% (measured: body 507,749 B → 126,937 estimated vs
+/// usage.prompt_tokens 127,756), so the clamp's margin covers the rest.
+inline int estimateWirePromptTokens(const std::string& wireBody) {
+  return static_cast<int>(wireBody.size() / 4);
 }
 
 } // namespace nexus

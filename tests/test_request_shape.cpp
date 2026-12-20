@@ -6,7 +6,17 @@
 // The seed's identity comes from the PROJECTION's STRUCTURED fields ✓ —
 // lifted from the seed event's payload ✓ — never matched out of the
 // message's text ✓. Pure logic (header-only) — no DB, no network.
+//
+// Plus the ONE history shape (2026-12-04, one transport shape): the live
+// round's writers and the REPLAY path's projection must produce the SAME
+// provider messages — the assistant turn with its native `tool_calls` and
+// the addressed `role:"tool"` result.
 #include "core/request_shape.h"
+
+#include "core/assistant_reply.h"
+#include "core/history_message.h"
+#include "core/session_fold.h"
+#include "core/session_projection.h"
 
 #include <cstdio>
 #include <string>
@@ -21,15 +31,216 @@ static int failures = 0;
     }                                                                  \
   } while (0)
 
+namespace {
+
+/// The typed reply the live round executes: one prose + one call.
+nexus::AssistantReply typedReply() {
+  nexus::AssistantReply reply;
+  reply.content = "the answer";
+  nexus::ToolCall call;
+  call.id = "call_1";
+  call.name = "shell";
+  call.args.SetObject();
+  call.args.AddMember("cmd", nexus::makeString("ls", call.args.GetAllocator()),
+                      call.args.GetAllocator());
+  reply.toolCalls.push_back(std::move(call));
+  return reply;
+}
+
+/// THE LIVE WRITERS (history_message.h): the assistant turn + the addressed
+/// tool result.
+void test_history_writers_shape() {
+  rapidjson::Document messages;
+  messages.SetArray();
+  auto& alloc = messages.GetAllocator();
+  nexus::appendAssistantHistoryMessage(messages, alloc, typedReply());
+  nexus::appendToolResultMessage(messages, alloc, "call_1", "the result");
+
+  CHECK(messages.Size() == 2);
+
+  // The assistant turn: role + content + the native tool_calls array.
+  const auto& assistant = messages[0];
+  CHECK(assistant.IsObject());
+  CHECK(nexus::getString(assistant, "role") == "assistant");
+  CHECK(nexus::getString(assistant, "content") == "the answer");
+  CHECK(assistant.HasMember("tool_calls"));
+  CHECK(assistant["tool_calls"].IsArray());
+  CHECK(assistant["tool_calls"].Size() == 1);
+  const auto& entry = assistant["tool_calls"][0];
+  CHECK(nexus::getString(entry, "id") == "call_1");
+  CHECK(nexus::getString(entry, "type") == "function");
+  CHECK(entry.HasMember("function") && entry["function"].IsObject());
+  CHECK(nexus::getString(entry["function"], "name") == "shell");
+  // The arguments ride as a JSON-ENCODED STRING (the OpenAI-native form).
+  CHECK(entry["function"]["arguments"].IsString());
+  rapidjson::Document args;
+  CHECK(nexus::parseJsonObject(
+      std::string(entry["function"]["arguments"].GetString(),
+                  entry["function"]["arguments"].GetStringLength()),
+      args));
+  CHECK(nexus::getString(args, "cmd") == "ls");
+
+  // The result: EXACTLY {role:"tool", tool_call_id, content} — no `name`.
+  const auto& result = messages[1];
+  CHECK(result.IsObject());
+  CHECK(result.MemberCount() == 3);
+  CHECK(nexus::getString(result, "role") == "tool");
+  CHECK(nexus::getString(result, "tool_call_id") == "call_1");
+  CHECK(nexus::getString(result, "content") == "the result");
+  CHECK(!result.HasMember("name"));
+}
+
+/// THE REPLAY PATH: the projection of the same round (an assistant/message
+/// event with a toolCall block + a paired tool/result event) must produce
+/// the SAME two messages the live writers produce.
+void test_projection_parity_with_live_writers() {
+  nexus::FoldResult fold;
+  nexus::SurfaceNode assistantNode;
+  assistantNode.seq = 11;
+  assistantNode.type = "assistant/message";
+  assistantNode.data =
+      R"({"message":{"content":[{"type":"text","text":"the answer"},)"
+      R"({"toolCall":{"id":"call_1","type":"function",)"
+      R"("function":{"name":"shell","arguments":"{\"cmd\":\"ls\"}"}}}]}})";
+  nexus::SurfaceNode resultNode;
+  resultNode.seq = 12;
+  resultNode.type = "tool/result";
+  resultNode.data =
+      R"({"message":{"toolCallId":"call_1","name":"shell",)"
+      R"("content":"the result"}})";
+  fold.nodes.push_back(assistantNode);
+  fold.nodes.push_back(resultNode);
+
+  const auto projected = nexus::projectSurface(fold);
+  CHECK(projected.size() == 2);
+  if (projected.size() != 2) return;
+  CHECK(projected[0].role == "assistant");
+  CHECK(projected[0].content == "the answer");
+  CHECK(projected[0].toolCalls.size() == 1);
+  if (!projected[0].toolCalls.empty()) {
+    CHECK(projected[0].toolCalls[0].id == "call_1");
+    CHECK(projected[0].toolCalls[0].name == "shell");
+    CHECK(nexus::getString(projected[0].toolCalls[0].args, "cmd") == "ls");
+  }
+  // The PAIRING GUARD: the result is addressed to the assistant's call.
+  CHECK(projected[1].role == "tool");
+  CHECK(projected[1].toolCallId == "call_1");
+  CHECK(projected[1].content == "the result");
+
+  // The replay path assembles the request with the SAME writers.
+  rapidjson::Document replayed;
+  replayed.SetArray();
+  {
+    auto& alloc = replayed.GetAllocator();
+    for (const auto& m : projected)
+      nexus::appendProjectedHistoryMessage(replayed, alloc, m);
+  }
+
+  // The live path.
+  rapidjson::Document live;
+  live.SetArray();
+  {
+    auto& alloc = live.GetAllocator();
+    nexus::appendAssistantHistoryMessage(live, alloc, typedReply());
+    nexus::appendToolResultMessage(live, alloc, "call_1", "the result");
+  }
+
+  // PARITY: the two histories are the SAME messages (byte-for-byte).
+  CHECK(nexus::serializeJson(replayed) == nexus::serializeJson(live));
+}
+
+/// A NO-ARGUMENT tool call (e.g. `job_list`) must still ship a JSON-OBJECT
+/// string as `function.arguments` — "{}" — NEVER the empty string.
+/// NVIDIA's request validator rejects `arguments: ""` with HTTP 400
+/// `{"message":"Invalid request"}`, so every request AFTER the first
+/// no-arg tool call in a session died (verified live 2026-12-08 against
+/// integrate.api.nvidia.com: the same body 400'd with "" and 200'd with
+/// "{}"). The OpenAI-native wire form requires a JSON-encoded OBJECT.
+void test_no_argument_tool_call_ships_an_object() {
+  nexus::AssistantReply reply;
+  reply.content = "checking jobs";
+  nexus::ToolCall call;
+  call.id = "call_2";
+  call.name = "job_list";
+  call.args.SetObject();  // NO arguments at all
+  reply.toolCalls.push_back(std::move(call));
+
+  // The LIVE writer (history_message.h).
+  rapidjson::Document messages;
+  messages.SetArray();
+  {
+    auto& alloc = messages.GetAllocator();
+    nexus::appendAssistantHistoryMessage(messages, alloc, reply);
+  }
+  const auto& entry = messages[0]["tool_calls"][0];
+  CHECK(entry["function"]["arguments"].IsString());
+  const std::string args(entry["function"]["arguments"].GetString(),
+                         entry["function"]["arguments"].GetStringLength());
+  // It must PARSE as a JSON object — the empty string does not.
+  rapidjson::Document parsed;
+  CHECK(nexus::parseJsonObject(args, parsed));
+  CHECK(parsed.IsObject());
+  CHECK(args == "{}");
+
+  // The ASSISTANT-MESSAGE writer (assistant_reply.h) — the same shape.
+  const std::string written = nexus::writeAssistantMessage(reply);
+  rapidjson::Document writtenDoc;
+  CHECK(nexus::parseJsonObject(written, writtenDoc));
+  const std::string writtenArgs(
+      writtenDoc["tool_calls"][0]["function"]["arguments"].GetString(),
+      writtenDoc["tool_calls"][0]["function"]["arguments"].GetStringLength());
+  rapidjson::Document writtenParsed;
+  CHECK(nexus::parseJsonObject(writtenArgs, writtenParsed));
+  CHECK(writtenParsed.IsObject());
+  CHECK(writtenArgs == "{}");
+
+  // The REPLAY path: the projection of a no-arg call (the event log stores
+  // the arguments as the string "{}") must ship the same "{}".
+  nexus::FoldResult fold;
+  nexus::SurfaceNode assistantNode;
+  assistantNode.seq = 11;
+  assistantNode.type = "assistant/message";
+  assistantNode.data =
+      R"({"message":{"content":[{"type":"text","text":"checking jobs"},)"
+      R"({"toolCall":{"id":"call_2","type":"function",)"
+      R"("function":{"name":"job_list","arguments":"{}"}}}]}})";
+  fold.nodes.push_back(assistantNode);
+  const auto projected = nexus::projectSurface(fold);
+  CHECK(projected.size() == 1);
+  if (!projected.empty()) {
+    rapidjson::Document replayed;
+    replayed.SetArray();
+    {
+      auto& alloc = replayed.GetAllocator();
+      nexus::appendProjectedHistoryMessage(replayed, alloc, projected[0]);
+    }
+    const std::string replayedArgs(
+        replayed[0]["tool_calls"][0]["function"]["arguments"].GetString(),
+        replayed[0]["tool_calls"][0]["function"]["arguments"].GetStringLength());
+    rapidjson::Document replayedParsed;
+    CHECK(nexus::parseJsonObject(replayedArgs, replayedParsed));
+    CHECK(replayedParsed.IsObject());
+    CHECK(replayedArgs == "{}");
+  }
+}
+
+}  // namespace
+
 int main() {
   // THE SHIPPED REQUEST (what the wire carries) + the projection (the
   // fold's structured seed descriptor).
   {
-    Json::Value shipped(Json::arrayValue);
-    shipped.append(Json::Value(Json::objectValue));
-    shipped[0]["role"] = "system";
-    shipped.append(Json::Value(Json::objectValue));
-    shipped[1]["role"] = "user";
+    rapidjson::Document shipped;
+    shipped.SetArray();
+    {
+      auto& a = shipped.GetAllocator();
+      rapidjson::Value m1(rapidjson::kObjectType);
+      m1.AddMember("role", nexus::makeString("system", a), a);
+      shipped.PushBack(m1, a);
+      rapidjson::Value m2(rapidjson::kObjectType);
+      m2.AddMember("role", nexus::makeString("user", a), a);
+      shipped.PushBack(m2, a);
+    }
 
     std::vector<nexus::ProjectedMessage> projected;
     nexus::ProjectedMessage seed;
@@ -39,7 +250,7 @@ int main() {
     seed.seedFacts = 3;
     seed.seedHasCheckpoint = true;
     seed.seedDigest = "deadbeefcafe";
-    projected.push_back(seed);
+    projected.push_back(std::move(seed));
 
     const std::string line = nexus::requestShapeSummary(shipped, projected);
     CHECK(line.find("msgs=2") != std::string::npos);
@@ -51,11 +262,17 @@ int main() {
   // NO SEED (an empty parent ✓ — the seed text is empty by contract ✓):
   // the line says so ✓.
   {
-    Json::Value shipped(Json::arrayValue);
-    shipped.append(Json::Value(Json::objectValue));
-    shipped[0]["role"] = "system";
-    shipped.append(Json::Value(Json::objectValue));
-    shipped[1]["role"] = "user";
+    rapidjson::Document shipped;
+    shipped.SetArray();
+    {
+      auto& a = shipped.GetAllocator();
+      rapidjson::Value m1(rapidjson::kObjectType);
+      m1.AddMember("role", nexus::makeString("system", a), a);
+      shipped.PushBack(m1, a);
+      rapidjson::Value m2(rapidjson::kObjectType);
+      m2.AddMember("role", nexus::makeString("user", a), a);
+      shipped.PushBack(m2, a);
+    }
 
     const std::string line =
         nexus::requestShapeSummary(shipped, std::vector<nexus::ProjectedMessage>());
@@ -67,17 +284,22 @@ int main() {
   // The digest is BOUNDED (the line stays readable ✓ — the full digest
   // lives in the seed event ✓).
   {
-    Json::Value shipped(Json::arrayValue);
+    rapidjson::Document shipped;
+    shipped.SetArray();
     std::vector<nexus::ProjectedMessage> projected;
     nexus::ProjectedMessage seed;
     seed.seedFormat = "nexus-seed-v1";
     seed.seedFacts = 1;
     seed.seedDigest = "0123456789abcdef0123";
-    projected.push_back(seed);
+    projected.push_back(std::move(seed));
     const std::string line = nexus::requestShapeSummary(shipped, projected);
     CHECK(line.find("digest=0123456789ab") != std::string::npos);
     CHECK(line.find("0123456789abcdef") == std::string::npos);
   }
+
+  test_history_writers_shape();
+  test_projection_parity_with_live_writers();
+  test_no_argument_tool_call_ships_an_object();
 
   if (failures == 0) std::printf("PASS: test_request_shape\n");
   return failures == 0 ? 0 : 1;

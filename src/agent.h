@@ -75,6 +75,18 @@ struct AgentEvent {
     /// ✓ (the completion stays attached to its own job ✓ — the live report:
     /// the notice read as an operator steer, detached from its row ✓).
     JobSettled,
+    /// THE CONTEXT COMPACTION'S SUMMARY (the 2026-12-12 B1 ruling): the
+    /// engine compacted the context and the summary is CONTENT ✓ — the UI
+    /// renders it as a MARKDOWN block and persists it as a transcript row ✓
+    /// (the Info channel carries the header note only ✓ — the body never
+    /// rides as a dim plain-text line ✓).
+    /// `text` = the summary's markdown body ✓ (the raw text ✓ — the
+    /// checkpoint framing is the model's copy, not the operator's ✓).
+    /// `compactionInTokens` / `compactionOutTokens` = the banner's usage
+    /// ("Compaction · 183.3K in · 3.2K out" — the shadowed span's estimated
+    /// size and the summary's estimated size ✓ — opencode parity, the
+    /// 2026-12-13 live audit ✓).
+    CompactionSummary,
   };
   Type type;
   std::string text;
@@ -112,6 +124,11 @@ struct AgentEvent {
   /// matching prose ✓ (two same-round calls must not share a result row
   /// ✓ — the 2026-11-22 bundle, Task 4 ✓).
   std::string toolCallId;
+  /// CompactionSummary: the banner's usage — the shadowed span's estimated
+  /// token count ("in") and the summary's estimated token count ("out") ✓.
+  /// Zero = unknown (the banner drops the usage suffix ✓).
+  long long compactionInTokens = 0;
+  long long compactionOutTokens = 0;
 };
 
 using EventSink = std::function<void(const AgentEvent&)>;
@@ -166,21 +183,21 @@ class Agent {
   /// Modes (config permissions.mode): "ask" = every call prompts;
   /// "session" = the first approval per tool grants the session;
   /// "yolo" = never consults.
-  nexus::ToolManager::Permission requestToolPermission(const std::string& toolName,
-                                               const Json::Value& args);
+  nexus::ToolManager::Permission requestToolPermission(
+      const std::string& toolName, const rapidjson::Value& args);
   /// A CHILD's permission request (the 2026-10-28 opencode port): the
   /// request is owned by the child, but the ROOT session answers it — the
   /// operator is asked in the PARENT (the child's own lane never shows an
   /// approval prompt; it only TINTS the blocked command). `childSession`
   /// + `description` name the requester in the question.
   nexus::ToolManager::Permission requestChildToolPermission(
-      const std::string& toolName, const Json::Value& args,
+      const std::string& toolName, const rapidjson::Value& args,
       const std::string& childSession, const std::string& description);
   /// The shared ask body: builds the question, parks the worker on the ask
   /// promise, parses the verdict. `context` names WHO asked (empty = the
   /// parent itself) and rides in the question text.
   nexus::ToolManager::Permission askPermission(const std::string& toolName,
-                                                const Json::Value& args,
+                                                const rapidjson::Value& args,
                                                 const std::string& context);
   std::string permissionMode_ = "ask";
   std::set<std::string> permissionGranted_;  ///< session grants (mode=session)

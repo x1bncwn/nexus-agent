@@ -12,7 +12,11 @@
 //   6. wrap cache: a repaint with unchanged inputs does ZERO wrap work
 //      (the 25%-CPU-burn contract);
 //   7. the span lookup over a many-span map: every char carries its own
-//      span's color (the binary-search patch's equivalence oracle).
+//      span's color (the binary-search patch's equivalence oracle);
+//   8. the incremental wrap over the app's real growth pattern;
+//   9. line_count() (the MEASUREMENT cache) equals the rows the
+//      paragraph actually PAINTS (the RENDER layout cache) — plain,
+//      styled, append-growth, shrink, width change.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -232,6 +236,126 @@ int main() {
           if (!cell.empty() && cell != " ") painted += cell;
         }
       CHECK(painted == paintedOf(shrunk));
+    }
+  }
+
+  // 9. THE MEASUREMENT PATH vs THE PAINT (2026-12-03 audit, P4): the
+  //    Paragraph keeps TWO caches on purpose (the header's own comment
+  //    at nexus_tui.hpp ~3984): the RENDER's layout cache (the wrapped
+  //    lines it paints) and the MEASUREMENT's count cache (line_count()
+  //    — the app pins a paragraph's height with it: fitParagraph in
+  //    main.cpp and MbPart::measureWidget in src/tui/mb_part.h).
+  //    Sharing one layout thrashed it (61% -> 80% render CPU), so the
+  //    count has its OWN cache AND its OWN incremental path
+  //    (count_lines_ - old_lines + new_lines).
+  //
+  //    A wrong COUNT silently pins a wrong height — a clipped transcript
+  //    tail or a gappy row — with no test failure, because nothing
+  //    compared the two caches. This case pins the count against the
+  //    REAL painted row count (read back off the Buffer), NOT against
+  //    another cached value.
+  //
+  //    The painted rows are counted by giving the paragraph a MARKER
+  //    background: render() paints the paragraph's bg_color into every
+  //    cell of every line it lays out, so the rows carrying the marker
+  //    are exactly the rows the paragraph painted (a blank line still
+  //    paints its row — the marker lands there too).
+  {
+    const int W = 24, H = 40;
+    const Color marker(1, 2, 3);  // the paragraph's bg -> the painted rows
+    auto paintedRows = [&](Paragraph& p, int w) {
+      p.x = 0;
+      p.y = 0;
+      p.width = w;
+      p.height = H;
+      p.bg_color = marker;
+      Buffer b(w + 6, H + 6);
+      p.render(b);
+      int rows = 0;
+      for (int y = 0; y < b.height(); ++y)
+        if (b.get(0, y).bg_color == marker) ++rows;
+      return rows;
+    };
+
+    const std::string base = "Alpha paragraph one with a few words to wrap.";
+    const std::string grow1 = "Beta paragraph two also wraps across the line.";
+
+    // (a) PLAIN text.
+    {
+      Paragraph p;
+      p.set_text(base + " Extra words to force a wrap at this width.");
+      CHECK(p.line_count(W) == paintedRows(p, W));
+    }
+
+    // (b) STYLED text (the reasoning body's shape — the spans are the
+    //     same, but the paragraph must count what it paints).
+    {
+      Paragraph p;
+      p.set_styled(StyledText().colored(
+          base + " Extra words to force a wrap at this width.",
+          Color(3, 4, 5)));
+      CHECK(p.line_count(W) == paintedRows(p, W));
+    }
+
+    // (c) APPEND-ONLY GROWTH — the INCREMENTAL count path (the count
+    //     cache's own arithmetic: count_lines_ - old_lines + new_lines).
+    //     The count must still equal what the paragraph paints, and the
+    //     FRESH paragraph's full count (the same text, measured from
+    //     scratch) must agree with it.
+    {
+      Paragraph p;
+      std::string text = base + "\n\n";
+      p.set_styled(StyledText().colored(text, Color(3, 4, 5)));
+      // Prime the count cache at this width, then GROW the text — the
+      // premise of the incremental path (the text only GREW, every
+      // layout input unchanged).
+      CHECK(p.line_count(W) == paintedRows(p, W));
+      text += grow1 + "\n\n";
+      p.set_styled(StyledText().colored(text, Color(3, 4, 5)));
+      const int counted = p.line_count(W);
+      CHECK(counted == paintedRows(p, W));
+      // The same text measured from scratch (the FULL branch) must
+      // agree with the incremental count.
+      Paragraph fresh;
+      fresh.set_styled(StyledText().colored(text, Color(3, 4, 5)));
+      CHECK(counted == fresh.line_count(W));
+      // NON-VACUITY: the growth really took the INCREMENTAL branch.
+      // The count cache's incremental arithmetic reads count_lines_
+      // (the PREVIOUS count) — perturb it and the incremental result
+      // must move with it. A full re-wrap would ignore the perturbation
+      // and return the honest number, so this pins the branch itself.
+      {
+        Paragraph probe;
+        probe.set_styled(StyledText().colored(base + "\n\n", Color(3, 4, 5)));
+        probe.line_count(W);  // prime the count cache
+        probe.set_styled(StyledText().colored(base + "\n\n" + grow1 + "\n\n",
+                                              Color(3, 4, 5)));
+        probe.count_lines_ = 100000;  // perturb the cached previous count
+        const int perturbed = probe.line_count(W);
+        CHECK(perturbed != counted);  // the incremental arithmetic ran
+      }
+    }
+
+    // (d) A SHRINK — the incremental path's premise FAILS (the text did
+    //     not grow), so the count falls back to a full wrap. It must
+    //     still equal the painted rows.
+    {
+      Paragraph p;
+      p.set_text(base + " Extra words to force a wrap at this width.");
+      CHECK(p.line_count(W) == paintedRows(p, W));
+      p.set_text("Short.");
+      CHECK(p.line_count(W) == paintedRows(p, W));
+    }
+
+    // (e) A WIDTH CHANGE — the count cache is keyed by the width, so a
+    //     new width is a full re-count. Both widths must equal their
+    //     own painted rows, and returning to the first width must too.
+    {
+      Paragraph p;
+      p.set_text(base + " Extra words to force a wrap at this width.");
+      CHECK(p.line_count(W) == paintedRows(p, W));
+      CHECK(p.line_count(40) == paintedRows(p, 40));
+      CHECK(p.line_count(W) == paintedRows(p, W));
     }
   }
 

@@ -223,6 +223,37 @@ void test_pruner_respects_utf8_boundaries() {
     CHECK((c & 0xC0) != 0x80 || true);  // no dangling continuation at cuts —
 }
 
+/// THE STRUCTURED SUMMARY TEMPLATE (the 2026-12-13 live audit — opencode
+/// parity): the summarizer must produce a STRUCTURED MARKDOWN summary,
+/// not plain prose.
+///
+/// WHY (the live report: "the compaction summary is not colored/highlighted
+/// like opencode — it just looks like formatted bolded text"): the prompt
+/// demanded "plain prose … no markdown headers", so the summary carried NO
+/// markdown at all — there was nothing for the markdown renderer to color.
+/// opencode's summarizer prompt
+/// (`packages/core/src/session/compaction.ts`) demands the section
+/// headings below, and its checkpoint carries the same markdown.
+void test_prompt_asks_for_a_structured_markdown_summary() {
+  std::vector<nexus::CompactionMsg> o = {row(1, "user", "ship it")};
+  const std::string p = nexus::buildCompactionPrompt(o);
+  // opencode's sections ✓.
+  CHECK(p.find("## Objective") != std::string::npos);
+  CHECK(p.find("## Requirements") != std::string::npos);
+  CHECK(p.find("## Decisions") != std::string::npos);
+  CHECK(p.find("## Work State") != std::string::npos);
+  CHECK(p.find("## Next Move") != std::string::npos);
+  CHECK(p.find("## Relevant Files") != std::string::npos);
+  CHECK(p.find("## Important Context") != std::string::npos);
+  // The plain-prose ban is GONE — it is what made the summary uncolored ✓.
+  CHECK(p.find("no markdown headers") == std::string::npos);
+  // The envelope ban STAYS (the raw call ships no response_format, so a
+  // JSON-looking summary is rejected by the caller ✓).
+  CHECK(p.find("No JSON") != std::string::npos);
+  // The rows still ride the prompt ✓.
+  CHECK(p.find("[user] ship it") != std::string::npos);
+}
+
 void test_prompt_carries_rows_and_prose_contract() {
   std::vector<nexus::CompactionMsg> o = {
       row(1, "user", "deploy is Friday"),
@@ -495,6 +526,94 @@ void test_span_never_splits_a_tool_pair() {
             .empty());
 }
 
+/// THE BOUNDARY RULE IS LOCAL (the 2026-12-13 live audit): the cut may only
+/// move back to a boundary NEAR the token budget's cut — never to the last
+/// `user` row anywhere in the session.
+///
+/// THE DEFECT (the live child lane, session `s-20261213-162631-sub-3`): the
+/// child's conversation is ONE exchange (the seed, the prompt, then 32
+/// assistant rounds x ~8 tool results). The only `user` rows are at the
+/// FRONT, so the old "nearest preceding user row" search dragged the cut
+/// all the way back to the prompt row and left the span with the seed
+/// alone (868 tokens) — the compaction refused itself forever ("the overflow
+/// is below the summarize threshold") while the context sat at 98%.
+///
+/// The local rule: the cut lands on the assistant that owns the tool run
+/// (the assistant + its results stay together in the tail), and it moves
+/// back ONE row only when the row immediately before it is a `user` row
+/// (the tail then reads as one whole exchange).
+void test_span_boundary_is_local() {
+  // The CHILD-LANE shape: system, user(seed), user(prompt), then two
+  // assistant rounds with eight tool results each. 100 tokens per node.
+  std::vector<nexus::SurfaceNode> surface;
+  std::vector<long long> tokens;
+  std::vector<std::string> roles;
+  auto add = [&](const char* type, const char* role, long long tok) {
+    surface.push_back({(long long)surface.size(), type, "{}"});
+    tokens.push_back(tok);
+    roles.push_back(role);
+  };
+  add("system/message", "system", 0);
+  add("user/message", "user", 100);    // 1: the seed
+  add("user/message", "user", 100);    // 2: the prompt
+  add("assistant/message", "assistant", 100);  // 3
+  for (int i = 0; i < 8; ++i) add("tool/result", "tool", 100);  // 4..11
+  add("assistant/message", "assistant", 100);  // 12
+  for (int i = 0; i < 8; ++i) add("tool/result", "tool", 100);  // 13..20
+
+  // The budget: the newest 500 tokens (the tail) — the walk lands inside
+  // the SECOND tool run (index 16).
+  auto span = nexus::selectCompactionSpan(surface, tokens, roles,
+                                           /*keepTokens=*/500);
+  // The span is the OLD content (the seed, the prompt and the first tool
+  // run) — NOT the seed alone. The tail is the second round (the assistant
+  // at 12 and its eight results), so the assistant and its results stay
+  // together.
+  CHECK(span.size() == 11);
+  CHECK(!span.empty() && span.front().seq == 1);
+  CHECK(!span.empty() && span.back().seq == 11);
+
+  // THE WHOLE-EXCHANGE VARIANT: the row right before the assistant is a
+  // `user` row (the operator's next turn) — the cut moves back ONE row, so
+  // the tail reads as [user, assistant, results] and the span ends before
+  // the user row.
+  std::vector<nexus::SurfaceNode> withUser = {
+      {0, "system/message", "{}"},
+      {1, "user/message", "{}"},
+      {2, "assistant/message", "{}"},
+      {3, "tool/result", "{}"},
+      {4, "tool/result", "{}"},
+      {5, "tool/result", "{}"},
+      {6, "tool/result", "{}"},
+      {7, "tool/result", "{}"},
+      {8, "tool/result", "{}"},
+      {9, "tool/result", "{}"},
+      {10, "tool/result", "{}"},
+      {11, "user/message", "{}"},
+      {12, "assistant/message", "{}"},
+      {13, "tool/result", "{}"},
+      {14, "tool/result", "{}"},
+      {15, "tool/result", "{}"},
+      {16, "tool/result", "{}"},
+      {17, "tool/result", "{}"},
+      {18, "tool/result", "{}"},
+      {19, "tool/result", "{}"},
+      {20, "tool/result", "{}"},
+  };
+  std::vector<long long> wTokens(21, 100);
+  wTokens[0] = 0;
+  std::vector<std::string> wRoles = {"system", "user", "assistant"};
+  for (int i = 0; i < 8; ++i) wRoles.push_back("tool");
+  wRoles.push_back("user");
+  wRoles.push_back("assistant");
+  for (int i = 0; i < 8; ++i) wRoles.push_back("tool");
+  auto wSpan = nexus::selectCompactionSpan(withUser, wTokens, wRoles,
+                                            /*keepTokens=*/500);
+  CHECK(wSpan.size() == 10);
+  CHECK(!wSpan.empty() && wSpan.front().seq == 1);
+  CHECK(!wSpan.empty() && wSpan.back().seq == 10);
+}
+
 /// The minimum-summarize economy rule is SHARED by both planners: a tiny
 /// overflow is not worth a blocking LLM round-trip unless forced.
 void test_summarize_worthwhile() {
@@ -617,6 +736,7 @@ int main() {
   test_tail_starts_at_a_user_message();
   test_tail_keeps_the_newest_message();
   test_prompt_carries_rows_and_prose_contract();
+  test_prompt_asks_for_a_structured_markdown_summary();
   test_consolidating_update_prompt();
   test_summary_is_smaller_guard();
   test_summary_is_smaller_consolidation_baseline();
@@ -631,6 +751,7 @@ int main() {
   test_keep_budget_is_never_zero();
   test_compaction_attempt_budget();
   test_span_never_splits_a_tool_pair();
+  test_span_boundary_is_local();
   test_summarize_worthwhile();
 
   if (g_failures > 0) {

@@ -9,16 +9,16 @@
 // Why this exists: the tool-execution loops in llama_client.cpp used to do
 // tc.get("name", "").asString() directly. A malformed entry — name missing,
 // or a non-string field where a string is expected (a rogue/partially-
-// compliant endpoint can emit anything) — threw Json::Exception inside the
-// inference path and could take down the whole request; an unparseable
-// "arguments" string silently executed the tool with null args. This gate
-// rejects such entries with a reason string that is fed back to the model
-// in the tool-results message so it can correct itself next iteration.
+// compliant endpoint can emit anything) — threw inside the inference path
+// and could take down the whole request; an unparseable "arguments" string
+// silently executed the tool with null args. This gate rejects such entries
+// with a reason string that is fed back to the model in the tool-results
+// message so it can correct itself next iteration.
 
-#include <json/json.h>
+#include "core/json_repair.h"
+#include "core/json_util.h"
 
 #include <regex>
-#include <sstream>
 #include <string>
 
 namespace nexus {
@@ -26,13 +26,15 @@ namespace nexus {
 struct ParsedToolCall {
   std::string name;
   std::string id;
-  Json::Value args;  // always a JSON object on success (empty when omitted)
+  rapidjson::Document args;  // always a JSON object on success (empty when
+                             // omitted). Move-only: Document owns its
+                             // allocator and forbids copying.
 };
 
 /// True when `s` contains characters a well-formed model emission can
-/// never carry in a tool NAME or call ID: C0/C1 control bytes (jsoncpp's
-/// lenient reader accepts RAW newlines inside string values — a corrupt
-/// emission smuggles multi-line fragments through as "valid" strings) or
+/// never carry in a tool NAME or call ID: C0/C1 control bytes (the lenient
+/// reader accepts RAW newlines inside string values — a corrupt emission
+/// smuggles multi-line fragments through as "valid" strings) or
 /// JSON-structural bytes (the corrupted-entry echo). Live evidence
 /// (2026-10-16, session body 1.5MB): the poisoned id
 ///   call_pane_ls","name":"shell"}]}\n\njson}]}"\nid2bad:
@@ -64,85 +66,107 @@ inline bool nameOrIdIsCorrupted(const std::string& s) {
 //     envelope contract: {"id":"call_1","name":"<tool>","arguments":"{...}"})
 //     or an inline JSON object (native OpenAI-style tool_calls carry the
 //     arguments object directly — tolerate both rather than reject).
-inline bool parseToolCallEntry(const Json::Value& tc, ParsedToolCall& out,
+inline bool parseToolCallEntry(const rapidjson::Value& tc, ParsedToolCall& out,
                                std::string& err) {
-  if (!tc.isObject()) {
+  if (!tc.IsObject()) {
     err = "tool call entry is not an object";
     return false;
   }
-  if (!tc.isMember("name") || !tc["name"].isString() ||
-      tc["name"].asString().empty()) {
+  if (!tc.HasMember("name") || !tc["name"].IsString() ||
+      tc["name"].GetStringLength() == 0) {
     err = "missing/empty/non-string 'name'";
     return false;
   }
-  if (tc.isMember("id") && !tc["id"].isNull() && !tc["id"].isString()) {
+  if (tc.HasMember("id") && !tc["id"].IsNull() && !tc["id"].IsString()) {
     err = "'id' must be a string";
     return false;
   }
+  const std::string rawName(tc["name"].GetString(),
+                            tc["name"].GetStringLength());
   // Corrupted-emission gate (see nameOrIdIsCorrupted): a name/id carrying
   // structural or control bytes is a mangled entry, never a real call —
   // dispatching it poisons the tool-results echo and the model mirrors
   // the garbage every round after (the live 64-round loop). One clean
   // rejection lets the model re-emit instead.
-  if (nameOrIdIsCorrupted(tc["name"].asString())) {
+  if (nameOrIdIsCorrupted(rawName)) {
     err = "'name' contains JSON-structural or control characters "
           "(corrupted emission — re-emit the whole tool_calls entry)";
     return false;
   }
-  if (tc.isMember("id") && tc["id"].isString() &&
-      nameOrIdIsCorrupted(tc["id"].asString())) {
-    err = "'id' contains JSON-structural or control characters "
-          "(corrupted emission — re-emit the whole tool_calls entry)";
-    return false;
+  if (tc.HasMember("id") && tc["id"].IsString()) {
+    const std::string rawId(tc["id"].GetString(), tc["id"].GetStringLength());
+    if (nameOrIdIsCorrupted(rawId)) {
+      err = "'id' contains JSON-structural or control characters "
+            "(corrupted emission — re-emit the whole tool_calls entry)";
+      return false;
+    }
   }
 
-  out.args = Json::Value(Json::objectValue);
-  if (tc.isMember("arguments") && !tc["arguments"].isNull()) {
-    const Json::Value& a = tc["arguments"];
-    if (a.isString()) {
-      const std::string s = a.asString();
+  out.args.SetObject();
+  if (tc.HasMember("arguments") && !tc["arguments"].IsNull()) {
+    const rapidjson::Value& a = tc["arguments"];
+    if (a.IsString()) {
+      const std::string s(a.GetString(), a.GetStringLength());
       if (!s.empty()) {
-        Json::CharReaderBuilder builder;
-        std::istringstream iss(s);
-        std::string errs;
-        if (!Json::parseFromStream(builder, iss, &out.args, &errs)) {
-          err = "'arguments' is not valid JSON: " + errs;
+        // THE CONTROL-BYTE REPAIR ✓ (json_repair.h ✓): the arguments
+        // string is a DOUBLE-encoded payload ✓ — the outer layer decoded
+        // the model's `\n` ✓ into a RAW newline ✓, and strict JSON
+        // forbids a raw control byte inside a string value ✓. The
+        // repair re-escapes those bytes ✓ so the inner parse succeeds ✓
+        // and the tool receives the model's ORIGINAL text ✓ (a real
+        // newline ✓ — not a literal backslash-n ✓).
+        //
+        // A GENUINELY malformed payload ✓ (a missing value ✓, a stray
+        // brace ✓) is STILL rejected ✓ — the repair only touches bytes
+        // that are illegal inside a string VALUE ✓.
+        const std::string repaired = escapeControlBytesInStrings(s);
+        std::string parseErr;
+        if (!parseJson(repaired, out.args, &parseErr)) {
+          err = "'arguments' is not valid JSON: " + parseErr;
           return false;
         }
-        if (!out.args.isObject()) {
+        if (!out.args.IsObject()) {
           err = "'arguments' must decode to a JSON object";
           return false;
         }
       }
-    } else if (a.isObject()) {
-      out.args = a;
+    } else if (a.IsObject()) {
+      out.args.CopyFrom(a, out.args.GetAllocator());
     } else {
       err = "'arguments' must be a JSON-encoded string or an object";
       return false;
     }
   }
 
-  out.name = tc["name"].asString();
-  out.id = (tc.isMember("id") && tc["id"].isString()) ? tc["id"].asString()
-                                                      : std::string();
+  out.name = rawName;
+  out.id = (tc.HasMember("id") && tc["id"].IsString())
+               ? std::string(tc["id"].GetString(), tc["id"].GetStringLength())
+               : std::string();
   return true;
 }
 
 // Repair the common malformed tool-call emission: `arguments` shipped as a
 // JSON *string* whose inner quotes were NOT escaped, e.g.
 //
-//   {"messages":[],"tool_calls":[{"id":"call_1","name":"get_current_time",
-//    "arguments":"{"timezone": "America/New_York"}"}]}
+//   {"content":"","tool_calls":[{"id":"call_1","type":"function",
+//    "function":{"name":"shell","arguments":"{"cmd":"ls"}"}}]}
 //
-// The unescaped inner quotes make the WHOLE envelope unparseable, so the
+// The unescaped inner quotes make the WHOLE reply unparseable, so the
 // model's otherwise-correct tool call falls into the prose/nudge path and is
 // discarded after retries (observed live on stealth/ox-alpha via OpenRouter,
 // 2026-08-22). Rewrites each occurrence into an INLINE JSON object:
 //
-//   "arguments": {"timezone": "America/New_York"}
+//   "function":{"name":"shell","arguments":{"cmd":"ls"}}
 //
-// which both the repaired envelope and parseToolCallEntry accept (inline
+// which both the repaired reply and the native entry gate accept (inline
 // objects are tolerated there alongside JSON-encoded strings).
+//
+// THE TARGET (2026-12-04, one transport shape): the `arguments` key lives
+// inside the entry's NESTED `function` object — the wire shape is nested,
+// full stop. The regex therefore requires the `"function":{` context, so a
+// stray flat `"arguments"` key elsewhere in the text is never rewritten.
+// (The old private envelope's flat `arguments` is dead: the flat entry
+// cannot parse any more, so repairing it would be pointless.)
 //
 // Returns true when at least one repair was applied AND the result now
 // parses as JSON (out = repaired text). Returns false without touching out
@@ -156,18 +180,16 @@ inline bool parseToolCallEntry(const Json::Value& tc, ParsedToolCall& out,
 // value maps); a full JSON repair engine is out of scope. Only applied when
 // the original text does NOT parse, so well-formed output is never touched.
 inline bool repairUnescapedArguments(const std::string& raw, std::string& out) {
-  static const std::regex re("\"arguments\"\\s*:\\s*\"(\\{.*?\\})\\s*\"",
-                             std::regex::optimize);
+  // group 1: the `"function":{… "arguments":` prefix; group 2: the inner
+  // object (still quoted in the source — the rebuild drops the quotes).
+  static const std::regex re(
+      R"RX(("function"\s*:\s*\{[^{}]*?"arguments"\s*:\s*)"(\{.*?\})\s*")RX",
+      std::regex::optimize);
 
   // Fast path: nothing to do if it already parses or has no candidate.
   {
-    Json::Value probe;
-    std::istringstream probeStream(raw);
-    std::string probeErrs;
-    if (Json::parseFromStream(Json::CharReaderBuilder(), probeStream, &probe,
-                              &probeErrs)) {
-      return false;
-    }
+    rapidjson::Document probe;
+    if (parseJson(raw, probe)) return false;
   }
 
   std::string rebuilt;
@@ -178,20 +200,17 @@ inline bool repairUnescapedArguments(const std::string& raw, std::string& out) {
   std::string::size_type lastPos = 0;
   for (auto it = begin; it != end; ++it) {
     const auto& m = *it;
-    rebuilt.append(raw, lastPos, static_cast<size_t>(m.position()) - lastPos);
-    rebuilt += "\"arguments\":";
-    rebuilt += m.str(1);  // the inner {...}, now unquoted => inline object
+    rebuilt.append(raw, lastPos, static_cast<size_t>(m.position(1)) - lastPos);
+    rebuilt += m.str(1);  // `"function":{… "arguments":`
+    rebuilt += m.str(2);  // the inner {...}, now unquoted => inline object
     lastPos = static_cast<size_t>(m.position() + m.length());
     repaired = true;
   }
   if (!repaired) return false;
   rebuilt.append(raw, lastPos, raw.size() - lastPos);
 
-  Json::Value probe;
-  std::istringstream probeStream(rebuilt);
-  std::string probeErrs;
-  if (!Json::parseFromStream(Json::CharReaderBuilder(), probeStream, &probe,
-                             &probeErrs)) {
+  rapidjson::Document probe;
+  if (!parseJson(rebuilt, probe)) {
     return false;  // repair didn't yield valid JSON — keep the original
   }
   out = rebuilt;

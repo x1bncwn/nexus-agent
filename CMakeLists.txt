@@ -42,7 +42,6 @@ endif()
 
 find_package(CURL REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(jsoncpp REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -63,6 +62,18 @@ add_library(nexustui INTERFACE)
 add_library(nexustui::nexustui ALIAS nexustui)
 target_include_directories(nexustui INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nexus-tui)
 
+# RapidJSON — VENDORED at third_party/rapidjson/ (upstream Tencent/rapidjson,
+# pinned commit in its README). THE ONLY JSON LIBRARY: host, plugins, and
+# tests must compile the SAME headers, because the plugin ABI crosses
+# rapidjson::Value (DOM layout + default allocator must match). Header-only:
+# the target carries the include dir and the std::string overload switch
+# (upstream defaults RAPIDJSON_HAS_STDSTRING to 0).
+add_library(rapidjson INTERFACE)
+add_library(rapidjson::rapidjson ALIAS rapidjson)
+target_include_directories(rapidjson INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/rapidjson/include)
+target_compile_definitions(rapidjson INTERFACE RAPIDJSON_HAS_STDSTRING=1)
+
 # === Tool plugins (the ONLY tool path — qt-irc tool_manager port) ========
 # One MODULE per tool, exporting tool_abi.h's `tool_execute`. Output goes to
 # build/tools/lib; a POST_BUILD copy mirrors them into <repo>/tools/lib (the
@@ -77,7 +88,7 @@ function(nexus_tool_plugin name)
   add_library(tool_${name} MODULE ${ARGN})
   # tool_abi.h exports extern "C" tool_execute returning std::string —
   # deliberate (plugins and host link the same system libstdc++); the
-  # clang return-type-c-linkage warning is noise across the 18 plugin
+  # clang return-type-c-linkage warning is noise across the 19 plugin
   # TUs, not an ABI defect. clang-only flag.
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(tool_${name} PRIVATE -Wno-return-type-c-linkage)
@@ -86,7 +97,9 @@ function(nexus_tool_plugin name)
     LIBRARY_OUTPUT_DIRECTORY ${TOOLS_LIB_DIR}
     PREFIX "lib" OUTPUT_NAME "tool_${name}")
   target_include_directories(tool_${name} PRIVATE src src/tools)
-  target_link_libraries(tool_${name} PRIVATE jsoncpp_lib)
+  # The plugin and the host MUST compile the SAME vendored rapidjson
+  # (third_party/rapidjson) — the tool ABI crosses rapidjson::Value.
+  target_link_libraries(tool_${name} PRIVATE rapidjson::rapidjson)
   if(HAVE_VALIJSON)
     target_compile_definitions(tool_${name} PRIVATE HAVE_VALIJSON)
   endif()
@@ -114,13 +127,12 @@ nexus_tool_plugin(todo     src/tools/plugins/tool_todo.cpp)
 nexus_tool_plugin(think    src/tools/plugins/tool_think.cpp)
 nexus_tool_plugin(ask_user    src/tools/plugins/tool_ask_user.cpp)
 nexus_tool_plugin(remember    src/tools/plugins/tool_remember.cpp)
-nexus_tool_plugin(history     src/tools/plugins/tool_history.cpp
-                             src/core/session_projection.cpp)
 nexus_tool_plugin(skill     src/tools/plugins/tool_skill.cpp)
 nexus_tool_plugin(job_output src/tools/plugins/tool_job_output.cpp)
 nexus_tool_plugin(job_list   src/tools/plugins/tool_job_list.cpp)
 nexus_tool_plugin(job_kill   src/tools/plugins/tool_job_kill.cpp)
 nexus_tool_plugin(subagent  src/tools/plugins/tool_subagent.cpp)
+nexus_tool_plugin(subagent_status src/tools/plugins/tool_subagent_status.cpp)
 nexus_tool_plugin(self_prompt src/tools/plugins/tool_self_prompt.cpp)
 
 add_executable(nexus-agent
@@ -166,7 +178,7 @@ set_target_properties(nexus-agent PROPERTIES ENABLE_EXPORTS ON)
 target_link_options(nexus-agent PRIVATE "-rdynamic")
 target_link_libraries(nexus-agent PRIVATE
   CURL::libcurl OpenSSL::SSL OpenSSL::Crypto
-  jsoncpp_lib SQLite::SQLite3 nexustui::nexustui)
+  rapidjson::rapidjson SQLite::SQLite3 nexustui::nexustui)
 if(HAVE_VALIJSON)
   target_compile_definitions(nexus-agent PRIVATE HAVE_VALIJSON)
 endif()

@@ -5,7 +5,7 @@
 #ifdef HAVE_VALIJSON
 #include <valijson/schema.hpp>
 #include <valijson/schema_parser.hpp>
-#include <valijson/adapters/jsoncpp_adapter.hpp>
+#include <valijson/adapters/rapidjson_adapter.hpp>
 #include <valijson/validation_results.hpp>
 #include <valijson/validator.hpp>
 #endif
@@ -20,8 +20,9 @@ ToolValidator::ToolValidator() : hasValijson_(false) {
 
 ToolValidator::~ToolValidator() = default;
 
-bool ToolValidator::loadSchemas(const Json::Value& toolsConfig) {
-  if (!toolsConfig.isMember("tools") || !toolsConfig["tools"].isArray()) {
+bool ToolValidator::loadSchemas(const rapidjson::Value& toolsConfig) {
+  if (!toolsConfig.IsObject() || !toolsConfig.HasMember("tools") ||
+      !toolsConfig["tools"].IsArray()) {
     tool::Logger::log("Invalid tools config: missing 'tools' array", tool::ERROR, "toolvalidator");
     return false;
   }
@@ -29,16 +30,24 @@ bool ToolValidator::loadSchemas(const Json::Value& toolsConfig) {
   schemas_.clear();
   int loaded = 0;
 
-  for (const auto& item : toolsConfig["tools"]) {
-    std::string name = item.get("name", "").asString();
-    Json::Value parameters = item["parameters"];
+  for (const auto& item : toolsConfig["tools"].GetArray()) {
+    std::string name = getString(item, "name");
+    if (!item.IsObject() || !item.HasMember("parameters")) {
+      if (name.empty()) {
+        tool::Logger::log("Skipping tool with missing name", tool::WARN, "toolvalidator");
+        continue;
+      }
+      tool::Logger::log("Tool " + name + " has no parameters schema", tool::WARN, "toolvalidator");
+      continue;
+    }
+    const rapidjson::Value& parameters = item["parameters"];
 
     if (name.empty()) {
       tool::Logger::log("Skipping tool with missing name", tool::WARN, "toolvalidator");
       continue;
     }
 
-    if (!parameters.isObject()) {
+    if (!parameters.IsObject()) {
       tool::Logger::log("Tool " + name + " has no parameters schema", tool::WARN, "toolvalidator");
       continue;
     }
@@ -51,29 +60,32 @@ bool ToolValidator::loadSchemas(const Json::Value& toolsConfig) {
   return true;
 }
 
-ToolValidator::ToolSchema ToolValidator::extractSchema(const Json::Value& parameters) const {
+ToolValidator::ToolSchema ToolValidator::extractSchema(const rapidjson::Value& parameters) const {
   ToolSchema schema;
-  schema.schema = parameters;
+  schema.schema.CopyFrom(parameters, schema.schema.GetAllocator());
 
   // Extract required fields
-  if (parameters.isMember("required") && parameters["required"].isArray()) {
-    for (const auto& req : parameters["required"]) {
-      if (req.isString()) {
-        schema.required.push_back(req.asString());
+  if (parameters.IsObject() && parameters.HasMember("required") &&
+      parameters["required"].IsArray()) {
+    for (const auto& req : parameters["required"].GetArray()) {
+      if (req.IsString()) {
+        schema.required.emplace_back(req.GetString(), req.GetStringLength());
       }
     }
   }
 
   // Extract properties
-  if (parameters.isMember("properties") && parameters["properties"].isObject()) {
-    schema.properties = parameters["properties"];
+  if (parameters.IsObject() && parameters.HasMember("properties") &&
+      parameters["properties"].IsObject()) {
+    schema.properties.CopyFrom(parameters["properties"],
+                               schema.properties.GetAllocator());
   }
   return schema;
 }
 
 std::string ToolValidator::validateAgainst(const std::string& toolName,
                                            const ToolSchema& schema,
-                                           const Json::Value& args) const {
+                                           const rapidjson::Value& args) const {
   std::string error;
 
   // Check required fields
@@ -85,11 +97,13 @@ std::string ToolValidator::validateAgainst(const std::string& toolName,
   }
 
   // Validate each provided argument against properties
-  if (!schema.properties.isNull() && args.isObject()) {
-    for (const auto& argName : args.getMemberNames()) {
-      const Json::Value& argValue = args[argName];
-      if (schema.properties.isMember(argName)) {
-        error = validateValue(argValue, schema.properties[argName], argName);
+  if (schema.properties.IsObject() && args.IsObject()) {
+    for (auto it = args.MemberBegin(); it != args.MemberEnd(); ++it) {
+      const std::string argName(it->name.GetString(),
+                                it->name.GetStringLength());
+      const auto prop = schema.properties.FindMember(it->name);
+      if (prop != schema.properties.MemberEnd()) {
+        error = validateValue(it->value, prop->value, argName);
         if (!error.empty()) {
           return "Tool '" + toolName + "': parameter '" + argName + "': " + error;
         }
@@ -103,10 +117,10 @@ std::string ToolValidator::validateAgainst(const std::string& toolName,
   try {
     valijson::Schema valijsonSchema;
     valijson::SchemaParser parser;
-    valijson::adapters::JsonCppAdapter adapter(schema.schema);
+    valijson::adapters::RapidJsonAdapter adapter(schema.schema);
     parser.populateSchema(adapter, valijsonSchema);
 
-    valijson::adapters::JsonCppAdapter argsAdapter(const_cast<Json::Value&>(args));
+    valijson::adapters::RapidJsonAdapter argsAdapter(args);
     valijson::ValidationResults results;
     valijson::Validator validator;
 
@@ -125,7 +139,8 @@ std::string ToolValidator::validateAgainst(const std::string& toolName,
   return "";
 }
 
-std::string ToolValidator::validate(const std::string& toolName, const Json::Value& args) const {
+std::string ToolValidator::validate(const std::string& toolName,
+                                    const rapidjson::Value& args) const {
   if (!isAvailable()) {
     return ""; // Validation disabled
   }
@@ -139,9 +154,9 @@ std::string ToolValidator::validate(const std::string& toolName, const Json::Val
 }
 
 std::string ToolValidator::validateWithSchema(const std::string& toolName,
-                                              const Json::Value& parameters,
-                                              const Json::Value& args) const {
-  if (!isAvailable() || !parameters.isObject()) {
+                                              const rapidjson::Value& parameters,
+                                              const rapidjson::Value& args) const {
+  if (!isAvailable() || !parameters.IsObject()) {
     return ""; // Validation disabled / no schema to check against
   }
   // M11: virtual schemas come from EXTERNAL MCP servers — untrusted
@@ -149,14 +164,16 @@ std::string ToolValidator::validateWithSchema(const std::string& toolName,
   // hostile pattern (catastrophic backtracking) stalls the worker with no
   // deadline. Type/required/properties checks still apply; plugin
   // (manifest) schemas keep full validation — they ship with the repo.
-  Json::Value sanitized = parameters;
-  if (sanitized.isObject() && sanitized.isMember("properties") &&
-      sanitized["properties"].isObject()) {
-    for (const auto& propName :
-         sanitized["properties"].getMemberNames()) {
-      Json::Value& prop = sanitized["properties"][propName];
-      if (prop.isObject() && prop.isMember("pattern"))
-        prop.removeMember("pattern");
+  rapidjson::Document sanitized;
+  sanitized.CopyFrom(parameters, sanitized.GetAllocator());
+  if (sanitized.IsObject() && sanitized.HasMember("properties") &&
+      sanitized["properties"].IsObject()) {
+    rapidjson::Value& props = sanitized["properties"];
+    for (auto it = props.MemberBegin(); it != props.MemberEnd(); ++it) {
+      // Drop ONLY the regex keyword; the property itself must survive or
+      // `additionalProperties:false` would reject every real argument.
+      if (it->value.IsObject() && it->value.HasMember("pattern"))
+        it->value.RemoveMember("pattern");
     }
   }
   return validateAgainst(toolName, extractSchema(sanitized), args);
@@ -166,38 +183,42 @@ bool ToolValidator::isAvailable() const {
   return hasValijson_ || !schemas_.empty();
 }
 
-std::string ToolValidator::validateValue(const Json::Value& value, const Json::Value& propSchema,
+std::string ToolValidator::validateValue(const rapidjson::Value& value,
+                                         const rapidjson::Value& propSchema,
                                          const std::string& path) const {
-  if (!propSchema.isObject()) {
+  if (!propSchema.IsObject()) {
     return "";
   }
 
   // Check type
-  if (propSchema.isMember("type") && propSchema["type"].isString()) {
-    std::string expectedType = propSchema["type"].asString();
+  if (propSchema.HasMember("type") && propSchema["type"].IsString()) {
+    std::string expectedType(propSchema["type"].GetString(),
+                             propSchema["type"].GetStringLength());
 
     if (expectedType == "string") {
-      if (!value.isString()) {
+      if (!value.IsString()) {
         return path + " must be a string";
       }
+      const std::string valueStr(value.GetString(), value.GetStringLength());
       // Check min/max length
-      if (propSchema.isMember("minLength") && propSchema["minLength"].isInt()) {
-        int minLen = propSchema["minLength"].asInt();
-        if (static_cast<int>(value.asString().length()) < minLen) {
+      if (propSchema.HasMember("minLength") && propSchema["minLength"].IsInt()) {
+        int minLen = propSchema["minLength"].GetInt();
+        if (static_cast<int>(valueStr.length()) < minLen) {
           return path + " must be at least " + std::to_string(minLen) + " characters";
         }
       }
-      if (propSchema.isMember("maxLength") && propSchema["maxLength"].isInt()) {
-        int maxLen = propSchema["maxLength"].asInt();
-        if (static_cast<int>(value.asString().length()) > maxLen) {
+      if (propSchema.HasMember("maxLength") && propSchema["maxLength"].IsInt()) {
+        int maxLen = propSchema["maxLength"].GetInt();
+        if (static_cast<int>(valueStr.length()) > maxLen) {
           return path + " must be at most " + std::to_string(maxLen) + " characters";
         }
       }
       // Check pattern (regex)
-      if (propSchema.isMember("pattern") && propSchema["pattern"].isString()) {
+      if (propSchema.HasMember("pattern") && propSchema["pattern"].IsString()) {
         try {
-          std::regex pattern(propSchema["pattern"].asString());
-          if (!std::regex_match(value.asString(), pattern)) {
+          std::regex pattern(std::string(propSchema["pattern"].GetString(),
+                                         propSchema["pattern"].GetStringLength()));
+          if (!std::regex_match(valueStr, pattern)) {
             return path + " does not match required pattern";
           }
         } catch (const std::regex_error& e) {
@@ -205,10 +226,11 @@ std::string ToolValidator::validateValue(const Json::Value& value, const Json::V
         }
       }
       // Check enum
-      if (propSchema.isMember("enum") && propSchema["enum"].isArray()) {
+      if (propSchema.HasMember("enum") && propSchema["enum"].IsArray()) {
         bool found = false;
-        for (const auto& enumVal : propSchema["enum"]) {
-          if (enumVal.asString() == value.asString()) {
+        for (const auto& enumVal : propSchema["enum"].GetArray()) {
+          if (enumVal.IsString() && valueStr == std::string(enumVal.GetString(),
+                                                            enumVal.GetStringLength())) {
             found = true;
             break;
           }
@@ -218,47 +240,49 @@ std::string ToolValidator::validateValue(const Json::Value& value, const Json::V
         }
       }
     } else if (expectedType == "integer" || expectedType == "number") {
-      if (!value.isNumeric()) {
+      if (!value.IsNumber()) {
         return path + " must be a number";
       }
-      if (expectedType == "integer" && !value.isIntegral()) {
+      const bool integral = value.IsInt() || value.IsUint() ||
+                            value.IsInt64() || value.IsUint64();
+      if (expectedType == "integer" && !integral) {
         return path + " must be an integer";
       }
       // Check minimum
-      if (propSchema.isMember("minimum") && propSchema["minimum"].isNumeric()) {
-        double min = propSchema["minimum"].asDouble();
-        if (value.asDouble() < min) {
+      if (propSchema.HasMember("minimum") && propSchema["minimum"].IsNumber()) {
+        double min = propSchema["minimum"].GetDouble();
+        if (value.GetDouble() < min) {
           return path + " must be at least " + std::to_string(min);
         }
       }
-      if (propSchema.isMember("maximum") && propSchema["maximum"].isNumeric()) {
-        double max = propSchema["maximum"].asDouble();
-        if (value.asDouble() > max) {
+      if (propSchema.HasMember("maximum") && propSchema["maximum"].IsNumber()) {
+        double max = propSchema["maximum"].GetDouble();
+        if (value.GetDouble() > max) {
           return path + " must be at most " + std::to_string(max);
         }
       }
     } else if (expectedType == "boolean") {
-      if (!value.isBool()) {
+      if (!value.IsBool()) {
         return path + " must be a boolean";
       }
     } else if (expectedType == "array") {
-      if (!value.isArray()) {
+      if (!value.IsArray()) {
         return path + " must be an array";
       }
-      if (propSchema.isMember("minItems") && propSchema["minItems"].isInt()) {
-        int minItems = propSchema["minItems"].asInt();
-        if (static_cast<int>(value.size()) < minItems) {
+      if (propSchema.HasMember("minItems") && propSchema["minItems"].IsInt()) {
+        int minItems = propSchema["minItems"].GetInt();
+        if (static_cast<int>(value.Size()) < minItems) {
           return path + " must have at least " + std::to_string(minItems) + " items";
         }
       }
-      if (propSchema.isMember("maxItems") && propSchema["maxItems"].isInt()) {
-        int maxItems = propSchema["maxItems"].asInt();
-        if (static_cast<int>(value.size()) > maxItems) {
+      if (propSchema.HasMember("maxItems") && propSchema["maxItems"].IsInt()) {
+        int maxItems = propSchema["maxItems"].GetInt();
+        if (static_cast<int>(value.Size()) > maxItems) {
           return path + " must have at most " + std::to_string(maxItems) + " items";
         }
       }
     } else if (expectedType == "object") {
-      if (!value.isObject()) {
+      if (!value.IsObject()) {
         return path + " must be an object";
       }
     }
@@ -267,14 +291,16 @@ std::string ToolValidator::validateValue(const Json::Value& value, const Json::V
   return "";
 }
 
-std::string ToolValidator::checkRequired(const Json::Value& args, const std::vector<std::string>& required,
+std::string ToolValidator::checkRequired(const rapidjson::Value& args,
+                                         const std::vector<std::string>& required,
                                          const std::string& path) const {
   for (const auto& req : required) {
-    if (!args.isMember(req)) {
+    if (!args.IsObject() || !args.HasMember(req.c_str())) {
       return "missing required parameter: " + req;
     }
+    const auto it = args.FindMember(req.c_str());
     // Check that it's not null
-    if (args[req].isNull()) {
+    if (it->value.IsNull()) {
       return "parameter '" + req + "' cannot be null";
     }
   }

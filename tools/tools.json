@@ -133,35 +133,6 @@
       }
     },
     {
-      "name": "history",
-      "description": "Read the shared conversation history (READ-ONLY). Actions: `sessions` lists sessions newest-first (id + last-activity epoch-ms); `recent` returns the last N messages of a session (default: the most recent session), each as `[rowid] role: content` with long bodies head+tail trimmed in-band. Args: {action: sessions|recent, session?, limit?}",
-      "handler": "libtool_history.so",
-      "admin_only": false,
-      "parameters": {
-        "additionalProperties": false,
-        "properties": {
-          "action": {
-            "description": "sessions|recent (default recent)",
-            "enum": [
-              "sessions",
-              "recent"
-            ],
-            "type": "string"
-          },
-          "session": {
-            "description": "session id (omit = the most recent session)",
-            "type": "string"
-          },
-          "limit": {
-            "description": "max messages for recent (1-200, default 20)",
-            "type": "integer"
-          }
-        },
-        "required": [],
-        "type": "object"
-      }
-    },
-    {
       "name": "remember",
       "description": "Store and recall durable facts the TUI re-injects into the system prompt on every request (the explicit channel — always live, even when unrelated to the current turn). A `set` also lands in the record store, so a reworded fact merges into one revision instead of piling up near-duplicates. Scope: WITHOUT a `scope` arg the fact is GLOBAL (the shared \"main\" scope — visible to every session); pass scope: \"<session-id>\" to write a session-local fact instead. Args: {action: set|get|list|clear, key?, value?, scope?}",
       "handler": "libtool_remember.so",
@@ -482,6 +453,23 @@
           "description",
           "prompt"
         ]
+      }
+    },
+    {
+      "name": "subagent_status",
+      "description": "Check on the subagents you launched: whether each is still running, how long it has been running, and what it has produced so far. Args: {\"child_session\"?: string} \u2014 omit it for a summary of every child; pass a child session id (as given in the launch notice) for that child's detail, including the text it has streamed so far. Completion still arrives as a notice \u2014 this is for a progress check, not for waiting.",
+      "handler": "libtool_subagent_status.so",
+      "admin_only": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "child_session": {
+            "type": "string",
+            "description": "the child's session id (omit = every child)"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
       }
     }
   ]

@@ -10,10 +10,9 @@
 // is the same 16 KiB ✓ — one number for "what the model may hold" ✓).
 #include "core/tool_output.h"
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include <cstdio>
-#include <sstream>
 #include <string>
 
 static int failures = 0;
@@ -35,13 +34,59 @@ std::string repeat(const std::string& unit, int times) {
 
 /// The tool's stdout field of a shell envelope ✓.
 std::string shellEnvelope(const std::string& stdout) {
-  Json::Value env;
-  env["exit_code"] = 0;
-  env["stdout"] = stdout;
-  env["stderr"] = "";
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "";
-  return Json::writeString(wb, env);
+  rapidjson::Document env;
+  env.SetObject();
+  auto& a = env.GetAllocator();
+  env.AddMember("exit_code", nexus::makeInt(0), a);
+  env.AddMember("stdout", nexus::makeString(stdout, a), a);
+  env.AddMember("stderr", nexus::makeString("", a), a);
+  return nexus::serializeJson(env);
+}
+
+/// The tool's stderr field of a shell envelope ✓ — the real envelope's
+/// shape ✓ (the exit code rides along ✓).
+std::string shellEnvelopeWithStderr(const std::string& stdout,
+                                    const std::string& stderr, int exitCode) {
+  rapidjson::Document env;
+  env.SetObject();
+  auto& a = env.GetAllocator();
+  env.AddMember("exit_code", nexus::makeInt(exitCode), a);
+  env.AddMember("stdout", nexus::makeString(stdout, a), a);
+  env.AddMember("stderr", nexus::makeString(stderr, a), a);
+  env.AddMember("stderr_truncated", nexus::makeBool(false), a);
+  return nexus::serializeJson(env);
+}
+
+/// The EXACT stderr of the live 422 (session s-20261211-101230, seq 306):
+/// `sh ./build-fix/tests/test_audit_probe` printed the ELF header of the
+/// binary it tried to execute ✓ — 137 bytes ✓: DEL ✓, seven C0 control
+/// bytes ✓ and three INVALID UTF-8 bytes (0xb7 0xc0 0x98 ✓).
+///
+/// The bytes are spelled out as numbers on purpose: a hex escape in a C++
+/// string literal is greedy ("\x7fELF" would read as 0x7FE ✓ — a lie ✓).
+std::string elfTaintedStderr() {
+  const unsigned char kElf[] = {
+      0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x03, 0xb7, 0x01,
+      0xc0, 0x10, 0x40, 0x98, 0x49, 0x02, 0x40, 0x38};
+  std::string out = "./build-fix/tests/test_audit_probe: 1: ";
+  out.append(reinterpret_cast<const char*>(kElf), sizeof(kElf));
+  out += ": not found\n";
+  out += "./build-fix/tests/test_audit_probe: 9: Syntax error: \")\" unexpected\n";
+  return out;
+}
+
+/// The byte as a char ✓ (the signedness of char is the platform's ✓).
+char byte(unsigned char b) { return static_cast<char>(b); }
+
+/// A JSON string VALUE holding `count` C0 control bytes ✓ — ESCAPED ✓.
+/// (A RAW control byte inside a JSON string is a PARSE FAILURE ✓ — the
+/// fixture must PARSE ✓ so the DECODED walk is what gets tested ✓ — which
+/// is the whole point: the raw text looks clean while the decoded value
+/// holds the bytes ✓.)
+std::string escapedControlBytes(int count) {
+  std::string out;
+  for (int i = 0; i < count; ++i) out += "\\u0001";
+  return out;
 }
 
 }  // namespace
@@ -62,20 +107,17 @@ int main() {
     const std::string big = shellEnvelope(repeat("x", 40 * 1024));
     const std::string out = truncateToolResult(big);
     CHECK(out.size() < big.size());
-    Json::Value parsed;
-    Json::CharReaderBuilder rb;
-    std::string errs;
-    std::istringstream is(out);
-    CHECK(Json::parseFromStream(rb, is, &parsed, &errs));
-    CHECK(parsed.isObject());
-    CHECK(parsed.isMember("exit_code"));
-    CHECK(parsed.isMember("stdout"));
+    rapidjson::Document parsed;
+    CHECK(parseJson(out, parsed));
+    CHECK(parsed.IsObject());
+    CHECK(parsed.HasMember("exit_code"));
+    CHECK(parsed.HasMember("stdout"));
     // The stdout is capped ✓ and the marker names the cut ✓.
-    const std::string stdout = parsed["stdout"].asString();
+    const std::string stdout = getString(parsed, "stdout");
     CHECK(stdout.size() <= ToolOutputLimits().maxBytes + 256);
     CHECK(stdout.find("[output truncated") != std::string::npos);
     // The OTHER fields survive ✓.
-    CHECK(parsed["exit_code"].asInt() == 0);
+    CHECK(getInt(parsed, "exit_code") == 0);
   }
 
   // 3. A PLAIN-TEXT result is cut at the cap ✓ with the marker ✓.
@@ -112,6 +154,306 @@ int main() {
                        "\n[output truncated; full output: /tmp/spill.log]");
     const std::string out = truncateToolResult(withSpill);
     CHECK(out.find("/tmp/spill.log") != std::string::npos);
+  }
+
+  // 7. THE LIVE 422's PAYLOAD: an envelope whose stderr holds the ELF
+  //    header the shell printed ✓ — the model's copy must NOT carry those
+  //    bytes ✓ (NVIDIA's content screening rejected them ✓ — the 422 of
+  //    2026-12-11 ✓). The envelope stays valid JSON ✓ and the metadata
+  //    (the exit code ✓) survives ✓.
+  {
+    const std::string tainted = shellEnvelopeWithStderr("", elfTaintedStderr(), 2);
+    const std::string out = truncateToolResult(tainted);
+
+    rapidjson::Document parsed;
+    CHECK(parseJson(out, parsed));
+    CHECK(parsed.IsObject());
+    // The exit code survives ✓ (the model still reads the outcome ✓).
+    CHECK(getInt(parsed, "exit_code") == 2);
+
+    // The stderr field carries the honest marker ✓ — not the bytes ✓.
+    const std::string stderr = getString(parsed, "stderr");
+    CHECK(stderr.find("[binary output omitted") != std::string::npos);
+    CHECK(stderr.find("ELF") == std::string::npos);
+
+    // The DECODED field holds no control byte ✓ (the envelope's text
+    // escapes them ✓ — the field is where they live ✓).
+    for (char c : stderr) {
+      const unsigned char u = static_cast<unsigned char>(c);
+      CHECK(!(u < 0x20 && u != '\t' && u != '\n' && u != '\r'));
+    }
+
+    // NO raw byte survives ANYWHERE in the model's copy ✓ — the DEL ✓,
+    // the control bytes ✓ and the invalid UTF-8 ✓.
+    CHECK(out.find(byte(0x7f)) == std::string::npos);
+    CHECK(out.find(byte(0x02)) == std::string::npos);
+    CHECK(out.find(byte(0xb7)) == std::string::npos);
+    CHECK(out.find(byte(0xc0)) == std::string::npos);
+    CHECK(out.find(byte(0x98)) == std::string::npos);
+  }
+
+  // 8. The PLAIN-TEXT path guards too ✓ — a raw binary result never
+  //    reaches the model ✓.
+  {
+    std::string raw("before\0after", 12);
+    const std::string out = truncateToolResult(raw);
+    CHECK(out.find('\0') == std::string::npos);
+    CHECK(out.find("[binary output omitted") != std::string::npos);
+    CHECK(out.find("before") == std::string::npos);
+  }
+
+  // 9. A NUL byte alone is binary ✓ (the C-string terminator's twin ✓).
+  {
+    const std::string raw = std::string("a\0b", 3);
+    CHECK(truncateToolResult(raw).find("[binary output omitted") !=
+          std::string::npos);
+  }
+
+  // 10. The U+FFFD replacement char is binary ✓ (the decode already
+  //     failed there ✓ — the bytes were lost ✓).
+  {
+    const std::string raw = "text \xef\xbf\xbd more";
+    CHECK(truncateToolResult(raw).find("[binary output omitted") !=
+          std::string::npos);
+  }
+
+  // 11. An INVALID UTF-8 sequence is binary ✓ — the bytes cannot travel
+  //     as JSON text ✓ (the provider's decoder would reject them ✓).
+  {
+    std::string raw = "text ";
+    raw.push_back(byte(0xb7));
+    raw += " more";
+    CHECK(truncateToolResult(raw).find("[binary output omitted") !=
+          std::string::npos);
+  }
+
+  // 12. The CONTROL-BYTE DENSITY ✓: four fire ✓, three do not ✓ — the
+  //     threshold is the boundary ✓.
+  {
+    std::string three = "a";
+    three.push_back(byte(0x01));
+    three += "b";
+    three.push_back(byte(0x02));
+    three += "c";
+    three.push_back(byte(0x03));
+    CHECK(truncateToolResult(three) == three);
+
+    std::string four = three;
+    four.push_back(byte(0x04));
+    CHECK(truncateToolResult(four).find("[binary output omitted") !=
+          std::string::npos);
+  }
+
+  // 13. The benign control bytes do NOT fire ✓ — tab ✓, newline ✓, CR ✓
+  //     and ESC (the ANSI color codes ✓) are text ✓.
+  {
+    std::string benign = "a\tb\nc\rd\x1b[31me";
+    CHECK(truncateToolResult(benign) == benign);
+  }
+
+  // 14. The CONTENT decides ✓ — the word "ELF" in a text output is text ✓
+  //     (no name/extension lists ✓ — the operator's rule ✓).
+  {
+    const std::string text = "the ELF header starts with 0x7f";
+    CHECK(truncateToolResult(text) == text);
+  }
+
+  // 15. I1 — THE ESCAPE HOLE ✓: a control-byte payload in a field the
+  //     old whitelist did NOT inspect ✓ ("data" ✓) must not ride the
+  //     model's copy ✓. The verdict is taken on the DECODED value ✓ (the
+  //     raw text looks clean ✓ — the bytes are escaped ✓), and only the
+  //     offending member is replaced ✓ — the envelope stays valid JSON ✓
+  //     and its metadata survives ✓.
+  {
+    const std::string tainted = "{\"exit_code\":0,\"data\":\"" +
+                                escapedControlBytes(7) + "\"}";
+    const std::string out = truncateToolResult(tainted);
+
+    rapidjson::Document parsed;
+    CHECK(parseJson(out, parsed));
+    CHECK(parsed.IsObject());
+    // The metadata survives ✓ (the exit code ✓).
+    if (parsed.IsObject()) CHECK(getInt(parsed, "exit_code") == 0);
+    // The offending member carries the honest marker ✓ — NOT the bytes ✓.
+    if (parsed.IsObject() && parsed.HasMember("data")) {
+      const std::string data = getString(parsed, "data");
+      CHECK(data.find("[binary output omitted") != std::string::npos);
+      CHECK(data.find(byte(0x01)) == std::string::npos);
+    } else {
+      CHECK(false);  // the member is gone ✓ — the envelope collapsed ✗
+    }
+    // The ESCAPED form is gone too ✓ — the provider decodes the string ✓.
+    CHECK(out.find("\\u0001") == std::string::npos);
+  }
+
+  // 16. THE NESTED MEMBERS ✓: the walk recurses ✓ — an object inside an
+  //     object ✓, an array inside that ✓ — and the sibling survives ✓.
+  {
+    const std::string tainted =
+        "{\"exit_code\":0,\"nested\":{\"deep\":[\"" +
+        escapedControlBytes(4) + "\",\"ok\"]}}";
+    const std::string out = truncateToolResult(tainted);
+
+    rapidjson::Document parsed;
+    CHECK(parseJson(out, parsed));
+    CHECK(parsed.IsObject());
+    if (parsed.IsObject()) CHECK(getInt(parsed, "exit_code") == 0);
+    CHECK(parsed.IsObject() && parsed.HasMember("nested"));
+    if (parsed.IsObject() && parsed.HasMember("nested")) {
+      const rapidjson::Value& nested = parsed["nested"];
+      CHECK(nested.IsObject());
+      if (nested.IsObject() && nested.HasMember("deep")) {
+        const rapidjson::Value& deep = nested["deep"];
+        CHECK(deep.IsArray());
+        if (deep.IsArray()) {
+          CHECK(deep.Size() == 2);
+          // The offending element carries the marker ✓.
+          CHECK(deep[0].IsString());
+          if (deep[0].IsString()) {
+            const std::string first(deep[0].GetString(),
+                                    deep[0].GetStringLength());
+            CHECK(first.find("[binary output omitted") != std::string::npos);
+            CHECK(first.find(byte(0x01)) == std::string::npos);
+          }
+          // The SIBLING survives ✓ (the structure is intact ✓).
+          CHECK(deep[1].IsString());
+          if (deep[1].IsString())
+            CHECK(std::string(deep[1].GetString(), deep[1].GetStringLength()) ==
+                  "ok");
+        }
+      } else {
+        CHECK(false);  // the nested member is gone ✗
+      }
+    } else {
+      CHECK(false);  // the nested member is gone ✗
+    }
+  }
+
+  // 17. I2 — THE STRUCTURE SURVIVES ✓: an envelope whose UN-INSPECTED
+  //     field carries INVALID UTF-8 must not collapse to a marker ✓ (the
+  //     old fallback judged the raw text ✓ → the whole envelope was lost ✓
+  //     — the exit code with it ✓). The offending member is replaced ✓ and
+  //     the rest of the envelope survives ✓.
+  {
+    std::string tainted = "{\"exit_code\":0,\"data\":\"";
+    tainted.push_back(byte(0xb7));  // an invalid UTF-8 byte ✓
+    tainted += "\"}";
+    const std::string out = truncateToolResult(tainted);
+
+    rapidjson::Document parsed;
+    CHECK(parseJson(out, parsed));
+    CHECK(parsed.IsObject());
+    // The metadata survives ✓ — the envelope did NOT collapse ✓.
+    if (parsed.IsObject()) CHECK(getInt(parsed, "exit_code") == 0);
+    CHECK(parsed.IsObject() && parsed.HasMember("data"));
+    if (parsed.IsObject() && parsed.HasMember("data")) {
+      const std::string data = getString(parsed, "data");
+      CHECK(data.find("[binary output omitted") != std::string::npos);
+    } else {
+      CHECK(false);  // the member is gone ✗ — the envelope collapsed ✗
+    }
+    // The invalid byte is gone ✓.
+    CHECK(out.find(byte(0xb7)) == std::string::npos);
+  }
+
+  // 18. AN ARRAY ROOT ✓: the walk covers arrays ✓ — the offending element
+  //     is replaced ✓ and the array stays valid JSON ✓ (the old path
+  //     judged the raw text ✓ → the bytes rode through ✓).
+  {
+    const std::string tainted =
+        "[\"" + escapedControlBytes(7) + "\",\"ok\"]";
+    const std::string out = truncateToolResult(tainted);
+
+    rapidjson::Document parsed;
+    CHECK(parseJson(out, parsed));
+    CHECK(parsed.IsArray());
+    CHECK(parsed.Size() == 2);
+    CHECK(parsed[0].IsString());
+    if (parsed[0].IsString()) {
+      const std::string first(parsed[0].GetString(),
+                              parsed[0].GetStringLength());
+      CHECK(first.find("[binary output omitted") != std::string::npos);
+      CHECK(first.find(byte(0x01)) == std::string::npos);
+    }
+    CHECK(parsed[1].IsString());
+    if (parsed[1].IsString())
+      CHECK(std::string(parsed[1].GetString(), parsed[1].GetStringLength()) ==
+            "ok");
+  }
+
+  // 19. PURITY ✓ + DETERMINISM ✓ + THE SCOPED IDEMPOTENCE CLAIM ✓: the
+  //     call does not touch its input ✓ (the LOG keeps every byte ✓) and
+  //     the same raw string yields byte-identical output every time ✓ (the
+  //     live path and the replay path each apply the guard once to the same
+  //     raw log string ✓ — the two copies must stay identical ✓).
+  //
+  //     The BINARY path is idempotent on its own output ✓ (the marker has
+  //     no control bytes ✓). The CAPPED path is NOT ✓ — the truncation
+  //     marker is appended AFTER the cut ✓ by design (the budget bounds
+  //     the CONTENT ✓; the marker tells the model what is missing ✓), so a
+  //     second pass sees over-cap text and cuts again ✓. That is safe
+  //     today because every call site guards the raw log string ONCE ✓;
+  //     the claim is scoped here so nobody relies on a property the capped
+  //     path does not have ✓.
+  {
+    const std::string tainted = "{\"exit_code\":0,\"data\":\"" +
+                                escapedControlBytes(7) + "\"}";
+    const std::string before = tainted;
+    const std::string once = truncateToolResult(tainted);
+    const std::string twice = truncateToolResult(tainted);
+    CHECK(tainted == before);  // the input is untouched ✓
+    CHECK(once == twice);      // byte-identical ✓ (deterministic ✓)
+    // The BINARY path is idempotent ON ITS OWN OUTPUT ✓ (a second pass
+    // changes nothing ✓).
+    CHECK(truncateToolResult(once) == once);
+  }
+
+  // 20. THE CUT LANDS ON A UTF-8 BOUNDARY ✓ (the 2026-12-12 review's
+  //     MAJOR ✓): a SINGLE-LINE result has no newline near the cut ✓, so
+  //     the raw byte offsets decide ✓ — and a 3-byte glyph straddling one
+  //     is SPLIT ✓: the plain path then ships INVALID UTF-8 ✓ (the 422
+  //     class ✓) and the object path collapses the whole envelope in the
+  //     last-resort net ✓. The fixtures place "€" (E2 82 AC) so the head
+  //     offset (9830) and the tail offset (13446) each land on 0x82 ✓.
+  {
+    const std::string euro = "\xE2\x82\xAC";  // U+20AC ✓ (3 bytes ✓)
+
+    // The HEAD cut: 9829 'a', then €, so headEnd=9830 hits 0x82 ✓.
+    std::string headFixture = repeat("a", 9829) + euro;
+    headFixture += repeat("b", 20000 - headFixture.size());
+    CHECK(nexus::tool_output_detail::isValidUtf8(headFixture));
+    const std::string plainHead = truncateToolResult(headFixture);
+    CHECK(plainHead.find("[output truncated") != std::string::npos);
+    CHECK(nexus::tool_output_detail::isValidUtf8(plainHead));
+
+    // The TAIL cut: 13445 'a', then €, so tailStart=13446 hits 0x82 ✓.
+    std::string tailFixture = repeat("a", 13445) + euro;
+    tailFixture += repeat("b", 20000 - tailFixture.size());
+    CHECK(nexus::tool_output_detail::isValidUtf8(tailFixture));
+    const std::string plainTail = truncateToolResult(tailFixture);
+    CHECK(plainTail.find("[output truncated") != std::string::npos);
+    CHECK(nexus::tool_output_detail::isValidUtf8(plainTail));
+
+    // The OBJECT path: the same value inside the shell envelope must not
+    // collapse the envelope ✓ — the exit code and the cut member survive ✓.
+    const std::string env = shellEnvelopeWithStderr(headFixture, "", 2);
+    const std::string out = truncateToolResult(env);
+    rapidjson::Document parsed;
+    CHECK(parseJson(out, parsed));
+    CHECK(parsed.IsObject());
+    if (parsed.IsObject()) {
+      CHECK(getInt(parsed, "exit_code") == 2);
+      CHECK(parsed.HasMember("stdout"));
+      if (parsed.HasMember("stdout") && parsed["stdout"].IsString()) {
+        const std::string s(parsed["stdout"].GetString(),
+                            parsed["stdout"].GetStringLength());
+        CHECK(s.find("[output truncated") != std::string::npos);
+        CHECK(nexus::tool_output_detail::isValidUtf8(s));
+      } else {
+        CHECK(false);  // the member is gone ✗ — the envelope collapsed ✗
+      }
+    }
+    CHECK(nexus::tool_output_detail::isValidUtf8(out));
   }
 
   if (failures == 0) std::printf("PASS: test_tool_output\n");

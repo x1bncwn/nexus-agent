@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include "config.h"
 #include "mcp/mcp_client.h"
@@ -42,19 +42,23 @@ static std::shared_ptr<nexus::ToolManager> loadedToolManager() {
   return tm;
 }
 
-static Json::Value objectSchema() {
-  Json::Value schema(Json::objectValue);
-  schema["type"] = "object";
-  schema["additionalProperties"] = false;
-  Json::Value props(Json::objectValue);
-  Json::Value path;
-  path["type"] = "string";
-  path["description"] = "a path";
-  props["path"] = path;
-  schema["properties"] = props;
-  Json::Value req(Json::arrayValue);
-  req.append("path");
-  schema["required"] = req;
+static rapidjson::Document objectSchema() {
+  rapidjson::Document schema;
+  schema.SetObject();
+  auto& a = schema.GetAllocator();
+  schema.AddMember("type", nexus::makeString("object", a), a);
+  schema.AddMember("additionalProperties", nexus::makeBool(false), a);
+  rapidjson::Value props(rapidjson::kObjectType);
+  {
+    rapidjson::Value path(rapidjson::kObjectType);
+    path.AddMember("type", nexus::makeString("string", a), a);
+    path.AddMember("description", nexus::makeString("a path", a), a);
+    props.AddMember("path", path, a);
+  }
+  schema.AddMember("properties", props, a);
+  rapidjson::Value req(rapidjson::kArrayType);
+  req.PushBack(nexus::makeString("path", a), a);
+  schema.AddMember("required", req, a);
   return schema;
 }
 
@@ -65,22 +69,24 @@ static void testVirtualTools() {
   // 1. registration + catalog + dispatch
   CHECK(tm->registerVirtualTool(
       "virt_echo", "test echo", objectSchema(),
-      [&](const Json::Value& args) -> std::string {
+      [&](const rapidjson::Value& args) -> std::string {
         ++dispatchRuns;
-        return "echo:" + args.get("path", "").asString();
+        return "echo:" + nexus::getString(args, "path");
       }));
   {
-    Json::Value cat = tm->getToolsJson(false);
-    const Json::Value* entry = nullptr;
-    for (const auto& t : cat)
-      if (t["function"]["name"].asString() == "virt_echo") entry = &t;
+    rapidjson::Document cat = tm->getToolsJson(false);
+    const rapidjson::Value* entry = nullptr;
+    for (const auto& t : cat.GetArray())
+      if (nexus::getString(t["function"], "name") == "virt_echo") entry = &t;
     CHECK(entry != nullptr);
     if (entry) {
-      CHECK((*entry)["function"]["description"].asString() == "test echo");
-      CHECK((*entry)["function"]["parameters"].isObject());
+      CHECK(nexus::getString((*entry)["function"], "description") ==
+            "test echo");
+      CHECK((*entry)["function"]["parameters"].IsObject());
     }
-    Json::Value args(Json::objectValue);
-    args["path"] = "x";
+    rapidjson::Document args(rapidjson::kObjectType);
+    args.AddMember("path", nexus::makeString("x", args.GetAllocator()),
+                   args.GetAllocator());
     CHECK(tm->executeTool("virt_echo", args) == "echo:x");
     CHECK(dispatchRuns == 1);
   }
@@ -88,21 +94,22 @@ static void testVirtualTools() {
   // 2. duplicate name rejected, first stays
   CHECK(!tm->registerVirtualTool(
       "virt_echo", "imposter", objectSchema(),
-      [](const Json::Value&) -> std::string { return "imposter"; }));
-  Json::Value args2(Json::objectValue);
-  args2["path"] = "y";
+      [](const rapidjson::Value&) -> std::string { return "imposter"; }));
+  rapidjson::Document args2(rapidjson::kObjectType);
+  args2.AddMember("path", nexus::makeString("y", args2.GetAllocator()),
+                  args2.GetAllocator());
   CHECK(tm->executeTool("virt_echo", args2) == "echo:y");
 
   // 3. shadowing a manifest plugin rejected
   CHECK(!tm->registerVirtualTool(
       "read_file", "imposter", objectSchema(),
-      [](const Json::Value&) -> std::string { return "imposter"; }));
+      [](const rapidjson::Value&) -> std::string { return "imposter"; }));
 
   // 4. validation BEFORE dispatch: wrong args never reach the dispatcher
   {
     const int runsBefore = dispatchRuns;
-    Json::Value bad(Json::objectValue);
-    bad["wrong"] = 1;
+    rapidjson::Document bad(rapidjson::kObjectType);
+    bad.AddMember("wrong", nexus::makeInt(1), bad.GetAllocator());
     const std::string r = tm->executeTool("virt_echo", bad);
     CHECK(r.rfind("Error:", 0) == 0);
     CHECK(dispatchRuns == runsBefore);
@@ -111,7 +118,7 @@ static void testVirtualTools() {
   // 5. dispatcher throws -> "Error: ..." (process survives: we are here)
   CHECK(tm->registerVirtualTool(
       "virt_throw", "throws", objectSchema(),
-      [](const Json::Value&) -> std::string {
+      [](const rapidjson::Value&) -> std::string {
         throw std::runtime_error("kaboom");
       }));
   {
@@ -128,17 +135,25 @@ static void testVirtualTools() {
   // regex-pattern enforcement — std::regex on hostile patterns is a
   // worker-stall surface. Type/required/properties checks still apply.
   {
-    Json::Value hostile = objectSchema();
-    Json::Value& props = hostile["properties"];
-    props["path"]["pattern"] = "^(a+)+$";  // classic ReDoS bomb
+    rapidjson::Document hostile = objectSchema();
+    rapidjson::Value& props = hostile["properties"];
+    // classic ReDoS bomb
+    props["path"].AddMember("pattern",
+                            nexus::makeString("^(a+)+$",
+                                              hostile.GetAllocator()),
+                            hostile.GetAllocator());
     CHECK(tm->registerVirtualTool(
         "virt_patterned", "untrusted", hostile,
-        [](const Json::Value& args) -> std::string {
-          return "ok:" + args.get("path", "").asString();
+        [](const rapidjson::Value& args) -> std::string {
+          return "ok:" + nexus::getString(args, "path");
         }));
-    Json::Value args(Json::objectValue);
-    args["path"] =
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+    rapidjson::Document args(rapidjson::kObjectType);
+    args.AddMember(
+        "path",
+        nexus::makeString(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!",
+            args.GetAllocator()),
+        args.GetAllocator());
     const std::string r = tm->executeTool("virt_patterned", args);
     CHECK(r.rfind("Error:", 0) != 0);  // pattern NOT enforced for virtuals
     CHECK(r == "ok:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -167,7 +182,7 @@ static std::string fixtureConfigPath() {
 }
 
 static std::vector<std::string> fixtureArgv() {
-  return {std::string(NEXUS_SOURCE_DIR "/build/nexus-agent"), "--mcp-serve",
+  return {std::string(NEXUS_TEST_AGENT_BIN), "--mcp-serve",
           "--config", fixtureConfigPath()};
 }
 
@@ -191,10 +206,11 @@ static void testMcpClientProtocol() {
     CHECK(tools.size() == 1);
     if (!tools.empty()) {  // guard: CHECK is non-fatal; never index OOB
       CHECK(tools[0].name == "read_file");
-      CHECK(tools[0].inputSchema.isObject());
+      CHECK(tools[0].inputSchema.IsObject());
     }
-    Json::Value args(Json::objectValue);
-    args["path"] = tmpFile;
+    rapidjson::Document args(rapidjson::kObjectType);
+    args.AddMember("path", nexus::makeString(tmpFile, args.GetAllocator()),
+                   args.GetAllocator());
     const std::string body = c.callTool("read_file", args, 15000);
     CHECK(body.rfind("Error:", 0) != 0);
     CHECK(body.find("stage2 fixture body") != std::string::npos);
@@ -208,7 +224,7 @@ static void testMcpClientProtocol() {
     CHECK(c.connect(10000));
     c.shutdown();
     CHECK(!c.alive());
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("read_file", args, 5000);
     CHECK(r.rfind("Error:", 0) == 0);
     CHECK(r.find("not connected") != std::string::npos);
@@ -235,7 +251,7 @@ static void testMcpClientProtocol() {
         "        send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
     mcp::McpClient c("staller", pyArgv(script), {});
     CHECK(c.connect(10000));
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("anything", args, 1500);
     CHECK(r.rfind("Error:", 0) == 0);
     CHECK(r.find("timed out") != std::string::npos);
@@ -261,7 +277,7 @@ static void testMcpClientProtocol() {
         "{'content':[{'type':'text','text':'payload-11'}]}})\n";
     mcp::McpClient c("noisy", pyArgv(script), {});
     CHECK(c.connect(10000));
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("anything", args, 10000);
     CHECK(r.find("payload-11") != std::string::npos);
     c.shutdown();
@@ -282,7 +298,7 @@ static void testMcpClientProtocol() {
         "{'content':[{'type':'text','text':'payload-12'}]}})\n";
     mcp::McpClient c("mismatch", pyArgv(script), {});
     CHECK(c.connect(10000));
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("anything", args, 10000);
     CHECK(r.find("payload-12") != std::string::npos);
     c.shutdown();
@@ -307,7 +323,7 @@ static void testMcpClientProtocol() {
         "        send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
     mcp::McpClient c("huge", pyArgv(script), {});
     CHECK(c.connect(10000));
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("anything", args, 20000);
     CHECK(r.rfind("Error:", 0) == 0);
     CHECK(r.find("1 MiB") != std::string::npos);
@@ -339,7 +355,7 @@ static void testMcpClientProtocol() {
         "    send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
     mcp::McpClient c("firehose", pyArgv(script), {});
     CHECK(c.connect(10000));
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("anything", args, 2500);
     CHECK(r.rfind("Error:", 0) == 0);
     CHECK(r.find("timed out") != std::string::npos);
@@ -387,7 +403,7 @@ static void testMcpClientProtocol() {
         "        send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
     mcp::McpClient c("strid", pyArgv(script), {});
     CHECK(c.connect(10000));
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("anything", args, 10000);
     CHECK(r.find("RIGHT-M3") != std::string::npos);
     CHECK(r.find("WRONG-M3") == std::string::npos);
@@ -413,7 +429,7 @@ static void testMcpClientProtocol() {
         "        send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
     mcp::McpClient c("imgfirst", pyArgv(script), {});
     CHECK(c.connect(10000));
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("anything", args, 10000);
     CHECK(r.rfind("Error:", 0) != 0);
     CHECK(r.find("payload-M4") != std::string::npos);
@@ -439,7 +455,7 @@ static void testMcpClientProtocol() {
         "    send({'jsonrpc':'2.0','id':req['id'],'result':{}})\n";
     mcp::McpClient c("quieterr", pyArgv(script), {});
     CHECK(c.connect(10000));
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("anything", args, 1500);
     CHECK(r.rfind("Error:", 0) == 0);
     CHECK(r.find("timed out") != std::string::npos);
@@ -477,7 +493,7 @@ static void testMcpClientProtocol() {
         "{'content':[{'type':'text','text':'boom'}],'isError':True}})\n";
     mcp::McpClient c("errsrv", pyArgv(script), {});
     CHECK(c.connect(10000));
-    Json::Value args(Json::objectValue);
+    rapidjson::Document args(rapidjson::kObjectType);
     const std::string r = c.callTool("anything", args, 10000);
     CHECK(r.rfind("Error:", 0) == 0);
     CHECK(r.find("boom") != std::string::npos);
@@ -609,7 +625,7 @@ static void testManager() {
   std::map<std::string, agent::McpServerConfig> servers;
   {
     agent::McpServerConfig sc;
-    sc.command = std::string(NEXUS_SOURCE_DIR "/build/nexus-agent");
+    sc.command = std::string(NEXUS_TEST_AGENT_BIN);
     sc.args = {"--mcp-serve", "--config", fixtureConfigPath()};
     servers["fixture"] = std::move(sc);
   }
@@ -621,18 +637,20 @@ static void testManager() {
     CHECK(rows[0].toolCount == 1);
   }
   {
-    Json::Value cat = tm->getToolsJson(false);
-    const Json::Value* entry = nullptr;
-    for (const auto& t : cat)
-      if (t["function"]["name"].asString() ==
+    rapidjson::Document cat = tm->getToolsJson(false);
+    const rapidjson::Value* entry = nullptr;
+    for (const auto& t : cat.GetArray())
+      if (nexus::getString(t["function"], "name") ==
           "mcp__fixture__read_file")
         entry = &t;
     CHECK(entry != nullptr);
-    if (entry) CHECK((*entry)["function"]["parameters"].isObject());
+    if (entry) CHECK((*entry)["function"]["parameters"].IsObject());
   }
   {
-    Json::Value args(Json::objectValue);
-    args["path"] = "/etc/hostname";
+    rapidjson::Document args(rapidjson::kObjectType);
+    args.AddMember("path",
+                   nexus::makeString("/etc/hostname", args.GetAllocator()),
+                   args.GetAllocator());
     const std::string r = tm->executeTool("mcp__fixture__read_file", args);
     CHECK(r.rfind("Error:", 0) != 0);
   }
@@ -643,7 +661,7 @@ static void testManager() {
     mcp::McpClientManager mgr2;
     std::map<std::string, agent::McpServerConfig> srv2;
     agent::McpServerConfig sc2;
-    sc2.command = std::string(NEXUS_SOURCE_DIR "/build/nexus-agent");
+    sc2.command = std::string(NEXUS_TEST_AGENT_BIN);
     sc2.args = {"--mcp-serve", "--config", fixtureConfigPath()};
     sc2.allow = {"glob"};
     srv2["fixture"] = std::move(sc2);
@@ -671,7 +689,7 @@ static void testManager() {
     mcp::McpClientManager mgr4;
     std::map<std::string, agent::McpServerConfig> srv4;
     agent::McpServerConfig a, b;
-    a.command = std::string(NEXUS_SOURCE_DIR "/build/nexus-agent");
+    a.command = std::string(NEXUS_TEST_AGENT_BIN);
     a.args = {"--mcp-serve", "--config", fixtureConfigPath()};
     b = a;
     srv4["dupe"] = std::move(a);   // map key collapses; the collision is
@@ -698,8 +716,10 @@ static void testManager() {
   {
     CHECK(tm->isToolLoaded("mcp__fixture__read_file"));
     mgr.shutdownAll();
-    Json::Value args(Json::objectValue);
-    args["path"] = "/etc/hostname";
+    rapidjson::Document args(rapidjson::kObjectType);
+    args.AddMember("path",
+                   nexus::makeString("/etc/hostname", args.GetAllocator()),
+                   args.GetAllocator());
     const std::string r1 = tm->executeTool("mcp__fixture__read_file", args);
     const std::string r2 = tm->executeTool("mcp__fixture__read_file", args);
     CHECK(r1.rfind("Error:", 0) == 0);
@@ -710,7 +730,7 @@ static void testManager() {
     mcp::McpClientManager mgr5;
     std::map<std::string, agent::McpServerConfig> srv5;
     agent::McpServerConfig sc5;
-    sc5.command = std::string(NEXUS_SOURCE_DIR "/build/nexus-agent");
+    sc5.command = std::string(NEXUS_TEST_AGENT_BIN);
     sc5.args = {"--mcp-serve", "--config", fixtureConfigPath()};
     srv5["fixture"] = std::move(sc5);
     (void)mgr5.connectAll(srv5, tm.get(), 10000, 15000);
@@ -743,7 +763,8 @@ int main() {
     { std::ofstream o(cp); o << R"({})"; }
     agent::Config cfg2;
     CHECK(agent::loadConfig(cp, "", cfg2));
-    CHECK(cfg2.subagent.maxParallel == 3);  // defaults
+    CHECK(cfg2.subagent.maxParallel == 8);  // defaults (the operator's
+                                           // 2026-12-13 ruling: eight ✓)
     CHECK(cfg2.subagent.maxDepth == 1);
 
     { std::ofstream o(cp); o << R"({"subagent":{"max_parallel":"x"}})"; }

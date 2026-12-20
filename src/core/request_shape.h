@@ -16,7 +16,7 @@
  *  client, a provider or a network (tests/test_request_shape.cpp).
  */
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include <string>
 #include <vector>
@@ -36,16 +36,17 @@ inline constexpr std::size_t kRequestShapeDigestChars = 12;
 /// structured descriptor lives there ✓). A request with no seed reports
 /// `seed=absent` ✓.
 inline std::string requestShapeSummary(
-    const Json::Value& shipped,
+    const rapidjson::Value& shipped,
     const std::vector<nexus::ProjectedMessage>& projected) {
   std::string roles;
-  for (Json::ArrayIndex i = 0; i < shipped.size(); ++i) {
-    const Json::Value& m = shipped[i];
-    if (!m.isMember("role")) continue;
-    if (!roles.empty()) roles += ",";
-    roles += m["role"].asString();
+  if (shipped.IsArray()) {
+    for (const auto& m : shipped.GetArray()) {
+      if (!m.IsObject() || !m.HasMember("role")) continue;
+      if (!roles.empty()) roles += ",";
+      roles += getString(m, "role");
+    }
   }
-  std::string out = "msgs=" + std::to_string(shipped.size()) +
+  std::string out = "msgs=" + std::to_string(shipped.IsArray() ? shipped.Size() : 0) +
                     " roles=[" + roles + "] seed=";
   // THE SEED (structured ✓ — the projection's fields ✓).
   const nexus::ProjectedMessage* seed = nullptr;

@@ -25,7 +25,7 @@
 #ifndef NEXUS_TOKEN_ACCOUNTING_H_
 #define NEXUS_TOKEN_ACCOUNTING_H_
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 namespace nexus {
 
@@ -43,36 +43,38 @@ struct TokenAccounting {
 
 /// Extract the input / output / cache / reasoning split and the
 /// opencode-parity context total from an OpenAI-compatible `usage` object.
-inline TokenAccounting accountUsage(const Json::Value& usage) {
+inline TokenAccounting accountUsage(const rapidjson::Value& usage) {
   TokenAccounting a;
-  const long long in = usage.get("prompt_tokens", 0).asLargestInt();
-  const long long out = usage.get("completion_tokens", 0).asLargestInt();
-  const long long total = usage.get("total_tokens", 0).asLargestInt();
-  const Json::Value promptDetails =
-      usage.get("prompt_tokens_details", Json::Value());
+  const long long in = getInt64(usage, "prompt_tokens");
+  const long long out = getInt64(usage, "completion_tokens");
+  const long long total = getInt64(usage, "total_tokens");
+  const rapidjson::Value* promptDetails = nullptr;
+  if (usage.IsObject()) {
+    const auto it = usage.FindMember("prompt_tokens_details");
+    if (it != usage.MemberEnd() && it->value.IsObject())
+      promptDetails = &it->value;
+  }
 
   // Cache read: top-level forms win over the details object (the legacy
   // contract); a provider that reports both is trusted at the top level.
-  long long cached = usage.get("cached_tokens", 0).asLargestInt();
-  if (cached == 0)
-    cached = usage.get("prompt_cache_hit_tokens", 0).asLargestInt();
-  if (cached == 0)
-    cached = usage.get("cache_read_input_tokens", 0).asLargestInt();
-  if (cached == 0)
-    cached = promptDetails.get("cached_tokens", 0).asLargestInt();
+  long long cached = getInt64(usage, "cached_tokens");
+  if (cached == 0) cached = getInt64(usage, "prompt_cache_hit_tokens");
+  if (cached == 0) cached = getInt64(usage, "cache_read_input_tokens");
+  if (cached == 0 && promptDetails)
+    cached = getInt64(*promptDetails, "cached_tokens");
   if (cached > in) cached = in;  // clamp: never negative uncached input
 
-  long long cacheWrite =
-      promptDetails.get("cache_write_tokens", 0).asLargestInt();
+  long long cacheWrite = 0;
+  if (promptDetails) cacheWrite = getInt64(*promptDetails, "cache_write_tokens");
   if (cacheWrite == 0)
-    cacheWrite = usage.get("cache_created_input_tokens", 0).asLargestInt();
+    cacheWrite = getInt64(usage, "cache_created_input_tokens");
 
-  long long reasoning =
-      usage.get("reasoning_tokens", 0).asLargestInt();
-  if (reasoning == 0)
-    reasoning = usage.get("completion_tokens_details", Json::Value())
-                    .get("reasoning_tokens", 0)
-                    .asLargestInt();
+  long long reasoning = getInt64(usage, "reasoning_tokens");
+  if (reasoning == 0 && usage.IsObject()) {
+    const auto it = usage.FindMember("completion_tokens_details");
+    if (it != usage.MemberEnd() && it->value.IsObject())
+      reasoning = getInt64(it->value, "reasoning_tokens");
+  }
 
   a.uncachedInput = in - cached - cacheWrite;
   if (a.uncachedInput < 0) a.uncachedInput = 0;

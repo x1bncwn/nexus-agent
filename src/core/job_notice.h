@@ -20,9 +20,8 @@
  *  ruling: no string matching in the event path ✓).
  */
 
-#include <json/json.h>
+#include "core/json_util.h"
 
-#include <sstream>
 #include <string>
 
 namespace nexus {
@@ -34,13 +33,11 @@ namespace nexus {
 /// including when the envelope has no `job_id` ✓ (a malformed tool
 /// result must never invent an id ✓).
 inline std::string backgroundJobIdOf(const std::string& toolResult) {
-  Json::Value r;
-  Json::CharReaderBuilder rb;
-  std::istringstream is(toolResult);
-  if (!Json::parseFromStream(rb, is, &r, nullptr) || !r.isObject()) return "";
-  if (!r.get("background", false).asBool()) return "";
-  if (!r.isMember("job_id") || !r["job_id"].isString()) return "";
-  return r["job_id"].asString();
+  rapidjson::Document r;
+  if (!parseJson(toolResult, r) || !r.IsObject()) return "";
+  if (!getBool(r, "background", false)) return "";
+  if (!r.HasMember("job_id") || !r["job_id"].IsString()) return "";
+  return std::string(r["job_id"].GetString(), r["job_id"].GetStringLength());
 }
 
 /// The settled row's line: "background job shell-1 — completed (exit code:

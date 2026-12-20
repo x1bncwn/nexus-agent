@@ -6,7 +6,7 @@
 // its place. The shadowed rows stay in the LOG forever — the fold only
 // decides what the model sees.
 //
-// Pure logic (no SQLite, no jsoncpp): the fold decodes the payload's
+// Pure logic (no SQLite, no JSON library): the fold decodes the payload's
 // `surfaceOp` with its own tiny scan, so the header stays dependency-free.
 #include "session_fold.h"
 

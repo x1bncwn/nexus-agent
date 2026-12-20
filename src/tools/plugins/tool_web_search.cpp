@@ -27,7 +27,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -72,22 +72,22 @@ bool serperOneQuery(CURL* curl, const std::string& apiKey,
   curl_slist_free_all(headers);
   if (res != CURLE_OK) return false;
 
-  Json::Value data;
-  Json::CharReaderBuilder reader;
-  std::string errs;
-  std::istringstream iss(response);
-  if (!Json::parseFromStream(reader, iss, &data, &errs)) return false;
-  if (data.isMember("answerBox") && data["answerBox"].isMember("answer") &&
-      answer.empty())
-    answer = data["answerBox"]["answer"].asString();
-  if (data.isMember("organic") && data["organic"].isArray()) {
-    for (const auto& item : data["organic"]) {
+  rapidjson::Document data;
+  if (!nexus::parseJson(response, data) || !data.IsObject()) return false;
+  if (data.HasMember("answerBox") && data["answerBox"].IsObject() &&
+      data["answerBox"].HasMember("answer") &&
+      data["answerBox"]["answer"].IsString() && answer.empty()) {
+    answer = getString(data["answerBox"], "answer");
+  }
+  if (data.HasMember("organic") && data["organic"].IsArray()) {
+    for (const auto& item : data["organic"].GetArray()) {
+      if (!item.IsObject()) continue;
       nexus::WebSource src;
-      src.url = item.get("link", "").asString();
+      src.url = getString(item, "link");
       if (src.url.empty()) continue;
-      src.title = item.get("title", "").asString();
-      src.snippet = item.get("snippet", "").asString();
-      src.publishedAt = item.get("date", "").asString();
+      src.title = getString(item, "title");
+      src.snippet = getString(item, "snippet");
+      src.publishedAt = getString(item, "date");
       sources.push_back(std::move(src));
     }
   }
@@ -98,15 +98,15 @@ bool serperOneQuery(CURL* curl, const std::string& apiKey,
 
 class WebSearchTool {
  public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("queries") || !args["queries"].isArray() ||
-        args["queries"].empty())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("queries") ||
+        !args["queries"].IsArray() || args["queries"].Empty())
       return "Error: queries must be a non-empty array of strings";
     std::vector<std::string> queries;
-    for (const auto& q : args["queries"]) {
-      if (!q.isString() || q.asString().empty())
+    for (const auto& q : args["queries"].GetArray()) {
+      if (!q.IsString() || q.GetStringLength() == 0)
         return "Error: each query must be a non-empty string";
-      queries.push_back(q.asString());
+      queries.push_back(std::string(q.GetString(), q.GetStringLength()));
     }
     if ((int)queries.size() > nexus::kWebSearchMaxQueries)
       return "Error: queries must contain at most " +
@@ -179,6 +179,6 @@ class WebSearchTool {
 
 }  // namespace
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return WebSearchTool().execute(args);
 }

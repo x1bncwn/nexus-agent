@@ -5,8 +5,7 @@
 // usage, adding reasoning only when the provider counts it beside completion).
 #include <cstdio>
 
-#include <json/json.h>
-
+#include "core/json_util.h"
 #include "token_accounting.h"
 
 static int failures = 0;
@@ -18,16 +17,19 @@ static int failures = 0;
     }                                                                  \
   } while (0)
 
-static Json::Value usage(long long prompt, long long completion,
-                         long long topCached, long long detailCached) {
-  Json::Value u;
-  u["prompt_tokens"] = (Json::Int64)prompt;
-  u["completion_tokens"] = (Json::Int64)completion;
-  if (topCached >= 0) u["cached_tokens"] = (Json::Int64)topCached;
+static rapidjson::Document usage(long long prompt, long long completion,
+                                 long long topCached, long long detailCached) {
+  rapidjson::Document u;
+  u.SetObject();
+  auto& a = u.GetAllocator();
+  u.AddMember("prompt_tokens", nexus::makeInt64(prompt), a);
+  u.AddMember("completion_tokens", nexus::makeInt64(completion), a);
+  if (topCached >= 0)
+    u.AddMember("cached_tokens", nexus::makeInt64(topCached), a);
   if (detailCached >= 0) {
-    Json::Value details;
-    details["cached_tokens"] = (Json::Int64)detailCached;
-    u["prompt_tokens_details"] = details;
+    rapidjson::Value details(rapidjson::kObjectType);
+    details.AddMember("cached_tokens", nexus::makeInt64(detailCached), a);
+    u.AddMember("prompt_tokens_details", details, a);
   }
   return u;
 }
@@ -96,9 +98,14 @@ int main() {
   // OpenAI reasoning: completion_tokens is inclusive, total_tokens equals
   // prompt + completion — reasoning must NOT be added twice.
   {
-    Json::Value u = usage(5000, 800, -1, -1);
-    u["total_tokens"] = (Json::Int64)5800;
-    u["completion_tokens_details"]["reasoning_tokens"] = (Json::Int64)300;
+    rapidjson::Document u = usage(5000, 800, -1, -1);
+    auto& alloc = u.GetAllocator();
+    u.AddMember("total_tokens", nexus::makeInt64(5800), alloc);
+    {
+      rapidjson::Value details(rapidjson::kObjectType);
+      details.AddMember("reasoning_tokens", nexus::makeInt64(300), alloc);
+      u.AddMember("completion_tokens_details", details, alloc);
+    }
     TokenAccounting a = accountUsage(u);
     CHECK(a.reasoning == 300);
     CHECK(a.contextTotal == 5800);
@@ -108,9 +115,10 @@ int main() {
   // total_tokens == prompt + completion + reasoning, so the total adds the
   // reasoning tokens to the completion they are not inside of.
   {
-    Json::Value u = usage(5000, 200, -1, -1);
-    u["total_tokens"] = (Json::Int64)5350;
-    u["reasoning_tokens"] = (Json::Int64)150;
+    rapidjson::Document u = usage(5000, 200, -1, -1);
+    auto& alloc = u.GetAllocator();
+    u.AddMember("total_tokens", nexus::makeInt64(5350), alloc);
+    u.AddMember("reasoning_tokens", nexus::makeInt64(150), alloc);
     TokenAccounting a = accountUsage(u);
     CHECK(a.reasoning == 150);
     CHECK(a.contextTotal == 5350);
@@ -119,9 +127,11 @@ int main() {
   // Cache write is a SUBSET of prompt_tokens too: uncached input subtracts
   // it, the total does not add it.
   {
-    Json::Value u = usage(10000, 100, -1, 4000);
-    u["prompt_tokens_details"]["cache_write_tokens"] = (Json::Int64)2000;
-    u["total_tokens"] = (Json::Int64)10100;
+    rapidjson::Document u = usage(10000, 100, -1, 4000);
+    auto& alloc = u.GetAllocator();
+    u["prompt_tokens_details"].AddMember("cache_write_tokens",
+                                         nexus::makeInt64(2000), alloc);
+    u.AddMember("total_tokens", nexus::makeInt64(10100), alloc);
     TokenAccounting a = accountUsage(u);
     CHECK(a.cacheRead == 4000);
     CHECK(a.cacheWrite == 2000);
@@ -132,12 +142,14 @@ int main() {
   // Alternative provider locations (DeepSeek / DigitalOcean), as opencode's
   // OpenAI mapping accepts them: prompt_cache_hit_tokens + cache_created.
   {
-    Json::Value u;
-    u["prompt_tokens"] = (Json::Int64)9000;
-    u["completion_tokens"] = (Json::Int64)50;
-    u["prompt_cache_hit_tokens"] = (Json::Int64)7000;
-    u["cache_created_input_tokens"] = (Json::Int64)500;
-    u["total_tokens"] = (Json::Int64)9050;
+    rapidjson::Document u;
+    u.SetObject();
+    auto& alloc = u.GetAllocator();
+    u.AddMember("prompt_tokens", nexus::makeInt64(9000), alloc);
+    u.AddMember("completion_tokens", nexus::makeInt64(50), alloc);
+    u.AddMember("prompt_cache_hit_tokens", nexus::makeInt64(7000), alloc);
+    u.AddMember("cache_created_input_tokens", nexus::makeInt64(500), alloc);
+    u.AddMember("total_tokens", nexus::makeInt64(9050), alloc);
     TokenAccounting a = accountUsage(u);
     CHECK(a.cacheRead == 7000);
     CHECK(a.cacheWrite == 500);
@@ -147,7 +159,8 @@ int main() {
 
   // An empty usage object has no context total (never a fabricated number).
   {
-    TokenAccounting a = accountUsage(Json::Value(Json::objectValue));
+    rapidjson::Document empty(rapidjson::kObjectType);
+    TokenAccounting a = accountUsage(empty);
     CHECK(a.contextTotal == 0);
   }
 

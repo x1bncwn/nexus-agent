@@ -35,7 +35,7 @@
 //     connected", never UB — client state stays valid until manager
 //     destruction.
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include <cstdint>
 #include <map>
@@ -69,9 +69,12 @@ class McpClient {
   bool connect(int connectTimeoutMs);
 
   struct ToolDef {
-    std::string name;         // RAW server-side tool name
+    std::string name;  // RAW server-side tool name
     std::string description;
-    Json::Value inputSchema;  // JSON-Schema, model-facing verbatim
+    /// JSON-Schema, model-facing verbatim. A Document (not a bare Value):
+    /// it owns its tree, and Document is move-only so a ToolDef never
+    /// aliases the response it was parsed from.
+    rapidjson::Document inputSchema;
   };
 
   std::vector<ToolDef> listTools(int timeoutMs);
@@ -80,8 +83,8 @@ class McpClient {
   // block's text; isError:true responses map to "Error:"-prefixed text.
   // "Error: ..." on timeout, death, or protocol failure. A timed-out
   // call does NOT kill the child.
-  std::string callTool(const std::string& name, const Json::Value& args,
-                       int timeoutMs);
+  std::string callTool(const std::string& name,
+                       const rapidjson::Value& args, int timeoutMs);
 
   bool alive();       // child process up (pre- or post-handshake)
   void shutdown();  // stdin EOF, TERM, 2s KILL grace, reap (idempotent)
@@ -104,8 +107,9 @@ class McpClient {
                 std::string* out);
   // One serial JSON-RPC exchange: send, skip unsolicited/mismatched
   // lines, match the id. ok=false fills `error` with an "Error: ..." text.
-  bool request(const std::string& method, const Json::Value& params,
-               int timeoutMs, Json::Value* result, std::string* error);
+  bool request(const std::string& method, const rapidjson::Value& params,
+               int timeoutMs, rapidjson::Document* result,
+               std::string* error);
 
   std::string name_;
   std::vector<std::string> argv_;

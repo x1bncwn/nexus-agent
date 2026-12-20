@@ -39,13 +39,16 @@ namespace mcp {
 
 class McpServer {
  public:
-  // Curated default surface (15 tools). Actor-coupled plugins stay
+  // Curated default surface (14 tools). Actor-coupled plugins stay
   // internal: ask_user (blocks on TUI keystrokes), self_prompt (feeds
   // the TUI turn loop), skill/subagent (session/actor-scoped).
-  // `history` + `remember` are INCLUDED (2026-11-01, the external-client
-  // bridge): they read the shared SQLite conversation history and the
-  // agent_memory KV — the serve host hands the plugins the same
-  // ContextManager the TUI writes (see main.cpp's serve entry).
+  // `remember` is INCLUDED (2026-11-01, the external-client bridge): it
+  // reads/writes the agent_memory KV — the serve host hands the plugin the
+  // same ContextManager the TUI writes (see main.cpp's serve entry).
+  // (`history` was REMOVED — the operator's 2026-12-07 ruling: the tool was
+  // never used, the model had no way to reach it in practice, and it was
+  // the crash trigger. The transcript is read through the resume/replay
+  // path and the `subagent` status surface, not through a DB query tool.)
   static const std::vector<std::string>& defaultExpose();
 
   // exposeList REPLACES the default surface when non-empty. Names not in

@@ -26,7 +26,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -40,16 +40,17 @@ namespace {
 using namespace nexus;  // schema helpers + policy types
 class WriteFileTool {
 public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("path") || !args["path"].isString() ||
-        !args.isMember("content") || !args["content"].isString())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("path") ||
+        !args["path"].IsString() || !args.HasMember("content") ||
+        !args["content"].IsString())
       return "Error: `path` and `content` required";
-    const std::string path = args["path"].asString();
+    const std::string path = getString(args, "path");
     std::error_code ec;
     fs::create_directories(fs::path(path).parent_path(), ec);
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) return "Error: cannot open " + path + " for writing";
-    const std::string content = args["content"].asString();
+    const std::string content = getString(args, "content");
     f.write(content.data(), static_cast<std::streamsize>(content.size()));
     if (!f.good()) return "Error: write failed for " + path;
     return "Wrote " + std::to_string(content.size()) + " bytes to " + path;
@@ -58,6 +59,6 @@ public:
 
 }  // namespace
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return WriteFileTool().execute(args);
 }

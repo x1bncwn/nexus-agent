@@ -5,7 +5,7 @@
 // transcript is what the MODEL saw ✓, not the raw log's plumbing.
 #include "core/session_export.h"
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include <cstdio>
 #include <sstream>
@@ -30,7 +30,13 @@ int main() {
   events.push_back({2, "assistant/message",
                     "{\"role\":\"assistant\",\"message\":{\"content\":["
                     "{\"type\":\"text\",\"text\":\"hi\"},"
-                    "{\"toolCall\":{\"id\":\"c1\",\"name\":\"shell\"}}]}}"});
+                    // THE NATIVE tool-call entry (2026-12-04, one transport
+                    // shape): {id,type,function:{name,arguments}} — the
+                    // projection parses it into the typed ToolCall ✓ and
+                    // the PAIRING GUARD needs it to address the result ✓.
+                    "{\"toolCall\":{\"id\":\"c1\",\"type\":\"function\","
+                    "\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}}"
+                    "]}}"});
   events.push_back({3, "tool/call",
                     "{\"toolCall\":{\"id\":\"c1\",\"name\":\"shell\"}}"});
   events.push_back({4, "tool/result",
@@ -63,32 +69,29 @@ int main() {
   {
     const std::string js =
         nexus::exportSessionJson(events, "the gate run", "s-1");
-    Json::Value root;
-    Json::CharReaderBuilder rb;
-    std::string errs;
-    std::istringstream is(js);
-    CHECK(Json::parseFromStream(rb, is, &root, &errs));
-    CHECK(root.isObject());
-    if (root.isObject()) {
-      CHECK(root["session"]["id"].asString() == "s-1");
-      CHECK(root["session"]["title"].asString() == "the gate run");
+    rapidjson::Document root;
+    CHECK(nexus::parseJson(js, root));
+    CHECK(root.IsObject());
+    if (root.IsObject()) {
+      CHECK(nexus::getString(root["session"], "id") == "s-1");
+      CHECK(nexus::getString(root["session"], "title") == "the gate run");
       // The surface: the projected messages ✓.
-      CHECK(root["surface"].isArray());
-      if (root["surface"].isArray()) {
+      CHECK(root["surface"].IsArray());
+      if (root["surface"].IsArray()) {
         bool sawUser = false, sawTool = false;
-        for (const auto& m : root["surface"]) {
-          if (m["role"].asString() == "user" &&
-              m["content"].asString() == "hello")
+        for (const auto& m : root["surface"].GetArray()) {
+          if (nexus::getString(m, "role") == "user" &&
+              nexus::getString(m, "content") == "hello")
             sawUser = true;
-          if (m["role"].asString() == "tool") sawTool = true;
+          if (nexus::getString(m, "role") == "tool") sawTool = true;
         }
         CHECK(sawUser);
         CHECK(sawTool);
       }
       // The raw log rides along ✓ (the record ✓).
-      CHECK(root["events"].isArray());
-      if (root["events"].isArray())
-        CHECK(root["events"].size() == events.size());
+      CHECK(root["events"].IsArray());
+      if (root["events"].IsArray())
+        CHECK(root["events"].Size() == events.size());
     }
   }
 

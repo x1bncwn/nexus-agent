@@ -26,7 +26,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -40,13 +40,9 @@ namespace {
 using namespace nexus;  // schema helpers + policy types
 class TodoTool {
 public:
-  std::string execute(const Json::Value& args) {
-    const std::string action =
-        args.isMember("action") && args["action"].isString()
-            ? args["action"].asString() : "list";
-    const std::string item =
-        args.isMember("item") && args["item"].isString()
-            ? args["item"].asString() : "";
+  std::string execute(const rapidjson::Value& args) {
+    const std::string action = getString(args, "action", "list");
+    const std::string item = getString(args, "item");
 
     if (action == "add") {
       if (item.empty()) return "Error: `item` required for add";
@@ -66,25 +62,25 @@ public:
           if (it->first == item) { items_.erase(it); found = true; break; }
       }
       if (!found) return "Error: item not found: " + item +
-                         " | current: " + execute(Json::Value{});
+                         " | current: " + execute(rapidjson::Value());
     } else if (action == "clear") {
       items_.clear();
     } else if (action != "list") {
       return "Error: unknown action '" + action + "'";
     }
 
-    Json::Value out(Json::objectValue);
-    Json::Value arr(Json::arrayValue);
+    rapidjson::Document out;
+    out.SetObject();
+    auto& alloc = out.GetAllocator();
+    rapidjson::Value arr(rapidjson::kArrayType);
     for (const auto& [text, done] : items_) {
-      Json::Value t;
-      t["text"] = text;
-      t["done"] = done;
-      arr.append(t);
+      rapidjson::Value t(rapidjson::kObjectType);
+      t.AddMember("text", makeString(text, alloc), alloc);
+      t.AddMember("done", makeBool(done), alloc);
+      arr.PushBack(t, alloc);
     }
-    out["todos"] = arr;
-    Json::StreamWriterBuilder wb;
-    wb["indentation"] = "";
-    return Json::writeString(wb, out);
+    out.AddMember("todos", arr, alloc);
+    return serializeJson(out);
   }
 
  private:
@@ -99,6 +95,6 @@ TodoTool& todoInstance() {
   static TodoTool t;
   return t;
 }
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return todoInstance().execute(args);
 }

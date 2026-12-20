@@ -3,57 +3,75 @@
 #include <sstream>
 #include <string>
 
+#include "core/json_util.h"
+
 namespace nexus {
 
-Json::Value buildRequestBody(const Provider& p,
-                             const Json::Value& messages,
-                             const Json::Value& tools,
-                             const Json::Value& responseFormat,
-                             bool sendToolChoice,
-                             bool stream) {
-  Json::Value req;
-  req["model"] = p.model;
-  req["messages"] = messages;
+rapidjson::Document buildRequestBody(const Provider& p,
+                                     const rapidjson::Value& messages,
+                                     const rapidjson::Value& tools,
+                                     const rapidjson::Value& responseFormat,
+                                     bool sendToolChoice,
+                                     bool stream,
+                                     bool suppressTools) {
+  rapidjson::Document req;
+  req.SetObject();
+  auto& alloc = req.GetAllocator();
+  req.AddMember("model", makeString(p.model, alloc), alloc);
+  {
+    rapidjson::Value msgs;
+    msgs.CopyFrom(messages, alloc);
+    req.AddMember("messages", msgs, alloc);
+  }
 
-  // Native function-calling: the industry-standard tool path (operator
-  // ruling 2026-10-16 — no model-specific envelope machinery). When the
-  // provider opts in AND a tools array was actually built, ship it with
-  // tool_choice and DROP the strict-envelope response_format: the SERVER
-  // structures tool_calls (the model never hand-writes a JSON envelope),
-  // and the reply is prose. Providers without native support keep the
-  // manual-envelope contract unchanged.
-  const bool nativeTools = p.sendNativeTools && tools.isArray() && !tools.empty();
-  if (nativeTools) {
-    req["tools"] = tools;
-    req["tool_choice"] = sendToolChoice ? "auto" : "none";
+  // ONE request, TWO carriers (2026-12-04): the tools catalog + tool_choice
+  // ship in BOTH modes whenever sendTools allows and the array is non-empty.
+  // The schema carrier needs the same catalog the native carrier sends —
+  // the model writes the same call the server would have structured.
+  // The modes differ by response_format ONLY (see the bottom of this fn).
+  //
+  // THE TOOL-FREE REQUEST (2026-12-12, the max-steps final step): the
+  // engine's LAST request of a turn that hit the tool-iteration cap ships
+  // NO catalog and NO tool_choice — the model physically cannot name a
+  // tool (opencode's `toolChoice: "none"` + no catalog). A tool_choice
+  // without a catalog is rejected by some providers, so BOTH members are
+  // omitted together.
+  const bool shipTools =
+      !suppressTools && p.sendTools && tools.IsArray() && !tools.Empty();
+  if (shipTools) {
+    rapidjson::Value t;
+    t.CopyFrom(tools, alloc);
+    req.AddMember("tools", t, alloc);
+    req.AddMember("tool_choice",
+                  makeString(sendToolChoice ? "auto" : "none", alloc), alloc);
   } else {
     (void)tools;
     (void)sendToolChoice;
   }
-  req["temperature"] = p.temperature;
-  req["top_p"] = p.topP;
+  req.AddMember("temperature", makeDouble(p.temperature), alloc);
+  req.AddMember("top_p", makeDouble(p.topP), alloc);
   if (p.sendTopK) {
-    req["top_k"] = p.topK;
+    req.AddMember("top_k", makeInt(p.topK), alloc);
   }
   // max tokens field name is per-provider (max_tokens | max_completion_tokens
   // | max_output_tokens). We only emit one; if the provider's chosen name
   // is empty we fall back to "max_tokens".
   const std::string maxName = p.maxTokensParam.empty() ? std::string("max_tokens")
                                                       : p.maxTokensParam;
-  req[maxName] = p.maxTokens;
+  req.AddMember(rapidjson::Value(maxName, alloc), makeInt(p.maxTokens), alloc);
   if (p.sendPresencePenalty) {
-    req["presence_penalty"] = p.presencePenalty;
+    req.AddMember("presence_penalty", makeDouble(p.presencePenalty), alloc);
   }
   if (p.sendFrequencyPenalty) {
-    req["frequency_penalty"] = p.frequencyPenalty;
+    req.AddMember("frequency_penalty", makeDouble(p.frequencyPenalty), alloc);
   }
   if (p.sendRepetitionPenalty) {
-    req["repetition_penalty"] = p.repetitionPenalty;
+    req.AddMember("repetition_penalty", makeDouble(p.repetitionPenalty), alloc);
   }
   // seed is sent only when explicitly enabled: some OpenAI-compatible shims
   // reject it. seed = -1 is the conventional "let the server pick" sentinel.
   if (p.sendSeed && p.seed >= 0) {
-    req["seed"] = p.seed;
+    req.AddMember("seed", makeInt(p.seed), alloc);
   }
   // Thinking-mode control (NVIDIA NIM). VERIFIED live: DeepSeek streams
   // reasoning_content ONLY when chat_template_kwargs.enable_thinking=true is
@@ -61,15 +79,22 @@ Json::Value buildRequestBody(const Provider& p,
   //   enableThinking  (default) -> {"enable_thinking": true}
   //   disableThinking            -> {"enable_thinking": false}
   if (p.disableThinking || p.enableThinking) {
-    req["chat_template_kwargs"] = Json::Value(Json::objectValue);
-    req["chat_template_kwargs"]["enable_thinking"] = !p.disableThinking;
+    rapidjson::Value kwargs(rapidjson::kObjectType);
+    kwargs.AddMember("enable_thinking", makeBool(!p.disableThinking), alloc);
+    req.AddMember("chat_template_kwargs", kwargs, alloc);
   }
   // GLM-5.x model card: chat scenarios should pass clear_thinking=true
   // explicitly (the template defaults it to false). Merged into the same
   // chat_template_kwargs object — creating it if enable_thinking didn't —
   // so templates that don't know the kwarg just ignore it.
   if (p.sendClearThinking && p.clearThinking) {
-    req["chat_template_kwargs"]["clear_thinking"] = true;
+    if (!req.HasMember("chat_template_kwargs") ||
+        !req["chat_template_kwargs"].IsObject()) {
+      req.AddMember("chat_template_kwargs",
+                    rapidjson::Value(rapidjson::kObjectType), alloc);
+    }
+    req["chat_template_kwargs"].AddMember("clear_thinking", makeBool(true),
+                                          alloc);
   }
   // Reasoning effort (free-form string pass-through; values differ per model:
   // "low"/"medium"/"high"/"xhigh"/"very high"/"max" — do NOT enum-validate,
@@ -86,7 +111,8 @@ Json::Value buildRequestBody(const Provider& p,
   // reasoning_effort at all).
   const bool thinkingOff = p.disableThinking;
   if (!thinkingOff && !p.reasoningEffort.empty()) {
-    req["reasoning_effort"] = p.reasoningEffort;
+    req.AddMember("reasoning_effort", makeString(p.reasoningEffort, alloc),
+                  alloc);
   }
   // Reasoning budget: capability-gated (sendReasoningBudget — the
   // send_stream idiom). Models without budget support must not see the
@@ -98,46 +124,53 @@ Json::Value buildRequestBody(const Provider& p,
   // A thinking-off provider never ships it (see above).
   if (!thinkingOff && p.sendReasoningBudget && p.reasoningBudgetTokens > 0 &&
       !p.reasoningBudgetParam.empty()) {
-    Json::Int64 budget = static_cast<Json::Int64>(p.reasoningBudgetTokens);
-    Json::Value* dst = &req;
+    rapidjson::Value* dst = &req;
     // Walk/create the path: "chat_template_kwargs.thinking_budget" →
     // req["chat_template_kwargs"]["thinking_budget"]. Note enable_thinking
     // (above) may already have created the parent — reuse it, don't clobber.
     std::string seg;
     std::istringstream path(p.reasoningBudgetParam);
     while (std::getline(path, seg, '.')) {
-      if (!dst->isObject()) *dst = Json::Value(Json::objectValue);
-      dst = &(*dst)[seg];
+      if (!dst->IsObject()) dst->SetObject();
+      auto it = dst->FindMember(seg.c_str());
+      if (it == dst->MemberEnd()) {
+        dst->AddMember(rapidjson::Value(seg, alloc),
+                       rapidjson::Value(rapidjson::kObjectType), alloc);
+        it = dst->FindMember(seg.c_str());
+      }
+      dst = &it->value;
     }
-    *dst = Json::Value(budget);
+    *dst = makeInt64(p.reasoningBudgetTokens);
   }
-  req["stream"] = (stream && p.sendStream);
-  if (req["stream"].asBool()) {
+  const bool doStream = stream && p.sendStream;
+  req.AddMember("stream", makeBool(doStream), alloc);
+  if (doStream) {
     // Ask for a final usage chunk so per-turn token counts still show up in
     // the status bar — without this, OpenAI-compatible SSE streams omit
     // `usage` entirely and the counters stay at 0.
-    req["stream_options"]["include_usage"] = true;
+    rapidjson::Value streamOptions(rapidjson::kObjectType);
+    streamOptions.AddMember("include_usage", makeBool(true), alloc);
+    req.AddMember("stream_options", streamOptions, alloc);
   }
 
-  // response_format (the manual-envelope contract) ships ONLY on
-  // manual-mode attempts. Under native tools it is suppressed — the
-  // envelope schema would force the model's prose reply through the
-  // JSON shape the native path just freed it from.
-  if (p.sendResponseFormat && !nativeTools && !responseFormat.isNull()) {
-    req["response_format"] = responseFormat;
+  // response_format is the SCHEMA carrier's one extra field: the model
+  // writes the SAME native assistant message (assistant_reply.h) that the
+  // server would have structured. The native carrier never ships it.
+  if (p.toolCallMode == ToolCallMode::schema && p.sendResponseFormat &&
+      !responseFormat.IsNull()) {
+    rapidjson::Value rf;
+    rf.CopyFrom(responseFormat, alloc);
+    req.AddMember("response_format", rf, alloc);
   }
   return req;
 }
 
-std::string serializeRequestBody(const Json::Value& req) {
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "";
-  // See header comment: jsoncpp's 17-significant-digit default turns 0.95
-  // into "0.94999999999999996", which at least one upstream rejects with
-  // HTTP 400. 6 significant digits round-trips every knob cleanly.
-  wb["precision"] = 6;
-  wb["precisionType"] = "significant";
-  return Json::writeString(wb, req);
+std::string serializeRequestBody(const rapidjson::Value& req) {
+  // RapidJSON's Writer emits the SHORTEST round-trip form of a double:
+  // 0.95 is "0.95", never a 17-significant-digit
+  // "0.94999999999999996" (which at least one upstream rejected with
+  // HTTP 400). The pin lives in tests/test_build_request_body.cpp.
+  return serializeJson(req);
 }
 
 } // namespace nexus

@@ -5,7 +5,7 @@
 // (name/description/parameters/handler); each handler is a MODULE built by
 // CMake into tools/lib/ exporting the tool_abi.h contract:
 //
-//   REQUIRED   std::string tool_execute(const Json::Value& args)
+//   REQUIRED   std::string tool_execute(const rapidjson::Value& args)
 //   OPTIONAL   tool_set_context_manager / _job_registry / _skill_manager /
 //              _ask_handler / _subagent_runner / _set_session
 //
@@ -42,6 +42,7 @@
 #include <sys/stat.h>
 
 #include <fstream>
+#include <iterator>
 
 #include "core/logger.hpp"
 #include "tool_abi.h"
@@ -89,7 +90,7 @@ bool ToolManager::loadToolLibrary(const ToolDefinition& def) {
     return false;
   }
   dlerror();
-  using ExecuteFn = std::string (*)(const Json::Value&);
+  using ExecuteFn = std::string (*)(const rapidjson::Value&);
   auto func = (ExecuteFn)dlsym(handle, "tool_execute");
   const char* dlsymError = dlerror();
   if (dlsymError) {
@@ -205,28 +206,35 @@ ReloadReport ToolManager::reload(bool force) {
                 "toolmanager");
     return report;
   }
-  Json::Value root;
-  Json::CharReaderBuilder reader;
+  const std::string configText((std::istreambuf_iterator<char>(file)),
+                               std::istreambuf_iterator<char>());
+  rapidjson::Document root;
   std::string errs;
-  if (!Json::parseFromStream(reader, file, &root, &errs)) {
-    Logger::log("Tool config JSON parse error: " + errs, Logger::ERROR,
-                "toolmanager");
+  if (!parseJson(configText, root, &errs) || !root.IsObject()) {
+    Logger::log("Tool config JSON parse error: " +
+                    (errs.empty() ? std::string("root is not an object")
+                                  : errs),
+                Logger::ERROR, "toolmanager");
     return report;  // prior tool set intact
   }
-  if (!root.isMember("tools") || !root["tools"].isArray()) {
+  if (!root.HasMember("tools") || !root["tools"].IsArray()) {
     Logger::log("Invalid tool config: missing 'tools' array", Logger::ERROR,
                 "toolmanager");
     return report;
   }
 
   std::map<std::string, ToolDefinition> newTools;
-  for (const auto& item : root["tools"]) {
+  for (const auto& item : root["tools"].GetArray()) {
+    if (!item.IsObject()) continue;
     ToolDefinition def;
-    def.name = item.get("name", "").asString();
-    def.description = item.get("description", "").asString();
-    def.adminOnly = item.get("admin_only", false).asBool();
-    def.parameters = item["parameters"];
-    def.handler = item.get("handler", "").asString();
+    def.name = getString(item, "name");
+    def.description = getString(item, "description");
+    def.adminOnly = getBool(item, "admin_only");
+    if (item.HasMember("parameters")) {
+      def.parameters.CopyFrom(item["parameters"],
+                              def.parameters.GetAllocator());
+    }
+    def.handler = getString(item, "handler");
     if (def.name.empty() || def.handler.empty()) {
       Logger::log("Skipping tool with missing name/handler", Logger::WARN,
                   "toolmanager");
@@ -261,7 +269,7 @@ ReloadReport ToolManager::reload(bool force) {
 bool ToolManager::reload() { return reload(false).ok; }
 
 std::string ToolManager::executeTool(const std::string& toolName,
-                                     const Json::Value& args) {
+                                     const rapidjson::Value& args) {
   // Permission gate (2026-10-13): consults BEFORE mutex_ — the handler
   // may block for minutes (the operator's y/n ask parks the worker), and
   // no lock may be held across that. Denial: the call never runs, the
@@ -348,16 +356,27 @@ std::string ToolManager::executeTool(const std::string& toolName,
   // Session auto-inject: any tool whose schema declares a `session`
   // property gets the manager's current session when the caller didn't
   // send one (the qt-irc host_ pattern). Caller-provided session wins.
-  Json::Value effectiveArgs = args;
+  // A private copy: the caller's args stay untouched (the Document owns
+  // the tree, so the plugin can read it without aliasing the caller).
+  rapidjson::Document effectiveArgs;
+  effectiveArgs.CopyFrom(args, effectiveArgs.GetAllocator());
   auto defIt = tools_.find(toolName);
-  if (defIt != tools_.end() && !session_.empty()) {
-    const Json::Value& params = defIt->second.parameters;
-    if (params.isObject() && params.isMember("properties") &&
-        params["properties"].isObject() &&
-        params["properties"].isMember("session") &&
-        (!effectiveArgs.isMember("session") ||
-         effectiveArgs["session"].isNull())) {
-      effectiveArgs["session"] = session_;
+  if (defIt != tools_.end() && !session_.empty() &&
+      effectiveArgs.IsObject()) {
+    const rapidjson::Value& params = defIt->second.parameters;
+    if (params.IsObject() && params.HasMember("properties") &&
+        params["properties"].IsObject() &&
+        params["properties"].HasMember("session")) {
+      if (!effectiveArgs.HasMember("session")) {
+        effectiveArgs.AddMember(
+            "session", makeString(session_, effectiveArgs.GetAllocator()),
+            effectiveArgs.GetAllocator());
+      } else if (effectiveArgs["session"].IsNull()) {
+        rapidjson::Value& slot = effectiveArgs["session"];
+        slot.SetString(session_.c_str(),
+                       static_cast<rapidjson::SizeType>(session_.size()),
+                       effectiveArgs.GetAllocator());
+      }
     }
   }
 
@@ -377,7 +396,7 @@ std::string ToolManager::executeTool(const std::string& toolName,
   } catch (const std::exception& e) {
     // A plugin throwing must not kill the worker thread — the tool loop
     // continues and the model sees the failure (the live "raised an
-    // exception" bug was an unguarded jsoncpp cast inside a plugin).
+    // exception" bug was an unguarded JSON cast inside a plugin).
     Logger::log("Tool '" + toolName + "' threw: " + std::string(e.what()),
                 Logger::ERROR, "toolmanager");
     return "Error: tool '" + toolName + "' raised an exception: " +
@@ -389,27 +408,37 @@ std::string ToolManager::executeTool(const std::string& toolName,
   }
 }
 
-Json::Value ToolManager::getToolsJson(bool /*isAdmin*/) const {
+rapidjson::Document ToolManager::getToolsJson(bool /*isAdmin*/) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  Json::Value toolsArray(Json::arrayValue);
+  rapidjson::Document out;
+  out.SetArray();
+  auto& alloc = out.GetAllocator();
+  auto appendTool = [&](const std::string& name, const std::string& desc,
+                        const rapidjson::Value& parameters) {
+    rapidjson::Value tool(rapidjson::kObjectType);
+    tool.AddMember("type", makeString("function", alloc), alloc);
+    rapidjson::Value fn(rapidjson::kObjectType);
+    fn.AddMember("name", makeString(name, alloc), alloc);
+    fn.AddMember("description", makeString(desc, alloc), alloc);
+    if (parameters.IsObject()) {
+      rapidjson::Value params;
+      params.CopyFrom(parameters, alloc);
+      fn.AddMember("parameters", params, alloc);
+    } else {
+      fn.AddMember("parameters", rapidjson::Value(rapidjson::kObjectType),
+                   alloc);
+    }
+    tool.AddMember("function", fn, alloc);
+    out.PushBack(tool, alloc);
+  };
   for (const auto& pair : tools_) {
     const auto& def = pair.second;
-    Json::Value tool;
-    tool["type"] = "function";
-    tool["function"]["name"] = def.name;
-    tool["function"]["description"] = def.description;
-    tool["function"]["parameters"] = def.parameters;
-    toolsArray.append(tool);
+    appendTool(def.name, def.description, def.parameters);
   }
   for (const auto& pair : virtuals_) {
-    Json::Value tool;
-    tool["type"] = "function";
-    tool["function"]["name"] = pair.first;
-    tool["function"]["description"] = pair.second.description;
-    tool["function"]["parameters"] = pair.second.parameters;
-    toolsArray.append(tool);
+    appendTool(pair.first, pair.second.description, pair.second.parameters);
   }
-  return toolsArray;
+  return out;
 }
 
 bool ToolManager::isAdminOnly(const std::string& toolName) const {
@@ -429,10 +458,10 @@ bool ToolManager::isToolLoaded(const std::string& name) const {
 
 bool ToolManager::registerVirtualTool(
     const std::string& name, const std::string& description,
-    const Json::Value& parameters,
-    std::function<std::string(const Json::Value&)> dispatcher) {
+    const rapidjson::Value& parameters,
+    std::function<std::string(const rapidjson::Value&)> dispatcher) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (name.empty() || !parameters.isObject() || !dispatcher) {
+  if (name.empty() || !parameters.IsObject() || !dispatcher) {
     Logger::log("registerVirtualTool rejected (empty name/schema/null "
                 "dispatcher): '" + name + "'",
                 Logger::WARN, "toolmanager");
@@ -447,7 +476,8 @@ bool ToolManager::registerVirtualTool(
   }
   VirtualTool v;
   v.description = description;
-  v.parameters = parameters;
+  // HOST-OWNED deep copy: the caller's document is gone when this returns.
+  v.parameters.CopyFrom(parameters, v.parameters.GetAllocator());
   v.dispatcher = std::move(dispatcher);
   virtuals_[name] = std::move(v);
   return true;

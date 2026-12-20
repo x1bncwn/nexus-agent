@@ -27,7 +27,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -41,22 +41,23 @@ namespace {
 using namespace nexus;  // schema helpers + policy types
 class GrepTool {
 public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("pattern") || !args["pattern"].isString())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("pattern") ||
+        !args["pattern"].IsString())
       return "Error: `pattern` required";
     std::regex re;
     try {
-      re.assign(args["pattern"].asString());
+      re.assign(getString(args, "pattern"));
     } catch (const std::regex_error& e) {
       return std::string("Error: bad regex: ") + e.what();
     }
-    fs::path root = args.isMember("root") && args["root"].isString()
-                        ? fs::path(args["root"].asString())
+    fs::path root = args.HasMember("root") && args["root"].IsString()
+                        ? fs::path(getString(args, "root"))
                         : fs::path(".");
     std::optional<std::regex> fileFilter;
-    if (args.isMember("glob") && args["glob"].isString()) {
+    if (args.HasMember("glob") && args["glob"].IsString()) {
       // Reuse glob translation via GlobTool's approach on basenames only.
-      std::string g = args["glob"].asString();
+      std::string g = getString(args, "glob");
       std::string rx = "^";
       for (char ch : g) {
         if (ch == '*') rx += "[^/]*";
@@ -115,12 +116,12 @@ public:
         }
       }
     }
-    return matches ? out : "No matches for pattern: " + args["pattern"].asString();
+    return matches ? out : "No matches for pattern: " + getString(args, "pattern");
   }
 };
 
 }  // namespace
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return GrepTool().execute(args);
 }

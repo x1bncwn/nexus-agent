@@ -27,7 +27,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -41,12 +41,13 @@ namespace {
 using namespace nexus;  // schema helpers + policy types
 class GlobTool {
 public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("pattern") || !args["pattern"].isString())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("pattern") ||
+        !args["pattern"].IsString())
       return "Error: `pattern` required";
-    const std::string pattern = args["pattern"].asString();
-    fs::path root = args.isMember("root") && args["root"].isString()
-                        ? fs::path(args["root"].asString())
+    const std::string pattern = getString(args, "pattern");
+    fs::path root = args.HasMember("root") && args["root"].IsString()
+                        ? fs::path(getString(args, "root"))
                         : fs::path(".");
     auto files = walkFiles(root);
 
@@ -88,6 +89,6 @@ public:
 
 }  // namespace
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return GlobTool().execute(args);
 }

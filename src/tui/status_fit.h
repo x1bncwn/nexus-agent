@@ -17,14 +17,15 @@ namespace tui {
 
 /// The bar's ONE key hint — the full form.
 ///
-/// The LEADING space keeps the text off the "│" separator; the TRAILING
-/// space is GONE (the operator's 2026-11-21 ruling: the binding sits as
-/// far right as it can go — flush against the bar's right edge — without
-/// being obstructed; the pad left a dead cell at the edge).
-inline const char* statusHintFull() { return " ctrl+p commands"; }
+/// The LEADING space keeps the text off the "│" separator; exactly ONE
+/// TRAILING space keeps the binding one cell off the bar's right edge
+/// (the operator's 2026-12-02 ruling: both hint forms share the same
+/// right inset).
+inline const char* statusHintFull() { return " ctrl+p commands "; }
 
-/// The bar's ONE key hint — the compact form (the narrow-bar ladder).
-inline const char* statusHintCompact() { return " ctrl+p"; }
+/// The bar's ONE key hint — the compact form (the narrow-bar ladder),
+/// with the same one-cell right inset as the full form.
+inline const char* statusHintCompact() { return " ctrl+p "; }
 
 /// The hint ladder: the full binding, the bindings-only form, then none.
 struct StatusFit {

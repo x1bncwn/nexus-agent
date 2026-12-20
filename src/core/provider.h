@@ -5,6 +5,13 @@
 
 namespace nexus {
 
+/// The BUILT-IN User-Agent for outgoing chat requests. The client must
+/// identify ITSELF — libcurl's default ("curl/<version>") is an anonymous
+/// client, and an operator asked for an identifiable agent name (2026-12-08).
+/// Overridable per provider (`user_agent`) and rotation-wide
+/// (`inference.user_agent`).
+inline constexpr const char* kDefaultUserAgent = "nexus-agent/0.1 (+coding agent)";
+
 // One OpenAI-compatible LLM inference endpoint + its key + the
 // provider-specific knobs that affect how the request body is shaped.
 //
@@ -26,6 +33,12 @@ namespace nexus {
 // inherits sensible behavior. Unset fields in a provider block fall back
 // to the top-level LlamaConfig defaults (handled by collectProviders in
 // bot_supervisor.cpp).
+/// Who WRITES the tool call on the wire (the shape is identical either way —
+/// see assistant_reply.h). `native`: the server structures message.tool_calls.
+/// `schema`: the model writes the same message as JSON text, framed by
+/// response_format.
+enum class ToolCallMode { native, schema };
+
 struct Provider {
   std::string name;            // optional, for display/log only
   std::string role;            // purpose tag: "assistant" (default/any), "subagent", etc.
@@ -41,8 +54,8 @@ struct Provider {
   std::string catalogProvider;
 
   // Knobs are double (NOT float): these values are serialized verbatim into
-  // the request body by jsoncpp. A 32-bit float can't represent e.g. 0.95,
-  // and the float→double widening makes jsoncpp emit "0.949999988079071" —
+  // the request body. A 32-bit float can't represent e.g. 0.95, and the
+  // float→double widening made the writer emit "0.949999988079071" —
   // which at least one upstream (OpenRouter's Stealth provider, diagnosed
   // 2026-08-22) rejects with HTTP 400 "Provider returned error". Doubles
   // round-trip decimal config values cleanly.
@@ -89,17 +102,28 @@ struct Provider {
   // hand-constructed Providers (rebuildKeyPool's legacy path, tests).
   bool sendStream = true;
 
-  // Native OpenAI function-calling. false (default) = manual envelope mode —
-  // the model emits tool calls INSIDE the strict response_format envelope and
-  // `tools`/`tool_choice` are never shipped. true = ship the native `tools`
-  // array + `tool_choice` alongside the envelope; the model may then answer
-  // with native message.tool_calls (handled by llama_client's fallback
-  // branch and by the SSE adapter's tool_call_delta events).
-  bool sendNativeTools = false;
+  /// Tool-call CARRIER selector (2026-12-04: a capability knob, NOT a shape
+  /// switch). native = the server writes the call; schema = the model writes
+  /// the SAME native assistant message inside `response_format`. Both modes
+  /// ship the tools catalog, parse into the same AssistantReply, and append
+  /// the same native history with role:"tool" results. The only wire
+  /// difference is the response_format field. Default native (the industry
+  /// shape); per-provider override of the rotation-wide inference default.
+  ToolCallMode toolCallMode = ToolCallMode::native;
+
+  /// Ship the `tools` catalog AND `tool_choice` in BOTH modes (default true).
+  /// Escape hatch for a provider that 400s on the field — the model then
+  /// still answers in the same shape, it just never saw the catalog.
+  bool sendTools = true;
 
   // SSE adapter name (see sse_adapter.h). "openai" (default), "nim"
   // (forwards to openai today — drift isolation), "anthropic" (stub).
   std::string sseAdapter = "openai";
+
+  /// The User-Agent this endpoint's requests carry. Empty = the built-in
+  /// default (kDefaultUserAgent) — never libcurl's anonymous
+  /// "curl/<version>". Inherited from the rotation-wide `user_agent` knob.
+  std::string userAgent;
 
   // DANGER ZONE: skip TLS certificate verification for this provider
   // (`insecure_skip_tls_verify: true` in config). Default false = curl's

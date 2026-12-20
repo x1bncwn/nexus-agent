@@ -27,7 +27,9 @@ struct McpServerConfig {
 /// concurrent child streams (waves above it); maxDepth is the delegation
 /// depth cap (replaces the hardcoded default-1).
 struct SubagentConfig {
-  int maxParallel = 3;
+  /// The concurrent children bound (the operator's 2026-12-13 ruling:
+  /// eight — the waves above it queue the rest).
+  int maxParallel = 8;
   int maxDepth = 1;
 };
 

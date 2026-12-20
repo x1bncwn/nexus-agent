@@ -185,17 +185,18 @@ bool MemoryCapture::pass() {
   int written = 0;
   int refused = 0;
   for (const auto& rec : records) {
-    Json::Value payload;
-    payload["source"] = "distill";
-    payload["coversSeq"] = Json::Int64(growth.lastSeq);
-    Json::StreamWriterBuilder wb;
-    wb["indentation"] = "";
+    rapidjson::Document payload;
+    payload.SetObject();
+    payload.AddMember("source", makeString("distill", payload.GetAllocator()),
+                      payload.GetAllocator());
+    payload.AddMember("coversSeq", makeInt64(growth.lastSeq),
+                      payload.GetAllocator());
     // THE COUNT IS THE TRUTH ✓ (2026-11-18 ✓ — the live defect ✓): the
     // store returns an EMPTY id when the write did NOT land ✓ — so a
     // refused write is not counted ✓ (the live run logged "distilled 6
     // record(s)" ✓ for ZERO rows ✓ because the count was unconditional ✓).
     const std::string id = ctx_->rememberRecord(
-        "main", rec.fact, "distill", Json::writeString(wb, payload),
+        "main", rec.fact, "distill", serializeJson(payload),
         rec.confidence, rec.status);
     if (id.empty()) {
       ++refused;
@@ -219,12 +220,11 @@ bool MemoryCapture::pass() {
 
 void MemoryCapture::appendWatermark(const std::string& sessionId,
                                     long long coversSeq, int records) {
-  Json::Value payload;
-  payload["coversSeq"] = Json::Int64(coversSeq);
-  payload["records"] = records;
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "";
-  ctx_->appendEvent(sessionId, kDistillEventType, Json::writeString(wb, payload));
+  rapidjson::Document payload;
+  payload.SetObject();
+  payload.AddMember("coversSeq", makeInt64(coversSeq), payload.GetAllocator());
+  payload.AddMember("records", makeInt(records), payload.GetAllocator());
+  ctx_->appendEvent(sessionId, kDistillEventType, serializeJson(payload));
   std::lock_guard<std::mutex> lk(sessionMutex_);
   lastWatermark_ = coversSeq;
   haveWatermark_ = true;

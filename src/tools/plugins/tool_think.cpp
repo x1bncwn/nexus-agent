@@ -26,7 +26,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -40,10 +40,9 @@ namespace {
 using namespace nexus;  // schema helpers + policy types
 class ThinkTool {
  public:
-  std::string execute(const Json::Value& args) {
+  std::string execute(const rapidjson::Value& args) {
     const std::string t =
-        args.isMember("thought") && args["thought"].isString()
-            ? args["thought"].asString() : "";
+        getString(args, "thought");
     if (t.empty()) return "Error: empty thought";
     Logger::log("[think] len=" + std::to_string(t.size()), Logger::DEBUG,
                 "tools");
@@ -53,6 +52,6 @@ class ThinkTool {
 
 }  // namespace
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return ThinkTool().execute(args);
 }

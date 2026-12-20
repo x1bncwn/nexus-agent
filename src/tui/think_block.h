@@ -136,6 +136,28 @@ inline StyledText buildThinkBlockText(const std::string& title, float sec,
   return st;
 }
 
+/// The separator BETWEEN two rendered reasoning blocks: ONE newline span
+/// (the blank line the model's paragraphs are separated by).
+///
+/// WHY IT IS NEEDED (the 2026-12-13 live audit — see
+/// `plans/reference-notes/reasoning-block-separator.md`): the live body
+/// renders each closed markdown block SEPARATELY (the amortization cache
+/// renders a closed block exactly once) and concatenates the results. The
+/// blank line that separated two blocks in the source text is the EARLIER
+/// block's TRAILING newline — and `nexus::renderMarkdown` emits a trailing
+/// newline for a block that ends with "\n\n". A trailing newline is a line
+/// TERMINATOR, not a separator: the paragraph layout drops it, so the live
+/// body lost every blank line and read as one blob, while the settled body
+/// (one `renderMarkdown` pass over the whole text) kept them.
+///
+/// The separator belongs at the JOIN: the first block carries none, every
+/// block after it carries one.
+inline StyledText thinkBlockSeparator() {
+  StyledText st;
+  st.add("\n");
+  return st;
+}
+
 }  // namespace nexus
 
 #endif  // NEXUS_TUI_THINK_BLOCK_H

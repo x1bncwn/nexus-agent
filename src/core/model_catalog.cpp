@@ -6,17 +6,21 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <condition_variable>
+#include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <unordered_map>
 #include <vector>
 
-#include <json/json.h>
 #include <curl/curl.h>
 
+#include "core/json_util.h"
 #include "logger.hpp"
 
 namespace nexus {
@@ -32,7 +36,17 @@ std::mutex gMu;
 ProviderWindows gProviders;
 long long gFetchedAt = 0;  // epoch seconds; 0 when nothing loaded
 std::string gCachePath;    // last catalogLoad() path (refresh's default)
+std::string gEtag;         // the last response ETag (If-None-Match on the next refresh)
 std::atomic<bool> gMissRefreshDone{false};  // one on-miss fetch per process
+
+// THE SINGLE-FLIGHT REFRESH (2026-12-11): one fetch at a time. A caller
+// that arrives while a refresh is running WAITS for it (bounded by the
+// fetch timeout) instead of starting a second ~700 KB download; the waiter
+// then reads the catalog the running refresh wrote.
+std::mutex gRefreshMu;
+std::condition_variable gRefreshCv;
+bool gRefreshRunning = false;
+bool gRefreshLastOk = false;
 
 constexpr long long kStaleAfterSec = 7 * 24 * 3600;  // weekly
 constexpr const char* kModelsDevUrl = "https://models.dev/api.json";
@@ -53,32 +67,89 @@ std::string providerLabel(const std::string& provider) {
 }
 
 void writeCache(const std::string& path, const ProviderWindows& providers,
-                long long fetchedAt) {
-  Json::Value root;
-  root["version"] = kCacheVersion;
-  root["fetched_at"] = (Json::Int64)fetchedAt;
-  Json::Value ps(Json::objectValue);
+                long long fetchedAt, const std::string& etag) {
+  rapidjson::Document root;
+  root.SetObject();
+  auto& alloc = root.GetAllocator();
+  root.AddMember("version", makeInt(kCacheVersion), alloc);
+  root.AddMember("fetched_at", makeInt64(fetchedAt), alloc);
+  if (!etag.empty())
+    root.AddMember("etag", makeString(etag, alloc), alloc);
+  rapidjson::Value ps(rapidjson::kObjectType);
   for (const auto& p : providers) {
-    Json::Value models(Json::objectValue);
+    rapidjson::Value models(rapidjson::kObjectType);
     for (const auto& m : p.second) {
-      Json::Value entry;
-      entry["context"] = (Json::Int64)m.second;
-      models[m.first] = std::move(entry);
+      rapidjson::Value entry(rapidjson::kObjectType);
+      entry.AddMember("context", makeInt64(m.second), alloc);
+      models.AddMember(makeString(m.first, alloc), entry, alloc);
     }
-    Json::Value pv;
-    pv["models"] = std::move(models);
-    ps[p.first] = std::move(pv);
+    rapidjson::Value pv(rapidjson::kObjectType);
+    pv.AddMember("models", models, alloc);
+    ps.AddMember(makeString(p.first, alloc), pv, alloc);
   }
-  root["providers"] = std::move(ps);
-  Json::StreamWriterBuilder wb;
-  std::ofstream f(path, std::ios::trunc);
-  if (f) f << Json::writeString(wb, root);
+  root.AddMember("providers", ps, alloc);
+  // ATOMIC WRITE (2026-12-11): the cache is written from a BACKGROUND thread
+  // now (the startup refresh left the boot path), and a process killed
+  // mid-write must not leave a truncated cache behind — a truncated file
+  // parses as "no catalog" and every lookup misses until the next refresh.
+  // Write to a sibling temp file, then rename() over the target (rename is
+  // atomic within a filesystem).
+  const std::string tmp = path + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::trunc);
+    if (!f) return;
+    f << serializeJson(root);
+    f.flush();
+    if (!f) {
+      f.close();
+      std::remove(tmp.c_str());
+      return;
+    }
+  }
+  if (std::rename(tmp.c_str(), path.c_str()) != 0) std::remove(tmp.c_str());
 }
 
 size_t curlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
   auto* buf = static_cast<std::string*>(userdata);
   buf->append(ptr, size * nmemb);
   return size * nmemb;
+}
+
+/// Collect the RESPONSE headers (curl has no CURLINFO_ETAG — the ETag is a
+/// header, so it is read from the header block).
+size_t curlHeader(char* ptr, size_t size, size_t nmemb, void* userdata) {
+  auto* buf = static_cast<std::string*>(userdata);
+  buf->append(ptr, size * nmemb);
+  return size * nmemb;
+}
+
+/// The value of `name` in an HTTP header block (case-insensitive), or "".
+/// The LAST occurrence wins: with redirects the block holds one header set
+/// per hop, and the final response's ETag is the current one.
+///
+/// The VALUE is taken from the ORIGINAL block — only the NAME is matched
+/// case-insensitively. An ETag is an opaque tag: lower-casing its hex would
+/// change the tag and the next conditional request would never match.
+std::string headerValue(const std::string& headers, const std::string& name) {
+  std::string lowerHeaders = headers;
+  std::string lowerName = name;
+  for (auto& c : lowerHeaders) c = (char)std::tolower((unsigned char)c);
+  for (auto& c : lowerName) c = (char)std::tolower((unsigned char)c);
+  const std::string want = lowerName + ":";
+  size_t pos = 0;
+  std::string found;
+  while ((pos = lowerHeaders.find(want, pos)) != std::string::npos) {
+    if (pos == 0 || lowerHeaders[pos - 1] == '\n') {
+      size_t v = pos + want.size();
+      while (v < headers.size() && (headers[v] == ' ' || headers[v] == '\t'))
+        ++v;
+      size_t e = headers.find("\r\n", v);
+      if (e == std::string::npos) e = headers.size();
+      found = headers.substr(v, e - v);
+    }
+    pos += want.size();
+  }
+  return found;
 }
 
 /// Best sparse-key tail match inside ONE provider bucket: longest tail wins.
@@ -108,10 +179,11 @@ void catalogLoad(const std::string& cachePath) {
   gCachePath = cachePath;
   std::ifstream f(cachePath);
   if (!f.is_open()) return;
-  Json::Value root;
+  const std::string text((std::istreambuf_iterator<char>(f)),
+                         std::istreambuf_iterator<char>());
+  rapidjson::Document root;
   std::string errs;
-  Json::CharReaderBuilder rb;
-  if (!Json::parseFromStream(rb, f, &root, &errs)) {
+  if (!parseJson(text, root, &errs)) {
     Logger::log("model catalog cache unparseable: " + errs, Logger::WARN,
                 "catalog");
     return;
@@ -119,37 +191,44 @@ void catalogLoad(const std::string& cachePath) {
   ProviderWindows loaded;
   int n = 0;
   bool legacy = false;
-  const int version = root.get("version", 0).asInt();
-  const bool v2 = version >= kCacheVersion && root.isMember("providers") &&
-                  root["providers"].isObject();
+  const int version = getInt(root, "version");
+  const bool v2 = version >= kCacheVersion && root.IsObject() &&
+                  root.HasMember("providers") && root["providers"].IsObject();
   if (v2) {
-    for (const auto& pid : root["providers"].getMemberNames()) {
-      const Json::Value& provider = root["providers"][pid];
-      if (!provider.isObject() || !provider.isMember("models") ||
-          !provider["models"].isObject())
+    const rapidjson::Value& providers = root["providers"];
+    for (auto pit = providers.MemberBegin(); pit != providers.MemberEnd();
+         ++pit) {
+      const std::string pid(pit->name.GetString(), pit->name.GetStringLength());
+      const rapidjson::Value& provider = pit->value;
+      if (!provider.IsObject() || !provider.HasMember("models") ||
+          !provider["models"].IsObject())
         continue;
       auto& bucket = loaded[downcase(pid)];
-      const Json::Value& models = provider["models"];
-      for (const auto& id : models.getMemberNames()) {
-        const Json::Value& m = models[id];
-        const long long ctx =
-            m.isObject() ? m.get("context", (Json::Int64)0).asInt64() : 0;
+      const rapidjson::Value& models = provider["models"];
+      for (auto mit = models.MemberBegin(); mit != models.MemberEnd(); ++mit) {
+        const std::string id(mit->name.GetString(),
+                             mit->name.GetStringLength());
+        const rapidjson::Value& m = mit->value;
+        const long long ctx = m.IsObject() ? getInt64(m, "context") : 0;
         if (ctx > 0) {
           bucket[downcase(id)] = ctx;
           ++n;
         }
       }
     }
-  } else if (root.isMember("models") && root["models"].isObject()) {
+  } else if (root.IsObject() && root.HasMember("models") &&
+             root["models"].IsObject()) {
     // v1 cache: a flat model → context map with no provider identity. Keep
     // it usable globally, but mark it stale BY FORMAT so the next resolution
     // refreshes it into the provider-aware v2 shape — until then a provider's
     // window cannot be trusted over another provider's same-named model.
     legacy = true;
     auto& legacyBucket = loaded[""];
-    const Json::Value& models = root["models"];
-    for (const auto& id : models.getMemberNames()) {
-      const long long ctx = models[id].asInt64();
+    const rapidjson::Value& models = root["models"];
+    for (auto mit = models.MemberBegin(); mit != models.MemberEnd(); ++mit) {
+      const std::string id(mit->name.GetString(),
+                           mit->name.GetStringLength());
+      const long long ctx = mit->value.IsInt64() ? mit->value.GetInt64() : 0;
       if (ctx > 0) {
         legacyBucket[downcase(id)] = ctx;
         ++n;
@@ -157,7 +236,11 @@ void catalogLoad(const std::string& cachePath) {
     }
   }
   gProviders = std::move(loaded);
-  gFetchedAt = legacy ? 0 : root.get("fetched_at", (Json::Int64)0).asInt64();
+  gFetchedAt = legacy ? 0 : getInt64(root, "fetched_at");
+  // The etag rides in the cache file: the next refresh sends it back as
+  // If-None-Match, so an unchanged catalog costs a 304 instead of the whole
+  // ~700 KB payload.
+  gEtag = legacy ? std::string() : getString(root, "etag");
   Logger::log("model catalog cache loaded: " + std::to_string(n) +
                   " entries across " +
                   std::to_string(gProviders.size()) + " provider(s) (fetched " +
@@ -165,17 +248,12 @@ void catalogLoad(const std::string& cachePath) {
               Logger::INFO, "catalog");
 }
 
-bool catalogRefresh(const std::string& cachePathIn, std::string* errOut,
-                    const std::string& urlOverride) {
-  std::string cachePath = cachePathIn;
-  {
-    std::lock_guard<std::mutex> lk(gMu);
-    if (cachePath.empty()) cachePath = gCachePath;
-  }
-  if (cachePath.empty()) {
-    if (errOut) *errOut = "catalogRefresh before catalogLoad (no cache path)";
-    return false;
-  }
+namespace {
+
+/// The fetch itself: download, decode, parse, write. No single-flight
+/// logic — catalogRefresh() owns that (it wraps this function).
+bool refreshIntoCatalog(const std::string& cachePath, std::string* errOut,
+                        const std::string& urlOverride) {
   const std::string url = urlOverride.empty() ? kModelsDevUrl : urlOverride;
   std::string body;
   CURL* curl = curl_easy_init();
@@ -183,9 +261,33 @@ bool catalogRefresh(const std::string& cachePathIn, std::string* errOut,
     if (errOut) *errOut = "curl init failed";
     return false;
   }
+  // THE WIRE CONTRACT (2026-12-11): the models.dev payload grew to ~6.9 MB.
+  // Uncompressed it cannot cross a slow link inside the timeout, so the
+  // refresh failed EVERY time (and burned the whole timeout on every boot).
+  // Two headers fix that:
+  //   Accept-Encoding: gzip — ~700 KB on the wire (curl decodes it).
+  //   If-None-Match: <etag> — an unchanged catalog answers 304 and costs a
+  //   few hundred bytes. opencode's catalog service does exactly this
+  //   (packages/core/src/models-dev.ts: fetchPath sets the ETag and treats
+  //   304 as "no change").
+  curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip");
+  std::string etag;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    etag = gEtag;
+  }
+  curl_slist* reqHeaders = nullptr;
+  if (!etag.empty()) {
+    reqHeaders = curl_slist_append(
+        reqHeaders, ("If-None-Match: " + etag).c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, reqHeaders);
+  }
   curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWrite);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+  std::string responseHeaders;
+  curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curlHeader);
+  curl_easy_setopt(curl, CURLOPT_HEADERDATA, &responseHeaders);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -195,18 +297,47 @@ bool catalogRefresh(const std::string& cachePathIn, std::string* errOut,
   CURLcode rc = curl_easy_perform(curl);
   long code = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+  const std::string newEtag = headerValue(responseHeaders, "ETag");
+  if (reqHeaders) curl_slist_free_all(reqHeaders);
   curl_easy_cleanup(curl);
   if (rc != CURLE_OK) {
     if (errOut) *errOut = std::string("fetch failed: ") + curl_easy_strerror(rc);
     return false;
   }
-  if (!urlOverride.empty() || code == 200) { /* ok */ }
-  Json::Value root;
+  // 304: the catalog is UNCHANGED — keep what we have, bump the age, and
+  // rewrite the cache (new fetched_at + the etag) so the weekly refresh
+  // does not fire again immediately. This is a SUCCESS, not a parse error.
+  if (code == 304) {
+    const long long now =
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    ProviderWindows keep;
+    {
+      std::lock_guard<std::mutex> lk(gMu);
+      keep = gProviders;
+      if (!newEtag.empty()) gEtag = newEtag;
+    }
+    writeCache(cachePath, keep, now, gEtag);
+    {
+      std::lock_guard<std::mutex> lk(gMu);
+      gFetchedAt = now;
+    }
+    Logger::log("model catalog unchanged (HTTP 304) → " + cachePath,
+                Logger::INFO, "catalog");
+    return true;
+  }
+  // A file:// fixture (the test seam) answers with code 0; every HTTP
+  // status other than 200 is an honest failure.
+  const bool fileFixture = !urlOverride.empty() && code == 0;
+  if (code != 200 && !fileFixture) {
+    if (errOut) *errOut = "models.dev HTTP " + std::to_string(code);
+    return false;
+  }
+  rapidjson::Document root;
   {
-    Json::CharReaderBuilder rb;
     std::string errs;
-    std::istringstream is(body);
-    if (!Json::parseFromStream(rb, is, &root, &errs)) {
+    if (!parseJson(body, root, &errs)) {
       if (errOut) *errOut = "models.dev JSON parse failed: " + errs;
       return false;
     }
@@ -215,19 +346,22 @@ bool catalogRefresh(const std::string& cachePathIn, std::string* errOut,
   int n = 0;
   // models.dev layout: provider root objects, each with a "models" object of
   // {id: {"limit": {"context": N, ...}, ...}}.
-  for (const auto& providerKey : root.getMemberNames()) {
-    const Json::Value& provider = root[providerKey];
-    if (!provider.isObject() || !provider.isMember("models")) continue;
-    const Json::Value& models = provider["models"];
-    if (!models.isObject()) continue;
+  for (auto pit = root.MemberBegin(); pit != root.MemberEnd(); ++pit) {
+    const std::string providerKey(pit->name.GetString(),
+                                  pit->name.GetStringLength());
+    const rapidjson::Value& provider = pit->value;
+    if (!provider.IsObject() || !provider.HasMember("models")) continue;
+    const rapidjson::Value& models = provider["models"];
+    if (!models.IsObject()) continue;
     auto& bucket = fresh[downcase(providerKey)];
-    for (const auto& id : models.getMemberNames()) {
-      const Json::Value& m = models[id];
-      if (!m.isObject()) continue;
-      const Json::Value& limit = m["limit"];
+    for (auto mit = models.MemberBegin(); mit != models.MemberEnd(); ++mit) {
+      const std::string id(mit->name.GetString(),
+                           mit->name.GetStringLength());
+      const rapidjson::Value& m = mit->value;
+      if (!m.IsObject()) continue;
       long long ctx = 0;
-      if (limit.isObject() && limit.isMember("context"))
-        ctx = limit["context"].asInt64();
+      if (m.HasMember("limit") && m["limit"].IsObject())
+        ctx = getInt64(m["limit"], "context");
       if (ctx > 0) {
         bucket[downcase(id)] = ctx;
         ++n;
@@ -242,18 +376,79 @@ bool catalogRefresh(const std::string& cachePathIn, std::string* errOut,
       std::chrono::duration_cast<std::chrono::seconds>(
           std::chrono::system_clock::now().time_since_epoch())
           .count();
-  writeCache(cachePath, fresh, now);
+  writeCache(cachePath, fresh, now, newEtag);
   const size_t providerCount = fresh.size();
   {
     std::lock_guard<std::mutex> lk(gMu);
     gProviders = std::move(fresh);
     gFetchedAt = now;
+    gEtag = newEtag;
   }
   Logger::log("model catalog refreshed: " + std::to_string(n) +
                   " entries across " + std::to_string((long long)providerCount) +
                   " provider(s) → " + cachePath,
               Logger::INFO, "catalog");
   return true;
+}
+
+}  // namespace
+
+bool catalogRefresh(const std::string& cachePathIn, std::string* errOut,
+                    const std::string& urlOverride) {
+  std::string cachePath = cachePathIn;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    if (cachePath.empty()) cachePath = gCachePath;
+  }
+  if (cachePath.empty()) {
+    if (errOut) *errOut = "catalogRefresh before catalogLoad (no cache path)";
+    return false;
+  }
+  // SINGLE-FLIGHT: one fetch at a time. A caller that arrives while a
+  // refresh is running WAITS for it (bounded by the fetch timeout) rather
+  // than starting a second ~700 KB download; the waiter then reads the
+  // catalog the running refresh wrote.
+  {
+    std::unique_lock<std::mutex> lk(gRefreshMu);
+    if (gRefreshRunning) {
+      gRefreshCv.wait_for(lk, std::chrono::seconds(25),
+                          [] { return !gRefreshRunning; });
+      return gRefreshLastOk;
+    }
+    gRefreshRunning = true;
+  }
+  bool ok = false;
+  {
+    // The guard clears the flag and wakes the waiters on EVERY exit path.
+    struct RefreshGuard {
+      bool* ok;
+      ~RefreshGuard() {
+        {
+          std::lock_guard<std::mutex> lk(gRefreshMu);
+          gRefreshLastOk = *ok;
+          gRefreshRunning = false;
+        }
+        gRefreshCv.notify_all();
+      }
+    } guard{&ok};
+    ok = refreshIntoCatalog(cachePath, errOut, urlOverride);
+  }
+  return ok;
+}
+
+void catalogRefreshAsync(const std::string& cachePath,
+                         const std::string& urlOverride) {
+  // THREAD CONTRACT: detached; the lambda owns everything it touches (the
+  // cache path and the URL are copied by value). The thread writes only the
+  // cache file (atomically, via a temp file + rename) and the mutex-guarded
+  // catalog state. It never touches the actor mailbox, the UI, or the agent
+  // — a process that exits mid-fetch leaves the previous cache file intact.
+  std::thread([cachePath, urlOverride]() {
+    std::string err;
+    if (!catalogRefresh(cachePath, &err, urlOverride))
+      Logger::log("[catalog] background refresh failed: " + err, Logger::WARN,
+                  "catalog");
+  }).detach();
 }
 
 long long catalogContextLength(const std::string& modelId,

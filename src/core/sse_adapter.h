@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 namespace nexus {
 
@@ -39,7 +39,9 @@ struct SseEvent {
   std::string finishReason;  // for done: "stop" | "length" | ... ("" unknown)
   std::string toolId;        // for tool_call_delta (first fragment carries id)
   int toolIndex = 0;         // tool_calls[i]["index"] (0 when absent)
-  Json::Value usage;         // non-null when a chunk carries token accounting
+  // non-null when a chunk carries token accounting. A Document, not a bare
+  // Value: it owns its allocator, so a moved SseEvent keeps it valid.
+  rapidjson::Document usage;
   std::string errorMessage;  // for error
 };
 

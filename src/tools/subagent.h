@@ -45,6 +45,7 @@
 //     are suppressed (the parent sees one final result, not the child's
 //     streaming chatter).
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <vector>
@@ -124,6 +125,54 @@ inline BackgroundLaunch backgroundLaunch(const std::string& description,
   return out;
 }
 
+/// The child's terminal outcome, decoded from the engine's TYPED turn
+/// result (2026-12-04, one transport shape).
+///
+/// The engine hands the child's final reply TYPED: the reply's PROSE plus
+/// an explicit `ok` flag. There is NO envelope to parse and no
+/// error-prefix heuristic — the flag IS the verdict.
+///
+///   - ok  -> `text` is the reply's prose (the model's tool result);
+///   - !ok -> `error` is the engine's failure text ("Error: boom" or the
+///     honest "Error: child produced no output" marker when the failed
+///     turn carried no text at all).
+///
+/// Thread-safety: pure (a copy of the result's strings).
+struct ChildOutcome {
+  bool ok = false;
+  std::string text;   ///< the reply's prose (empty when the turn failed)
+  std::string error;  ///< the failure text (empty when the turn succeeded)
+};
+
+inline ChildOutcome childOutcome(const LlamaClient::TurnResult& result) {
+  ChildOutcome out;
+  out.ok = result.ok;
+  if (result.ok) {
+    out.text = result.reply.content;
+  } else {
+    out.error = result.reply.content.empty()
+                    ? "Error: child produced no output"
+                    : result.reply.content;
+  }
+  return out;
+}
+
+/// Append `text` to a progress tail, keeping only the LAST `cap` bytes.
+///
+/// The tail is the child's MOST RECENT output — the beginning is the
+/// least useful part, and the cap is what keeps the status answer
+/// bounded (the spec's G2).
+inline void appendProgressTail(std::string& tail, const std::string& text,
+                                std::size_t cap) {
+  tail += text;
+  if (tail.size() > cap) tail.erase(0, tail.size() - cap);
+}
+
+/// A status row is TERMINAL once its child finished (one way or another).
+inline bool isTerminalStatusState(const std::string& state) {
+  return state == "settled" || state == "failed" || state == "cancelled";
+}
+
 class SubagentRunner {
  public:
   // Absolute delegation-depth cap (dsh depthLimit; default 1 — children
@@ -184,7 +233,7 @@ class SubagentRunner {
   /// Unset = the child's gated tools run ungated (the pre-2026-10-28
   /// behavior).
   using PermissionFn = std::function<nexus::ToolManager::Permission(
-      const std::string& toolName, const Json::Value& args,
+      const std::string& toolName, const rapidjson::Value& args,
       const std::string& childSession, const std::string& description)>;
   void setPermissionForwarder(PermissionFn fn) {
     permissionForwarder_ = std::move(fn);
@@ -245,8 +294,9 @@ class SubagentRunner {
     /// truth about which path ran ✓).
     std::string origin;
   };
-  /// Per-child outcome. `body` is the child's final envelope text (the
-  /// takeTurnResult contract) or the refusal/error text when !ok.
+  /// Per-child outcome. `body` is the child's final REPLY PROSE (the typed
+  /// takeTurnResult contract — never a JSON envelope) or the refusal/error
+  /// text when !ok.
   /// tokensIn/Out come from the child instance's usage counters.
   /// `order` = the child's request index: runParallel returns results in
   /// REQUEST order (M2), not callId lexicographic order.
@@ -291,6 +341,69 @@ class SubagentRunner {
   void pumpBackground();
   /// Any live or queued background child (the idle-wait shortener).
   bool hasBackground() const;
+
+  // === The STATUS surface (2026-12-08) =====================================
+  // The main agent's window into the children it launched: each child's
+  // state and a bounded tail of what it has streamed so far. The answer
+  // is O(children), NEVER O(history) — the state lives in memory and the
+  // status view never reads the database.
+
+  /// The progress tail's cap (bytes kept per child) — the STATUS answer
+  /// is bounded by construction (the spec's G2).
+  static constexpr std::size_t kStatusProgressCap = 4096;
+  /// The settled ring's cap (recently-settled children kept answerable).
+  static constexpr std::size_t kStatusSettledRingCap = 16;
+
+  /// One child's OBSERVABLE state — the STATUS view, not the transcript.
+  ///
+  /// The state describes THIS child's turn activity, not the task's
+  /// success (the dsh honesty principle): "settled" means the child's
+  /// engine finished, not that the answer was good.
+  struct ChildStatus {
+    std::string childSession;   ///< "<parent>-sub-<seq>"
+    std::string description;    ///< the delegated task's label
+    std::string state;          ///< queued | running | settled | failed | cancelled
+    std::string origin;         ///< "run" | "parallel" | "bg"
+    bool background = false;    ///< true: a detached child
+    long long elapsedMs = 0;    ///< wall time since the child was registered
+    long long tokensIn = 0;     ///< the child's usage counters
+    long long tokensOut = 0;
+    std::string progress;       ///< the child's own streamed text, BOUNDED
+  };
+
+  /// ONE child's registry row (the STATUS view's internal shape). Public
+  /// so the pruning helper can be unit-tested without a runner.
+  struct StatusEntry {
+    std::string childSession;
+    std::string description;
+    std::string origin;       ///< "run" | "parallel" | "bg"
+    bool background = false;
+    /// queued | running | settled | failed | cancelled
+    std::string state = "queued";
+    long long registeredAtMs = 0;  ///< the elapsed-time origin
+    long long tokensIn = 0;
+    long long tokensOut = 0;
+    /// The child's own streamed text, bounded to kStatusProgressCap.
+    std::string progress;
+  };
+
+  /// The status of every child this runner knows about (live + recently
+  /// settled).
+  ///
+  /// `withProgress` controls the PROGRESS COPY: the summary form does
+  /// not need the 4 KiB tails, and copying them for every child made the
+  /// answer's cost O(children x 4 KiB) for nothing. The detail form
+  /// asks for them.
+  ///
+  /// The DEFAULT is `true` ✓ — the direct API keeps its original shape
+  /// (the snapshot carries the tails ✓); the SUMMARY path opts OUT
+  /// explicitly ✓ (the plugin passes `withProgress=false` ✓).
+  ///
+  /// THREADING: worker-thread-only, like every other runner method — the
+  /// caller is the tool loop on the worker. The status read happens INSIDE
+  /// the parent's tool call, so it is the SAME thread as the registry
+  /// mutations — no lock is needed or wanted.
+  std::vector<ChildStatus> statusSnapshot(bool withProgress = true) const;
   /// Kill every background child (App shutdown / the operator's
   /// interrupt): live children finalize as cancelled at the next pump.
   void cancelAllBackground(const std::string& reason);
@@ -308,6 +421,11 @@ class SubagentRunner {
   /// Bounds (config subagent.max_parallel / max_depth via Agent).
   void setMaxParallel(int n) { maxParallel_ = n > 0 ? n : 1; }
   void setMaxDepth(int d) { maxDepth_ = d; }
+
+  /// The live concurrency bound (the runner's fallback when no config
+  /// value arrives). Test-visible: the default is the operator's 2026-12-13
+  /// ruling (eight concurrent children).
+  int maxParallel() const { return maxParallel_; }
 
   /// Run N children concurrently on the CALLER'S thread (the worker, inside
   /// the parent's subagent tool round): waves of maxParallel_, one union
@@ -346,8 +464,13 @@ class SubagentRunner {
   /// session, depth KV, and the SEED handoff ✓ (the snapshot ✓ — not the
   /// raw history copy ✓). Empty string + `error` set on failure; `seeded`
   /// reports the consumed record count for logging ✓.
+  ///
+  /// `description` rides in because THIS is the ONE place a child session
+  /// id is minted — so it is also the ONE registration hook for the
+  /// status registry ✓ (every dispatch path lands there ✓).
   std::string prepChildSession(int childDepth, long long& seeded,
                                const std::string& tag, const std::string& task,
+                               const std::string& description,
                                std::string& error);
   int parentDepth() const;         // KV subagent.depth; 0 when absent
   std::string nextChildSession(std::string& error);
@@ -383,12 +506,108 @@ class SubagentRunner {
   };
   std::vector<BackgroundChild> background_;
   std::string backgroundCancelReason_;  ///< non-empty = kill at next pump
-  int maxParallel_ = 3;   // config subagent.max_parallel
+
+  /// THE UNIFIED STATUS REGISTRY (2026-12-08) — one row per child the
+  /// runner has minted, on EVERY dispatch path (sequential, parallel
+  /// wave, background). It is the STATUS view's source of truth; the
+  /// engine's own `background_` registry is a separate concern (the live
+  /// children the pump drives).
+  ///
+  /// Bounded: the terminal (settled) rows are pruned to the newest
+  /// kStatusSettledRingCap; the live rows mirror the live children.
+  std::vector<StatusEntry> status_;
+
+  /// Register a child in the status registry (the ONE registration hook:
+  /// `prepChildSession` — the single place a child session id is minted).
+  void registerStatus(const std::string& childSession,
+                      const std::string& description, const std::string& origin,
+                      bool background);
+  /// Move a child to a terminal state ("settled" / "failed" /
+  /// "cancelled") and prune the settled ring.
+  void finishStatus(const std::string& childSession, const std::string& state);
+  /// Mark a child as running (its engine is live).
+  void markStatusRunning(const std::string& childSession);
+
+  /// THE PER-CHILD STATUS GUARD (2026-12-10) — RAII insurance against a
+  /// PERMANENTLY non-terminal status row.
+  ///
+  /// The state machine's terminal transitions are explicit calls
+  /// (`finishStatus`) — but a child's drive can UNWIND (an exception from
+  /// the engine, a sink callback, an allocation failure) before reaching
+  /// them. The client is then destroyed with the stack, while the status
+  /// row stays "queued"/"running" FOREVER — and the model would see a
+  /// child as still alive after its engine is gone.
+  ///
+  /// The guard closes that hole: it marks the row "failed" during stack
+  /// unwinding unless a terminal state was committed explicitly.
+  ///
+  /// LIFETIME: one guard per child drive ✓ — it holds the runner by
+  /// pointer (the runner outlives every child ✓) and the child session id
+  /// by value ✓. THREADING: worker-thread-only ✓ — like every other
+  /// runner method ✓.
+  class StatusGuard {
+   public:
+    StatusGuard(SubagentRunner& runner, std::string childSession);
+    ~StatusGuard();
+    StatusGuard(const StatusGuard&) = delete;
+    StatusGuard& operator=(const StatusGuard&) = delete;
+
+    /// Commit the child's terminal state ("settled" / "failed" /
+    /// "cancelled") — the guard stands down ✓.
+    void commit(const std::string& state);
+    /// Stand down WITHOUT a terminal state — the child's lifecycle moved
+    /// elsewhere ✓ (e.g. a background child that was handed to the
+    /// engine's registry ✓, or a pump iteration that left it running ✓).
+    void release();
+
+   private:
+    SubagentRunner* runner_;
+    std::string childSession_;
+    bool committed_ = false;
+  };
+  /// The runner's OWN tap on the child's stream: accumulate the bounded
+  /// progress tail and the usage counters.
+  void accumulateStatus(const ChildEvent& ev);
+  /// The runner's own tap on the child's stream (the status registry's
+  /// progress tail + usage counters).
+  ///
+  /// It rides the child's stream INDEPENDENTLY of the lane ✓ — the lane
+  /// is a UI consumer ✓ (it may be absent ✓ — e.g. a headless runner ✓);
+  /// the status view must never depend on it ✓.
+  std::function<void(const ChildEvent&)> statusTap();
+  int maxParallel_ = 8;   // config subagent.max_parallel (the operator's
+                          // 2026-12-13 ruling: eight concurrent children)
   int maxDepth_ = 1;      // config subagent.max_depth (replaces the
                           // hardcoded cap for parallel; run() keeps the
                           // static constant for its own gate parity)
 };
 
 }  // namespace nexus
+
+/// Prune the status registry's TERMINAL rows to the newest `cap`.
+///
+/// The oldest terminal rows go first (the model asks about recent
+/// children); the LIVE rows are never pruned (they mirror the live
+/// children). Free function so the bound is unit-testable without a
+/// runner.
+inline std::size_t pruneSettledStatus(
+    std::vector<nexus::SubagentRunner::StatusEntry>& rows, std::size_t cap) {
+  std::size_t terminal = 0;
+  for (const auto& e : rows)
+    if (nexus::isTerminalStatusState(e.state)) ++terminal;
+  if (terminal <= cap) return 0;
+  std::size_t drop = terminal - cap;
+  const std::size_t before = rows.size();
+  rows.erase(std::remove_if(rows.begin(), rows.end(),
+                            [&](const nexus::SubagentRunner::StatusEntry& e) {
+                              if (!nexus::isTerminalStatusState(e.state))
+                                return false;
+                              if (drop == 0) return false;
+                              --drop;
+                              return true;
+                            }),
+             rows.end());
+  return before - rows.size();
+}
 
 #endif  // NEXUS_SUBAGENT_H

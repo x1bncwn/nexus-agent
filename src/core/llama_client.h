@@ -11,11 +11,12 @@
 #include <memory>
 #include <vector>
 #include <map>
-#include <json/json.h>
 #include <curl/curl.h>
 #include <poll.h>
 #include "context_manager.h"
 #include "context_compaction.h"
+#include "core/assistant_reply.h"
+#include "core/json_util.h"
 #include "tools/tool_manager.h"
 #include "api_key_rotator.h"
 #include "provider.h"
@@ -36,6 +37,10 @@ struct LlamaConfig {
   std::vector<std::string> apiKeys;   // legacy pool (one URL, multiple keys); superseded by `providers` when non-empty
   std::vector<Provider> providers;    // multi-provider pool; when non-empty, used for 429 rotation across providers
   std::string model;
+  /// Rotation-wide User-Agent for outgoing chat requests. Empty = the
+  /// built-in default (Provider::kDefaultUserAgent). Per-provider
+  /// `user_agent` overrides it.
+  std::string userAgent;
   /// Rotation-wide default for Provider::catalogProvider: the models.dev
   /// provider id this pool serves.
   std::string catalogProvider;
@@ -45,6 +50,14 @@ struct LlamaConfig {
   double topP = 0.7;
   int topK = 20;
   int maxTokens = 8192;
+  /// The tool-call loop's outer bound: the number of tool ROUNDS one turn
+  /// may run before the engine takes the final (tool-free) step — the
+  /// opencode max-steps contract (`MAX_STEPS_PROMPT`, the final answer is a
+  /// text-only summary, never an error row). 0 = UNBOUNDED (the operator
+  /// opts out of the runaway defense deliberately). Default 128: a long
+  /// legitimate task (the live agent's 2026-12-11 turn) must fit, and the
+  /// bound must stay.
+  int maxToolIterations = 128;
   double presencePenalty = 0.0;
   double frequencyPenalty = 0.0;
   double repetitionPenalty = 1.0;
@@ -90,11 +103,15 @@ struct LlamaConfig {
   // overrides). Drives BOTH zombie guards: curl LOW_SPEED_TIME and the
   // appdata (no-visible-delta) clock.
   int stallTimeoutS = 60;
-  // Native OpenAI tool calling (industry standard), rotation-wide default.
-  // true = ship the `tools` array + `tool_choice` and DROP the strict-
-  // envelope response_format: the server structures tool_calls and the
-  // reply is prose. Per-provider blocks override (the send_stream idiom).
-  bool sendNativeTools = false;
+  /// Tool-call carrier, rotation-wide default (per-provider blocks override,
+  /// the send_stream idiom). native = the server structures tool_calls and
+  /// the response_format is omitted; schema = the model writes the SAME
+  /// native assistant message inside response_format. Both ship the tools
+  /// catalog and produce the same typed reply + native history.
+  ToolCallMode toolCallMode = ToolCallMode::native;
+  /// Rotation-wide default for shipping the tools catalog + tool_choice
+  /// (per-provider send_tools overrides). True in BOTH modes.
+  bool sendTools = true;
   };
 
 class LlamaClient {
@@ -244,6 +261,30 @@ public:
   // UI feedback (automatic context compaction firing, unresolved context window).
   using InfoSink = std::function<void(const std::string&)>;
   void setInfoSink(InfoSink sink);
+  /// THE COMPACTION SUMMARY'S CHANNEL (2026-12-12, the B1 ruling): the
+  /// summary the engine writes when it compacts the context is NOT a status
+  /// note — it is CONTENT (a markdown block the operator reads). It rides its
+  /// own sink so the UI can render it as markdown (and persist it as a
+  /// transcript row) instead of painting it as a dim plain-text line.
+  ///
+  /// The body is the summary's markdown TEXT (never a framed envelope — the
+  /// checkpoint framing is the model's copy, not the operator's).
+  ///
+  /// THE TOKEN COUNTS (the 2026-12-13 live audit — opencode's banner): the
+  /// compaction request's own size rides with the body so the UI can label
+  /// the banner "Compaction · 183.3K in · 3.2K out". `inTokens` is the
+  /// shadowed span's estimated size (the context that was summarized away)
+  /// and `outTokens` the summary's estimated size (what replaced it) —
+  /// ESTIMATES (chars/4), never provider-reported counts ✓ (the raw
+  /// summarizer call does not surface its usage block).
+  ///
+  /// Worker-thread only (the compaction runs on the dispatch loop's thread).
+  /// When no sink is wired the engine falls back to the Info sink (the
+  /// summary is NEVER dropped).
+  using CompactionSink = std::function<void(const std::string& summary,
+                                            long long inTokens,
+                                            long long outTokens)>;
+  void setCompactionSink(CompactionSink sink);
   // Background-job pump hook: called at the TOP of every processAsyncBatch
   // iteration on the worker thread; the callback drains live job pipes/rings
   // and returns the still-running count. NO wake cadence: job pipes are
@@ -382,7 +423,14 @@ public:
   bool turnActive() const;  // a beginTurn'd turn has not finished
   /// The finished turn's final content ("" while active). Captured from
   /// the Done path when the request was begun externally.
-  std::string takeTurnResult();
+  /// The terminal turn result, TYPED (no JSON envelope string anywhere):
+  /// the reply's prose plus an explicit ok flag — the error-prefix
+  /// heuristic ("Error: …" sniffing) is gone with the envelope.
+  struct TurnResult {
+    nexus::AssistantReply reply;
+    bool ok = false;  ///< false = a terminal error the engine emitted
+  };
+  TurnResult takeTurnResult();
 
 private:
   LlamaConfig config_;
@@ -390,7 +438,11 @@ private:
 
   // === External-drive state (P3) ==========================================
   CURLM* externalMulti_ = nullptr;  // owned; freed on destruction
-  std::string externalResult_;      // captured at the external Done sites
+  TurnResult externalResult_;       // captured at the external Done sites
+  struct InflightRequest;
+  /// Copy the terminal reply into externalResult_ (the child's only result
+  /// is the final prose — a final reply carries no calls by construction).
+  void captureExternalResult(const InflightRequest& req);
   /// P3 grouping hook (M8: private, non-owning). Lifetime: the Agent owns
   /// the runner and declares `llama_` BEFORE `subagents_`, so the runner dies
   /// FIRST; ~LlamaClient never dereferences it.
@@ -432,14 +484,20 @@ private:
   /// build (no synchronization needed — same thread).
   bool memoryInjection_ = true;
   std::string systemPrompt_;
-  Json::Value responseFormat_;
-  std::map<std::string, Json::Value> schemas_;
+  /// The active response_format block (the manual-envelope schema). A
+  /// Document, not a bare Value: it owns its allocator, so a copy taken for
+  /// one request stays valid for that request's lifetime.
+  rapidjson::Document responseFormat_;
+  /// Loaded schema files by name (loadSchema/applySchema). Document is
+  /// move-only — entries are deep-copied with CopyFrom on read.
+  std::map<std::string, rapidjson::Document> schemas_;
 
   /// The sink snapshots — taken under `mutex_` so a concurrent setter swap
   /// can't race the in-flight read.
   StreamSink streamSinkSnapshot() const;
   ToolEventSink toolEventSinkSnapshot() const;
   InfoSink infoSinkSnapshot() const;
+  CompactionSink compactionSinkSnapshot() const;
   /// The queued-steer count (the turn-close contract reads it).
   size_t steerPending() const;
 
@@ -460,6 +518,7 @@ private:
   StreamSink streamSink_;
   ToolEventSink toolEventSink_;
   InfoSink infoSink_;
+  CompactionSink compactionSink_;
   UsageSink usageSink_;
   JobPumpHook jobPump_;
   JobFdsHook jobFdsHook_;
@@ -518,7 +577,7 @@ private:
   //
   // `anchorRowId` / `sessionId` / `model` describe the REQUEST that produced
   // this usage: they anchor the measured baseline (above).
-  void noteUsage_(const Json::Value& usage, long long anchorRowId = -1,
+  void noteUsage_(const rapidjson::Value& usage, long long anchorRowId = -1,
                   const std::string& sessionId = std::string(),
                   const std::string& model = std::string());
 
@@ -596,9 +655,9 @@ private:
     bool nativeToolsShipped = false;
   };
   RetryResult performWithRotation(CURL* curl,
-                                  const Json::Value& messages,
-                                  const Json::Value& tools,
-                                  const Json::Value& responseFormat,
+                                  const rapidjson::Value& messages,
+                                  const rapidjson::Value& tools,
+                                  const rapidjson::Value& responseFormat,
                                   bool sendToolChoice,
                                   bool stream = false,
                                   const ApiKeyRotator* altRotator = nullptr);
@@ -615,6 +674,9 @@ private:
 public:
   enum class InflightPhase {
     BuildingBody,         // initial entry; about to construct first HTTP attempt
+    AwaitingProvider,     // every provider in the pool is HELD by a live
+                           // worker — the request WAITS for a release (the
+                           // pool is the concurrency bound)
     InflightHTTP,         // curl_easy added to multi, awaiting completion
     ParsingReply,         // got a 200; parsing envelope + deciding next move
     ToolCallPending,      // model returned tool_calls; will re-arm with tools results
@@ -671,6 +733,11 @@ private:
     // body must outlive buildAndStartAttempt in the async path).
     std::string requestBody;
 
+    // Per-attempt User-Agent. Owned by the request for the same reason as
+    // requestBody: the CURLOPT_USERAGENT pointer must stay valid for the
+    // in-flight transfer. Empty = the built-in default.
+    std::string attemptUserAgent;
+
     // Per-request rotation state. Each request has its OWN ApiKeyRotator,
     // isolated from other in-flight requests' retry state. The global
     // keyRotator_ is only bumped (advanceForNextRequest) on success — no
@@ -681,9 +748,18 @@ private:
     // unique_ptr defers the mutex-stays-put invariant to heap storage.
     std::unique_ptr<ApiKeyRotator> perRequestRotator;
 
+    // THE HELD PROVIDER (the operator's rule, 2026-12-17): the index of the
+    // pool provider this request currently holds (kNoProvider = it holds
+    // none). The hold lasts while the request is ON THE WIRE ✓ — two
+    // concurrent workers never share a provider ✓ (the live evidence: eight
+    // parallel children over a four-provider pool → "all providers
+    // exhausted" ✓). The hold is released when the request leaves the wire
+    // (the tool round, the nudge, the backoff, the terminal reply ✓).
+    std::size_t heldProviderIndex = ApiKeyRotator::kNoProvider;
+
     // Envelope + tool-call state. messages grows across iterations as tool
     // results are appended; one request may drive multiple easy cycles.
-    Json::Value messages;
+    rapidjson::Document messages;
     // The durable row id of each message, index-aligned with `messages`: 0 =
     // "not a database row" (the system message, the checkpoint summary, the
     // length-continue's echo + nudge). The checkpoint's covers_id is the last
@@ -699,14 +775,21 @@ private:
     // blocking summarizer round-trip on EVERY request of the turn.
     int compactionAttempts = 0;
     long long turnId = 0;            // the turn's ordinal in the log
-    Json::Value responseFormatSnap;  // snapshot taken at request entry
+    rapidjson::Document responseFormatSnap;  // snapshot taken at request entry
     // build_request_body.h keeps `tools` + `sendToolChoice` on its signature
     // for caller API stability but ignores both under the manual tool-call
     // design. We carry them so buildAndStartAttempt can mirror
     // performWithRotation's args exactly.
-    Json::Value tools;
+    rapidjson::Document tools;
     bool sendToolChoice = true;
-    int iteration = 0;  // 1..MAX_TOOL_ITERATIONS
+    int iteration = 0;  // 1..the configured cap; cap+1 is the trip-wire
+                        // round that DETECTS the cap (0 = unbounded)
+    /// THE FINAL STEP (2026-12-12, opencode's max-steps contract): the turn
+    /// hit the tool-iteration cap, so the tools are DISABLED for this
+    /// request — the body ships no catalog and no tool_choice — and the
+    /// model MUST answer with text only (the max-steps instruction rides
+    /// the request's messages). Set once per turn; never cleared.
+    bool finalStepNoTools = false;
     // The salvage-once guard for 400 context-length overflows: the
     // deterministic pruner runs once; a second 400 → hard bail.
     bool recoveredFromContextOverflow = false;
@@ -773,7 +856,9 @@ private:
     int nudgeCount = 0;
 
     bool nudged = false;       // set on first nudge; never re-nudge
-    std::string finalContent;  // set when phase == Done
+    nexus::AssistantReply reply;  // the CURRENT round's parsed reply
+    nexus::AssistantReply finalReply;  // the terminal reply (phase == Done)
+    bool finalOk = true;          // false = a terminal error (see the sites)
     bool external = false;     // P3: begun via beginTurn (the result is
                                // captured into externalResult_ at Done)
 
@@ -874,9 +959,9 @@ private:
                         const std::string& dataJson);
 
   /// The surface event's payload: the surfaceOp first, then the body. The op
-  /// goes FIRST — the fold scans for the first match, and jsoncpp sorts the
-  /// keys, so the body's own key can never shadow it.
-  static std::string surfacePayload(const Json::Value& body);
+  /// goes FIRST — the fold scans for the first match, and the writer
+  /// preserves insertion order, so the body's own key can never shadow it.
+  static std::string surfacePayload(const rapidjson::Value& body);
 
   /// The turn's ordinal in the log (the turn id every event carries).
   long long nextTurnId() { return ++turnCounter_; }
@@ -891,12 +976,32 @@ private:
 
   /// The BuildingBody phase: assemble the request's body (the system prompt,
   /// the history shape, the tool catalog) and arm the next HTTP attempt on
-  /// the currently-selected provider. FIRST ENTRY, or re-entry after a tool
-  /// round, a nudge, a steer drain, or the one-shot SSE plain-mode fallback.
+  /// a HELD provider. FIRST ENTRY, or re-entry after a tool round, a nudge, a
+  /// steer drain, or the one-shot SSE plain-mode fallback.
   ///
   /// Returns true when the easy handle must be re-added to `multi`; false
   /// parks the request for the dispatch loop's next kick (or ends the turn).
   bool stepBuildingBody(InflightRequest& req);
+
+  /// Arm the next HTTP attempt on a HELD provider (the reservation ✓).
+  ///
+  /// THE RESERVATION (the operator's rule, 2026-12-17): the request takes a
+  /// FREE provider from the pool's PROCESS-WIDE lease and holds it while it
+  /// is on the wire ✓ — the next worker never gets the same provider ✓.
+  /// When every provider is held, the request parks at `AwaitingProvider`
+  /// and waits for a release (the pool is the concurrency bound ✓).
+  ///
+  /// @param preferred the provider the caller insists on (the rotated one
+  ///        after a 429) — kNoProvider lets the pool's hand-out cursor
+  ///        choose (the process-wide round-robin ✓).
+  ///
+  /// Returns true when the easy handle must be re-added to `multi`; false
+  /// when the request parked (AwaitingProvider) or ended.
+  bool armAttempt(InflightRequest& req,
+                   std::size_t preferred = ApiKeyRotator::kNoProvider);
+
+  /// Release the provider this request holds (it left the wire ✓).
+  void releaseHeldProvider(InflightRequest& req);
 
   /// The InflightHTTP phase: an HTTP flight just completed. Interpret the
   /// result — the transport failures, the 429/5xx backoff, the one-shot
@@ -945,7 +1050,7 @@ private:
   /// notice) stays its own developer message and BREAKS the operator run.
   ///
   /// Returns the number of groups appended. Worker-thread only.
-  int drainSteers(InflightRequest& req, Json::Value& msgs,
+  int drainSteers(InflightRequest& req, rapidjson::Document& msgs,
                   std::vector<long long>* ids, long long* anchor);
 
   // Build the per-attempt curl_easy_setopt chain for one HTTP attempt

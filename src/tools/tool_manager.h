@@ -14,7 +14,8 @@
 // Threading: executeTool + reload both run on the worker thread; mutex_
 // keeps the loaded-set swap atomic against concurrent calls.
 
-#include <json/json.h>
+#include "core/json_util.h"
+
 #include <functional>
 #include <map>
 #include <memory>
@@ -38,7 +39,10 @@ struct ToolDefinition {
   std::string name;
   std::string description;
   bool adminOnly = false;  // vestigial: every tool is operator-visible
-  Json::Value parameters;
+  /// JSON-Schema parameters as declared in tools.json. A Document (not a
+  /// bare Value): it owns its tree, and Document is move-only so the map
+  /// never shares a node between entries.
+  rapidjson::Document parameters;
   std::string handler;  // .so filename, resolved via libDir_/tools/lib
 };
 
@@ -82,7 +86,7 @@ class ToolManager {
   /// taking mutex_ so no lock is held during the ask.
   enum class Permission { Denied, Allowed, Cancelled };
   using PermissionFn = std::function<Permission(
-      const std::string& toolName, const Json::Value& args)>;
+      const std::string& toolName, const rapidjson::Value& args)>;
   void setPermissionHandler(PermissionFn fn) { permissionFn_ = std::move(fn); }
   void setGatedTools(std::vector<std::string> names) {
     gatedTools_ = std::move(names);
@@ -97,11 +101,12 @@ class ToolManager {
   // Execute one tool call: validate (schemas from the manifest), inject
   // session when declared, call the plugin. Throws are contained here —
   // the model sees an error envelope, the worker survives.
-  std::string executeTool(const std::string& toolName, const Json::Value& args);
+  std::string executeTool(const std::string& toolName,
+                          const rapidjson::Value& args);
 
   // OpenAI-style function array (composed into the system prompt by the
   // engine). Order: manifest order (std::map — alphabetical, stable).
-  Json::Value getToolsJson(bool isAdmin) const;
+  rapidjson::Document getToolsJson(bool isAdmin) const;
 
   const ToolDefinition* getTool(const std::string& name) const;
   // True only when the manifest entry ALSO dlopen'd successfully (tools_
@@ -119,8 +124,8 @@ class ToolManager {
   // Threading: same contract as executeTool (worker thread / owner).
   bool registerVirtualTool(const std::string& name,
                            const std::string& description,
-                           const Json::Value& parameters,
-                           std::function<std::string(const Json::Value&)>
+                           const rapidjson::Value& parameters,
+                           std::function<std::string(const rapidjson::Value&)>
                                dispatcher);
   bool isAdminOnly(const std::string& toolName) const;
 
@@ -134,7 +139,7 @@ class ToolManager {
  private:
   struct LoadedTool {
     void* handle = nullptr;
-    std::string (*execute)(const Json::Value&) = nullptr;
+    std::string (*execute)(const rapidjson::Value&) = nullptr;
   };
 
   bool loadToolLibrary(const ToolDefinition& def);
@@ -148,8 +153,11 @@ class ToolManager {
   std::map<std::string, LoadedTool> loaded_;
   struct VirtualTool {
     std::string description;
-    Json::Value parameters;  // JSON-Schema, model-facing
-    std::function<std::string(const Json::Value&)> dispatcher;
+    /// JSON-Schema, model-facing — HOST-OWNED deep copy (the registering
+    /// MCP client's document may die the moment registerVirtualTool
+    /// returns).
+    rapidjson::Document parameters;
+    std::function<std::string(const rapidjson::Value&)> dispatcher;
   };
   std::map<std::string, VirtualTool> virtuals_;
   std::shared_ptr<ContextManager> ctxManager_;

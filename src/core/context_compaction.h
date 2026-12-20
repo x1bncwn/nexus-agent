@@ -379,17 +379,26 @@ inline bool compactedShapeFits(long long summaryTokens, long long tailTokens,
 /// MODEL-VISIBLE role (index-aligned with `surface` ✓ — the caller reads
 /// both out of the projection ✓).
 ///
-/// TWO BOUNDARY RULES, both learned from the 2026-11-20 audit:
-///   1. the tail starts at a USER message (the planner's rule): a cut that
-///      lands mid-exchange moves back to the nearest preceding user row, so
-///      the tail reads as a whole exchange;
-///   2. the tail NEVER starts on a tool result whose assistant is in the
-///      span: the projection pairs a result with its assistant, and a split
-///      demotes the result to an orphan user row — the model would see the
-///      answer without the call. When the user move cannot apply (no user
-///      row after the system node), the cut walks back only as far as the
-///      assistant. A cut that would empty the span is REFUSED (empty span):
-///      an incoherent shape is worse than a deferred compaction.
+/// THE BOUNDARY RULES ARE LOCAL (the 2026-12-13 live audit — see
+/// `plans/reference-notes/compaction-span-user-boundary.md`):
+///   1. the tail never starts on a tool result whose assistant is in the
+///      span: the cut walks back over the tool run to the assistant that
+///      owns it, so the pair (the call + its result) stays together;
+///   2. the cut moves back ONE more row when the row right before it is a
+///      `user` row — the tail then reads as one whole exchange (the
+///      request + the replies).
+///
+/// WHY LOCAL (the live defect): the boundary rules may only move the cut
+/// back to a boundary NEAR the token budget's cut. The old rule walked back
+/// to the nearest `user` row ANYWHERE in the session — and an agentic loop
+/// (a child lane's whole turn) has no `user` row inside it, so the cut
+/// travelled to the session's first prompt row and the span collapsed to
+/// the seed alone (868 tokens). The compaction then refused itself every
+/// request ("the overflow is below the summarize threshold") while the
+/// context sat at 98% of the window. opencode's `recentStart()` applies the
+/// same "nearest user row" rule, but ITS surface carries a tool result as a
+/// PART of the assistant message, so the nearest user row is always one
+/// round away — the rule does not port verbatim.
 ///
 /// The system node (the surface's first) is NEVER in the span: the
 /// replacement must not shadow the stable prefix ✓.
@@ -414,17 +423,18 @@ inline std::vector<SurfaceNode> selectCompactionSpan(
     tailTokens += cost;
     --tailStart;
   }
-  // RULE 1: the tail starts at a user message. `back > 2` keeps the span
-  // non-empty (index 1 is the first summarizable node); a user at the very
-  // front cannot be reached without eating the span, so the precise pair
-  // rule below handles that shape.
-  if (tailStart < surface.size() && roleAt(tailStart) != "user") {
-    std::size_t back = tailStart;
-    while (back > 1 && roleAt(back - 1) != "user") --back;
-    if (back > 2) tailStart = back - 1;
-  }
-  // RULE 2: never split an assistant from its tool results.
+  // RULE 1: never split an assistant from its tool results — the cut walks
+  // back over the tool run to the assistant that owns the results (the
+  // walk is over ONE tool run, so it stays local ✓).
   while (tailStart > 1 && roleAt(tailStart) == "tool") --tailStart;
+  // RULE 2: the whole-exchange preference — the row right before the cut
+  // is a `user` row → the cut moves back ONE row, so the tail reads as
+  // [user, assistant, results] instead of starting mid-exchange. The move
+  // is ONE row by contract ✓ (the unbounded search is what collapsed the
+  // child's span ✓). `tailStart > 2` keeps the span non-empty ✓ (moving to
+  // 2 would leave the seed as the only summarizable node ✓; moving to 1
+  // would empty the span ✓).
+  if (tailStart > 2 && roleAt(tailStart - 1) == "user") --tailStart;
   if (tailStart <= 1) return span;  // no safe boundary — refuse the pass
   // The span: everything between the system node and the tail.
   for (std::size_t i = 1; i < tailStart; ++i) span.push_back(surface[i]);
@@ -432,9 +442,21 @@ inline std::vector<SurfaceNode> selectCompactionSpan(
 }
 
 // Build the summarizer payload: chronological transcript + instructions.
-// Plain-prose output contract (NOT the strict JSON envelope — this call goes
-// through generateRaw without response_format, and the summary is injected as
-// a user-role message, so envelope habits can't leak).
+//
+// THE OUTPUT CONTRACT (opencode parity — the 2026-12-13 live audit): the
+// summary is a STRUCTURED MARKDOWN document, not plain prose. opencode's
+// summarizer prompt (`packages/core/src/session/compaction.ts`) demands the
+// section headings below, and its checkpoint carries the same markdown.
+//
+// WHY (the live report: "the compaction summary is not colored/highlighted
+// like opencode — it just looks like formatted bolded text"): the old
+// contract said "plain prose … no markdown headers", so the summary carried
+// NO markdown at all — there was nothing for the markdown renderer to color,
+// and the body painted as flat text. The prompt is the other half of the
+// rendering fix: the summary must ASK for the structure the UI paints.
+//
+// No JSON (the call ships no response_format — the envelope habits stay
+// banned, and the caller refuses a JSON-looking summary anyway ✓).
 inline std::string buildCompactionPrompt(
     const std::vector<CompactionMsg>& toSummarize,
     const std::string& prevSummary = "") {
@@ -444,8 +466,45 @@ inline std::string buildCompactionPrompt(
       "Preserve: decisions made, facts stated, who said what, "
       "links/paths/numbers, open questions and unfinished threads.\n"
       "Drop: greetings, small talk, tool mechanics.\n"
-      "Write a terse chronological summary as plain prose. No JSON, no "
-      "markdown headers, no commentary.\n\n";
+      "No JSON, no commentary.\n\n"
+      "You MUST summarize the conversation above into a structured summary "
+      "that will be given to another agent to resume the work. Use this "
+      "Markdown format (you may omit sections that aren't applicable):\n\n"
+      "## Objective\n"
+      "- [one or two brief sentences describing what the user is trying to "
+      "accomplish]\n\n"
+      "## Requirements\n"
+      "- [constraints, preferences, requirements, and scope boundaries "
+      "stated by the user, or \"(none)\"]\n\n"
+      "## Decisions\n"
+      "- [decisions already made and why, or \"(none)\"]\n\n"
+      "## Work State\n"
+      "Break the objective into smaller goals and report which are "
+      "completed, which are being worked on, and which are blocked.\n"
+      "### Completed\n"
+      "- [goals that have been completed; otherwise \"(none)\"]\n\n"
+      "### Active\n"
+      "- [goals currently being worked on; otherwise \"(none)\"]\n\n"
+      "### Blocked\n"
+      "- [anything blocking progress, and why; otherwise \"(none)\"]\n\n"
+      "## Next Move\n"
+      "1. [ordered list of next actions, or \"(none)\"]\n\n"
+      "## Relevant Files\n"
+      "- `[file or directory path]`: [brief reason it matters]\n\n"
+      "## Important Context\n"
+      "- [facts the next agent cannot continue without and cannot easily "
+      "find on its own; or \"(none)\"]\n\n"
+      "Rules:\n"
+      "- Keep each section concise. Use terse, single-line bullets, not "
+      "prose paragraphs or nested lists.\n"
+      "- Prefer short references over detailed restatement.\n"
+      "- Preserve exact file paths, symbols, commands, error strings, URLs, "
+      "and identifiers.\n"
+      "- Carry forward only user questions or requests that remain "
+      "unanswered or require further action.\n"
+      "- Do not mention the summary process or that context was compacted.\n"
+      "- Return only the structured summary in the requested format. Do not "
+      "include a preamble, explanation, or other commentary.\n\n";
   /// Consolidating re-compaction (the memory-system fixes plan, Task 3 —
   /// opencode's update semantics): when a previous checkpoint exists,
   /// the new summary must REPLACE it, not stack beside it — the model

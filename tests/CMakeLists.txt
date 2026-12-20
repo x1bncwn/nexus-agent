@@ -4,29 +4,32 @@
 
 enable_testing()
 
+# The tests keep their assertions in EVERY build type. CMake's own
+# Release/RelWithDebInfo flags carry -DNDEBUG to EVERY target — the
+# tests included — which silently voids the plain assert() mains (eight
+# test files use assert() as their ONLY mechanism). The RUNTIME targets
+# take their NDEBUG from NEXUS_RUNTIME_NDEBUG (the root CMakeLists.txt);
+# here -UNDEBUG (added after CMake's -DNDEBUG) strips it back off every
+# test target, so an explicit Release build still fails loudly on a
+# broken assertion instead of reporting a false green.
+add_compile_options(-UNDEBUG)
+
 add_executable(test_context_manager EXCLUDE_FROM_ALL test_context_manager.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_context_manager PRIVATE ${CMAKE_SOURCE_DIR}/src)
-# jsoncpp ✓ — context_manager.cpp parses the typed event payloads ✓ (the
+# rapidjson ✓ — context_manager.cpp parses the typed event payloads ✓ (the
 # checkpoint summary ✓ — the 2026-11-16 seed handoff ✓).
-target_link_libraries(test_context_manager PRIVATE jsoncpp_lib SQLite::SQLite3
+target_link_libraries(test_context_manager PRIVATE rapidjson SQLite::SQLite3
                                OpenSSL::Crypto)
 
 add_test(NAME context_manager COMMAND test_context_manager)
 
 # Convenience aggregate: cmake --build build --target tests
 
-# The internal reply envelope — one writer for every producer (the error
-# envelope, the native prose final, the nudge's synth fallback).
-add_executable(test_llama_envelope EXCLUDE_FROM_ALL test_llama_envelope.cpp)
-target_include_directories(test_llama_envelope PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_llama_envelope PRIVATE jsoncpp_lib)
-add_test(NAME llama_envelope COMMAND test_llama_envelope)
-
 # The response-format gate — the manual-envelope transport's validator.
 add_executable(test_response_schema EXCLUDE_FROM_ALL test_response_schema.cpp)
 target_include_directories(test_response_schema PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_response_schema PRIVATE jsoncpp_lib)
+target_link_libraries(test_response_schema PRIVATE rapidjson)
 if(HAVE_VALIJSON)
   target_compile_definitions(test_response_schema PRIVATE HAVE_VALIJSON)
 endif()
@@ -42,7 +45,7 @@ add_executable(test_sse_state EXCLUDE_FROM_ALL test_sse_state.cpp
   ../src/core/sse_adapter.cpp
   ../src/core/build_request_body.cpp)
 target_include_directories(test_sse_state PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_sse_state PRIVATE jsoncpp_lib CURL::libcurl)
+target_link_libraries(test_sse_state PRIVATE rapidjson CURL::libcurl)
 add_test(NAME sse_state COMMAND test_sse_state)
 
 add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
@@ -60,15 +63,19 @@ add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
   ../src/core/sse_adapter.cpp
   ../src/core/model_catalog.cpp)
 # The plugin .so files must exist before the test executes.
+# `tool_subagent_status` is HERE because the manifest names it ✓ — the
+# test loads the FULL manifest ✓, so a targeted build of this target must
+# not run against a STALE tracked binary ✓ (the plugin's POST_BUILD copy
+# into tools/lib/ is what keeps the tracked artifact in step ✓).
 add_dependencies(test_tools tool_shell tool_read_file tool_write_file
   tool_edit_file tool_glob tool_grep tool_web_search tool_web_fetch
   tool_todo tool_think tool_ask_user tool_remember tool_skill
   tool_job_output tool_job_list tool_job_kill tool_subagent
-  tool_self_prompt)
+  tool_subagent_status tool_self_prompt)
 target_include_directories(test_tools PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_tools PRIVATE
   NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_tools PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl
+target_link_libraries(test_tools PRIVATE rapidjson SQLite::SQLite3 CURL::libcurl
                        OpenSSL::Crypto)
 # The shell plugin resolves JobRegistry host symbols at call time under
 # RTLD_LAZY — test_tools must export them (the bg-launch contract pin).
@@ -92,7 +99,7 @@ add_dependencies(test_mcp_server tool_read_file tool_glob tool_grep
 target_include_directories(test_mcp_server PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_mcp_server PRIVATE
   NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_mcp_server PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl)
+target_link_libraries(test_mcp_server PRIVATE rapidjson SQLite::SQLite3 CURL::libcurl)
 set_target_properties(test_mcp_server PROPERTIES ENABLE_EXPORTS ON)
 target_link_options(test_mcp_server PRIVATE "-rdynamic")
 if(HAVE_VALIJSON)
@@ -112,8 +119,11 @@ add_dependencies(test_mcp_client tool_read_file tool_glob tool_grep
   tool_shell tool_think tool_todo nexus-agent)  # app = the Stage-1 serve fixture
 target_include_directories(test_mcp_client PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_mcp_client PRIVATE
-  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_mcp_client PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl)
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  # The serve fixture is the binary built alongside these tests (the app
+  # target is a dependency), never a stale prebuilt in another build dir.
+  NEXUS_TEST_AGENT_BIN="${CMAKE_BINARY_DIR}/nexus-agent")
+target_link_libraries(test_mcp_client PRIVATE rapidjson SQLite::SQLite3 CURL::libcurl)
 set_target_properties(test_mcp_client PROPERTIES ENABLE_EXPORTS ON)
 target_link_options(test_mcp_client PRIVATE "-rdynamic")
 if(HAVE_VALIJSON)
@@ -125,16 +135,45 @@ add_test(NAME mcp_client COMMAND test_mcp_client)
 
 # Header-only parse gate for tool_calls entries.
 add_executable(test_tool_call_parse EXCLUDE_FROM_ALL test_tool_call_parse.cpp)
-target_include_directories(test_tool_call_parse PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
-target_link_libraries(test_tool_call_parse PRIVATE jsoncpp_lib)
+target_include_directories(test_tool_call_parse PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_tool_call_parse PRIVATE rapidjson)
 add_test(NAME tool_call_parse COMMAND test_tool_call_parse)
+
+# The tool_call_mode / send_tools provider knobs (Task 2 of the transport
+# plan): compiles the REAL config loader against temp files. Schema-active
+# (the test chdirs to the source root), no network, no DB.
+add_executable(test_provider_knobs EXCLUDE_FROM_ALL test_provider_knobs.cpp
+  ../src/config.cpp)
+target_include_directories(test_provider_knobs PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_provider_knobs PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_provider_knobs PRIVATE rapidjson)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_provider_knobs PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME provider_knobs COMMAND test_provider_knobs)
+
+# The one reply-classification decision (Task 4): native + schema carriers
+# → finalReply / toolCalls / malformed. Pure, header-only.
+add_executable(test_reply_parse EXCLUDE_FROM_ALL test_reply_parse.cpp)
+target_include_directories(test_reply_parse PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_reply_parse PRIVATE rapidjson)
+add_test(NAME reply_parse COMMAND test_reply_parse)
+
+# THE one assistant-message shape (2026-12-04 one-transport-shape plan):
+# both carriers (native + schema) parse into the same typed reply; the
+# writer emits the native assistant message. Header-only, pinned standalone.
+add_executable(test_assistant_reply EXCLUDE_FROM_ALL test_assistant_reply.cpp)
+target_include_directories(test_assistant_reply PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_assistant_reply PRIVATE rapidjson)
+add_test(NAME assistant_reply COMMAND test_assistant_reply)
 
 # Envelope-text contract (2026-10-19 turn-death plan): the typed-parse
 # gate, the native-final prefix guard, and the history-hygiene
 # extraction — header-only, pinned standalone.
 add_executable(test_envelope_text EXCLUDE_FROM_ALL test_envelope_text.cpp)
-target_include_directories(test_envelope_text PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
-target_link_libraries(test_envelope_text PRIVATE jsoncpp_lib)
+target_include_directories(test_envelope_text PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_envelope_text PRIVATE rapidjson)
 add_test(NAME envelope_text COMMAND test_envelope_text)
 
 # The LENGTH-CUT exhaustion contract (2026-10-19 plan A.3): a
@@ -144,23 +183,39 @@ add_test(NAME envelope_text COMMAND test_envelope_text)
 # a fresh configure failed with "missing and no known rule to make it";
 # the main tree's stale build dir hid it.)
 add_executable(test_length_cut EXCLUDE_FROM_ALL test_length_cut.cpp)
-target_include_directories(test_length_cut PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_include_directories(test_length_cut PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME length_cut COMMAND test_length_cut)
 
 # The REQUEST-SHAPE line (2026-11-19 — the single child path): the message
-# count, the roles, and the seed's STRUCTURED identity. Pure logic
-# (header-only) — no DB, no network.
-add_executable(test_request_shape EXCLUDE_FROM_ALL test_request_shape.cpp)
+# count, the roles, and the seed's STRUCTURED identity. Plus the ONE history
+# shape (2026-12-04): the live writers vs the replay path's projection.
+# Pure logic — no DB, no network.
+add_executable(test_request_shape EXCLUDE_FROM_ALL test_request_shape.cpp
+  ../src/core/session_projection.cpp)
 target_include_directories(test_request_shape PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_request_shape PRIVATE jsoncpp_lib)
+target_link_libraries(test_request_shape PRIVATE rapidjson)
 add_test(NAME request_shape COMMAND test_request_shape)
+
+# AUDIT PROBE (temporary): the 2026-12-11 audit's concrete defect checks.
+add_executable(test_audit_probe EXCLUDE_FROM_ALL test_audit_probe.cpp)
+target_include_directories(test_audit_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_audit_probe PRIVATE rapidjson)
+add_test(NAME audit_probe COMMAND test_audit_probe)
+
+# The control-byte repair seam for tool-call arguments (the 2026-11 backlog
+# item): a multi-line argument value survives BOTH carriers (the RapidJSON
+# migration regression — the old jsoncpp reader was lenient).
+add_executable(test_json_repair EXCLUDE_FROM_ALL test_json_repair.cpp)
+target_include_directories(test_json_repair PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_json_repair PRIVATE rapidjson)
+add_test(NAME json_repair COMMAND test_json_repair)
 
 # The typed session log's projection (Phase 2): the surface -> the
 # provider's messages (the system node first, the tool results folded).
 add_executable(test_session_projection EXCLUDE_FROM_ALL test_session_projection.cpp
   ../src/core/session_projection.cpp)
 target_include_directories(test_session_projection PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_session_projection PRIVATE jsoncpp_lib)
+target_link_libraries(test_session_projection PRIVATE rapidjson)
 add_test(NAME session_projection COMMAND test_session_projection)
 
 # The typed session log's fold (Phase 2): the log -> the model-visible
@@ -170,14 +225,21 @@ add_test(NAME session_projection COMMAND test_session_projection)
 # line.
 add_executable(test_job_notice EXCLUDE_FROM_ALL test_job_notice.cpp)
 target_include_directories(test_job_notice PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_job_notice PRIVATE jsoncpp_lib)
+target_link_libraries(test_job_notice PRIVATE rapidjson)
 add_test(NAME job_notice COMMAND test_job_notice)
+
+# The live reply row's text (2026-12-04, the transport unification): the
+# native carrier's deltas ARE the prose; the schema carrier's deltas are the
+# assistant-message JSON -> its `content` value. Pure logic.
+add_executable(test_live_reply_text EXCLUDE_FROM_ALL test_live_reply_text.cpp)
+target_include_directories(test_live_reply_text PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME live_reply_text COMMAND test_live_reply_text)
 
 # The tool output's bound for the MODEL (2026-11-14): the inline copy is
 # capped; the log keeps the full output.
 add_executable(test_tool_output EXCLUDE_FROM_ALL test_tool_output.cpp)
 target_include_directories(test_tool_output PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_tool_output PRIVATE jsoncpp_lib)
+target_link_libraries(test_tool_output PRIVATE rapidjson)
 add_test(NAME tool_output COMMAND test_tool_output)
 
 # The session export (2026-11-13): markdown for humans + JSON for
@@ -186,7 +248,7 @@ add_executable(test_session_export EXCLUDE_FROM_ALL test_session_export.cpp
   ../src/core/session_export.cpp
   ../src/core/session_projection.cpp)
 target_include_directories(test_session_export PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_session_export PRIVATE jsoncpp_lib)
+target_link_libraries(test_session_export PRIVATE rapidjson)
 add_test(NAME session_export COMMAND test_session_export)
 
 # The session registry (2026-11-13): the title column, the rename, the
@@ -194,12 +256,12 @@ add_test(NAME session_export COMMAND test_session_export)
 add_executable(test_session_registry EXCLUDE_FROM_ALL test_session_registry.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_session_registry PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_session_registry PRIVATE jsoncpp_lib SQLite::SQLite3
+target_link_libraries(test_session_registry PRIVATE rapidjson SQLite::SQLite3
                                OpenSSL::Crypto)
 add_test(NAME session_registry COMMAND test_session_registry)
 
 add_executable(test_session_fold EXCLUDE_FROM_ALL test_session_fold.cpp)
-target_include_directories(test_session_fold PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_include_directories(test_session_fold PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME session_fold COMMAND test_session_fold)
 
 # Transcript events (plan C resume replay): record/get round-trip, seq
@@ -208,8 +270,8 @@ add_test(NAME session_fold COMMAND test_session_fold)
 add_executable(test_transcript_events EXCLUDE_FROM_ALL test_transcript_events.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_transcript_events PRIVATE ${CMAKE_SOURCE_DIR}/src)
-# jsoncpp ✓ — context_manager.cpp parses the typed event payloads ✓.
-target_link_libraries(test_transcript_events PRIVATE jsoncpp_lib SQLite::SQLite3
+# rapidjson ✓ — context_manager.cpp parses the typed event payloads ✓.
+target_link_libraries(test_transcript_events PRIVATE rapidjson SQLite::SQLite3
                                  OpenSSL::Crypto)
 add_test(NAME transcript_events COMMAND test_transcript_events)
 
@@ -218,14 +280,14 @@ add_test(NAME transcript_events COMMAND test_transcript_events)
 add_executable(test_compaction_store EXCLUDE_FROM_ALL test_compaction_store.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_compaction_store PRIVATE ${CMAKE_SOURCE_DIR}/src)
-# jsoncpp ✓ — context_manager.cpp parses the typed event payloads ✓.
-target_link_libraries(test_compaction_store PRIVATE jsoncpp_lib SQLite::SQLite3
+# rapidjson ✓ — context_manager.cpp parses the typed event payloads ✓.
+target_link_libraries(test_compaction_store PRIVATE rapidjson SQLite::SQLite3
                                 OpenSSL::Crypto)
 add_test(NAME compaction_store COMMAND test_compaction_store)
 
 # Header-only compaction planner.
 add_executable(test_context_compaction EXCLUDE_FROM_ALL test_context_compaction.cpp)
-target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME context_compaction COMMAND test_context_compaction)
 
 
@@ -235,43 +297,73 @@ target_include_directories(test_mini_highlight PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_mini_highlight PRIVATE nexustui::nexustui)
 add_test(NAME mini_highlight COMMAND test_mini_highlight)
 
-# model catalog (cache/load/normalized-lookup; refresh itself is not
-# exercised — it needs the network).
+# model catalog (cache/load/normalized-lookup; the refresh is exercised
+# against a LOOPBACK HTTP peer — the peer serves a real gzip body and a 304,
+# so the test needs zlib to build the gzip stream).
+find_package(ZLIB REQUIRED)
 add_executable(test_model_catalog EXCLUDE_FROM_ALL test_model_catalog.cpp
   ../src/core/model_catalog.cpp)
-target_include_directories(test_model_catalog PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
-target_link_libraries(test_model_catalog PRIVATE jsoncpp_lib CURL::libcurl)
+target_include_directories(test_model_catalog PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_model_catalog PRIVATE rapidjson CURL::libcurl ZLIB::ZLIB)
 add_test(NAME model_catalog COMMAND test_model_catalog)
 
 # Header-only token accounting (uncached input = prompt_tokens - cached_tokens).
 add_executable(test_token_accounting EXCLUDE_FROM_ALL test_token_accounting.cpp)
-target_include_directories(test_token_accounting PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
-target_link_libraries(test_token_accounting PRIVATE jsoncpp_lib)
+target_include_directories(test_token_accounting PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_token_accounting PRIVATE rapidjson)
 add_test(NAME token_accounting COMMAND test_token_accounting)
 
 add_executable(test_api_key_rotator EXCLUDE_FROM_ALL test_api_key_rotator.cpp
   ../src/core/api_key_rotator.cpp)
-target_include_directories(test_api_key_rotator PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
-target_link_libraries(test_api_key_rotator PRIVATE jsoncpp_lib)
+target_include_directories(test_api_key_rotator PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_api_key_rotator PRIVATE rapidjson)
 add_test(NAME api_key_rotator COMMAND test_api_key_rotator)
+
+# THE PROVIDER RESERVATION, END TO END (2026-12-17): two clients over the
+# SAME pool (the agent + a subagent child — each builds its own LlamaClient
+# from the same config) must NOT land on the same provider. Drives the real
+# async dispatch loop against two LOOPBACK fake servers that park their
+# replies, so both requests are on the wire at once by construction.
+add_executable(test_provider_reservation EXCLUDE_FROM_ALL test_provider_reservation.cpp
+  ../src/core/context_manager.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_provider_reservation PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_provider_reservation PRIVATE DEBUG_MESSAGEQUEUE)
+target_link_libraries(test_provider_reservation PRIVATE rapidjson SQLite::SQLite3 CURL::libcurl
+                                          OpenSSL::Crypto)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_provider_reservation PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME provider_reservation COMMAND test_provider_reservation)
 
 add_executable(test_build_request_body EXCLUDE_FROM_ALL test_build_request_body.cpp
   ../src/core/build_request_body.cpp)
-target_include_directories(test_build_request_body PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
-target_link_libraries(test_build_request_body PRIVATE jsoncpp_lib)
+target_include_directories(test_build_request_body PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_build_request_body PRIVATE rapidjson)
 add_test(NAME build_request_body COMMAND test_build_request_body)
 
 add_executable(test_http_retry EXCLUDE_FROM_ALL test_http_retry.cpp
   ../src/core/api_key_rotator.cpp
   ../src/core/http_retry.cpp)
-target_include_directories(test_http_retry PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
-target_link_libraries(test_http_retry PRIVATE jsoncpp_lib)
+target_include_directories(test_http_retry PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_http_retry PRIVATE rapidjson)
 add_test(NAME http_retry COMMAND test_http_retry)
 
 add_executable(test_sse_adapter EXCLUDE_FROM_ALL test_sse_adapter.cpp
   ../src/core/sse_adapter.cpp)
-target_include_directories(test_sse_adapter PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
-target_link_libraries(test_sse_adapter PRIVATE jsoncpp_lib)
+target_include_directories(test_sse_adapter PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
+target_link_libraries(test_sse_adapter PRIVATE rapidjson)
 add_test(NAME sse_adapter COMMAND test_sse_adapter)
 
 # Upstream Paragraph contract pins (post-revendor): word-boundary wraps,
@@ -348,7 +440,8 @@ target_include_directories(test_status_fit PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME status_fit COMMAND test_status_fit)
 
 # The Ctrl+P palette's advertised text (the help must not lie about the
-# key map: the plain arrows are the input's, the Alt family owns the views).
+# key map: the plain arrows are the SESSION keys — the 2026-11-22 opencode
+# ruling — and the Alt arrow family is GONE).
 add_executable(test_help_text EXCLUDE_FROM_ALL test_help_text.cpp)
 target_include_directories(test_help_text PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME help_text COMMAND test_help_text)
@@ -378,12 +471,34 @@ target_include_directories(test_vt_parser_reader PRIVATE ${CMAKE_SOURCE_DIR}/src
 target_link_libraries(test_vt_parser_reader PRIVATE nexustui::nexustui)
 add_test(NAME vt_parser_reader COMMAND test_vt_parser_reader)
 
-# The lane view's key map: the plain arrows belong to the input line, the
-# Alt+arrows own the lanes (Alt+Right from the main opens the subagent
-# picker). Pure table — no terminal.
+# The lane view's key map: the plain arrows are the SESSION keys (the
+# 2026-11-22 opencode ruling — the Alt arrow family is GONE): the down
+# arrow opens the subagent picker, left/right walk the sibling lanes, up
+# returns to the parent. Pure table — no terminal.
 add_executable(test_lane_keys EXCLUDE_FROM_ALL test_lane_keys.cpp)
 target_include_directories(test_lane_keys PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME lane_keys COMMAND test_lane_keys)
+
+# The status bar's lane segment: the "viewing <lane>" marker and the
+# "↓ N subagents" affordance (the affordance counts EVERY lane — the
+# 2026-12-02 fix: it used to vanish when the children settled). Pure
+# decision — no terminal.
+add_executable(test_lane_status EXCLUDE_FROM_ALL test_lane_status.cpp)
+target_include_directories(test_lane_status PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME lane_status COMMAND test_lane_status)
+
+# The picker's one-shot activation: the ghost Enter (the Enter that
+# opened the picker) and the exactly-once action claim (nexustui
+# dispatches the Enter twice). Pure state — no terminal.
+#
+# It also links the VENDORED FORK: the probe drives the real dispatch
+# order (registered keys → the focused widget → the dialogs) against the
+# real Button/focus classes, because the defect it pins (the ghost Enter
+# picking the first row) only exists in that order.
+add_executable(test_picker_activation EXCLUDE_FROM_ALL test_picker_activation.cpp)
+target_include_directories(test_picker_activation PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_picker_activation PRIVATE nexustui::nexustui)
+add_test(NAME picker_activation COMMAND test_picker_activation)
 
 # The context gauge's text + percentage (the focused view's occupancy — the
 # main's own numbers or the focused child lane's). Pure formatting — no
@@ -431,8 +546,16 @@ add_test(NAME picker_close COMMAND test_picker_close)
 # reasoning title/body split. Pure text — no terminal.
 add_executable(test_think_disclosure EXCLUDE_FROM_ALL test_think_disclosure.cpp)
 target_include_directories(test_think_disclosure PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_think_disclosure PRIVATE nexustui::nexustui jsoncpp_lib)
+target_link_libraries(test_think_disclosure PRIVATE nexustui::nexustui rapidjson)
 add_test(NAME think_disclosure COMMAND test_think_disclosure)
+
+# The compaction banner (opencode parity, the 2026-12-13 live audit): the
+# hairline rule + the "Compaction · 183.3K in · 3.2K out" label and the
+# usage-number shape. Pure text — no terminal.
+add_executable(test_compaction_banner EXCLUDE_FROM_ALL test_compaction_banner.cpp)
+target_include_directories(test_compaction_banner PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_compaction_banner PRIVATE nexustui::nexustui)
+add_test(NAME compaction_banner COMMAND test_compaction_banner)
 
 # Skill registry (qt-irc-test port): frontmatter parsing, normalization,
 # autoload gating, catalog/body two-phase. Temp-dir scratch files only.
@@ -478,13 +601,14 @@ add_executable(test_subagent EXCLUDE_FROM_ALL test_subagent.cpp
 add_dependencies(test_subagent tool_shell tool_read_file tool_write_file
   tool_edit_file tool_glob tool_grep tool_web_search tool_web_fetch
   tool_todo tool_think tool_ask_user tool_remember tool_skill
-  tool_job_output tool_job_list tool_job_kill tool_subagent tool_self_prompt)
+  tool_job_output tool_job_list tool_job_kill tool_subagent
+  tool_subagent_status tool_self_prompt)
 # Plugins resolve host classes at call time — export test-binary symbols.
 target_link_options(test_subagent PRIVATE "-rdynamic")
 target_include_directories(test_subagent PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_subagent PRIVATE
   NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_subagent PRIVATE jsoncpp_lib SQLite::SQLite3 CURL::libcurl
+target_link_libraries(test_subagent PRIVATE rapidjson SQLite::SQLite3 CURL::libcurl
                             OpenSSL::Crypto)
 if(HAVE_VALIJSON)
   target_compile_definitions(test_subagent PRIVATE HAVE_VALIJSON)
@@ -494,7 +618,7 @@ add_test(NAME subagent COMMAND test_subagent)
 # Settle-notice routing (2026-11-11): a notice that lands during a live turn
 # steers into it; an idle agent gets it as the next prompt. Header-only.
 add_executable(test_settle_route EXCLUDE_FROM_ALL test_settle_route.cpp)
-target_include_directories(test_settle_route PRIVATE ${CMAKE_SOURCE_DIR}/src/core)
+target_include_directories(test_settle_route PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
 add_test(NAME settle_route COMMAND test_settle_route)
 
 # The context-window resolution (2026-11-15): the provider pool's floor →
@@ -510,14 +634,95 @@ add_executable(test_steer_coalesce EXCLUDE_FROM_ALL test_steer_coalesce.cpp)
 target_include_directories(test_steer_coalesce PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME steer_coalesce COMMAND test_steer_coalesce)
 
+# The steer-at-turn-close RE-ARM (2026-12-10): a steer that arrives while
+# the FINAL request is in flight is drained at the close; the request must
+# go back on the wire. Without the fix the agent parked until the wait's
+# 1-hour safety net expired (the UI stuck busy, the operator's next prompt
+# stuck in the queue). Drives the real async dispatch loop against a local
+# fake server.
+add_executable(test_steer_rearm EXCLUDE_FROM_ALL test_steer_rearm.cpp
+  ../src/core/context_manager.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_steer_rearm PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_steer_rearm PRIVATE DEBUG_MESSAGEQUEUE)
+target_link_libraries(test_steer_rearm PRIVATE rapidjson SQLite::SQLite3 CURL::libcurl
+                                          OpenSSL::Crypto)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_steer_rearm PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME steer_rearm COMMAND test_steer_rearm)
+
+# The tool-loop cap (2026-12-12): the graceful final step (opencode parity)
+# — at the cap the tools are disabled for ONE more request and the model
+# answers with a text-only summary, never an error row.
+add_executable(test_tool_loop_cap EXCLUDE_FROM_ALL test_tool_loop_cap.cpp
+  ../src/core/context_manager.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_tool_loop_cap PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_tool_loop_cap PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_tool_loop_cap PRIVATE rapidjson SQLite::SQLite3 CURL::libcurl
+                                          OpenSSL::Crypto)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_tool_loop_cap PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME tool_loop_cap COMMAND test_tool_loop_cap)
+
+# The compaction summary as a markdown ROW (2026-12-12, the B1 ruling): the
+# summary reaches the UI through a dedicated sink (never as a plain Info
+# line) and renders as markdown through the agent-reply renderer.
+add_executable(test_compaction_summary EXCLUDE_FROM_ALL test_compaction_summary.cpp
+  ../src/core/context_manager.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_compaction_summary PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_compaction_summary PRIVATE rapidjson SQLite::SQLite3 CURL::libcurl
+                                          OpenSSL::Crypto nexustui::nexustui)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_compaction_summary PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME compaction_summary COMMAND test_compaction_summary)
+
 # The per-target live state (2026-11-16): the park settles the TARGET's
 # segment text (the review's C1 ✓). Header-only.
 add_executable(test_paint_target EXCLUDE_FROM_ALL test_paint_target.cpp)
 target_include_directories(test_paint_target PRIVATE ${CMAKE_SOURCE_DIR}/src
                            ${CMAKE_SOURCE_DIR}/third_party/nexus-tui)
-# jsoncpp ✓ — paint_target.h reaches transcript_layout.h (the row builders),
+# rapidjson ✓ — paint_target.h reaches transcript_layout.h (the row builders),
 # which parses the reasoning payload.
-target_link_libraries(test_paint_target PRIVATE jsoncpp_lib)
+target_link_libraries(test_paint_target PRIVATE rapidjson)
 add_test(NAME paint_target COMMAND test_paint_target)
 
 # The transcript's ROW SHAPES (2026-11-16, the parity plan's task 5): the
@@ -527,7 +732,7 @@ add_test(NAME paint_target COMMAND test_paint_target)
 add_executable(test_transcript_layout EXCLUDE_FROM_ALL test_transcript_layout.cpp)
 target_include_directories(test_transcript_layout PRIVATE ${CMAKE_SOURCE_DIR}/src
                            ${CMAKE_SOURCE_DIR}/third_party/nexus-tui)
-target_link_libraries(test_transcript_layout PRIVATE jsoncpp_lib)
+target_link_libraries(test_transcript_layout PRIVATE rapidjson)
 add_test(NAME transcript_layout COMMAND test_transcript_layout)
 
 # The background job's OWNER resolution (2026-11-16): the settle event
@@ -550,7 +755,7 @@ add_test(NAME memory_sketch COMMAND test_memory_sketch)
 add_executable(test_memory_store EXCLUDE_FROM_ALL test_memory_store.cpp
   ../src/core/context_manager.cpp)
 target_include_directories(test_memory_store PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_memory_store PRIVATE jsoncpp_lib SQLite::SQLite3
+target_link_libraries(test_memory_store PRIVATE rapidjson SQLite::SQLite3
                        OpenSSL::Crypto)
 add_test(NAME memory_store COMMAND test_memory_store)
 
@@ -559,7 +764,7 @@ add_test(NAME memory_store COMMAND test_memory_store)
 # output gate. Pure logic (header-only) — no DB, no network, no thread.
 add_executable(test_memory_capture EXCLUDE_FROM_ALL test_memory_capture.cpp)
 target_include_directories(test_memory_capture PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_memory_capture PRIVATE jsoncpp_lib)
+target_link_libraries(test_memory_capture PRIVATE rapidjson)
 add_test(NAME memory_capture COMMAND test_memory_capture)
 
 # The SEED SNAPSHOT (2026-11-16, phase 4, task 4): the canonical,
@@ -584,11 +789,40 @@ add_test(NAME provider_pool COMMAND test_provider_pool)
 # (recordUsage ✓) and handles the 429s ✓, and a pre-flight sleep would stall
 # the whole curl-multi dispatch loop ✓.
 
+# The plugin-ABI atomic publish/acquire helpers (the use-after-free fix).
+#
+# The test is BEHAVIORAL: it dlopens the REAL plugin binaries and exercises
+# the REAL race (the publisher swaps the injected owner while the worker
+# calls the tool). It does NOT grep the sources (the operator's rule: no
+# string matching in the tests).
+add_executable(test_tool_abi_atomic EXCLUDE_FROM_ALL test_tool_abi_atomic.cpp
+  ../src/tools/job_registry.cpp
+  ../src/core/context_manager.cpp)
+# The plugin .so files must exist before the test executes — the test
+# dlopens them (a targeted build must not run against a STALE tracked
+# binary).
+add_dependencies(test_tool_abi_atomic tool_job_list tool_job_kill
+  tool_job_output tool_shell tool_skill tool_remember tool_subagent
+  tool_subagent_status)
+target_include_directories(test_tool_abi_atomic PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_tool_abi_atomic PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  NEXUS_PLUGIN_LIB_DIR="${CMAKE_SOURCE_DIR}/tools/lib")
+target_link_libraries(test_tool_abi_atomic PRIVATE rapidjson SQLite::SQLite3
+                      OpenSSL::Crypto ${CMAKE_DL_LIBS})
+# The plugin resolves the JobRegistry host symbols at dlopen time (the
+# plugin's undefined symbols come from the HOST executable) — the test
+# must export them (the same contract as test_tools).
+set_target_properties(test_tool_abi_atomic PROPERTIES ENABLE_EXPORTS ON)
+target_link_options(test_tool_abi_atomic PRIVATE "-rdynamic")
+add_test(NAME tool_abi_atomic COMMAND test_tool_abi_atomic)
+
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
   test_request_shape
   test_compaction_store
   test_context_compaction test_api_key_rotator test_http_retry
+  test_provider_reservation
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
   test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy
   test_vt_parser_alt test_vt_parser_reader test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
@@ -596,14 +830,24 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_lane_input test_input_readonly test_picker_close test_tap_capture test_row_anchor
   test_prompt_history
   test_lane_nav test_status_fit test_child_lane_text test_cpu_probe test_help_text
+  test_lane_status test_picker_activation
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window
-  test_steer_coalesce test_paint_target test_transcript_layout test_job_owner
+  test_steer_coalesce test_steer_rearm test_paint_target test_tool_loop_cap test_transcript_layout test_job_owner
+  test_compaction_summary
+  test_compaction_banner
   test_memory_sketch test_memory_store test_memory_capture
-  test_seed_snapshot test_provider_pool
-  test_session_projection
+  test_seed_snapshot test_provider_pool test_assistant_reply test_provider_knobs test_reply_parse
+  test_session_projection test_live_reply_text test_tool_abi_atomic
   # The four extracted-core tests (the envelope/response-schema/SSE-state/
   # stall-clock headers) — registered with add_test above, so they MUST be
   # in this DEPENDS list too or a clean build leaves them unbuilt and ctest
   # reports them as "Not Run".
-  test_llama_envelope test_response_schema test_sse_state test_stall_clock)
+  test_response_schema test_sse_state test_stall_clock
+  # The audit probe (the 2026-12-11 audit's concrete defect checks) —
+  # registered with add_test above, so it MUST be in this DEPENDS list too
+  # or a clean build leaves it unbuilt and ctest reports it as "Not Run"
+  # (the 2026-12-11 gate: 74/75 with audit_probe "Not Run").
+  test_audit_probe
+  # The control-byte repair seam (the 2026-11 backlog item) — same rule ✓.
+  test_json_repair)

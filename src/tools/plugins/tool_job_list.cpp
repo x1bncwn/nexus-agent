@@ -27,7 +27,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -38,8 +38,11 @@ extern char** environ;
 
 namespace {
 
-std::shared_ptr<nexus::JobRegistry> g_jobs;
-
+// The injected job registry — published/consumed through the atomic
+// helpers (the plugin-global race; tool_abi.h). The PluginOwner type has
+// NO operator->, so a call straight through the injected owner does not
+// compile (the trap is a compile error, not a runtime race).
+nexus::PluginOwner<nexus::JobRegistry> g_jobs;
 using namespace nexus;  // schema helpers + policy types
 std::string joinVisibleDelta(const std::vector<nexus::JobChunk>& chunks,
                              bool& anyErr, std::string& errText) {
@@ -60,13 +63,19 @@ std::string jobStatusLine(const nexus::JobView& v) {
 
 class JobListTool {
  public:
-  std::string execute(const Json::Value&) {
-    if (!g_jobs) return "Error: job registry unavailable";
-    std::vector<nexus::JobView> jobs;
-    g_jobs->listJobs(g_jobs->ownerSession(), jobs);
-    if (jobs.empty()) return "(no background jobs)";
+  std::string execute(const rapidjson::Value&) {
+    // THE ACQUIRED COPY (the plugin-ABI race, 2026-12-08): the host
+    // re-publishes the registry on the UI thread while this call runs on
+    // the worker. A method call straight through the global holds NO
+    // reference — the registry could be freed under the call. The
+    // acquired copy holds one.
+    auto jobs = g_jobs.acquire();
+    if (!jobs) return "Error: job registry unavailable";
+    std::vector<nexus::JobView> views;
+    jobs->listJobs(jobs->ownerSession(), views);
+    if (views.empty()) return "(no background jobs)";
     std::string out;
-    for (const auto& j : jobs) {
+    for (const auto& j : views) {
       if (!out.empty()) out += "\n";
       out += j.id + " [" + j.kind + "] " + nexus::jobStatusName(j.status) +
              " \u2014 " + j.label;
@@ -81,9 +90,9 @@ namespace {
 }  // namespace
 
 extern "C" void tool_set_job_registry(std::shared_ptr<nexus::JobRegistry> jobs) {
-  g_jobs = std::move(jobs);
+  g_jobs.publish(std::move(jobs));
 }
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return JobListTool().execute(args);
 }

@@ -11,7 +11,7 @@
 
 #include <string>
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 namespace {
 
@@ -26,11 +26,11 @@ extern "C" void tool_set_self_prompt_handler(NexusToolSelfPromptFn fn,
   g_selfPromptUserData = userData;
 }
 
-extern "C" std::string tool_execute(const Json::Value& args) {
-  if (!args.isObject() || !args.isMember("prompt") ||
-      !args["prompt"].isString())
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
+  if (!args.IsObject() || !args.HasMember("prompt") ||
+      !args["prompt"].IsString())
     return "Error: self_prompt needs {\"prompt\": string}";
-  const std::string prompt = args["prompt"].asString();
+  const std::string prompt = nexus::getString(args, "prompt");
   if (prompt.empty() ||
       prompt.find_first_not_of(" \t\r\n") == std::string::npos)
     return "Error: self_prompt prompt must be non-empty";

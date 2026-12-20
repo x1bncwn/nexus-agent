@@ -7,54 +7,53 @@
 
 #include <cstring>
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 namespace {
 
 using namespace nexus;
-std::shared_ptr<nexus::ContextManager> g_ctx;
+// The injected context store — published/consumed through the atomic
+// helpers (the plugin-global race; tool_abi.h). The PluginOwner type has
+// NO operator->, so a call straight through the injected owner does not
+// compile (the trap is a compile error, not a runtime race).
+nexus::PluginOwner<nexus::ContextManager> g_ctx;
 
-std::string executeRemember(const Json::Value& args) {
-  if (!g_ctx) return "Error: no persistence layer";
-  const std::string action =
-      args.isMember("action") && args["action"].isString()
-          ? args["action"].asString() : "list";
-  const std::string key =
-      args.isMember("key") && args["key"].isString()
-          ? args["key"].asString() : std::string();
-  const std::string value =
-      args.isMember("value") && args["value"].isString()
-          ? args["value"].asString() : std::string();
-  const std::string scope =
-      (args.isMember("scope") && args["scope"].isString() &&
-       !args["scope"].asString().empty())
-          ? args["scope"].asString() : std::string("main");
+std::string executeRemember(const rapidjson::Value& args) {
+  // THE COPY HOLDS THE REFERENCE ✓ — the object cannot be freed while
+  // this call runs (the plugin-global race ✓).
+  auto ctx = g_ctx.acquire();
+  if (!ctx) return "Error: no persistence layer";
+  const std::string action = getString(args, "action", "list");
+  const std::string key = getString(args, "key");
+  const std::string value = getString(args, "value");
+  const std::string scopeArg = getString(args, "scope");
+  const std::string scope = scopeArg.empty() ? std::string("main") : scopeArg;
   if (action == "set") {
     if (key.empty() || value.empty()) return "Error: set needs key+value";
-    g_ctx->setMemory(scope, key, value);
+    ctx->setMemory(scope, key, value);
     // THE RECORD STORE ✓ (the 2026-11-16 memory system redesign, phase 4
     // §4a ✓ — "remember merges, it does not append" ✓): the fact also
     // lands as a RECORD ✓ — with its sketch ✓ — so a reworded fact
     // REVISES the chain ✓ (the revision chain ✓) instead of accumulating
     // near-duplicates ✓. The KV row stays ✓ (the EXPLICIT channel ✓ —
     // always live ✓ — the injection's first section ✓).
-    g_ctx->rememberRecord(scope, key + ": " + value, "operator", value, 1.0,
-                          "open");
+    ctx->rememberRecord(scope, key + ": " + value, "operator", value, 1.0,
+                        "open");
     return "remembered " + key + " = " + value;
   }
   if (action == "get") {
     if (key.empty()) return "Error: get needs key";
     nexus::ContextManager::MemoryEntry e;
-    if (!g_ctx->getMemory(scope, key, &e)) return "(no memory '" + key + "')";
+    if (!ctx->getMemory(scope, key, &e)) return "(no memory '" + key + "')";
     return e.value;
   }
   if (action == "clear") {
     if (key.empty()) return "Error: clear needs key";
-    return g_ctx->deleteMemory(scope, key) ? "cleared " + key
-                                           : "(no memory '" + key + "')";
+    return ctx->deleteMemory(scope, key) ? "cleared " + key
+                                          : "(no memory '" + key + "')";
   }
   if (action == "list") {
-    auto rows = g_ctx->listMemories(scope, 64);
+    auto rows = ctx->listMemories(scope, 64);
     if (rows.empty()) return "(no memories)";
     std::string out;
     for (const auto& r : rows) out += r.key + "\t" + r.value + "\n";
@@ -66,8 +65,8 @@ std::string executeRemember(const Json::Value& args) {
 }  // namespace
 
 extern "C" void tool_set_context_manager(std::shared_ptr<nexus::ContextManager> ctx) {
-  g_ctx = std::move(ctx);
+  g_ctx.publish(std::move(ctx));
 }
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return executeRemember(args);
 }

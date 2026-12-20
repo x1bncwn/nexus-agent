@@ -1,7 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <nexus_tui.hpp>
-#include <json/json.h>
+#include "core/json_util.h"
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -37,6 +37,8 @@ using nexus::ThinkBlock;
 #include "tui/lane_nav.h"
 #include "tui/lane_keys.h"
 #include "tui/lane_input.h"
+#include "tui/lane_status.h"
+#include "tui/picker_activation.h"
 #include "tui/picker_close.h"
 #include "tui/tap_capture.h"
 #include "tui/context_gauge.h"
@@ -44,7 +46,9 @@ using nexus::ThinkBlock;
 #include "tui/row_anchor.h"
 #include "tui/prompt_history.h"
 #include "tui/think_block.h"
+#include "tui/compaction_banner.h"
 #include "tui/child_lane_text.h"
+#include "tui/live_reply_text.h"
 #include "tui/status_fit.h"
 #include "tui/help_text.h"
 
@@ -76,15 +80,65 @@ class PickerDialog : public Dialog {
   std::function<void(char, int)> on_row_key;
   std::function<void()> on_close;  // fired once when the picker closes
   int selected = 0;
-  // When a picker is opened synchronously from inside the Enter-key handler
-  // (e.g. /theme, /sessions), the SAME Enter keypress is still in flight and
-  // will reach on_event() after open() returns. nexustui dispatches registered
-  // key callbacks with consume=false, so the event falls through to the
-  // freshly-opened dialog and fires actions[0] before a single frame draws.
-  // This flag swallows exactly one Enter to drop that ghost activation.
-  bool swallow_next_enter = false;
+  /// The picker's ONE-SHOT activation state (src/tui/picker_activation.h ✓
+  /// — unit-pinned ✓): the ghost Enter (the Enter that opened the picker
+  /// synchronously ✓) and the exactly-once action claim ✓.
+  ///
+  /// SHARED: the action wrappers (wrapAction ✓) capture the state BY
+  /// VALUE ✓, so a late callback never touches a dead dialog ✓.
+  ///
+  /// WHY THE CLAIM: nexustui dispatches the Enter key TWICE ✓ — the app's
+  /// registered key first ✓ (consume=false ✓) and then the focused row's
+  /// own activate path ✓ (the Button's on_event ✓) — so without the claim
+  /// the action would run TWICE ✓ (the picker would pick a row, dismiss
+  /// itself, and the second dispatch would fire the action again ✓).
+  std::shared_ptr<nexus::PickerActivation> activation =
+      std::make_shared<nexus::PickerActivation>();
 
   explicit PickerDialog(App *app) : Dialog(app, BorderStyle::Rounded) {}
+
+  /// Arm the GHOST Enter (the picker was opened from inside the Enter-key
+  /// handler ✓ — e.g. /theme, /sessions — so the Enter that opened it is
+  /// still in flight ✓ and must be dropped ✓).
+  ///
+  /// A picker opened by a key that is NOT Enter (the subagent picker — the
+  /// Down arrow ✓) must NOT arm it ✓: there is no ghost Enter to drop ✓,
+  /// and arming it would swallow the operator's FIRST deliberate Enter ✓
+  /// (the 2026-12-02 finding ✓ — the pick then rode the focused row's own
+  /// activate path by accident ✓).
+  void armGhostEnter() { activation->armGhostEnter(); }
+
+  /// Wrap a pick action with the ONE-SHOT activation claim ✓.
+  ///
+  /// The same action runs from SEVERAL dispatch paths ✓ (the app's
+  /// registered Enter key ✓, the focused row's own activate path ✓, the
+  /// dialog's own event path ✓) — the claim makes it fire EXACTLY ONCE ✓
+  /// per opening ✓.
+  ///
+  /// THE GATE LIVES IN THE HEADER ✓ (src/tui/picker_activation.h ✓ — the
+  /// `wrap` factory ✓) so the unit test drives the PRODUCTION gate ✓ and
+  /// not a copy of it ✓.
+  ///
+  /// @param action the raw action (the site's lambda ✓).
+  /// @return the wrapped action ✓ (the same action, claimed ✓).
+  std::function<void()> wrapAction(std::function<void()> action) {
+    return nexus::PickerActivation::wrap(activation, action);
+  }
+
+  /// Register a pick action (the ONE-SHOT wrapped form ✓).
+  ///
+  /// The Button's on_click AND the actions vector share the SAME wrapper ✓
+  /// — so whichever dispatch path fires first wins ✓ and the other is
+  /// refused ✓ (nexustui dispatches the Enter TWICE ✓: the app's registered
+  /// key ✓ and the focused row's own activate path ✓).
+  ///
+  /// @param action the raw action (the site's lambda ✓).
+  /// @return the wrapped action ✓ (the caller hands it to the Button ✓).
+  std::function<void()> registerPick(std::function<void()> action) {
+    auto wrapped = wrapAction(action);
+    actions.push_back(wrapped);
+    return wrapped;
+  }
 
   // The app's own registered keys (Enter/Esc/arrows) route through
   // g_activePicker — the dialog NEVER registers or unregisters keys.
@@ -126,9 +180,18 @@ class PickerDialog : public Dialog {
   void routeUp() { if (is_open) select(selected - 1); }
   void routeDown() { if (is_open) select(selected + 1); }
   void routeEscape() { if (is_open) dismiss(); }
+  /// The app's registered Enter key picks the selected row ✓.
+  ///
+  /// THE GHOST ENTER IS NOT CHECKED HERE ✓ (the 2026-12-03 audit): the
+  /// ghost check lived in the two paths that NEVER run first — the fork
+  /// dispatches the focused row's Button BEFORE the dialogs ✓, and the
+  /// Button consumes the Enter ✓, so the dialog's own on_event never saw
+  /// it ✓ and the armed ghost was never consumed ✓ (the first row was
+  /// applied instantly ✓). The gate now lives in the WRAPPER ✓
+  /// (PickerActivation::allowAction ✓), which every dispatch path goes
+  /// through ✓.
   void routeEnter() {
     if (!is_open) return;
-    if (swallow_next_enter) { swallow_next_enter = false; return; }
     if (selected < (int)actions.size()) actions[selected]();
   }
 
@@ -148,11 +211,12 @@ class PickerDialog : public Dialog {
   bool on_event(const Event &e) override {
     if (!is_open) return false;
     if (e.is_key_event()) {
-      // Drop the ghost Enter that opened us synchronously (see flag docs).
-      if (e.is_enter() && swallow_next_enter) {
-        swallow_next_enter = false;
-        return true;
-      }
+      // THE GHOST ENTER IS NOT CHECKED HERE ✓ (the 2026-12-03 audit): this
+      // dialog's on_event is the LAST dispatch step ✓ — the focused row's
+      // Button consumes the Enter BEFORE this runs ✓ — so a ghost check
+      // here was a check in a path that never runs first ✓ (the first row
+      // was applied instantly ✓). The gate lives in the WRAPPER ✓
+      // (PickerActivation::allowAction ✓).
       if (e.is_escape()) { dismiss(); return true; }
       // THE ARROWS ARE NOT HANDLED HERE ✓ (2026-11-20): the app's
       // registered keys OWN the picker's navigation ✓ (they route through
@@ -275,7 +339,7 @@ struct PaintTarget {
   /// calls must not share a result row ✓).
   std::map<std::string, std::deque<int>> callParts;
   /// The recorder (which session the rows belong to).
-  std::function<void(const std::string&, const Json::Value&)> record;
+  std::function<void(const std::string&, const rapidjson::Value&)> record;
   /// The target's VIEW stores (the scroll offset + the tail-follow flag ✓
   /// — the main's are the transcript's scroll_offset + followTail ✓; a
   /// lane's are its own ✓). The result toggle anchors against the OWNER's
@@ -285,6 +349,13 @@ struct PaintTarget {
   /// The per-target live state (the thinking trio, the reply row, the
   /// collapsed blocks, the amortization cache, the segment clock).
   PaintLiveState live;
+  /// The compaction banner rows (opencode parity, the 2026-12-13 live
+  /// audit): each banner's row + its usage counts, so a RESIZE can
+  /// rebuild the rule to the new width (the rule's length IS the width —
+  /// a stale rule would leave the banner short ✓).
+  std::vector<std::pair<std::shared_ptr<Horizontal>,
+                        std::pair<long long, long long>>>
+      compactionBanners;
 
   /// Register a part for an appended row (the creator hook).
   int appendPart(const std::shared_ptr<Widget>& w) {
@@ -329,6 +400,7 @@ struct PaintTarget {
     expandables.clear();
     jobRows.clear();
     callParts.clear();
+    compactionBanners.clear();
   }
 };
 
@@ -356,65 +428,6 @@ void fitParagraph(std::shared_ptr<Paragraph> p, int width) {
   // one O(delta) path instead of two O(body) ones. A shrink or a layout
   // change falls back to a full wrap, exactly like the render.
   p->fixed_height = std::max(1, p->line_count(w));
-}
-
-// Incremental, JSON-string-escape-aware extraction of the live user-facing
-// reply from the accumulating envelope: {"messages":[{"message":"<HERE>" ...
-// Returns "" while the prefix hasn't streamed in yet, and for tool-call-only
-// envelopes ({"messages":[],...}) there is nothing to show either.
-//
-// Only ever emits the bytes of the FIRST message string — the envelope's
-// JSON scaffolding ("}]", "],", "\"end\"" etc.) is structurally excluded by
-// walking the escape state machine: the loop terminates the instant it sees
-// the unescaped closing quote of the message string, before any trailing
-// JSON tokens stream in.
-std::string liveReplyText(const std::string& content) {
-  static const std::string kPrefix = "{\"messages\":[{\"message\":\"";
-  if (content.rfind(kPrefix, 0) != 0) return "";
-  std::string out;
-  out.reserve(content.size());
-  bool esc = false;
-  bool terminated = false;  // saw the unescaped closing quote of message
-  for (std::size_t i = kPrefix.size(); i < content.size(); ++i) {
-    char c = content[i];
-    if (esc) {
-      switch (c) {
-        case 'n': out += '\n'; break;
-        case 't': out += '\t'; break;
-        case 'r': out += '\r'; break;
-        case 'u':
-          // \uXXXX: copy as the ASCII char only when printable-ASCII; the
-          // full text is rendered when the final envelope parses anyway.
-          if (i + 4 < content.size()) {
-            unsigned hv = 0;
-            bool ok = true;
-            for (int j = 1; j <= 4; ++j) {
-              char h = content[i + j];
-              hv <<= 4;
-              if (h >= '0' && h <= '9') hv |= (unsigned)(h - '0');
-              else if (h >= 'a' && h <= 'f') hv |= (unsigned)(h - 'a' + 10);
-              else if (h >= 'A' && h <= 'F') hv |= (unsigned)(h - 'A' + 10);
-              else ok = false;
-            }
-            if (ok) { out += (hv < 0x80 ? (char)hv : '?'); i += 4; }
-          }
-          break;
-        default: out += c; break;  // \" \\ \/ etc.
-      }
-      esc = false;
-    } else if (c == '\\') {
-      esc = true;
-    } else if (c == '"') {
-      // Unescaped quote: closes the message string. Never emit anything past
-      // this point, so a trailing "}]" or "]}" tail cannot leak into the
-      // visible reply even on a malformed/truncated streaming chunk.
-      terminated = true;
-      break;
-    } else {
-      out += c;
-    }
-  }
-  return terminated ? out : "";
 }
 
 StyledText dimStyled(const std::string& text) {
@@ -948,12 +961,18 @@ int main(int argc, char** argv) {
   // client owns the process group (SIGINT ignored, stdin EOF is the primary
   // shutdown; SIGTERM is honored at the next line boundary).
   //
-  // HISTORY + MEMORY ON THIS PATH (2026-11-01): the serve mode opens the
-  // SAME SQLite store the TUI writes (db_path from config) and hands the
-  // shared ContextManager to the plugins via the ABI setter — the `history`
-  // tool reads conversation rows, `remember` reads/writes the agent_memory
-  // KV. SQLite is the concurrency boundary (2 writers: the TUI and a
-  // spawned serve instance; busy_timeout already set in ContextManager).
+  // MEMORY ON THIS PATH (2026-11-01): the serve mode opens the SAME SQLite
+  // store the TUI writes (db_path from config) and hands the shared
+  // ContextManager to the plugins via the ABI setter — the `remember` tool
+  // reads/writes the agent_memory KV (the global "main" scope + the
+  // session-scoped scopes the model names). SQLite is the concurrency
+  // boundary (2 writers: the TUI and a spawned serve instance;
+  // busy_timeout already set in ContextManager).
+  //
+  // (`history` was REMOVED — the operator's 2026-12-07 ruling: the tool was
+  // never used, the model had no way to reach it in practice, and it was
+  // the crash trigger. The transcript is read through the resume/replay
+  // path and the `subagent` status surface, not through a DB query tool.)
   if (serveMode) {
     signal(SIGINT, SIG_IGN);
     agent::Config mcfg;
@@ -965,7 +984,7 @@ int main(int argc, char** argv) {
     auto serveCtx = std::make_shared<nexus::ContextManager>(mcfg.dbPath);
     if (!serveCtx->ok()) {
       Logger::log("mcp serve mode: database '" + mcfg.dbPath +
-                      "' failed to open — history/memory will report unavailable",
+                      "' failed to open — memory will report unavailable",
                   Logger::WARN, "mcp");
     }
     auto tm = std::make_shared<nexus::ToolManager>();
@@ -989,30 +1008,15 @@ int main(int argc, char** argv) {
                   Logger::WARN, "mcp");
     }
     mcp::McpServer server(tm, mcfg.mcpExpose);
-    // Session default for tools whose schema declares `session` (history):
-    // the NEWEST conversation, so an external client's bare
-    // history{action:"recent"} reads the live transcript instead of the
-    // serve-mode fence label. McpServer's ctor seeds "mcp" above; this is
-    // the deliberate override. An explicit caller-provided session always
-    // wins (ToolManager's auto-inject never overwrites).
-    if (serveCtx->ok()) {
-      std::string newest;
-      long long newestTs = -1;
-      for (const auto& s : serveCtx->listSessions()) {
-        if (s.lastUsed > newestTs) {
-          newestTs = s.lastUsed;
-          newest = s.id;
-        }
-      }
-      if (!newest.empty()) {
-        tm->setSession(newest);
-        tm->pushStateToPlugins();
-      }
-    }
+    // (The "newest session" override that used to live here is GONE with the
+    // `history` tool — it existed only so an external client's bare
+    // history{action:"recent"} would read the live transcript. No tool
+    // declares a `session` schema property any more, so the ToolManager's
+    // session auto-inject has nothing to fill.)
     g_mcpServe = &server;
     signal(SIGTERM, mcpServeTermHandler);
     Logger::log("mcp serve mode: " +
-                    std::to_string(tm->getToolsJson(false).size()) +
+                    std::to_string(tm->getToolsJson(false).Size()) +
                     " tools available; surface per mcp.expose",
                 Logger::INFO, "mcp");
     return server.run(std::cin, std::cout);
@@ -1392,6 +1396,27 @@ int main(int argc, char** argv) {
         }
       }
     }
+    // THE COMPACTION BANNERS (opencode parity): the rule's LENGTH is the
+    // row's width — a resize must redraw it (a stale rule leaves the
+    // banner short of the new width ✓).
+    for (auto& entry : curTarget->compactionBanners) {
+      const auto& row = entry.first;
+      const auto parts = nexus::buildCompactionBannerParts(
+          entry.second.first, entry.second.second, transcript->width);
+      const auto& kids = row->get_children();
+      if (kids.size() == 3) {
+        auto setKid = [&](std::size_t i, const std::string& text, int cells) {
+          auto lbl = std::dynamic_pointer_cast<Label>(kids[i]);
+          if (!lbl) return;
+          lbl->set_text(StyledText(text));
+          lbl->fixed_width = cells;
+        };
+        setKid(0, parts.leftRule, parts.leftCells);
+        setKid(1, parts.label, parts.labelCells);
+        setKid(2, parts.rightRule, parts.rightCells);
+      }
+      curTarget->markDirty(row);
+    }
     scrollTail();
   };
 
@@ -1487,15 +1512,13 @@ int main(int argc, char** argv) {
   std::unique_ptr<nexus::ContextManager> transcriptRec;
   bool replayingTranscript = false;
   auto recordTranscript = [&](const std::string& kind,
-                              const Json::Value& payload) {
+                              const rapidjson::Value& payload) {
     if (replayingTranscript) return;
     try {
       if (!transcriptRec)
         transcriptRec = std::make_unique<nexus::ContextManager>(cfg.dbPath);
-      Json::StreamWriterBuilder wb;
-      wb["indentation"] = "";
-      transcriptRec->recordTranscriptEvent(
-          agent.sessionName(), kind, Json::writeString(wb, payload));
+      transcriptRec->recordTranscriptEvent(agent.sessionName(), kind,
+                                           nexus::serializeJson(payload));
     } catch (...) {
       // Best-effort (contract above): swallow, keep painting.
     }
@@ -1523,11 +1546,102 @@ int main(int argc, char** argv) {
     /// Plan-C record (see recordTranscript): the reply row is painted —
     /// persist its twin as a plain "line" {who:"agent"} so replay walks
     /// the SAME appendLine path.
-    Json::Value payload;
-    payload["who"] = "agent";
-    payload["text"] = text;
+    rapidjson::Document payload;
+    payload.SetObject();
+    {
+      auto& a = payload.GetAllocator();
+      payload.AddMember("who", nexus::makeString("agent", a), a);
+      payload.AddMember("text", nexus::makeString(text, a), a);
+    }
     curTarget->record("line", payload);
     return gr;
+  };
+
+  // THE COMPACTION SUMMARY'S ROW (the 2026-12-12 B1 ruling): the summary
+  // is CONTENT, not a status note — it renders through the SAME markdown
+  // renderer the agent replies use ✓ (a heading and a bold run read as
+  // markdown ✓; the dim plain-text Info line did not ✓ — the live report:
+  // the summary was in the log but nothing readable painted it ✓).
+  //
+  // THE BANNER (opencode parity — the 2026-12-13 live audit): the
+  // compaction is ONE banner row — a hairline rule on each side of the
+  // label "Compaction · 183.3K in · 3.2K out", the row faint — then a
+  // blank line, then the summary body as COLORED MARKDOWN, indented three
+  // columns (opencode's `paddingLeft={3}` ✓).
+  //
+  // NO gutter glyph: the "✻ compacted N message(s)…" Info row above carries
+  // the marker ✓ (this row is the content that follows it ✓).
+  //
+  // THE ROW'S OWN TRANSCRIPT KIND ("compaction_summary" ✓): the replay
+  // walks the SAME painter ✓ (a "line" {who:"agent"} twin would lose the
+  // markdown treatment ✓). The recorder is silent during a replay ✓ (the
+  // replay never re-records itself ✓).
+  auto appendCompactionSummary = [&](const std::string& text,
+                                      long long inTokens = 0,
+                                      long long outTokens = 0) {
+    bool blank = true;
+    for (char ch : text)
+      if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+        blank = false;
+        break;
+      }
+    if (blank) return;  // an empty summary paints nothing ✓
+    // THE BANNER ROW (opencode parity): a rule, the label, a rule — three
+    // Labels in a Horizontal row ✓.
+    //
+    // WHY LABELS AND NOT ONE PARAGRAPH (the 2026-12-13 live capture): the
+    // vendored `Paragraph`'s wrap counts BYTES, not cells — the rule's
+    // 3-byte "─" counts as 3 cells and the banner WRAPPED onto three rows
+    // (the live capture: the rule, the label, the rule ✓). The Labels
+    // render cell-accurately ✓ and never wrap ✓.
+    gapBeforeBlockRow();  // a block-ish row ✓
+    const auto bannerParts = nexus::buildCompactionBannerParts(
+        inTokens, outTokens, transcript->width);
+    auto makeBannerLabel = [](const std::string& text, int cells,
+                               Color color) {
+      auto lbl = std::make_shared<Label>(StyledText(text));
+      lbl->fg_color = color;
+      lbl->fixed_width = cells;
+      lbl->fixed_height = 1;
+      lbl->focusable = false;  // chrome only ✓
+      lbl->tab_stop = false;
+      lbl->selectable = false;
+      return lbl;
+    };
+    auto bannerRow = std::make_shared<Horizontal>();
+    bannerRow->add(makeBannerLabel(bannerParts.leftRule,
+                                   bannerParts.leftCells,
+                                   theme.input_placeholder));
+    bannerRow->add(makeBannerLabel(bannerParts.label, bannerParts.labelCells,
+                                   theme.secondary));
+    bannerRow->add(makeBannerLabel(bannerParts.rightRule,
+                                   bannerParts.rightCells,
+                                   theme.input_placeholder));
+    bannerRow->fixed_height = 1;
+    bannerRow->tab_stop = false;
+    bannerRow->focusable = false;
+    curTarget->addRow(bannerRow);
+    curTarget->parts.part(curTarget->appendPart(bannerRow)).widget =
+        bannerRow;
+    curTarget->compactionBanners.push_back(
+        {bannerRow, {inTokens, outTokens}});
+    // THE BODY: a blank line, then the summary as markdown, indented three
+    // columns (opencode's markdown box: `paddingTop={1} paddingLeft={3}` ✓).
+    StyledText body;
+    nexus::appendSpans(body, nexus::renderMarkdown(text, miniTheme(),
+                                        theme.foreground, nullptr, 1.0));
+    gapBeforeBlockRow();  // the blank line between the banner and the body ✓
+    addGutterRow("   ", theme.foreground, body, /*clickableBody=*/false,
+                 /*blockGap=*/false);
+    rapidjson::Document payload;
+    payload.SetObject();
+    {
+      auto& a = payload.GetAllocator();
+      payload.AddMember("text", nexus::makeString(text, a), a);
+      payload.AddMember("inTokens", nexus::makeInt64(inTokens), a);
+      payload.AddMember("outTokens", nexus::makeInt64(outTokens), a);
+    }
+    curTarget->record("compaction_summary", payload);
   };
 
   // Styled transcript line (claudex roles, no "role: " labels):
@@ -1593,9 +1707,13 @@ int main(int argc, char** argv) {
   /// set: a replay must not re-record itself.
   auto appendLine = [&](const std::string& who, const std::string& text) {
     auto p = appendLineInner(who, text);
-    Json::Value payload;
-    payload["who"] = who;
-    payload["text"] = text;
+    rapidjson::Document payload;
+    payload.SetObject();
+    {
+      auto& a = payload.GetAllocator();
+      payload.AddMember("who", nexus::makeString(who, a), a);
+      payload.AddMember("text", nexus::makeString(text, a), a);
+    }
     curTarget->record("line", payload);
     return p;
   };
@@ -1681,10 +1799,10 @@ int main(int argc, char** argv) {
   auto status_rail = std::make_shared<Label>(StyledText(" "));
   status_rail->selectable = false;
   status_rail->focusable = false;
-  // 2-cell rail (matching the input row's): the spinner section lands at
-  // column 2 — aligned with the thinking header's glyph and every
-  // transcript row lead (operator ruling 2026-10-24).
-  status_rail->fixed_width = 2;
+  // ONE leading cell before the status spinner (operator ruling
+  // 2026-12-02): the status row's left inset matches the one-cell right
+  // inset after either hint form. The input row's rail is unchanged.
+  status_rail->fixed_width = 1;
   auto reflectFocus = [&]() {
     const Color rail =
         input->has_focus() ? Theme::current().border_focus : Theme::current().border;
@@ -1783,16 +1901,17 @@ int main(int argc, char** argv) {
   // STATUS BAR SHOULD NOT BE COLORED"): the bar paints on the TERMINAL's
   // own background — no panel_bg band ✓ (the fork's opt-in capability,
   // third_party/nexus-tui/nexus_tui.hpp — the default is unchanged ✓).
-  // The 2-cell RAIL stays (the operator's ruling: only the bar's
-  // BACKGROUND changes ✓ — the rail is the panel's spine ✓).
+  // The status row's LEFT INSET is one cell (the operator's 2026-12-02
+  // ruling: one blank before the spinner, matching the one-cell right
+  // inset after the hint).
   status->transparent_background = true;
   // Bare pipe separator: spacing is baked into each section's content so the
   // spinner cell is symmetric instead of inheriting a leading space.
   status->separator = "│";
-  // [0] spinner: width 1, LEFT — the rail cell (1) + the icon = the SAME
-  // one-space lead every transcript row has (the you-row's band). The old
-  // 3-wide centered cell added its own pad: the spinner sat +1 past
-  // everything else (operator capture 2026-10-18: ' yo' vs '  ● │').
+  // [0] spinner: width 1, LEFT — the status row's one-cell rail leaves
+  // exactly one blank before the icon (the operator's 2026-12-02 ruling).
+  // The old 3-wide centered cell added its own pad and misaligned the
+  // spinner (operator capture 2026-10-18: ' yo' vs '  ● │').
   status->add_section({}, 1, Alignment::Left);  // [0] spinner
   status->add_section({}, 0, Alignment::Left);    // [1] model · effort
   status->add_section({}, 0, Alignment::Left);    // [2] FLEX FILLER (pinned)
@@ -1931,30 +2050,42 @@ int main(int argc, char** argv) {
   // occupancy until an unrelated event repainted the bar ✓).
   refreshStatus = [&]() { setStatus(busyNow.load(), /*tickSpinner=*/false); };
   /// The nav segment (the 2026-10-26 plan, Task 4): the focused lane's
-  /// identity, or the running-children count. ONLY event-driven state
-  /// lives here: the old leader tree was removed because a TIME-based
-  /// segment cannot be rendered by an event-driven TUI — it froze on
-  /// screen at the last paint, outliving the leader window. Navigation is
-  /// taught by the picker (Down) and by this running-children segment.
+  /// identity, or the lane count. ONLY event-driven state lives here: the
+  /// old leader tree was removed because a TIME-based segment cannot be
+  /// rendered by an event-driven TUI — it froze on screen at the last paint,
+  /// outliving the leader window. Navigation is taught by the picker (Down)
+  /// and by this lane segment (src/tui/lane_status.h ✓ — the affordance
+  /// counts EVERY lane ✓, so it survives the children settling ✓).
   status->beforeRender = [&](StatusBar& bar) {
     int running = 0;
-    for (const auto& [sid, lane] : childLanes)
-      if (!lane.settled) ++running;
-    std::string text;
+    int settled = 0;
+    for (const auto& [sid, lane] : childLanes) {
+      if (lane.settled) ++settled;
+      else ++running;
+    }
+    // THE LANE SEGMENT (src/tui/lane_status.h ✓ — unit-pinned ✓): the
+    // focused lane's marker ✓ OR the picker's affordance ✓.
+    //
+    // THE AFFORDANCE COUNTS EVERY LANE ✓ (the 2026-12-02 fix ✓): the old
+    // shape counted only the RUNNING children ✓, so the "↓ N subagents"
+    // hint — the ONLY thing that teaches the picker key ✓ — VANISHED when
+    // the children settled ✓, even though the lanes are never freed ✓ and
+    // stay navigable ✓.
+    //
+    // THE LANE'S SEGMENT TEACHES THE NEW KEY ✓ (opencode's session.parent ✓
+    // — the 2026-11-22 bundle, Task 6 ✓): "↑ to return" ✓ (Esc still
+    // returns ✓ — the lane's own placeholder says so ✓ — but the SESSION
+    // key is the one we advertise ✓).
+    std::string label;
     if (!focusedSession.empty()) {
       auto it = childLanes.find(focusedSession);
-      const std::string label =
-          (it != childLanes.end() && !it->second.description.empty())
-              ? it->second.description
-              : focusedSession;
-      // THE LANE'S SEGMENT TEACHES THE NEW KEY ✓ (opencode's
-      // session.parent ✓ — the 2026-11-22 bundle, Task 6 ✓): "↑ to
-      // return" ✓ (Esc still returns ✓ — the lane's own placeholder says
-      // so ✓ — but the SESSION key is the one we advertise ✓).
-      text = " · viewing " + label + " — ↑ to return ";
-    } else if (running > 0) {
-      text = " ↓ " + std::to_string(running) + " subagents ";
+      label = (it != childLanes.end() && !it->second.description.empty())
+                  ? it->second.description
+                  : focusedSession;
     }
+    const auto laneSeg = nexus::tui::laneStatus(!focusedSession.empty(),
+                                                label, running, settled);
+    const std::string text = nexus::tui::laneStatusText(laneSeg);
     bar.sections[4].styled_content =
         text.empty() ? StyledText() : dimStyled(text);
 
@@ -2080,7 +2211,8 @@ int main(int argc, char** argv) {
   // THE MAIN'S VIEW STORES (the result toggle anchors against them ✓).
   mainTarget.scrollOffset = &transcript->scroll_offset;
   mainTarget.follow = &followTail;
-  mainTarget.record = [&](const std::string& kind, const Json::Value& payload) {
+  mainTarget.record = [&](const std::string& kind,
+                          const rapidjson::Value& payload) {
     recordTranscript(kind, payload);
   };
   curTarget = &mainTarget;
@@ -2425,14 +2557,17 @@ int main(int argc, char** argv) {
     /// parked-block path.
     {
       static constexpr size_t kThoughtBodyCap = 64 * 1024;
-      Json::Value payload;
-      payload["title"] = title;
-      payload["dur"] = sec;  // replay rebuilds the same settled header
+      rapidjson::Document payload;
+      payload.SetObject();
+      auto& a = payload.GetAllocator();
+      payload.AddMember("title", nexus::makeString(title, a), a);
+      // replay rebuilds the same settled header
+      payload.AddMember("dur", nexus::makeDouble(sec), a);
       std::string bodyCapped = rt;
       if (bodyCapped.size() > kThoughtBodyCap)
         bodyCapped = bodyCapped.substr(0, kThoughtBodyCap) +
                      "\n… [thought body capped at 64 KiB for replay]";
-      payload["body"] = bodyCapped;
+      payload.AddMember("body", nexus::makeString(bodyCapped, a), a);
       curTarget->record("thought_settled", payload);
     }
     // Segment closed: the live-render cache is for the LIVE block only.
@@ -2504,7 +2639,7 @@ int main(int argc, char** argv) {
       collapseThinking();
       // ROUND BOUNDARY: clear the streamed-envelope buffer. THE
       // duplicate-reply root cause (live-proven 2026-10-12): feed.content
-      // accumulated across rounds, liveReplyText() anchors the FIRST
+      // accumulated across rounds, and the reply extractor anchors the FIRST
       // message in the buffer, so every later round's fresh live row
       // re-extracted and repainted round-1's message verbatim (the log
       // showed the text in ONE envelope only — our accumulation, not a
@@ -2553,12 +2688,16 @@ int main(int argc, char** argv) {
       /// marquee): replay re-runs toolArgMarquee on it so the painted row
       /// is rebuilt through the same renderer, not from a frozen string.
       {
-        Json::Value payload;
-        payload["name"] = ev.toolName;
-        payload["arg"] = ev.toolArg;
+        rapidjson::Document payload;
+        payload.SetObject();
+        auto& a = payload.GetAllocator();
+        payload.AddMember("name", nexus::makeString(ev.toolName, a), a);
+        payload.AddMember("arg", nexus::makeString(ev.toolArg, a), a);
         // THE CALL ID (the 2026-11-22 bundle, Task 4): it rides the record
         // ✓ so the replay anchors the result under ITS OWN call row ✓.
-        if (!ev.toolCallId.empty()) payload["call_id"] = ev.toolCallId;
+        if (!ev.toolCallId.empty())
+          payload.AddMember("call_id", nexus::makeString(ev.toolCallId, a),
+                            a);
         curTarget->record("tool_start", payload);
       }
     } else if (ev.type == agent::AgentEvent::ToolCallEnd) {
@@ -2649,19 +2788,26 @@ int main(int argc, char** argv) {
       /// tool output) plus the display fields replay needs to rebuild the
       /// collapsed/expandable row through this same renderer.
       {
-        Json::Value payload;
-        payload["name"] = ev.toolName;
-        payload["preview"] = ev.toolResult;
-        payload["bytes"] = static_cast<Json::Int64>(ev.resultBytes);
-        payload["more_lines"] = ev.resultMoreLines;
-        payload["is_error"] = ev.isError;
+        rapidjson::Document payload;
+        payload.SetObject();
+        auto& a = payload.GetAllocator();
+        payload.AddMember("name", nexus::makeString(ev.toolName, a), a);
+        payload.AddMember("preview", nexus::makeString(ev.toolResult, a), a);
+        payload.AddMember(
+            "bytes",
+            nexus::makeInt64(static_cast<int64_t>(ev.resultBytes)), a);
+        payload.AddMember("more_lines", nexus::makeInt(ev.resultMoreLines), a);
+        payload.AddMember("is_error", nexus::makeBool(ev.isError), a);
         // THE JOB KEY (structured ✓): the launch row's job id rides in the
         // record ✓ — the replay keys the row by it ✓ (the settle twin
         // flips it ✓).
-        if (!ev.jobId.empty()) payload["job_id"] = ev.jobId;
+        if (!ev.jobId.empty())
+          payload.AddMember("job_id", nexus::makeString(ev.jobId, a), a);
         // THE CALL ID (the 2026-11-22 bundle, Task 4): it rides the record
         // ✓ so the replay anchors the result under ITS OWN call row ✓.
-        if (!ev.toolCallId.empty()) payload["call_id"] = ev.toolCallId;
+        if (!ev.toolCallId.empty())
+          payload.AddMember("call_id", nexus::makeString(ev.toolCallId, a),
+                            a);
         curTarget->record("tool_end", payload);
       }
     }
@@ -2779,7 +2925,6 @@ int main(int argc, char** argv) {
       return;
     }
 
-    Json::CharReaderBuilder payloadReader;
     /// The anchored open-thought block (the two-event protocol): live
     /// opens ONE thinking block at a time, so a single slot suffices —
     /// thought_open reserves it, the next thought_settled fills it. A
@@ -2787,15 +2932,12 @@ int main(int argc, char** argv) {
     /// session died before its body was recorded).
     std::shared_ptr<Paragraph> replayOpenThought;
     for (const auto& e : events) {
-      Json::Value payload;
-      std::istringstream is(e.payload);
-      std::string perr;
-      if (!Json::parseFromStream(payloadReader, is, &payload, &perr) ||
-          !payload.isObject())
+      rapidjson::Document payload;
+      if (!nexus::parseJson(e.payload, payload) || !payload.IsObject())
         continue;  // corrupt row: skip, never break the resume
       if (e.kind == "line") {
-        const std::string who = payload.get("who", "").asString();
-        const std::string text = payload.get("text", "").asString();
+        const std::string who = nexus::getString(payload, "who");
+        const std::string text = nexus::getString(payload, "text");
         if (who == "agent")
           addAgentRow(text);  // markdown + ● gutter, same as live replies
         else {
@@ -2809,35 +2951,35 @@ int main(int argc, char** argv) {
       } else if (e.kind == "tool_start") {
         agent::AgentEvent ev;
         ev.type = agent::AgentEvent::ToolCallStart;
-        ev.toolName = payload.get("name", "").asString();
-        ev.toolArg = payload.get("arg", "").asString();
+        ev.toolName = nexus::getString(payload, "name");
+        ev.toolArg = nexus::getString(payload, "arg");
         // THE CALL ID (the 2026-11-22 bundle, Task 4): the replayed rows
         // anchor the result under ITS OWN call row through it ✓ — without
         // it a resumed session would lose the anchor ✓.
-        ev.toolCallId = payload.get("call_id", "").asString();
+        ev.toolCallId = nexus::getString(payload, "call_id");
         renderToolEvent(ev);
       } else if (e.kind == "tool_end") {
         agent::AgentEvent ev;
         ev.type = agent::AgentEvent::ToolCallEnd;
-        ev.toolName = payload.get("name", "").asString();
-        ev.toolResult = payload.get("preview", "").asString();
-        ev.resultBytes =
-            static_cast<std::size_t>(payload.get("bytes", 0).asInt64());
-        ev.resultMoreLines = payload.get("more_lines", 0).asInt();
-        ev.isError = payload.get("is_error", false).asBool();
-        ev.jobId = payload.get("job_id", "").asString();
-        ev.toolCallId = payload.get("call_id", "").asString();
+        ev.toolName = nexus::getString(payload, "name");
+        ev.toolResult = nexus::getString(payload, "preview");
+        ev.resultBytes = static_cast<std::size_t>(
+            nexus::getInt64(payload, "bytes"));
+        ev.resultMoreLines = nexus::getInt(payload, "more_lines");
+        ev.isError = nexus::getBool(payload, "is_error");
+        ev.jobId = nexus::getString(payload, "job_id");
+        ev.toolCallId = nexus::getString(payload, "call_id");
         renderToolEvent(ev);
       } else if (e.kind == "job_settled") {
         // THE FLIP TWIN (replay ✓): the row that launched the job flips to
         // its settled line ✓ — the replay shows "completed", not "started"
         // ✓. The lookup is BY ID ✓ (the recorded job_id ✓).
-        const std::string jobId = payload.get("id", "").asString();
+        const std::string jobId = nexus::getString(payload, "id");
         auto it = curTarget->jobRows.find(jobId);
         if (it != curTarget->jobRows.end()) {
           auto& r = curTarget->expandables[it->second];
-          const std::string status = payload.get("status", "").asString();
-          const std::string detail = payload.get("detail", "").asString();
+          const std::string status = nexus::getString(payload, "status");
+          const std::string detail = nexus::getString(payload, "detail");
           r.settledLine =
               nexus::jobSettledLine(jobId, status, detail);
           r.body->set_styled(
@@ -2846,6 +2988,18 @@ int main(int argc, char** argv) {
           if (r.row) r.row->fixed_height = r.body->fixed_height;
           curTarget->markDirty(r.row);
         }
+      } else if (e.kind == "compaction_summary") {
+        // THE COMPACTION SUMMARY'S ROW (replay ✓): the SAME painter as the
+        // live path ✓ (the banner + the markdown body ✓ — byte-identical to
+        // the live row ✓). The recorder is silent during the replay ✓ (the
+        // replay never re-records itself ✓).
+        //
+        // THE BANNER'S COUNTS: the recorded payload carries them ✓ (a row
+        // recorded before the banner existed has none → the banner drops
+        // the usage suffix ✓).
+        appendCompactionSummary(nexus::getString(payload, "text"),
+                                nexus::getInt64(payload, "inTokens"),
+                                nexus::getInt64(payload, "outTokens"));
       } else if (e.kind == "thought_open") {
         /// Position anchor (the two-event protocol): the block opened
         /// HERE live — above the tool rows that stream after it. Reserve
@@ -2865,13 +3019,14 @@ int main(int argc, char** argv) {
         // dur: absent in rows recorded before the hook persisted it -
         // pass the UNKNOWN sentinel so the header omits the timer
         // instead of painting a fake 0ms.
-        const std::string title = payload.get("title", "").asString();
-        const float dur = payload.isMember("dur")
-                              ? payload.get("dur", 0.0).asFloat()
+        const std::string title = nexus::getString(payload, "title");
+        const float dur = payload.HasMember("dur")
+                              ? static_cast<float>(
+                                    nexus::getDouble(payload, "dur"))
                               : -1.0f;
         // The recorded body is the RAW reasoning text (capped) - the
         // builder splits it (the title is never painted twice).
-        const std::string rawBody = payload.get("body", "").asString();
+        const std::string rawBody = nexus::getString(payload, "body");
         std::shared_ptr<Paragraph> para;
         if (replayOpenThought) {
           // Fill the anchored block at its live position.
@@ -2948,15 +3103,15 @@ int main(int argc, char** argv) {
     // rows would record under an empty session ✗).
     const std::string sess = session;
     lane.target.record =
-        [sess, &transcriptRec, &replayingTranscript](const std::string& kind,
-                               const Json::Value& payload) {
+        [sess, &transcriptRec, &replayingTranscript](
+            const std::string& kind, const rapidjson::Value& payload) {
           // A REPLAY MUST NOT RE-RECORD ITSELF ✓ (the main's rule ✓ — the
           // review's I3 ✓): without it, replaying a child session into its
           // lane appended the child's history AGAIN ✓ (the child's log grew
           // without bound ✓).
           if (replayingTranscript || !transcriptRec) return;
-          Json::FastWriter w;
-          transcriptRec->recordTranscriptEvent(sess, kind, w.write(payload));
+          transcriptRec->recordTranscriptEvent(sess, kind,
+                                               nexus::serializeJson(payload));
         };
     auto ins = childLanes.emplace(session, std::move(lane));
     ChildLane& created = ins.first->second;
@@ -3182,9 +3337,13 @@ int main(int argc, char** argv) {
         // The thinking block's record is the PARK's ✓ (the same
         // thought_settled payload the main writes ✓ — with the REAL
         // duration ✓; the legacy lane record with dur = -1 is gone ✓).
-        Json::Value lp;
-        lp["who"] = "agent";
-        lp["text"] = body;
+        rapidjson::Document lp;
+        lp.SetObject();
+        {
+          auto& a = lp.GetAllocator();
+          lp.AddMember("who", nexus::makeString("agent", a), a);
+          lp.AddMember("text", nexus::makeString(body, a), a);
+        }
         curTarget->record("line", lp);
         break;
       }
@@ -3294,7 +3453,8 @@ int main(int argc, char** argv) {
         /// live position instead of below the tool rows (where the
         /// settle event lands). Payload is empty — the anchor IS the
         /// event.
-        curTarget->record("thought_open", Json::Value(Json::objectValue));
+        curTarget->record("thought_open",
+                          rapidjson::Value(rapidjson::kObjectType));
         // The live trio: header (spinner line), closed blocks (amortized),
         // active tail (per delta). Contiguous paragraphs read as ONE
         // block visually.
@@ -3432,6 +3592,17 @@ int main(int argc, char** argv) {
           if (cut != std::string::npos && cut > 0) {
             // Close the finished block: render once, extend the cache.
             const std::string closed = tail.substr(0, cut + 2);
+            // THE SEPARATOR AT THE JOIN (the 2026-12-13 live audit): the
+            // blank line between two blocks is the EARLIER block's trailing
+            // newline, and a trailing newline is DROPPED by the paragraph
+            // layout — so the live body lost every blank line and read as
+            // one blob (the settled body, one renderMarkdown pass, kept
+            // them). The separator rides at the JOIN: the first block
+            // carries none, every block after it carries one.
+            if (!curTarget->live.reasonSpansCache.empty()) {
+              nexus::appendSpans(curTarget->live.reasonSpansCache,
+                                 nexus::thinkBlockSeparator());
+            }
             nexus::appendSpans(curTarget->live.reasonSpansCache,
                 nexus::renderMarkdown(closed, miniTheme(),
                                       theme.input_placeholder,
@@ -3472,10 +3643,21 @@ int main(int argc, char** argv) {
           StyledText tailSt;
           if (liveBody.size() > curTarget->live.reasonRenderedUpTo.size()) {
             cpu_probe::ScopeProbe p("renderMarkdown_tail");
-            nexus::appendSpans(tailSt,
+            StyledText tailMd;
+            nexus::appendSpans(tailMd,
                 nexus::renderMarkdown(liveBody.substr(curTarget->live.reasonRenderedUpTo.size()),
                                       miniTheme(), theme.input_placeholder,
                                       &theme.background, 0.6));
+            if (!tailMd.empty()) {
+              // THE SEPARATOR AT THE JOIN (the 2026-12-13 live audit): the
+              // tail is its OWN paragraph, so the blank line that separates
+              // it from the closed blocks must be carried HERE — the closed
+              // paragraph's trailing newline is dropped by the layout.
+              if (!curTarget->live.reasonSpansCache.empty()) {
+                nexus::appendSpans(tailSt, nexus::thinkBlockSeparator());
+              }
+              nexus::appendSpans(tailSt, tailMd);
+            }
           }
           curTarget->live.thinkTailPara->set_styled(tailSt);
           // Same rule: empty tail == hidden (the blank-row artifact the
@@ -3710,57 +3892,39 @@ int main(int argc, char** argv) {
   syncTick = doSyncTick;
 
   // --- agent event wiring -----------------------------------------------------
-  agent.setEventSink([&](const agent::AgentEvent& ev) {
-    switch (ev.type) {
-      case agent::AgentEvent::ReasonChunk:
-      case agent::AgentEvent::TextChunk: {
-        // nexustui-native painting: fold the delta under the lock, post ONE
-        // paint pass; the loop drains queued posts and redraws once. No
-        // timer, no polling, no dedup caches (docs/core-concepts.md).
-        std::lock_guard<std::mutex> lk(feed.m);
-        if (ev.type == agent::AgentEvent::ReasonChunk) {
-          feed.reasoning += ev.text;
-        } else {
-          feed.content += ev.text;
-          // O(new bytes) per delta — the accumulation is per-ROUND now
-          // (the ToolCallStart boundary clears it), so no re-extraction
-          // of earlier rounds' envelopes is possible.
-        }
-        feed.dirty = true;
-        app.post([&paintLiveBlocks, &feed]() {
-          cpu_probe::ScopeProbe p("PLB_total");
-          std::string reasoning, reply;
-          {
-            std::lock_guard<std::mutex> lk(feed.m);
-            // THE MAIN'S PAINT GATE (the feed's dirty flag ✓): a queued
-            // post with nothing new bails ✓ (the O(n²) burst guard ✓).
-            if (!feed.dirty) return;
-            reasoning = feed.reasoning;
-            reply = liveReplyText(feed.content);
-            // The flag is consumed WITH the snapshot ✓ (the original
-            // semantics ✓): a delta folded DURING the paint stays dirty ✓
-            // and its queued post paints it ✓.
-            feed.dirty = false;
-          }
-          curTarget->live.reasoning = reasoning;  // the FULL segment ✓
-          paintLiveBlocks(reasoning, reply);
-        });
-        return;
-      }
-      default:
-        break;
+  //
+  // ONE POSTED CALLBACK PER EVENT ✓ (the pre-drain contract ✓): the sink
+  // folds a delta on the worker and posts its paint ✓ (the feed's dirty
+  // flag coalesces the paint work ✓); the other events post their handler
+  // ✓. The post ORDER is the event order ✓ — a delta's paint precedes the
+  // next event's handler ✓ (the tool row's position and the reasoning park
+  // depend on the live rows existing ✓).
+
+  // THE LIVE PAINT (the delta path's body — a named lambda ✓, called by the
+  // sink's posted paint callback ✓).
+  auto flushLivePaint = [&]() {
+    cpu_probe::ScopeProbe p("PLB_total");
+    std::string reasoning, reply;
+    {
+      std::lock_guard<std::mutex> lk(feed.m);
+      // THE MAIN'S PAINT GATE (the feed's dirty flag ✓): a flush with
+      // nothing new bails ✓.
+      if (!feed.dirty) return;
+      reasoning = feed.reasoning;
+      reply = nexus::tui::liveReplyText(feed.content);
+      // The flag is consumed WITH the snapshot ✓: a delta folded DURING
+      // the paint stays dirty ✓ and the next flush paints it ✓.
+      feed.dirty = false;
     }
-    app.post([&app, &appendLine, &recordTranscript, &setStatus, &feed, &turnStart, &rearmFollow,
-              &fitPara, &theme, &transcript,
-              &busyNow, &agent, &input, &cfg, &pendingAsk,
-              &showThinking, &startTick, &stopTick, &syncTick,
-              &queuedPrompts, &renderToolEvent, &addAgentRow,
-              &collapseThinking, &miniTheme,
-              &reflectFocus, &lastFocused,
-              &requestInputFocus,
-              &childPaint, &childLanes, &pendingUsage,
-              ev]() {
-      switch (ev.type) {
+    curTarget->live.reasoning = reasoning;  // the FULL segment ✓
+    paintLiveBlocks(reasoning, reply);
+  };
+
+  // THE EVENT HANDLER (the UI-thread side ✓): the old per-event posted
+  // lambda, now a named one the sink posts ✓ (the UI thread is where it
+  // runs ✓ — AGENTS.md's marshal contract ✓).
+  auto handleAgentEvent = [&](const agent::AgentEvent& ev) {
+    switch (ev.type) {
         case agent::AgentEvent::ReplyChunk: {
           if (!curTarget->live.liveConsumed && curTarget->live.liveReplyPara) {
             // The live-streamed row already painted; the first final chunk
@@ -3790,9 +3954,13 @@ int main(int argc, char** argv) {
             /// own twin) — record here or native-stream replies never
             /// persist and replay loses them.
             {
-              Json::Value payload;
-              payload["who"] = "agent";
-              payload["text"] = ev.text;
+              rapidjson::Document payload;
+              payload.SetObject();
+              {
+                auto& a = payload.GetAllocator();
+                payload.AddMember("who", nexus::makeString("agent", a), a);
+                payload.AddMember("text", nexus::makeString(ev.text, a), a);
+              }
               curTarget->record("line", payload);
             }
           } else {
@@ -3825,6 +3993,15 @@ int main(int argc, char** argv) {
         case agent::AgentEvent::ToolCallEnd:
           renderToolEvent(ev);
           break;
+        case agent::AgentEvent::CompactionSummary:
+          // THE COMPACTION'S MARKDOWN ROW (the 2026-12-12 B1 ruling): the
+          // summary is content ✓ — it renders as markdown and persists as
+          // its own transcript row ✓ (the painter records it ✓). The
+          // banner's usage counts ride with it ✓ (opencode parity, the
+          // 2026-12-13 live audit ✓).
+          appendCompactionSummary(ev.text, ev.compactionInTokens,
+                                  ev.compactionOutTokens);
+          break;
         case agent::AgentEvent::JobSettled: {
           // THE ROW FLIP (the operator's pick, 2026-11-13): the launch row
           // becomes "background job <id> — <status>" ✓ — the completion
@@ -3845,10 +4022,16 @@ int main(int argc, char** argv) {
           // THE REPLAY TWIN: the flip is recorded so a resumed session
           // shows the completed row ✓ (not "started" ✓).
           {
-            Json::Value payload;
-            payload["id"] = ev.jobId;
-            payload["status"] = ev.jobStatus;
-            payload["detail"] = ev.jobDetail;
+            rapidjson::Document payload;
+            payload.SetObject();
+            {
+              auto& a = payload.GetAllocator();
+              payload.AddMember("id", nexus::makeString(ev.jobId, a), a);
+              payload.AddMember("status",
+                                nexus::makeString(ev.jobStatus, a), a);
+              payload.AddMember("detail",
+                                nexus::makeString(ev.jobDetail, a), a);
+            }
             curTarget->record("job_settled", payload);
           }
           break;
@@ -3948,9 +4131,8 @@ int main(int argc, char** argv) {
               setStatus(busyNow.load(), /*tickSpinner=*/false);
               if (auto d = dlg_weak.lock()) d->dismiss();
             };
-            btn->set_on_click(pick);
+            btn->set_on_click(dlg->registerPick(pick));
             dlg->rows.push_back(btn);
-            dlg->actions.push_back(pick);
             list->add(btn);
           }
           dlg->add(list);
@@ -4004,11 +4186,9 @@ int main(int argc, char** argv) {
             rearmFollow();
             // Arm the busy-tick (spinner + thinking-header seconds).
             syncTick();
-            // New turn: reset live state.
-            std::lock_guard<std::mutex> lk(feed.m);
-            feed.reasoning.clear();
-            feed.content.clear();
-            feed.dirty = false;
+            // New turn: reset live state. The FEED's reset rides in the
+            // SINK (the worker thread, in the sink's event order ✓) —
+            // clearing it here would race a delta that already folded ✗.
             curTarget->live.thinkingPara.reset();
             if (curTarget->live.thinkHeaderPara) { curTarget->live.thinkHeaderPara->visible = false; curTarget->live.thinkHeaderPara.reset(); }
             if (curTarget->live.thinkTailPara) { curTarget->live.thinkTailPara->visible = false; curTarget->live.thinkTailPara.reset(); }
@@ -4054,7 +4234,46 @@ int main(int argc, char** argv) {
         default:
           break;
       }
-    });
+  };
+
+  // THE SINK (the worker thread's side ✓): ONE posted callback per event ✓
+  // — the delta case posts its own paint ✓ (the feed's dirty flag coalesces
+  // the paint work ✓) and the other events post their handler ✓. The post
+  // ORDER is the event order ✓ (the FIFO ✓), so a delta's paint precedes
+  // the next event's handler ✓ (the tool row's position and the reasoning
+  // park depend on the live rows existing ✓).
+  agent.setEventSink([&](const agent::AgentEvent& ev) {
+    if (ev.type == agent::AgentEvent::ReasonChunk ||
+        ev.type == agent::AgentEvent::TextChunk) {
+      // THE DELTA: fold it into the feed ON THE WORKER ✓ (the feed's mutex
+      // ✓). O(new bytes) per delta — the accumulation is per-ROUND now (the
+      // ToolCallStart boundary clears it), so no re-extraction of earlier
+      // rounds' envelopes is possible ✓.
+      {
+        std::lock_guard<std::mutex> lk(feed.m);
+        if (ev.type == agent::AgentEvent::ReasonChunk) {
+          feed.reasoning += ev.text;
+        } else {
+          feed.content += ev.text;
+        }
+        feed.dirty = true;
+      }
+      app.post([&]() { flushLivePaint(); });
+      return;
+    }
+    // THE TURN START: the FEED's reset rides HERE — on the worker, in the
+    // sink's event order ✓. The turn-start event is emitted BEFORE the
+    // turn's deltas ✓, so the reset can never wipe a delta that already
+    // folded ✓ (an UI-side reset would race the fold ✗).
+    if (ev.type == agent::AgentEvent::BusyChanged && ev.text == "1") {
+      std::lock_guard<std::mutex> lk(feed.m);
+      feed.reasoning.clear();
+      feed.content.clear();
+      feed.dirty = false;
+    }
+    // The event is captured BY VALUE ✓ — the posted callback runs AFTER
+    // this sink call returns ✓, so a by-reference capture would dangle ✗.
+    app.post([ev, &handleAgentEvent]() { handleAgentEvent(ev); });
   });
 
   // Enter submits (Input has no built-in submit callback; a global binding
@@ -4158,7 +4377,7 @@ int main(int argc, char** argv) {
         {
           std::lock_guard<std::mutex> lk(feed.m);
           reasoning = feed.reasoning;
-          reply = liveReplyText(feed.content);
+          reply = nexus::tui::liveReplyText(feed.content);
         }
         {
           std::lock_guard<std::mutex> lk(feed.m);
@@ -4489,9 +4708,8 @@ int main(int argc, char** argv) {
              setStatus(busyNow.load(), /*tickSpinner=*/false);
              if (auto d = dlg_weak.lock()) d->dismiss();
            };
-           btn->set_on_click(pick);
+           btn->set_on_click(dlg->registerPick(pick));
            dlg->rows.push_back(btn);
-           dlg->actions.push_back(pick);
            list->add(btn);
          }
          // THE ROW KEYS (2026-11-13): r = rename ✓, d = delete (two-press
@@ -4547,7 +4765,7 @@ int main(int argc, char** argv) {
          dlg->width = dlg->fixed_width;
          dlg->add(list);
          dlg->list = list;  // select() dereferences dlg->list->scroll_offset
-         dlg->swallow_next_enter = true;  // drop the Enter that typed /sessions
+         dlg->armGhostEnter();  // drop the Enter that typed /sessions
          input->set_focus(false);
          dlg->on_close = [&requestInputFocus, &lastFocused, &reflectFocus]() {
            requestInputFocus(/*afterDialogClose=*/true);
@@ -4580,9 +4798,8 @@ int main(int argc, char** argv) {
              appendLine("·cmd", "theme set to " + name);
              if (auto d = dlg_weak.lock()) d->dismiss();
            };
-           btn->set_on_click(pick);
+           btn->set_on_click(dlg->registerPick(pick));
            dlg->rows.push_back(btn);
-           dlg->actions.push_back(pick);
            list->add(btn);
          }
          auto sz = Terminal::getSize();
@@ -4593,7 +4810,7 @@ int main(int argc, char** argv) {
          dlg->width = dlg->fixed_width;
          dlg->add(list);
          dlg->list = list;  // select() dereferences dlg->list->scroll_offset
-         dlg->swallow_next_enter = true;  // drop the Enter that typed /theme
+         dlg->armGhostEnter();  // drop the Enter that typed /theme
          input->set_focus(false);          // keep arrows/Enter off the input
          dlg->on_close = [&requestInputFocus, &lastFocused, &reflectFocus]() {
            requestInputFocus(/*afterDialogClose=*/true);
@@ -4925,9 +5142,8 @@ int main(int argc, char** argv) {
         applyFocus();
         if (auto d = dlg_weak.lock()) d->dismiss();
       };
-      btn->set_on_click(pick);
+      btn->set_on_click(dlg->registerPick(pick));
       dlg->rows.push_back(btn);
-      dlg->actions.push_back(pick);
       list->add(btn);
     }
     auto sz = Terminal::getSize();
@@ -4938,7 +5154,11 @@ int main(int argc, char** argv) {
     dlg->width = dlg->fixed_width;
     dlg->add(list);
     dlg->list = list;
-    dlg->swallow_next_enter = true;  // drop the Enter that opened us
+    // NO GHOST ENTER IS ARMED HERE ✓ (the 2026-12-02 fix ✓): the picker is
+    // opened by the DOWN ARROW ✓ — no Enter is in flight ✓ — so the
+    // operator's FIRST deliberate Enter must NOT be swallowed ✓ (the old
+    // swallow_next_enter flag dropped it ✓, and the pick then rode the
+    // focused row's own activate path by accident ✓).
     input->set_focus(false);
     dlg->on_close = [&requestInputFocus, &lastFocused, &reflectFocus]() {
       requestInputFocus(/*afterDialogClose=*/true);

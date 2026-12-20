@@ -6,7 +6,7 @@
 #include <fstream>
 #include <sstream>
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include "tools/job_registry.h"
 #include "tools/tool_manager.h"
@@ -15,6 +15,49 @@
 
 #include <unistd.h>
 #include "tools/tool_manager.h"
+
+// Test-side argument builders. These tests hand the tool layer flat
+// scalar/array arguments; the helpers keep the call sites in RapidJSON's own
+// terms (ONE JSON library — not a wrapper type, not a second parser).
+static void setStr(rapidjson::Document& d, const char* k,
+                   const std::string& v) {
+  d.AddMember(rapidjson::StringRef(k),
+              rapidjson::Value(v, d.GetAllocator()), d.GetAllocator());
+}
+
+static void setInt(rapidjson::Document& d, const char* k, int v) {
+  d.AddMember(rapidjson::StringRef(k), rapidjson::Value(v),
+              d.GetAllocator());
+}
+
+static void setBool(rapidjson::Document& d, const char* k, bool v) {
+  d.AddMember(rapidjson::StringRef(k), rapidjson::Value(v),
+              d.GetAllocator());
+}
+
+static void setArray(rapidjson::Document& d, const char* k,
+                     std::initializer_list<const char*> items) {
+  auto& a = d.GetAllocator();
+  rapidjson::Value arr(rapidjson::kArrayType);
+  for (const char* item : items)
+    arr.PushBack(rapidjson::Value(item, a), a);
+  d.AddMember(rapidjson::StringRef(k), arr, a);
+}
+
+/// An array of string arrays (shell pipeline / sequence stages).
+static void setStages(rapidjson::Document& d, const char* k,
+                      std::initializer_list<std::initializer_list<const char*>>
+                          rows) {
+  auto& a = d.GetAllocator();
+  rapidjson::Value outer(rapidjson::kArrayType);
+  for (const auto& row : rows) {
+    rapidjson::Value inner(rapidjson::kArrayType);
+    for (const char* item : row)
+      inner.PushBack(rapidjson::Value(item, a), a);
+    outer.PushBack(inner, a);
+  }
+  d.AddMember(rapidjson::StringRef(k), outer, a);
+}
 
 static int failures = 0;
 #define CHECK(cond)                                                   \
@@ -51,41 +94,51 @@ int main(int argc, char** argv) {
   auto report = tm.loadFromFile(NEXUS_SOURCE_DIR "/tools/tools.json",
                                  /*force=*/true);
   CHECK(report.ok);
-  CHECK(report.loadedNames.size() >= 18 && "18-tool manifest loaded");
+  CHECK(report.loadedNames.size() >= 19 && "19-tool manifest loaded");
+
+  // --- subagent_status: the tool loads and is callable -------------------
+  {
+    // No runner is injected in this harness -> the honest error, not a
+    // crash and not a silent empty success.
+    rapidjson::Document a(rapidjson::kObjectType);
+    const std::string r = tm.executeTool("subagent_status", a);
+    CHECK(r.find("Error:") == 0);
+    CHECK(r.find("subagent runtime unavailable") != std::string::npos);
+  }
 
   // --- registry surface ---------------------------------------------------
-  auto tools = tm.getToolsJson(/*includeAdmin=*/true);
-  CHECK(tools.isArray());
+  rapidjson::Document tools = tm.getToolsJson(/*includeAdmin=*/true);
+  CHECK(tools.IsArray());
   bool sawShell = false, sawTodo = false;
-  for (const auto& t : tools) {
-    if (t["function"]["name"].asString() == "shell") sawShell = true;
-    if (t["function"]["name"].asString() == "todo") sawTodo = true;
-    CHECK(t["function"].isMember("parameters"));
+  for (const auto& t : tools.GetArray()) {
+    if (nexus::getString(t["function"], "name") == "shell") sawShell = true;
+    if (nexus::getString(t["function"], "name") == "todo") sawTodo = true;
+    CHECK(t["function"].HasMember("parameters"));
   }
   CHECK(sawShell && sawTodo);
   CHECK(tm.getTool("shell") != nullptr);
   CHECK(tm.getTool("nonexistent") == nullptr);
-  CHECK(!tm.executeTool("nonexistent", Json::Value{}).empty());
+  CHECK(!tm.executeTool("nonexistent", rapidjson::Value{}).empty());
 
   // shell rejects free-form `command` — no-shell model is a hard gate.
-  Json::Value shellArgs;
-  shellArgs["command"] = "echo hi";
+  rapidjson::Document shellArgs(rapidjson::kObjectType);
+  setStr(shellArgs, "command", "echo hi");
   CHECK(tm.executeTool("shell", shellArgs).find("Error:") == 0);
 
   // --- self_prompt (agentic self-improvement loop) ------------------------
   // Channel wired above: the plugin forwards the prompt to the host
   // handler and returns a queued confirmation.
   {
-    Json::Value a;
-    a["prompt"] = "continue improving the build";
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "prompt", "continue improving the build");
     std::string r = tm.executeTool("self_prompt", a);
     CHECK(r.find("Self-prompt queued") != std::string::npos);
     CHECK(g_selfPromptCaptured == "continue improving the build");
   }
   // Whitespace-only prompt is rejected by the plugin itself.
   {
-    Json::Value a;
-    a["prompt"] = "   ";
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "prompt", "   ");
     CHECK(tm.executeTool("self_prompt", a).find("Error:") == 0);
   }
 
@@ -94,11 +147,11 @@ int main(int argc, char** argv) {
   // always-live channel ✓) AND a RECORD ✓ (the store ✓ — so the fact
   // MERGES ✓ instead of accumulating near-duplicates ✓ — the spec §4a ✓).
   {
-    Json::Value a;
-    a["action"] = "set";
-    a["key"] = "deploy.path";
-    a["value"] = "scripts/loadtest/deploy.sh";
-    a["scope"] = "main";
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "action", "set");
+    setStr(a, "key", "deploy.path");
+    setStr(a, "value", "scripts/loadtest/deploy.sh");
+    setStr(a, "scope", "main");
     const std::string r = tm.executeTool("remember", a);
     CHECK(r.find("remembered deploy.path") != std::string::npos);
     // The KV row ✓ (the explicit channel ✓).
@@ -115,19 +168,18 @@ int main(int argc, char** argv) {
             std::string::npos);
     }
     // `get` still reads the explicit channel ✓ (the tool's contract ✓).
-    Json::Value g;
-    g["action"] = "get";
-    g["key"] = "deploy.path";
-    g["scope"] = "main";
+    rapidjson::Document g(rapidjson::kObjectType);
+    setStr(g, "action", "get");
+    setStr(g, "key", "deploy.path");
+    setStr(g, "scope", "main");
     CHECK(tm.executeTool("remember", g) == "scripts/loadtest/deploy.sh");
   }
 
   // shell: bin+args is the single-command shape.
   {
-    Json::Value a;
-    a["bin"] = "echo";
-    a["args"] = Json::Value(Json::arrayValue);
-    a["args"].append("hello");
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "bin", "echo");
+    setArray(a, "args", {"hello"});
     std::string r = tm.executeTool("shell", a);
     CHECK(r.find("\"stdout\":\"hello") != std::string::npos);
     CHECK(r.find("\"exit_code\":0") != std::string::npos);
@@ -152,9 +204,9 @@ int main(int argc, char** argv) {
     dup2(pfd[0], STDIN_FILENO);
     close(pfd[0]);
     setenv("NEXUS_TEST_SHELL_TIMEOUT_S", "5", 1);
-    Json::Value a;
-    a["bin"] = "cat";
-    a["args"] = Json::Value(Json::arrayValue);
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "bin", "cat");
+    setArray(a, "args", {});
     const auto t0 = std::chrono::steady_clock::now();
     std::string r = tm.executeTool("shell", a);
     const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -185,11 +237,9 @@ int main(int argc, char** argv) {
   // the deadline wait rather than the kill.
   {
     setenv("NEXUS_TEST_SHELL_TIMEOUT_S", "5", 1);
-    Json::Value a;
-    a["bin"] = "sh";
-    a["args"] = Json::Value(Json::arrayValue);
-    a["args"].append("-c");
-    a["args"].append("exec 1>&- 2>&-; sleep 0.2; exit 0");
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "bin", "sh");
+    setArray(a, "args", {"-c", "exec 1>&- 2>&-; sleep 0.2; exit 0"});
     const auto t0 = std::chrono::steady_clock::now();
     std::string r = tm.executeTool("shell", a);
     const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -207,12 +257,8 @@ int main(int argc, char** argv) {
 
   // shell: pipeline = unix `|` — stage output feeds the next stage.
   {
-    Json::Value a;
-    a["pipeline"] = Json::Value(Json::arrayValue);
-    Json::Value s1(Json::arrayValue); s1.append("printf"); s1.append("a\nb\na\n");
-    Json::Value s2(Json::arrayValue); s2.append("grep"); s2.append("a");
-    a["pipeline"].append(s1);
-    a["pipeline"].append(s2);
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStages(a, "pipeline", {{"printf", "a\nb\na\n"}, {"grep", "a"}});
     std::string r = tm.executeTool("shell", a);
     // Result JSON escapes newlines: bytes "a\na\n" arrive as `a\na\n`.
     CHECK(r.find("a\\na") != std::string::npos);
@@ -220,12 +266,8 @@ int main(int argc, char** argv) {
 
   // shell: sequence = unix `&&` — runs in order, stops on first failure.
   {
-    Json::Value a;
-    a["sequence"] = Json::Value(Json::arrayValue);
-    Json::Value ok1(Json::arrayValue); ok1.append("true");
-    Json::Value bad(Json::arrayValue); bad.append("false");
-    Json::Value never(Json::arrayValue); never.append("sh"); never.append("-n");
-    a["sequence"].append(ok1); a["sequence"].append(bad); a["sequence"].append(never);
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStages(a, "sequence", {{"true"}, {"false"}, {"sh", "-n"}});
     std::string r = tm.executeTool("shell", a);
     // two stages ran, the third never did
     CHECK(r.find("\"stage_exit_codes\":[0,1]") != std::string::npos);
@@ -233,11 +275,8 @@ int main(int argc, char** argv) {
   }
   // sequence happy-path: all succeed.
   {
-    Json::Value a;
-    a["sequence"] = Json::Value(Json::arrayValue);
-    Json::Value s1(Json::arrayValue); s1.append("echo"); s1.append("x");
-    Json::Value s2(Json::arrayValue); s2.append("echo"); s2.append("y");
-    a["sequence"].append(s1); a["sequence"].append(s2);
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStages(a, "sequence", {{"echo", "x"}, {"echo", "y"}});
     std::string r = tm.executeTool("shell", a);
     CHECK(r.find("\"exit_code\":0") != std::string::npos);
     CHECK(r.find("x") != std::string::npos);
@@ -247,55 +286,53 @@ int main(int argc, char** argv) {
   // shell: mixing shapes (bin + pipeline, or anything+sequence) errors
   // LOUDLY rather than silently picking one.
   {
-    Json::Value a;
-    a["bin"] = "echo";
-    Json::Value pl(Json::arrayValue);
-    Json::Value st(Json::arrayValue); st.append("echo");
-    pl.append(st);
-    a["pipeline"] = pl;
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "bin", "echo");
+    setStages(a, "pipeline", {{"echo"}});
     CHECK(tm.executeTool("shell", a).find("exactly one") != std::string::npos);
   }
 
   // --- write_file / read_file round-trip ----------------------------------
-  Json::Value w;
-  w["path"] = dirStr + "sub/dir/file.txt";
-  w["content"] = "alpha\nbeta\ngamma\ndelta\n";
+  rapidjson::Document w(rapidjson::kObjectType);
+  setStr(w, "path", dirStr + "sub/dir/file.txt");
+  setStr(w, "content", "alpha\nbeta\ngamma\ndelta\n");
   CHECK(tm.executeTool("write_file", w).find("Wrote") == 0);
-  Json::Value r;
-  r["path"] = dirStr + "sub/dir/file.txt";
-  r["offset_line"] = 2;
-  r["max_lines"] = 2;
+  rapidjson::Document r(rapidjson::kObjectType);
+  setStr(r, "path", dirStr + "sub/dir/file.txt");
+  setInt(r, "offset_line", 2);
+  setInt(r, "max_lines", 2);
   std::string rd = tm.executeTool("read_file", r);
   CHECK(rd.find("2\tbeta") != std::string::npos);
   CHECK(rd.find("3\tgamma") != std::string::npos);
   CHECK(rd.find("alpha") == std::string::npos);
 
   // --- edit_file: unique replace / ambiguous reject / not-found reject ----
-  Json::Value e1;
-  e1["path"] = dirStr + "sub/dir/file.txt";
-  e1["old_string"] = "beta";
-  e1["new_string"] = "BETA";
+  rapidjson::Document e1(rapidjson::kObjectType);
+  setStr(e1, "path", dirStr + "sub/dir/file.txt");
+  setStr(e1, "old_string", "beta");
+  setStr(e1, "new_string", "BETA");
   CHECK(tm.executeTool("edit_file", e1).find("Edited") == 0);
   rd = tm.executeTool("read_file", r);  // offset still shows line 2
   CHECK(rd.find("2\tBETA") != std::string::npos);
 
-  Json::Value eDup;  // "a" appears twice -> must refuse without replace_all
-  eDup["path"] = dirStr + "sub/dir/file.txt";
-  eDup["old_string"] = "a";
-  eDup["new_string"] = "_";
+  // "a" appears twice -> must refuse without replace_all
+  rapidjson::Document eDup(rapidjson::kObjectType);
+  setStr(eDup, "path", dirStr + "sub/dir/file.txt");
+  setStr(eDup, "old_string", "a");
+  setStr(eDup, "new_string", "_");
   CHECK(tm.executeTool("edit_file", eDup).find("Error:") == 0);
 
-  Json::Value eAll;
-  eAll["path"] = dirStr + "sub/dir/file.txt";
-  eAll["old_string"] = "a";
-  eAll["new_string"] = "_";
-  eAll["replace_all"] = true;
+  rapidjson::Document eAll(rapidjson::kObjectType);
+  setStr(eAll, "path", dirStr + "sub/dir/file.txt");
+  setStr(eAll, "old_string", "a");
+  setStr(eAll, "new_string", "_");
+  setBool(eAll, "replace_all", true);
   CHECK(tm.executeTool("edit_file", eAll).find("Edited") == 0);
 
-  Json::Value eMiss;
-  eMiss["path"] = dirStr + "sub/dir/file.txt";
-  eMiss["old_string"] = "NOT PRESENT ANYWHERE";
-  eMiss["new_string"] = "x";
+  rapidjson::Document eMiss(rapidjson::kObjectType);
+  setStr(eMiss, "path", dirStr + "sub/dir/file.txt");
+  setStr(eMiss, "old_string", "NOT PRESENT ANYWHERE");
+  setStr(eMiss, "new_string", "x");
   CHECK(tm.executeTool("edit_file", eMiss).find("Error: old_string not found") == 0);
 
   // --- permission gate: gated tools require the handler's approval --------
@@ -307,17 +344,17 @@ int main(int argc, char** argv) {
   tm.setGatedTools({"edit_file", "write_file"});
   tm.setPermissionHandler(
       [&](const std::string& name,
-          const Json::Value& a) -> nexus::ToolManager::Permission {
+          const rapidjson::Value& a) -> nexus::ToolManager::Permission {
         ++permissionAsks;
         (void)a;
         // allow writes, cancel edits (the neutral class), deny glob-nevers
         return name == "write_file" ? nexus::ToolManager::Permission::Allowed
                                     : nexus::ToolManager::Permission::Cancelled;
       });
-  Json::Value ePerm;
-  ePerm["path"] = dirStr + "sub/dir/file.txt";
-  ePerm["old_string"] = "_";
-  ePerm["new_string"] = "x";
+  rapidjson::Document ePerm(rapidjson::kObjectType);
+  setStr(ePerm, "path", dirStr + "sub/dir/file.txt");
+  setStr(ePerm, "old_string", "_");
+  setStr(ePerm, "new_string", "x");
   // CANCELLED (the pass/interrupt class): NOT a refusal — the envelope
   // must say so and invite a re-request.
   std::string cancelledResult = tm.executeTool("edit_file", ePerm);
@@ -325,14 +362,15 @@ int main(int argc, char** argv) {
   CHECK(cancelledResult.find("may request it again") != std::string::npos);
   std::string afterCancel = tm.executeTool("read_file", r);
   CHECK(afterCancel.find("_") != std::string::npos);  // file untouched
-  Json::Value wPerm;
-  wPerm["path"] = dirStr + "sub/dir/perm.txt";
-  wPerm["content"] = "ok";
+  rapidjson::Document wPerm(rapidjson::kObjectType);
+  setStr(wPerm, "path", dirStr + "sub/dir/perm.txt");
+  setStr(wPerm, "content", "ok");
   CHECK(tm.executeTool("write_file", wPerm).find("Wrote") == 0);
   CHECK(permissionAsks == 2);  // gated tools each asked exactly once
   permissionAsks = 0;
   tm.setPermissionHandler(
-      [](const std::string&, const Json::Value&) -> nexus::ToolManager::Permission {
+      [](const std::string&, const rapidjson::Value&)
+          -> nexus::ToolManager::Permission {
         return nexus::ToolManager::Permission::Denied;
       });
   CHECK(tm.executeTool("edit_file", ePerm).find("permission denied") !=
@@ -342,55 +380,50 @@ int main(int argc, char** argv) {
   (void)permissionAsks;
 
   // --- glob / grep ---------------------------------------------------------
-  Json::Value g;
-  g["pattern"] = "**/*.txt";
-  g["root"] = dirStr;
+  rapidjson::Document g(rapidjson::kObjectType);
+  setStr(g, "pattern", "**/*.txt");
+  setStr(g, "root", dirStr);
   std::string gl = tm.executeTool("glob", g);
   CHECK(gl.find("sub/dir/file.txt") != std::string::npos);
 
-  Json::Value gp;
-  gp["pattern"] = "lph_|bet_";
-  gp["root"] = dirStr;
-  gp["glob"] = "*.txt";
+  rapidjson::Document gp(rapidjson::kObjectType);
+  setStr(gp, "pattern", "lph_|bet_");
+  setStr(gp, "root", dirStr);
+  setStr(gp, "glob", "*.txt");
   std::string gr = tm.executeTool("grep", gp);
   CHECK(gr.find("file.txt:") != std::string::npos);
 
   // --- todo -----------------------------------------------------------------
-  Json::Value t1;
-  t1["action"] = "add";
-  t1["item"] = "first task";
+  rapidjson::Document t1(rapidjson::kObjectType);
+  setStr(t1, "action", "add");
+  setStr(t1, "item", "first task");
   tm.executeTool("todo", t1);
-  t1["item"] = "second task";
+  // Re-assign the existing member (AddMember would append a duplicate key).
+  t1["item"].SetString("second task", t1.GetAllocator());
   tm.executeTool("todo", t1);
 
-  Json::Value td;
-  td["action"] = "done";
-  td["item"] = "first task";
+  rapidjson::Document td(rapidjson::kObjectType);
+  setStr(td, "action", "done");
+  setStr(td, "item", "first task");
   std::string doneRes = tm.executeTool("todo", td);
   CHECK(doneRes.find("\"text\":\"first task\"") != std::string::npos);
   CHECK(doneRes.find("\"done\":true") != std::string::npos);
   CHECK(doneRes.find("\"done\":false") != std::string::npos);
 
-  Json::Value tc;
-  tc["action"] = "clear";
+  rapidjson::Document tc(rapidjson::kObjectType);
+  setStr(tc, "action", "clear");
   std::string cleared = tm.executeTool("todo", tc);
   CHECK(cleared.find("\"todos\":[]") != std::string::npos);
 
   // --- shell hardening (dsh port): tail-retention/spill, first-cause
   // markers, staged kill, NEXUS_* env scrub ---------------------------------
   // Helper: run `sh -c CMD` through the tool and parse the JSON envelope.
-  auto shEnvelope = [&](const std::string& cmd, Json::Value& out) {
-    Json::Value a;
-    a["bin"] = "sh";
-    Json::Value ar(Json::arrayValue);
-    ar.append("-c");
-    ar.append(cmd);
-    a["args"] = ar;
-    std::string raw = tm.executeTool("shell", a);
-    Json::CharReaderBuilder rb;
-    std::istringstream iss(raw);
-    std::string errs;
-    return Json::parseFromStream(rb, iss, &out, &errs);
+  auto shEnvelope = [&](const std::string& cmd, rapidjson::Document& out) {
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "bin", "sh");
+    setArray(a, "args", {"-c", cmd.c_str()});
+    const std::string raw = tm.executeTool("shell", a);
+    return nexus::parseJson(raw, out);
   };
 
   {
@@ -403,10 +436,10 @@ int main(int argc, char** argv) {
     tm.setJobRegistry(reg);
     tm.setSession("test");  // owner fence for job ops
     tm.pushStateToPlugins();  // seed the plugin's g_jobs global
-    Json::Value bg;
-    bg["bin"] = "sleep";
-    bg["args"].append("30");
-    bg["background"] = true;
+    rapidjson::Document bg(rapidjson::kObjectType);
+    setStr(bg, "bin", "sleep");
+    setArray(bg, "args", {"30"});
+    setBool(bg, "background", true);
     const std::string r = tm.executeTool("shell", bg);
     CHECK(r.rfind("Error:", 0) != 0);
     CHECK(r.find("you will be notified automatically") != std::string::npos);
@@ -425,25 +458,25 @@ int main(int argc, char** argv) {
 
   {
     // Small output: no truncation, no spill, no markers, exit 0 clean.
-    Json::Value out;
+    rapidjson::Document out;
     CHECK(shEnvelope("echo small", out));
-    CHECK(out["exit_code"].asInt() == 0);
-    CHECK(out["timed_out"].asBool() == false);
-    CHECK(out.get("signal", "").asString() == "");
-    CHECK(out.get("stdout_spill", "").asString() == "");
-    CHECK(out.get("markers", Json::Value(Json::arrayValue)).size() == 0);
+    CHECK(nexus::getInt(out, "exit_code") == 0);
+    CHECK(nexus::getBool(out, "timed_out") == false);
+    CHECK(nexus::getString(out, "signal").empty());
+    CHECK(nexus::getString(out, "stdout_spill").empty());
+    CHECK(!out.HasMember("markers") || out["markers"].Size() == 0);
   }
   {
     // Over-cap output: tail retained (ends with the LAST bytes), spill
     // file holds the COMPLETE stream, in-band notice + envelope fields.
-    Json::Value out;
+    rapidjson::Document out;
     CHECK(shEnvelope("seq 1 200000", out));  // ~1.3MB >> 256KiB cap
-    CHECK(out["stdout_truncated"].asBool() == true);
-    std::string so = out["stdout"].asString();
+    CHECK(nexus::getBool(out, "stdout_truncated") == true);
+    std::string so = nexus::getString(out, "stdout");
     CHECK(so.find("[output truncated; full output: ") != std::string::npos);
     CHECK(so.find("200000") != std::string::npos && "tail keeps the END");
     CHECK(so.find("\n1\n2\n3") == std::string::npos && "head is dropped");
-    std::string spill = out["stdout_spill"].asString();
+    std::string spill = nexus::getString(out, "stdout_spill");
     CHECK(!spill.empty());
     std::ifstream sf(spill, std::ios::binary);
     CHECK(sf.good());
@@ -454,24 +487,26 @@ int main(int argc, char** argv) {
   }
   {
     // Non-zero exit: exit-code marker present (render.ts parity).
-    Json::Value out;
+    rapidjson::Document out;
     CHECK(shEnvelope("exit 3", out));
-    CHECK(out["exit_code"].asInt() == 3);
-    const Json::Value& m = out["markers"];
-    CHECK(m.size() == 1 && m[0].asString() == "[exit code: 3]");
+    CHECK(nexus::getInt(out, "exit_code") == 3);
+    const rapidjson::Value& m = out["markers"];
+    CHECK(m.Size() == 1 &&
+          std::string(m[0].GetString(), m[0].GetStringLength()) ==
+              "[exit code: 3]");
   }
   {
     // NEXUS_* scrub: children never inherit agent-owned env facts.
-    Json::Value out;
+    rapidjson::Document out;
     CHECK(shEnvelope("env | grep -c '^NEXUS_' || true", out));
     // We set a NEXUS_ var in OUR environment first to prove the scrub.
-    Json::Value probe;
+    rapidjson::Document probe;
     CHECK(shEnvelope("printenv NEXUS_TEST_PROBE", probe) &&
           "baseline: probe var unset");
     setenv("NEXUS_TEST_PROBE", "leak", 1);
-    Json::Value leaked;
+    rapidjson::Document leaked;
     CHECK(shEnvelope("printenv NEXUS_TEST_PROBE; true", leaked));
-    std::string so = leaked["stdout"].asString();
+    std::string so = nexus::getString(leaked, "stdout");
     CHECK(so.find("leak") == std::string::npos && "NEXUS_* must not leak");
     unsetenv("NEXUS_TEST_PROBE");
   }
@@ -479,17 +514,18 @@ int main(int argc, char** argv) {
     // Timeout + staged kill (test seam: 1s timeout, TERM first; sh traps
     // nothing so TERM wins inside the grace window).
     setenv("NEXUS_TEST_SHELL_TIMEOUT_S", "1", 1);
-    Json::Value out;
+    rapidjson::Document out;
     CHECK(shEnvelope("sleep 30", out));
     unsetenv("NEXUS_TEST_SHELL_TIMEOUT_S");
-    CHECK(out["timed_out"].asBool() == true);
-    CHECK(out["timed_out_ms"].asInt() == 1000);
-    CHECK(out["signal"].asString() == "TERM");
-    const Json::Value& m = out["markers"];
+    CHECK(nexus::getBool(out, "timed_out") == true);
+    CHECK(nexus::getInt(out, "timed_out_ms") == 1000);
+    CHECK(nexus::getString(out, "signal") == "TERM");
+    const rapidjson::Value& m = out["markers"];
     bool sawTimeoutMarker = false, sawSignalMarker = false;
-    for (const auto& mk : m) {
-      if (mk.asString() == "[timed out after 1000ms]") sawTimeoutMarker = true;
-      if (mk.asString() == "[killed by signal: TERM]") sawSignalMarker = true;
+    for (const auto& mk : m.GetArray()) {
+      const std::string text(mk.GetString(), mk.GetStringLength());
+      if (text == "[timed out after 1000ms]") sawTimeoutMarker = true;
+      if (text == "[killed by signal: TERM]") sawSignalMarker = true;
     }
     CHECK(sawTimeoutMarker && sawSignalMarker);
   }
@@ -497,11 +533,11 @@ int main(int argc, char** argv) {
     // TERM-trapping child: staged kill escalates to KILL after grace —
     // a trapped TERM must NOT hang the tool past timeout+grace.
     setenv("NEXUS_TEST_SHELL_TIMEOUT_S", "1", 1);
-    Json::Value out;
+    rapidjson::Document out;
     CHECK(shEnvelope("trap '' TERM; sleep 30", out));
     unsetenv("NEXUS_TEST_SHELL_TIMEOUT_S");
-    CHECK(out["timed_out"].asBool() == true);
-    CHECK(out["signal"].asString() == "KILL" &&
+    CHECK(nexus::getBool(out, "timed_out") == true);
+    CHECK(nexus::getString(out, "signal") == "KILL" &&
           "grace expired -> SIGKILL escalation");
   }
 

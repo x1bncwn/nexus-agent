@@ -6,15 +6,24 @@
 
 namespace nexus {
 
-/// The per-request stall clock: one silence budget, two readers.
-///
-/// curl's LOW_SPEED_TIME counts bytes off the wire; the appdata watchdog
-/// counts visible deltas. Both start at the same arming instant and share
-/// the same budget (Provider::stallTimeoutS), so the math lives here once
-/// and the two guards can never drift apart.
-///
-/// The state is per-STREAM, not per-process: a child's stream must never
-/// disarm or refresh its parent's watch.
+/** The per-request stall clock: one silence budget, two readers.
+ *
+ *  curl's LOW_SPEED_TIME counts bytes off the wire, and the appdata
+ *  watchdog counts THE SAME bytes: SseWriteCallback touches the clock on
+ *  ANY byte off the wire (keepalives included) and foldSseEvent does NOT
+ *  touch it at all — visible deltas are NOT what resets the window. Both
+ *  guards start at the same arming instant and share the same budget
+ *  (Provider::stallTimeoutS), so the math lives here once and the two
+ *  guards can never drift apart.
+ *
+ *  The byte rule is deliberate (2026-09-26/27): NIM reasoning TTFB is
+ *  minute-scale zero-byte silence, and the 08:20 kimi-k3 stall had
+ *  provider keepalives defeating the low-speed guard — the window must
+ *  reset on traffic, not on parsed content.
+ *
+ *  The state is per-STREAM, not per-process: a child's stream must never
+ *  disarm or refresh its parent's watch.
+ */
 struct StallClock {
   long long budgetMs = 60000;                        // the silence budget
   std::chrono::steady_clock::time_point armedAt{};    // when the attempt went out

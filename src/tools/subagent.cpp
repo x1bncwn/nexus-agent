@@ -45,6 +45,20 @@ void sweepStaleReplySpills() {
 /// share ✓ of it ✓): enough for a dozen facts ✓, small enough that the seed
 /// never crowds out the task ✓.
 constexpr long long kSeedTokenBudget = 1024;
+
+/// Chain the runner's OWN status tap onto the child's event sink: the
+/// UI's lane sees the event AND the runner accumulates the bounded
+/// progress tail (the status view must not depend on the UI thread).
+std::function<void(const SubagentRunner::ChildEvent&)>
+chainStatusTap(
+    const std::function<void(const SubagentRunner::ChildEvent&)>& sink,
+    const std::function<void(const SubagentRunner::ChildEvent&)>& tap) {
+  if (!tap) return sink;
+  return [sink, tap](const SubagentRunner::ChildEvent& ev) {
+    tap(ev);
+    if (sink) sink(ev);
+  };
+}
 }  // namespace
 
 void SubagentRunner::wireChildEventLaneTo(
@@ -165,6 +179,7 @@ std::string SubagentRunner::prepChildSession(int childDepth,
                                             long long& seeded,
                                             const std::string& tag,
                                             const std::string& task,
+                                            const std::string& description,
                                             std::string& error) {
   // Durable seq-named child session (C2: round-unique), depth KV, and the
   // SEED HANDOFF (the spec §6 ✓): the child receives the parent's distilled
@@ -173,6 +188,16 @@ std::string SubagentRunner::prepChildSession(int childDepth,
   // P3 wave path ✓).
   const std::string child = nextChildSession(error);
   if (child.empty()) return {};
+  // THE UNIFIED REGISTRATION HOOK ✓ (2026-12-08) — this is the ONE place a
+  // child session id is minted ✓, so EVERY dispatch path (sequential ✓,
+  // parallel wave ✓, background ✓) lands in the status registry ✓. A scan
+  // of the engine's background registry alone would MISS the foreground
+  // and parallel children ✓ (they never enter it ✓).
+  registerStatus(child, description, tag, tag == "bg");
+  // THE QUEUED-INTERVAL GUARD (2026-12-10) — an exception in the session
+  // prep (the seed handoff, the event writes) must not leave the row
+  // "queued" forever ✓. The caller's guard takes over at the hand-off ✓.
+  StatusGuard prepGuard(*this, child);
   ctx_->touchSession(child);
   ctx_->setMemory(child, "subagent.depth", std::to_string(childDepth));
 
@@ -186,14 +211,22 @@ std::string SubagentRunner::prepChildSession(int childDepth,
   // the request-time composed prompt ✓ — the same rule the engine's own
   // session prep follows ✓).
   if (!ctx_->hasEventType(child, "system/message")) {
-    Json::Value s;
-    s["role"] = "system";
-    s["message"]["content"] =
-        systemPromptProvider_ ? systemPromptProvider_() : std::string();
-    Json::StreamWriterBuilder swb;
-    swb["indentation"] = "";
+    rapidjson::Document s;
+    s.SetObject();
+    auto& alloc = s.GetAllocator();
+    s.AddMember("role", makeString("system", alloc), alloc);
+    {
+      rapidjson::Value msg(rapidjson::kObjectType);
+      msg.AddMember(
+          "content",
+          makeString(systemPromptProvider_ ? systemPromptProvider_()
+                                           : std::string(),
+                     alloc),
+          alloc);
+      s.AddMember("message", msg, alloc);
+    }
     ctx_->appendEvent(child, "system/message",
-                      nexus::surfacePayload(Json::writeString(swb, s)));
+                      nexus::surfacePayload(serializeJson(s)));
   }
 
   const SeedHandoff seed = buildSeed(task);
@@ -202,22 +235,30 @@ std::string SubagentRunner::prepChildSession(int childDepth,
     // THE SEED ENTERS THE CHILD'S CONTEXT ✓ — as the child's first surface
     // message ✓ (the child's client folds its own log ✓, so the seed rides
     // the child's context ✓ — ahead of its task ✓).
-    Json::Value u;
-    u["role"] = "user";
-    u["message"]["content"] = seed.text;
+    rapidjson::Document u;
+    u.SetObject();
+    auto& alloc = u.GetAllocator();
+    u.AddMember("role", makeString("user", alloc), alloc);
+    {
+      rapidjson::Value msg(rapidjson::kObjectType);
+      msg.AddMember("content", makeString(seed.text, alloc), alloc);
+      u.AddMember("message", msg, alloc);
+    }
     // THE HANDOFF'S DESCRIPTOR (2026-11-19 — the single child path): the
     // seed's identity rides the event as STRUCTURED data ✓ — the format
     // id ✓, the fact count ✓, the checkpoint flag ✓, the digest ✓ — so
     // the projection can lift it ✓ and the request-shape log can report
     // it ✓ WITHOUT matching the message's text ✓.
-    u["seed"]["format"] = seed.formatId;
-    u["seed"]["facts"] = (Json::Int64)seed.entries;
-    u["seed"]["checkpoint"] = seed.hasCheckpoint;
-    u["seed"]["digest"] = seed.digest;
-    Json::StreamWriterBuilder wb;
-    wb["indentation"] = "";
+    {
+      rapidjson::Value seedV(rapidjson::kObjectType);
+      seedV.AddMember("format", makeString(seed.formatId, alloc), alloc);
+      seedV.AddMember("facts", makeInt64(seed.entries), alloc);
+      seedV.AddMember("checkpoint", makeBool(seed.hasCheckpoint), alloc);
+      seedV.AddMember("digest", makeString(seed.digest, alloc), alloc);
+      u.AddMember("seed", seedV, alloc);
+    }
     ctx_->appendEvent(child, "user/message",
-                      nexus::surfacePayload(Json::writeString(wb, u)));
+                      nexus::surfacePayload(serializeJson(u)));
   }
   // THE COMMITMENT ✓ — recorded in the child's session ✓ (the spec ✓): the
   // format id ✓, the digest ✓, and the ledger of what was consumed ✓.
@@ -230,7 +271,136 @@ std::string SubagentRunner::prepChildSession(int childDepth,
                   std::to_string(seed.entries) + " record(s), digest " +
                   seed.digest.substr(0, 12) + ")",
               Logger::INFO, "subagent");
+  // THE HAND-OFF ✓ — the child is registered and alive ✓; the caller's
+  // guard owns the row from here ✓.
+  prepGuard.release();
   return child;
+}
+
+// === The STATUS registry (2026-12-08) =====================================
+//
+// The main agent's window into the children it launched. ONE registry for
+// EVERY dispatch path (the registration hook is prepChildSession ✓ — the
+// single place a child session id is minted ✓). The engine's own
+// background_ registry stays UNCHANGED ✓ — it is the live-children
+// registry the pump drives ✓; this is the STATUS view ✓.
+
+void SubagentRunner::registerStatus(const std::string& childSession,
+                                    const std::string& description,
+                                    const std::string& origin, bool background) {
+  StatusEntry e;
+  e.childSession = childSession;
+  // THE STORED DESCRIPTION IS CAPPED ✓ — it comes from the model's tool
+  // arguments ✓, so its length is the model's whim ✓; the cap keeps one
+  // row bounded (the answer's bound is the render cap in the plugin ✓).
+  constexpr std::size_t kMaxStoredDescription = 200;
+  e.description = description.size() > kMaxStoredDescription
+                      ? description.substr(0, kMaxStoredDescription)
+                      : description;
+  e.origin = origin;
+  e.background = background;
+  e.state = "queued";
+  // THE MONOTONIC CLOCK ✓ — the elapsed time is a DURATION ✓, so it
+  // must not follow a wall-clock adjustment ✓ (steady_clock ✓).
+  e.registeredAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  status_.push_back(std::move(e));
+}
+
+void SubagentRunner::markStatusRunning(const std::string& childSession) {
+  for (auto& e : status_)
+    if (e.childSession == childSession && e.state == "queued")
+      e.state = "running";
+}
+
+// === The per-child STATUS GUARD (2026-12-10) ============================
+//
+// A child's drive can UNWIND before it reaches its explicit terminal
+// transition — an exception from the engine, a sink callback, an
+// allocation failure. The client dies with the stack; the status row
+// would stay "queued"/"running" FOREVER, and the model would see a child
+// as alive after its engine is gone. The guard marks the row "failed"
+// during unwinding unless a terminal state was committed.
+
+SubagentRunner::StatusGuard::StatusGuard(SubagentRunner& runner,
+                                          std::string childSession)
+    : runner_(&runner), childSession_(std::move(childSession)) {}
+
+SubagentRunner::StatusGuard::~StatusGuard() {
+  if (committed_ || !runner_) return;
+  // A DESTRUCTOR MUST NOT THROW ✓ — a failing allocation here would
+  // terminate the process instead of unwinding cleanly ✓.
+  try {
+    runner_->finishStatus(childSession_, "failed");
+  } catch (...) {
+  }
+}
+
+void SubagentRunner::StatusGuard::commit(const std::string& state) {
+  if (committed_) return;
+  committed_ = true;
+  if (runner_) runner_->finishStatus(childSession_, state);
+}
+
+void SubagentRunner::StatusGuard::release() { committed_ = true; }
+
+void SubagentRunner::finishStatus(const std::string& childSession,
+                                  const std::string& state) {
+  for (auto& e : status_)
+    if (e.childSession == childSession) e.state = state;
+  // THE SETTLED RING'S BOUND ✓ — the terminal rows are pruned to the
+  // newest kStatusSettledRingCap ✓ (the oldest go first ✓). The live rows
+  // are NEVER pruned ✓ (they mirror the live children ✓).
+  pruneSettledStatus(status_, kStatusSettledRingCap);
+}
+
+void SubagentRunner::accumulateStatus(const ChildEvent& ev) {
+  // ONLY the child's ANSWER counts ✓ — the reasoning deltas are the
+  // child's THINKING ✓, not its output ✓ (the model wants the answer ✓).
+  if (ev.kind != ChildEvent::Kind::Text &&
+      ev.kind != ChildEvent::Kind::Usage)
+    return;
+  for (auto& e : status_) {
+    if (e.childSession != ev.childSession) continue;
+    if (ev.kind == ChildEvent::Kind::Text)
+      appendProgressTail(e.progress, ev.text, kStatusProgressCap);
+    else {
+      e.tokensIn = ev.usage.inputTokens;
+      e.tokensOut = ev.usage.outputTokens;
+    }
+    return;
+  }
+}
+
+std::function<void(const SubagentRunner::ChildEvent&)>
+SubagentRunner::statusTap() {
+  return [this](const ChildEvent& ev) { accumulateStatus(ev); };
+}
+
+std::vector<SubagentRunner::ChildStatus> SubagentRunner::statusSnapshot(
+    bool withProgress) const {  const long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+  std::vector<ChildStatus> out;
+  out.reserve(status_.size());
+  for (const auto& e : status_) {
+    ChildStatus s;
+    s.childSession = e.childSession;
+    s.description = e.description;
+    s.origin = e.origin;
+    s.state = e.state;
+    s.background = e.background;
+    s.elapsedMs = e.registeredAtMs > 0 ? nowMs - e.registeredAtMs : 0;
+    s.tokensIn = e.tokensIn;
+    s.tokensOut = e.tokensOut;
+    // THE PROGRESS COPY IS OPTIONAL ✓ — the summary form never needs
+    // the tails (copying them for every child made the answer's cost
+    // O(children x 4 KiB) for nothing ✓).
+    if (withProgress) s.progress = e.progress;
+    out.push_back(std::move(s));
+  }
+  return out;
 }
 
 namespace {
@@ -256,39 +426,6 @@ std::string truncateUtf8(const std::string& in, std::size_t maxChars) {
 
 /// Child outcome classification shared by run() (sync) and runParallel()
 /// (P3): the sync path returns RAW "Error: ..." strings for some
-/// failures and WRAPPED strict envelopes for others (HTTP/JSON/cap);
-/// the async path wraps infra errors. Decode messages[0].message when
-/// the body parses as an envelope, then check the terminal-failure
-/// prefixes the engine emits (Error:/CURL error:/HTTP error:).
-/// Decode the child's result for the PARENT-VISIBLE text: when the body
-/// is a strict envelope, join ALL messages[].message entries (the
-/// operator-readable content). Non-envelope bodies (raw errors, refusal
-/// text) pass through unchanged. This is what rides into the tool
-/// result — the raw envelope JSON never reaches the model or the UI.
-std::string decodeChildResult(const std::string& body) {
-  Json::CharReaderBuilder rb;
-  std::unique_ptr<Json::CharReader> rd(rb.newCharReader());
-  Json::Value env;
-  if (!rd->parse(body.data(), body.data() + body.size(), &env, nullptr) ||
-      !env.isObject() || !env["messages"].isArray())
-    return body;  // not an envelope: raw text
-  std::string joined;
-  for (const auto& m : env["messages"]) {
-    if (!m.isObject() || !m.isMember("message")) continue;
-    const std::string text = m["message"].isString()
-                                 ? m["message"].asString()
-                                 : std::string();
-    if (text.empty()) continue;
-    if (!joined.empty()) joined += "\n\n";
-    joined += text;
-  }
-  // Parsed as an envelope but no message text: return EMPTY (the
-  // empty-output guard at the call sites renders the marker line).
-  // Falling back to the raw JSON here would leak the envelope back into
-  // the model (the exact bug the decode exists to prevent).
-  return joined;
-}
-
 /// The engine backfills empty finals with "(no response)" (llama_client
 /// empty-reply fallback) — the subagent layer treats that as the empty
 /// case and renders the spec's explicit guard instead.
@@ -344,7 +481,8 @@ void wireChildToolEvents(
     LlamaClient& client, const std::string& childSession,
     const std::string& description, bool background,
     const std::function<void(const SubagentRunner::ChildEvent&)>& childSink,
-    const std::function<void(const LlamaClient::ToolEvent&)>& forwarder) {
+    const std::function<void(const LlamaClient::ToolEvent&)>& forwarder,
+    const std::function<void(const SubagentRunner::ChildEvent&)>& statusTap) {
   if (!childSink) {
     // THE FALLBACK (no lane ✓): the parent's inline rows ✓ — they carry
     // the attribution tag ✓ (interleaved parallel children stay readable
@@ -358,10 +496,19 @@ void wireChildToolEvents(
             forwarder(e2);
           });
     }
+    // The STATUS tap still rides the child's stream ✓ — the status view
+    // must not depend on the lane's presence ✓ (a headless runner still
+    // reports the child's progress ✓).
+    if (statusTap)
+      SubagentRunner::wireChildEventLaneTo(client, childSession, description,
+                                            background, statusTap);
     return;
   }
+  // THE LANE ✓ — the child's own view ✓ — the runner's status tap rides
+  // along ✓ (the progress tail ✓).
+  const auto laneSink = chainStatusTap(childSink, statusTap);
   client.setToolEventSink(
-      [childSink, childSession, description,
+      [laneSink, childSession, description,
        background](const LlamaClient::ToolEvent& ev) {
         SubagentRunner::ChildEvent ce;
         ce.kind = ev.start ? SubagentRunner::ChildEvent::Kind::ToolStart
@@ -371,26 +518,10 @@ void wireChildToolEvents(
         ce.background = background;
         ce.tool = ev;  // the RAW event — the child's own buffer paints it
                        // as its native tool row ✓
-        childSink(ce);
+        laneSink(ce);
       });
   SubagentRunner::wireChildEventLaneTo(client, childSession, description,
-                                        background, childSink);
-}
-
-bool childOutcomeOk(const std::string& body, std::string* msgOut) {  std::string msg = body;
-  Json::CharReaderBuilder rb;
-  std::unique_ptr<Json::CharReader> rd(rb.newCharReader());
-  Json::Value env;
-  if (rd->parse(body.data(), body.data() + body.size(), &env, nullptr) &&
-      env.isObject() && env["messages"].isArray() &&
-      env["messages"].size() > 0) {
-    msg = env["messages"][0].get("message", "").asString();
-  }
-  if (msgOut) *msgOut = msg;
-  const bool failed =
-      msg.empty() || msg.rfind("Error: ", 0) == 0 ||
-      msg.rfind("CURL error", 0) == 0 || msg.rfind("HTTP error", 0) == 0;
-  return !failed;
+                                        background, laneSink);
 }
 
 }  // namespace
@@ -463,6 +594,7 @@ std::unique_ptr<LlamaClient> beginChild(
     const std::function<std::string()>& systemPromptProvider,
     const std::function<void(const LlamaClient::ToolEvent&)>& forwarder,
     const std::function<void(const SubagentRunner::ChildEvent&)>& childSink,
+    const std::function<void(const SubagentRunner::ChildEvent&)>& statusTap,
     const SubagentRunner::PermissionFn& permissionForwarder,
     const std::vector<std::string>& gatedTools,
     const std::string& childSession, std::string* error) {
@@ -482,7 +614,7 @@ std::unique_ptr<LlamaClient> beginChild(
     const std::string description = req.description;
     childTools->setPermissionHandler(
         [fn = permissionForwarder, childSession, description](
-            const std::string& toolName, const Json::Value& args) {
+            const std::string& toolName, const rapidjson::Value& args) {
           return fn(toolName, args, childSession, description);
         });
   }
@@ -506,11 +638,13 @@ std::unique_ptr<LlamaClient> beginChild(
   // would otherwise ride twice ✓).
   client->setMemoryInjection(false);
   if (systemPromptProvider) client->setSystemPrompt(systemPromptProvider());
-  if (forwarder || childSink) {
+  if (forwarder || childSink || statusTap) {
     // ONE WIRING ✓ (2026-11-14): the child's tool events go to the lane ✓
-    // (the parent's inline rows showed the same work twice ✓).
+    // (the parent's inline rows showed the same work twice ✓). The
+    // runner's OWN status tap rides along ✓ — independently of the lane ✓
+    // (the status view must not depend on a UI consumer ✓).
     wireChildToolEvents(*client, childSession, req.description,
-                        req.background, childSink, forwarder);
+                        req.background, childSink, forwarder, statusTap);
   }
   // THE PER-CHILD USAGE CHANNEL ✓ (2026-11-20): the child's own counters
   // ride the lane's event stream ✓ (TYPED ✓ — never parsed out of prose ✓)
@@ -518,9 +652,10 @@ std::unique_ptr<LlamaClient> beginChild(
   //
   // The sink fires on the child's worker thread ✓ — the same thread as the
   // child's tool events ✓ — and the UI marshals it onto the UI thread ✓.
-  if (childSink) {
+  const auto usageSink = chainStatusTap(childSink, statusTap);
+  if (usageSink) {
     client->setUsageSink(
-        [childSink, childSession, description = req.description,
+        [usageSink, childSession, description = req.description,
          background = req.background](const LlamaClient::UsageTotals& usage) {
           SubagentRunner::ChildEvent ce;
           ce.kind = SubagentRunner::ChildEvent::Kind::Usage;
@@ -528,7 +663,7 @@ std::unique_ptr<LlamaClient> beginChild(
           ce.description = description;
           ce.background = background;
           ce.usage = usage;
-          childSink(ce);
+          usageSink(ce);
         });
   }
   if (!client->beginTurn(req.prompt)) {
@@ -595,6 +730,11 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
       std::unique_ptr<LlamaClient> client;
       std::string childSession;
       bool done = false;
+      /// THE PER-CHILD STATUS GUARD (2026-12-10) ✓ — it lives with the
+      /// wave entry ✓, so an exception anywhere in this child's drive
+      /// (the engine, a sink callback) marks the row "failed" as the
+      /// wave unwinds ✓ — never a permanently "running" row ✓.
+      std::unique_ptr<StatusGuard> guard;
     };
     std::vector<LiveChild> wave;
     for (std::size_t i = next; i < waveEnd; ++i) {
@@ -607,7 +747,7 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
           prepChildSession(childDepth, seeded,
                            children[i].origin.empty() ? "parallel"
                                                       : children[i].origin,
-                           children[i].prompt, err);
+                           children[i].prompt, children[i].description, err);
       if (childSession.empty()) {
         ChildResult r;
         r.callId = children[i].callId;
@@ -618,17 +758,21 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
       auto client = beginChild(children[i], parentConfig_, ctx_, skills_,
                                pluginLibDir_, systemPromptProvider_,
                                toolEventForwarder_, childEventSink_,
-                               permissionForwarder_, gatedTools_,
+                               statusTap(), permissionForwarder_, gatedTools_,
                                childSession, &err);
       LiveChild lc;
       lc.req = children[i];
       lc.childSession = childSession;
+      lc.guard = std::make_unique<StatusGuard>(*this, childSession);
       lc.client = std::move(client);
       if (!lc.client) {
+        lc.guard->commit("failed");
         ChildResult r;
         r.callId = lc.req.callId;
         r.body = "Error: " + err;
         out.push_back(std::move(r));
+      } else {
+        markStatusRunning(lc.childSession);
       }
       wave.push_back(std::move(lc));
     }
@@ -651,6 +795,7 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
           r.body = "Error: cancelled by operator";
           out.push_back(std::move(r));
           lc.done = true;
+          if (lc.guard) lc.guard->commit("cancelled");
         }
         break;
       }
@@ -686,20 +831,17 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
         if (!lc.client || lc.done) continue;
         if (!lc.client->pumpActiveTurn()) {
           // Turn finished: capture the result.
-          const std::string body = lc.client->takeTurnResult();
+          const nexus::LlamaClient::TurnResult result =
+              lc.client->takeTurnResult();
           const auto usage = lc.client->usageTotals();
           ChildResult r;
           r.callId = lc.req.callId;
-          // ok parity with run(): infra failures surface as
-          // "Error: ..."-prefixed strings; the strict envelope (a
-          // non-Error body) is a successful child.
-          // The async path WRAPS infra errors in the strict envelope
-          // (the sync path returns raw "Error: ..." strings) — extract
-          // messages[0].message and check its prefix either way.
-          std::string msg;
-          r.ok = childOutcomeOk(body, &msg);
-          std::string decoded = r.ok ? decodeChildResult(body)
-                                     : std::string();
+          // THE TYPED TURN RESULT (2026-12-04): the engine hands the
+          // reply's prose + an explicit ok flag — no envelope decode, no
+          // error-prefix heuristic.
+          const auto outcome = childOutcome(result);
+          r.ok = outcome.ok;
+          const std::string& decoded = outcome.text;
           std::string spill;
           std::string payload = r.ok
                                     ? boundedReplyWithSpill(decoded, &spill)
@@ -713,7 +855,7 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
                     std::to_string(usage.inputTokens) + " tok in / " +
                     std::to_string(usage.outputTokens) + " tok out" +
                     std::string("\n\n") + payload
-              : (msg.empty() ? "Error: child produced no output" : msg);
+              : outcome.error;
           // THE CHILD'S OWN SESSION (the 2026-11-22 bundle, Task 4): the
           // body names WHICH child finished ✓ (the model's tool result
           // must identify the child, not just its description ✓).
@@ -722,6 +864,7 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runParallel(
           r.tokensOut = usage.outputTokens;
           out.push_back(std::move(r));
           lc.done = true;
+          if (lc.guard) lc.guard->commit(outcome.ok ? "settled" : "failed");
           if (childEventSink_) {
             ChildEvent settled;
             settled.kind = ChildEvent::Kind::Settled;
@@ -775,7 +918,7 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runBackground(
     std::string err;
     long long seeded = 0;
     const std::string childSession =
-        prepChildSession(childDepth, seeded, "bg", c.prompt, err);
+        prepChildSession(childDepth, seeded, "bg", c.prompt, c.description, err);
     if (childSession.empty()) {
       error = err;
       background_.resize(firstNew);
@@ -785,7 +928,13 @@ std::vector<SubagentRunner::ChildResult> SubagentRunner::runBackground(
     BackgroundChild bc;
     bc.req = c;
     bc.childSession = childSession;
+    // THE REGISTRATION GUARD (2026-12-10) ✓ — the child is queued until
+    // the pump promotes it ✓; an exception before the hand-off must not
+    // leave the row "queued" forever ✓.
+    StatusGuard guard(*this, childSession);
     background_.push_back(std::move(bc));
+    // THE CHILD IS IN THE REGISTRY ✓ — the pump owns its lifecycle now ✓.
+    guard.release();
     if (!ids.empty()) ids += ", ";
     ids += c.description + " (" + childSession + ")";
     // THE PER-CHILD BODY (the 2026-11-22 bundle, Task 4): each call owns
@@ -820,18 +969,25 @@ void SubagentRunner::pumpBackground() {
       if (live >= maxParallel_) break;
       if (bc.done || bc.client) continue;
       std::string err;
+      // THE PROMOTION GUARD (2026-12-10) ✓ — an exception in beginChild
+      // must not leave the row "queued" forever ✓.
+      StatusGuard guard(*this, bc.childSession);
       auto client = beginChild(bc.req, parentConfig_, ctx_, skills_,
                                pluginLibDir_, systemPromptProvider_,
                                toolEventForwarder_, childEventSink_,
-                               permissionForwarder_, gatedTools_,
+                               statusTap(), permissionForwarder_, gatedTools_,
                                bc.childSession, &err);
       if (client) {
         bc.client = std::move(client);
         ++live;
+        markStatusRunning(bc.childSession);
+        // THE CHILD IS LIVE ✓ — its row moves on with the pump ✓.
+        guard.release();
       } else {
         Logger::log("[subagent] background promote failed: " + err,
                     Logger::WARN, "subagent");
         bc.done = true;
+        guard.commit("failed");
         if (settleSink_)
           settleSink_("[subagent failed: " + bc.req.description + "]\n" + err);
       }
@@ -840,12 +996,18 @@ void SubagentRunner::pumpBackground() {
 
   for (auto& bc : background_) {
     if (bc.done) continue;
+    // THE PER-CHILD DRIVE GUARD (2026-12-10) ✓ — the row must never
+    // stay non-terminal after the child's engine is gone ✓. It is
+    // released (not committed) on the paths where the child legitimately
+    // continues ✓ (queued ✓, still running ✓).
+    StatusGuard guard(*this, bc.childSession);
     if (bc.cancelRequested) {
       // The operator interrupted THIS child (the picker's ctrl+d): tear
       // the client down and settle it as cancelled (the notice rides the
       // settle sink — the parent learns the child stopped).
       bc.client.reset();
       bc.done = true;
+      guard.commit("cancelled");
       if (settleSink_)
         settleSink_("[subagent cancelled: " + bc.req.description + "] " +
                     bc.cancelReason);
@@ -855,18 +1017,27 @@ void SubagentRunner::pumpBackground() {
       bc.client.reset();  // teardown aborts the in-flight turn; queued
                           // children never start
       bc.done = true;
+      guard.commit("cancelled");
       if (settleSink_)
         settleSink_("[subagent cancelled: " + bc.req.description + "] " +
                     backgroundCancelReason_);
       continue;
     }
-    if (!bc.client) continue;  // queued: waiting for a free lane
+    // QUEUED ✓ — waiting for a free lane ✓; the row stays "queued" ✓.
+    if (!bc.client) {
+      guard.release();
+      continue;
+    }
     if (!bc.client->pumpActiveTurn()) {
-      const std::string body = bc.client->takeTurnResult();
+      const nexus::LlamaClient::TurnResult result =
+          bc.client->takeTurnResult();
       bc.done = true;
-      std::string msg;
-      const bool ok = childOutcomeOk(body, &msg);
-      std::string decoded = ok ? decodeChildResult(body) : std::string();
+      // The typed result: ok is the engine's own flag, the text is the
+      // reply's prose (never a JSON envelope).
+      const auto outcome = childOutcome(result);
+      const bool ok = outcome.ok;
+      guard.commit(ok ? "settled" : "failed");
+      const std::string& decoded = outcome.text;
       std::string spill;
       std::string payload =
           ok ? boundedReplyWithSpill(decoded, &spill) : std::string();
@@ -884,11 +1055,15 @@ void SubagentRunner::pumpBackground() {
       if (settleSink_) {
         settleSink_(!ok
                         ? "[subagent failed: " + bc.req.description + "]\n" +
-                              (msg.empty() ? body : msg)
+                              outcome.error
                         : "[subagent settled: " + bc.req.description + "]\n" +
                               payload);
       }
       bc.client.reset();
+    } else {
+      // STILL RUNNING ✓ — the row stays "running" ✓ (the next pump
+      // iteration takes over ✓); the guard stands down ✓.
+      guard.release();
     }
   }
   if (cancelled || background_.empty()) return;

@@ -1,9 +1,7 @@
 // The session export (2026-11-13): markdown for humans, JSON for machines.
 #include "core/session_export.h"
 
-#include <json/json.h>
-
-#include <sstream>
+#include "core/json_util.h"
 
 #include "core/session_projection.h"
 
@@ -56,33 +54,37 @@ std::string exportSessionMarkdown(const std::vector<SessionEvent>& events,
 std::string exportSessionJson(const std::vector<SessionEvent>& events,
                               const std::string& title,
                               const std::string& sessionId) {
-  Json::Value root;
-  root["session"]["id"] = sessionId;
-  root["session"]["title"] = title;
-  Json::Value surface(Json::arrayValue);
+  rapidjson::Document root;
+  root.SetObject();
+  auto& alloc = root.GetAllocator();
+  rapidjson::Value session(rapidjson::kObjectType);
+  session.AddMember("id", makeString(sessionId, alloc), alloc);
+  session.AddMember("title", makeString(title, alloc), alloc);
+  root.AddMember("session", session, alloc);
+  rapidjson::Value surface(rapidjson::kArrayType);
   for (const auto& m : projectForExport(events)) {
     if (m.role == "system") continue;
-    Json::Value entry;
-    entry["role"] = m.role;
-    entry["content"] = m.content;
-    if (!m.toolCallId.empty()) entry["toolCallId"] = m.toolCallId;
-    if (!m.name.empty()) entry["name"] = m.name;
-    surface.append(entry);
+    rapidjson::Value entry(rapidjson::kObjectType);
+    entry.AddMember("role", makeString(m.role, alloc), alloc);
+    entry.AddMember("content", makeString(m.content, alloc), alloc);
+    if (!m.toolCallId.empty())
+      entry.AddMember("toolCallId", makeString(m.toolCallId, alloc), alloc);
+    if (!m.name.empty())
+      entry.AddMember("name", makeString(m.name, alloc), alloc);
+    surface.PushBack(entry, alloc);
   }
-  root["surface"] = surface;
-  Json::Value raw(Json::arrayValue);
+  root.AddMember("surface", surface, alloc);
+  rapidjson::Value raw(rapidjson::kArrayType);
   for (const auto& e : events) {
-    Json::Value entry;
-    entry["seq"] = Json::Int64(e.seq);
-    entry["type"] = e.type;
-    entry["ts"] = Json::Int64(e.ts);
-    entry["data"] = e.data;
-    raw.append(entry);
+    rapidjson::Value entry(rapidjson::kObjectType);
+    entry.AddMember("seq", makeInt64(e.seq), alloc);
+    entry.AddMember("type", makeString(e.type, alloc), alloc);
+    entry.AddMember("ts", makeInt64(e.ts), alloc);
+    entry.AddMember("data", makeString(e.data, alloc), alloc);
+    raw.PushBack(entry, alloc);
   }
-  root["events"] = raw;
-  Json::StreamWriterBuilder wb;
-  wb["indentation"] = "  ";
-  return Json::writeString(wb, root);
+  root.AddMember("events", raw, alloc);
+  return serializeJsonPretty(root);
 }
 
 }  // namespace nexus

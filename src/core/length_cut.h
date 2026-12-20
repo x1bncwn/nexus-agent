@@ -2,8 +2,8 @@
 #define NEXUS_LENGTH_CUT_H
 
 /**
- * The length-cut surfacing contract — header-only pure logic (no jsoncpp,
- * no client state) following the envelope_text.h / tool_call_parse.h
+ * The length-cut surfacing contract — header-only pure logic (no JSON
+ * library, no client state) following the envelope_text.h / tool_call_parse.h
  * pattern so tests/test_length_cut.cpp pins it without linking
  * LlamaClient (2026-10-19 plan A.3, step 3).
  *

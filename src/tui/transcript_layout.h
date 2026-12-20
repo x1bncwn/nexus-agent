@@ -18,9 +18,9 @@
 #include <string>
 #include <utility>
 
-#include <json/json.h>
 #include <nexus_tui.hpp>
 
+#include "core/json_util.h"
 #include "tui/mini_highlight.h"
 #include "tui/theme.h"
 
@@ -116,69 +116,69 @@ inline std::string toolArgMarquee(const std::string& name,
         if (ch == '\n') ch = ' ';
       return s.size() > cap ? s.substr(0, cap) + "…" : s;
     };
-    Json::Value a;
-    {
-      Json::CharReaderBuilder rb;
-      std::istringstream is(argsJson);
-      std::string errs;
-      if (!Json::parseFromStream(rb, is, &a, nullptr)) {
-        return oneLine(argsJson, 100);
-      }
+    rapidjson::Document a;
+    if (!parseJson(argsJson, a) || !a.IsObject()) {
+      return oneLine(argsJson, 100);
     }
     if (name == "shell") {
       // Cover the SCHEMA's declared shapes (tools.json): bin+args (one
       // command), pipeline (unix |), sequence (unix &&). A shape the
       // marquee doesn't render shows as BARE "shell" — the live report.
-      auto stageJoin = [](const Json::Value& stages,
-                         const char* sep) -> std::string {
+      auto stageJoin = [](const rapidjson::Value& stages,
+                          const char* sep) -> std::string {
         std::string s;
         bool firstStage = true;
-        for (const auto& st : stages) {
-          if (!st.isArray()) continue;
+        for (const auto& st : stages.GetArray()) {
+          if (!st.IsArray()) continue;
           if (!firstStage) s += sep;
           firstStage = false;
           bool firstWord = true;
-          for (const auto& w : st) {
+          for (const auto& w : st.GetArray()) {
+            if (!w.IsString()) continue;  // model-supplied shape, never throw
             if (!firstWord) s += " ";
             firstWord = false;
-            s += w.asString();
+            s.append(w.GetString(), w.GetStringLength());
           }
         }
         return s;
       };
       std::string cmd;
-      if (a.isMember("pipeline") && a["pipeline"].isArray())
+      if (a.HasMember("pipeline") && a["pipeline"].IsArray())
         cmd = stageJoin(a["pipeline"], " | ");
-      else if (a.isMember("sequence") && a["sequence"].isArray())
+      else if (a.HasMember("sequence") && a["sequence"].IsArray())
         cmd = stageJoin(a["sequence"], " && ");
       else {
-        cmd = a.get("bin", "").asString();
-        if (a.isMember("args") && a["args"].isArray())
-          for (const auto& av : a["args"]) cmd += " " + av.asString();
+        cmd = getString(a, "bin");
+        if (a.HasMember("args") && a["args"].IsArray())
+          for (const auto& av : a["args"].GetArray())
+            if (av.IsString())
+              cmd += " " +
+                     std::string(av.GetString(), av.GetStringLength());
       }
       return oneLine(cmd, 100);
     }
     if (name == "read_file" || name == "write_file" || name == "edit_file") {
-      std::string s = a.get("path", "").asString();
-      if (name == "write_file" && a.isMember("content"))
-        s += " (" + std::to_string(a["content"].asString().size()) + " bytes)";
+      std::string s = getString(a, "path");
+      if (name == "write_file" && a.HasMember("content"))
+        s += " (" + std::to_string(getString(a, "content").size()) +
+             " bytes)";
       if (name == "edit_file") {
-        s += " (" + std::to_string(a.isMember("edits") &&
-                                           a["edits"].isArray()
-                                       ? a["edits"].size()
+        s += " (" + std::to_string(a.HasMember("edits") &&
+                                           a["edits"].IsArray()
+                                       ? a["edits"].Size()
                                        : 1) +
              " edit(s))";
       }
       return s;
     }
     if (name == "glob" || name == "grep")
-      return oneLine(a.get("pattern", "").asString(), 100);
+      return oneLine(getString(a, "pattern"), 100);
     if (name == "web_search")
-      return oneLine(a.get("query", "").asString(), 100);
+      return oneLine(getString(a, "query"), 100);
     if (name == "remember")
-      return oneLine(a.get("key", "").asString(), 60);
+      return oneLine(getString(a, "key"), 60);
     if (name == "ask_user")
-      return oneLine(a.get("question", "").asString(), 100);
+      return oneLine(getString(a, "question"), 100);
     if (name == "think" || name == "todo") return std::string();
     // Unknown tool: compact single-line dump.
     return oneLine(argsJson, 100);
@@ -200,26 +200,24 @@ inline ResultPreview toolResultPreview(const std::string& toolResult,
   ResultPreview out;
   std::string body = toolResult;
   out.error = isError;
-  Json::Value r;
+  rapidjson::Document r;
   bool parsed = false;
   {
-    Json::CharReaderBuilder rb;
-    std::istringstream is(toolResult);
-    if (Json::parseFromStream(rb, is, &r, nullptr)) parsed = r.isObject();
+    parsed = parseJson(toolResult, r) && r.IsObject();
   }
-  if (parsed && r.get("background", false).asBool() &&
-      r.isMember("message") && r["message"].isString()) {
+  if (parsed && getBool(r, "background") && r.HasMember("message") &&
+      r["message"].IsString()) {
     // THE BACKGROUND LAUNCH ENVELOPE ✓: the human message rides in the
     // envelope's "message" field ✓ (the pane shows it ✓ — the raw JSON
     // would be noise ✓).
-    body = r["message"].asString();
+    body = getString(r, "message");
   }
-  if (parsed && r.isMember("stdout")) {
+  if (parsed && r.HasMember("stdout")) {
     // shell shape: {exit_code, stdout, stderr, ...}
-    const long long exitCode = r.get("exit_code", 0).asInt64();
+    const long long exitCode = getInt64(r, "exit_code");
     if (exitCode != 0) out.error = true;
-    std::string stdoutText = r.get("stdout", "").asString();
-    std::string stderrText = r.get("stderr", "").asString();
+    std::string stdoutText = getString(r, "stdout");
+    std::string stderrText = getString(r, "stderr");
     body = stdoutText.empty() ? std::string() : stdoutText;
     while (!body.empty() && body.back() == '\n') body.pop_back();
     if (!stderrText.empty()) {
@@ -274,20 +272,18 @@ inline StyledText buildResultBody(const std::string& toolName,
     // Shell-shaped results: expanded shows the PARSED stdout, not the raw
     // JSON envelope (the collapsed preview parses; the expanded state must
     // not regress to {"exit_code":0,...} soup).
-    Json::Value r;
-    Json::CharReaderBuilder rb;
-    std::istringstream is(toolResult);
-    if (Json::parseFromStream(rb, is, &r, nullptr) && r.isObject()) {
-      if (r.isMember("stdout")) {
-        std::string out = r.get("stdout", "").asString();
+    rapidjson::Document r;
+    if (parseJson(toolResult, r) && r.IsObject()) {
+      if (r.HasMember("stdout")) {
+        std::string out = getString(r, "stdout");
         while (!out.empty() && out.back() == '\n') out.pop_back();
         expandedText = out;
-      } else if (r.get("background", false).asBool() &&
-                 r.isMember("message") && r["message"].isString()) {
+      } else if (getBool(r, "background") && r.HasMember("message") &&
+                 r["message"].IsString()) {
         // THE BACKGROUND LAUNCH ENVELOPE ✓: the expanded view shows the
         // launch MESSAGE ✓ — the collapsed view already parses it ✓ (the
         // two views must agree ✓).
-        expandedText = r["message"].asString();
+        expandedText = getString(r, "message");
       }
     }
   }

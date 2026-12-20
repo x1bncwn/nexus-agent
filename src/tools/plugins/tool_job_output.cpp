@@ -27,7 +27,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -38,7 +38,11 @@ extern char** environ;
 
 namespace {
 
-std::shared_ptr<nexus::JobRegistry> g_jobs;
+// The injected job registry — published/consumed through the atomic
+// helpers (the plugin-global race; tool_abi.h). The PluginOwner type has
+// NO operator->, so a call straight through the injected owner does not
+// compile (the trap is a compile error, not a runtime race).
+nexus::PluginOwner<nexus::JobRegistry> g_jobs;
 
 using namespace nexus;  // schema helpers + policy types
 std::string joinVisibleDelta(const std::vector<nexus::JobChunk>& chunks,
@@ -60,22 +64,28 @@ std::string jobStatusLine(const nexus::JobView& v) {
 
 class JobOutputTool {
  public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("job_id") || !args["job_id"].isString())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("job_id") ||
+        !args["job_id"].IsString())
       return "Error: job_id parameter required";
-    if (!g_jobs) return "Error: job registry unavailable";
-    const std::string id = args["job_id"].asString();
-    const bool wait = args.isMember("wait") && args["wait"].isBool() &&
-                     args["wait"].asBool();
+    // THE ACQUIRED COPY (the plugin-ABI race, 2026-12-08): the host
+    // re-publishes the registry on the UI thread while this call runs on
+    // the worker. A method call straight through the global holds NO
+    // reference — the registry could be freed under the call. The
+    // acquired copy holds one.
+    auto jobs = g_jobs.acquire();
+    if (!jobs) return "Error: job registry unavailable";
+    const std::string id = getString(args, "job_id");
+    const bool wait = getBool(args, "wait");
     int timeoutMs = 30000;
-    if (args.isMember("timeout_ms") && args["timeout_ms"].isNumeric())
+    if (args.HasMember("timeout_ms") && args["timeout_ms"].IsNumber())
       timeoutMs = std::max(1, std::min(600000,
-                     (int)args["timeout_ms"].asLargestInt()));
+                     static_cast<int>(getInt64(args, "timeout_ms"))));
     nexus::JobRead rd;
     std::string err;
-    bool ok = wait ? g_jobs->readJobWait(g_jobs->ownerSession(), id,
+    bool ok = wait ? jobs->readJobWait(jobs->ownerSession(), id,
                                         timeoutMs, rd, err)
-                   : g_jobs->readJob(g_jobs->ownerSession(), id, rd, err);
+                   : jobs->readJob(jobs->ownerSession(), id, rd, err);
     if (!ok) return "Error: " + err;
     // renderModelDelta parity: stdout in order, stderr in one marked
     // section, dropped-output notice naming spill files when lossy.
@@ -110,9 +120,9 @@ namespace {
 }  // namespace
 
 extern "C" void tool_set_job_registry(std::shared_ptr<nexus::JobRegistry> jobs) {
-  g_jobs = std::move(jobs);
+  g_jobs.publish(std::move(jobs));
 }
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return JobOutputTool().execute(args);
 }

@@ -5,16 +5,16 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
-#include <json/json.h>
-
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 #ifdef HAVE_VALIJSON
 #include <valijson/schema.hpp>
 #include <valijson/schema_parser.hpp>
-#include <valijson/adapters/jsoncpp_adapter.hpp>
+#include <valijson/adapters/rapidjson_adapter.hpp>
 #include <valijson/validation_results.hpp>
 #include <valijson/validator.hpp>
 #endif
@@ -23,14 +23,45 @@ namespace agent {
 
 namespace {
 
-bool readJsonFile(const std::string& path, Json::Value& out, std::string& err) {
+/// Read the tool_call_mode knob. An unknown value is a WARN + the native
+/// fallback, never a throw and never a load failure (a typo must not take
+/// the whole rotation down). `fallback` is the inherited rotation-wide mode.
+nexus::ToolCallMode readToolCallMode(const rapidjson::Value& obj,
+                                     nexus::ToolCallMode fallback) {
+  const std::string mode = nexus::getString(obj, "tool_call_mode");
+  if (mode.empty()) return fallback;
+  if (mode == "native") return nexus::ToolCallMode::native;
+  if (mode == "schema") return nexus::ToolCallMode::schema;
+  Logger::log("unknown tool_call_mode '" + mode +
+                  "' — falling back to 'native'",
+              Logger::WARN, "config");
+  return nexus::ToolCallMode::native;
+}
+
+/// The pre-2026-12 key, still honored so a stale local config keeps loading:
+/// send_native_tools true → native, false → schema. An explicit
+/// tool_call_mode always wins over this legacy mapping.
+nexus::ToolCallMode legacyNativeTools(const rapidjson::Value& obj,
+                                      nexus::ToolCallMode current) {
+  if (!obj.IsObject() || !obj.HasMember("send_native_tools")) return current;
+  return nexus::getBool(obj, "send_native_tools")
+             ? nexus::ToolCallMode::native
+             : nexus::ToolCallMode::schema;
+}
+
+bool readJsonFile(const std::string& path, rapidjson::Document& out,
+                  std::string& err) {
   std::ifstream f(path);
   if (!f.is_open()) {
     err = "cannot open " + path;
     return false;
   }
-  Json::CharReaderBuilder rb;
-  return Json::parseFromStream(rb, f, &out, &err);
+  const std::string text((std::istreambuf_iterator<char>(f)),
+                         std::istreambuf_iterator<char>());
+  // THE TYPED-PARSE GATE: every consumer below reads members, so a scalar or
+  // array root is a load failure, not a value that reaches member access.
+  if (!nexus::parseJsonObject(text, out, &err)) return false;
+  return true;
 }
 
 // Field names mirror clients.json provider entries verbatim so existing
@@ -39,119 +70,164 @@ bool readJsonFile(const std::string& path, Json::Value& out, std::string& err) {
 // provider that only carries name+api_key still lands with a working
 // apiUrl/model/knobs instead of being dropped by the rotator for an empty
 // apiUrl.
-void applyProviderBlock(const Json::Value& p, nexus::Provider& prov,
+void applyProviderBlock(const rapidjson::Value& p, nexus::Provider& prov,
                         const nexus::LlamaConfig& tld) {
-  prov.name = p.get("name", prov.name).asString();
-  prov.role = p.get("role", prov.role).asString();
-  prov.apiUrl = p.get("api_url", p.get("url", tld.apiUrl.empty() ? prov.apiUrl
-                                                                 : tld.apiUrl))
-                    .asString();
-  prov.apiKey = p.get("api_key", p.get("key", prov.apiKey)).asString();
-  prov.model = p.get("model", tld.model.empty() ? prov.model : tld.model)
-                   .asString();
+  const std::string urlDefault = tld.apiUrl.empty() ? prov.apiUrl : tld.apiUrl;
+  const std::string modelDefault = tld.model.empty() ? prov.model : tld.model;
+  prov.name = nexus::getString(p, "name", prov.name);
+  prov.role = nexus::getString(p, "role", prov.role);
+  prov.apiUrl = nexus::getString(p, "api_url",
+                                 nexus::getString(p, "url", urlDefault));
+  prov.apiKey =
+      nexus::getString(p, "api_key", nexus::getString(p, "key", prov.apiKey));
+  prov.model = nexus::getString(p, "model", modelDefault);
+  // The USER-AGENT: inherits the rotation-wide `user_agent` knob; a
+  // per-provider key overrides it (empty = the built-in default).
+  prov.userAgent = nexus::getString(p, "user_agent", tld.userAgent);
   // models.dev linkage: explicit id wins; empty falls back to the provider's
   // `name` at resolution time (never to the API URL).
   prov.catalogProvider =
-      p.get("catalog_provider", tld.catalogProvider).asString();
-  if (p.isMember("temperature")) prov.temperature = p["temperature"].asDouble();
-  else prov.temperature = tld.temperature;
-  if (p.isMember("top_p")) prov.topP = p["top_p"].asDouble();
-  else prov.topP = tld.topP;
-  if (p.isMember("top_k")) prov.topK = p["top_k"].asInt();
-  else prov.topK = tld.topK;
-  if (p.isMember("max_tokens")) prov.maxTokens = p["max_tokens"].asInt();
-  else prov.maxTokens = tld.maxTokens;
-  if (p.isMember("presence_penalty")) prov.presencePenalty = p["presence_penalty"].asDouble();
-  else prov.presencePenalty = tld.presencePenalty;
-  if (p.isMember("frequency_penalty")) prov.frequencyPenalty = p["frequency_penalty"].asDouble();
-  else prov.frequencyPenalty = tld.frequencyPenalty;
-  if (p.isMember("repetition_penalty")) prov.repetitionPenalty = p["repetition_penalty"].asDouble();
-  else prov.repetitionPenalty = tld.repetitionPenalty;
-  if (p.isMember("seed")) prov.seed = p["seed"].asInt();  // default -1 = server picks
-  if (p.isMember("max_tokens_param")) prov.maxTokensParam = p["max_tokens_param"].asString();
+      nexus::getString(p, "catalog_provider", tld.catalogProvider);
+  prov.temperature = nexus::getDouble(p, "temperature", tld.temperature);
+  prov.topP = nexus::getDouble(p, "top_p", tld.topP);
+  prov.topK = nexus::getInt(p, "top_k", tld.topK);
+  prov.maxTokens = nexus::getInt(p, "max_tokens", tld.maxTokens);
+  prov.presencePenalty =
+      nexus::getDouble(p, "presence_penalty", tld.presencePenalty);
+  prov.frequencyPenalty =
+      nexus::getDouble(p, "frequency_penalty", tld.frequencyPenalty);
+  prov.repetitionPenalty =
+      nexus::getDouble(p, "repetition_penalty", tld.repetitionPenalty);
+  // default -1 = server picks
+  if (p.IsObject() && p.HasMember("seed")) prov.seed = nexus::getInt(p, "seed");
+  if (p.IsObject() && p.HasMember("max_tokens_param"))
+    prov.maxTokensParam = nexus::getString(p, "max_tokens_param");
   // THE PER-PROVIDER CONTEXT WINDOW (2026-11-15): the provider block names
   // the model AND the endpoint that serves it, so the window belongs HERE
   // (data the operator controls) — not in a constant in the code, and not
   // inherited from a catalog entry that may be stale for this endpoint (the
   // operator's live model: the catalog's nvidia entry says 262144, the
   // model is a 1M-window model everywhere else). 0 = unset (inherit).
-  if (p.isMember("max_context_tokens"))
-    prov.maxContextTokens = p["max_context_tokens"].asInt64();
-  if (p.isMember("disable_thinking")) prov.disableThinking = p["disable_thinking"].asBool();
-  if (p.isMember("enable_thinking")) prov.enableThinking = p["enable_thinking"].asBool();
+  if (p.IsObject() && p.HasMember("max_context_tokens"))
+    prov.maxContextTokens = nexus::getInt64(p, "max_context_tokens");
+  if (p.IsObject() && p.HasMember("disable_thinking"))
+    prov.disableThinking = nexus::getBool(p, "disable_thinking");
+  if (p.IsObject() && p.HasMember("enable_thinking"))
+    prov.enableThinking = nexus::getBool(p, "enable_thinking");
   // GLM clear_thinking inherits the top-level inference block (the user's
   // rotation-wide default), per-provider overrides. Its send_* gate follows
   // the same inheritance contract.
-  prov.clearThinking = p.get("clear_thinking", tld.clearThinking).asBool();
-  prov.sendClearThinking = p.get("send_clear_thinking",
-                                  tld.sendClearThinking).asBool();
+  prov.clearThinking = nexus::getBool(p, "clear_thinking", tld.clearThinking);
+  prov.sendClearThinking =
+      nexus::getBool(p, "send_clear_thinking", tld.sendClearThinking);
   // Reasoning knobs inherit the top-level inference block (rotation-wide
   // default); a per-provider key overrides.
-  prov.reasoningEffort = p.get("reasoning_effort", tld.reasoningEffort).asString();
-  if (p.isMember("reasoning_budget_tokens"))
-    prov.reasoningBudgetTokens = p["reasoning_budget_tokens"].asInt64();
-  else
-    prov.reasoningBudgetTokens = tld.reasoningBudgetTokens;
+  prov.reasoningEffort =
+      nexus::getString(p, "reasoning_effort", tld.reasoningEffort);
+  prov.reasoningBudgetTokens =
+      nexus::getInt64(p, "reasoning_budget_tokens", tld.reasoningBudgetTokens);
   prov.reasoningBudgetParam =
-      p.get("reasoning_budget_param", tld.reasoningBudgetParam).asString();
-  if (p.isMember("send_reasoning_budget"))
-    prov.sendReasoningBudget = p["send_reasoning_budget"].asBool();
-  else
-    prov.sendReasoningBudget = tld.sendReasoningBudget;
+      nexus::getString(p, "reasoning_budget_param", tld.reasoningBudgetParam);
+  prov.sendReasoningBudget =
+      nexus::getBool(p, "send_reasoning_budget", tld.sendReasoningBudget);
   // send_stream INHERITS the top-level `stream` knob (the operator's
   // rotation-wide intent): stream:true ⇒ every provider streams unless it
   // explicitly opts out; stream:false/unset ⇒ nobody streams. An explicit
   // per-provider send_stream always overrides — a non-SSE backend can sit
   // in an otherwise-streaming rotation (and vice versa).
-  prov.sendStream = p.get("send_stream", tld.sendStream).asBool();
+  prov.sendStream = nexus::getBool(p, "send_stream", tld.sendStream);
   // Silent-stream stall budget inherits the top-level inference default;
   // a per-provider key overrides (NIM TTFB is minutes, fast shims 60s).
-  prov.stallTimeoutS = p.get("stall_timeout_s", tld.stallTimeoutS).asInt();
+  prov.stallTimeoutS =
+      nexus::getInt(p, "stall_timeout_s", tld.stallTimeoutS);
   if (prov.stallTimeoutS < 1) prov.stallTimeoutS = 1;
-  if (p.isMember("send_native_tools")) prov.sendNativeTools = p["send_native_tools"].asBool();
-  else prov.sendNativeTools = tld.sendNativeTools;  // rotation-wide default
-  if (p.isMember("sse_adapter")) prov.sseAdapter = p["sse_adapter"].asString();
-  if (p.isMember("insecure_skip_tls_verify")) {
-    prov.insecureSkipTlsVerify = p["insecure_skip_tls_verify"].asBool();
+  // Tool-call carrier: inherit the rotation-wide mode, then the legacy key,
+  // then the explicit per-provider tool_call_mode. send_tools gates the
+  // catalog in BOTH modes (default true).
+  prov.toolCallMode = legacyNativeTools(p, tld.toolCallMode);
+  prov.toolCallMode = readToolCallMode(p, prov.toolCallMode);
+  prov.sendTools = nexus::getBool(p, "send_tools", tld.sendTools);
+  if (p.IsObject() && p.HasMember("sse_adapter"))
+    prov.sseAdapter = nexus::getString(p, "sse_adapter");
+  if (p.IsObject() && p.HasMember("insecure_skip_tls_verify")) {
+    prov.insecureSkipTlsVerify = nexus::getBool(p, "insecure_skip_tls_verify");
     if (prov.insecureSkipTlsVerify)
       Logger::log("provider '" + prov.name + "' has insecure_skip_tls_verify "
                   "— TLS verification DISABLED for this endpoint (docs say "
                   "dev-only; anything sent to it can be intercepted)",
                   Logger::WARN, "config");
   }
-  if (p.isMember("send_top_k")) prov.sendTopK = p["send_top_k"].asBool();
-  if (p.isMember("send_repetition_penalty")) prov.sendRepetitionPenalty = p["send_repetition_penalty"].asBool();
-  if (p.isMember("send_presence_penalty")) prov.sendPresencePenalty = p["send_presence_penalty"].asBool();
-  if (p.isMember("send_frequency_penalty")) prov.sendFrequencyPenalty = p["send_frequency_penalty"].asBool();
-  if (p.isMember("send_seed")) prov.sendSeed = p["send_seed"].asBool();
-  if (p.isMember("send_response_format")) prov.sendResponseFormat = p["send_response_format"].asBool();
+  if (p.IsObject() && p.HasMember("send_top_k"))
+    prov.sendTopK = nexus::getBool(p, "send_top_k");
+  if (p.IsObject() && p.HasMember("send_repetition_penalty"))
+    prov.sendRepetitionPenalty = nexus::getBool(p, "send_repetition_penalty");
+  if (p.IsObject() && p.HasMember("send_presence_penalty"))
+    prov.sendPresencePenalty = nexus::getBool(p, "send_presence_penalty");
+  if (p.IsObject() && p.HasMember("send_frequency_penalty"))
+    prov.sendFrequencyPenalty = nexus::getBool(p, "send_frequency_penalty");
+  if (p.IsObject() && p.HasMember("send_seed"))
+    prov.sendSeed = nexus::getBool(p, "send_seed");
+  if (p.IsObject() && p.HasMember("send_response_format"))
+    prov.sendResponseFormat = nexus::getBool(p, "send_response_format");
 }
 
 // Apply the `inference` object onto cfg. Called for base file and overlay;
 // later writes win, per-field. Top-level knobs are read FIRST so provider
 // entries below inherit them (collectProviders semantics).
-void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
-  if (!inf.isObject()) return;
-  cfg.apiUrl = inf.get("api_url", inf.get("url", cfg.apiUrl)).asString();
-  cfg.apiKey = inf.get("api_key", cfg.apiKey).asString();
-  cfg.model = inf.get("model", cfg.model).asString();
+void applyInference(const rapidjson::Value& inf, nexus::LlamaConfig& cfg) {
+  if (!inf.IsObject()) return;
+  cfg.apiUrl = nexus::getString(inf, "api_url",
+                                nexus::getString(inf, "url", cfg.apiUrl));
+  cfg.apiKey = nexus::getString(inf, "api_key", cfg.apiKey);
+  cfg.model = nexus::getString(inf, "model", cfg.model);
+  // The USER-AGENT knob (rotation-wide default): the chat client must
+  // identify itself instead of riding libcurl's anonymous "curl/<version>".
+  cfg.userAgent = nexus::getString(inf, "user_agent", cfg.userAgent);
   cfg.catalogProvider =
-      inf.get("catalog_provider", cfg.catalogProvider).asString();
-  if (inf.isMember("temperature")) cfg.temperature = inf["temperature"].asDouble();
-  if (inf.isMember("top_p")) cfg.topP = inf["top_p"].asDouble();
-  if (inf.isMember("top_k")) cfg.topK = inf["top_k"].asInt();
-  if (inf.isMember("max_tokens")) cfg.maxTokens = inf["max_tokens"].asInt();
-  if (inf.isMember("presence_penalty")) cfg.presencePenalty = inf["presence_penalty"].asDouble();
-  if (inf.isMember("frequency_penalty")) cfg.frequencyPenalty = inf["frequency_penalty"].asDouble();
-  if (inf.isMember("repetition_penalty")) cfg.repetitionPenalty = inf["repetition_penalty"].asDouble();
-  if (inf.isMember("max_context_tokens")) {
-    cfg.maxContextTokens = inf["max_context_tokens"].asInt64();
+      nexus::getString(inf, "catalog_provider", cfg.catalogProvider);
+  if (inf.HasMember("temperature"))
+    cfg.temperature = nexus::getDouble(inf, "temperature", cfg.temperature);
+  if (inf.HasMember("top_p"))
+    cfg.topP = nexus::getDouble(inf, "top_p", cfg.topP);
+  if (inf.HasMember("top_k")) cfg.topK = nexus::getInt(inf, "top_k", cfg.topK);
+  if (inf.HasMember("max_tokens"))
+    cfg.maxTokens = nexus::getInt(inf, "max_tokens", cfg.maxTokens);
+  // THE TOOL-LOOP CAP (2026-12-12): the tool ROUNDS one turn may run before
+  // the engine takes the final (tool-free) step. 0 = unbounded (opencode's
+  // "unset" shape). Rotation-wide: the bound is the ENGINE's, not a
+  // provider's.
+  if (inf.HasMember("max_tool_iterations")) {
+    cfg.maxToolIterations =
+        nexus::getInt(inf, "max_tool_iterations", cfg.maxToolIterations);
+    // THE OPERATOR-VISIBILITY PROMISE (the design): a non-default cap is an
+    // ENGINE-wide policy change — say so once at load time (the engine's
+    // [max-steps] WARN only fires when the cap actually trips).
+    if (cfg.maxToolIterations != nexus::LlamaConfig{}.maxToolIterations)
+      Logger::log(
+          "config: inference.max_tool_iterations=" +
+              std::to_string(cfg.maxToolIterations) +
+              (cfg.maxToolIterations > 0
+                   ? " (tool rounds per turn, then one tool-free final step)"
+                   : " (unbounded tool rounds)"),
+          Logger::INFO, "config");
+  }
+  if (inf.HasMember("presence_penalty"))
+    cfg.presencePenalty =
+        nexus::getDouble(inf, "presence_penalty", cfg.presencePenalty);
+  if (inf.HasMember("frequency_penalty"))
+    cfg.frequencyPenalty =
+        nexus::getDouble(inf, "frequency_penalty", cfg.frequencyPenalty);
+  if (inf.HasMember("repetition_penalty"))
+    cfg.repetitionPenalty =
+        nexus::getDouble(inf, "repetition_penalty", cfg.repetitionPenalty);
+  if (inf.HasMember("max_context_tokens")) {
+    cfg.maxContextTokens = nexus::getInt64(inf, "max_context_tokens");
     cfg.maxContextTokensSet = true;  // explicit override (not a silent default)
   }
   // REMOVED knob: "context_window" (message count). The window is the
   // MODEL's context length — resolved from the model catalog, override via
   // max_context_tokens. A stale "context_window" in config warns loudly.
-  if (inf.isMember("context_window"))
+  if (inf.HasMember("context_window"))
     Logger::log("config: 'inference.context_window' was removed — the "
                 "context window is the model's context length "
                 "(model catalog / max_context_tokens); key ignored",
@@ -163,20 +239,20 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
   // `reserved_context_tokens` knob subtracted the pending reply's room
   // from the window as well, which fired the compaction at 68.75% of a
   // 262144 window — no agent does that.
-  if (inf.isMember("reserved_context_tokens"))
+  if (inf.HasMember("reserved_context_tokens"))
     Logger::log("config: 'inference.reserved_context_tokens' was replaced "
                 "by 'inference.compaction_buffer_tokens' (the tokens kept "
                 "free below the model's limit); key ignored",
                 Logger::WARN, "config");
-  if (inf.isMember("compaction_buffer_tokens"))
-    cfg.reservedContextTokens = inf["compaction_buffer_tokens"].asInt64();
+  if (inf.HasMember("compaction_buffer_tokens"))
+    cfg.reservedContextTokens = nexus::getInt64(inf, "compaction_buffer_tokens");
   // The memory CAPTURE (the 2026-11-16 memory system redesign, phase 4 ✓):
   // the distiller thread ✓ — ON by default ✓ (the spec ✓). The operator
   // turns it off when the extra LLM call is not wanted ✓.
-  if (inf.isMember("memory_capture"))
-    cfg.memoryCapture = inf["memory_capture"].asBool();
+  if (inf.HasMember("memory_capture"))
+    cfg.memoryCapture = nexus::getBool(inf, "memory_capture");
   // Requests ship stream:true ONLY when streaming is explicitly enabled.
-  if (inf.isMember("stream")) cfg.stream = inf["stream"].asBool();
+  if (inf.HasMember("stream")) cfg.stream = nexus::getBool(inf, "stream");
   // Carrier for provider-block inheritance (see applyProviderBlock): the
   // top-level `stream` is the rotation-wide DEFAULT for send_stream, so
   // mirror it BEFORE the providers loop runs.
@@ -185,33 +261,35 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
   // (per-provider blocks override). LlamaConfig carries them so
   // applyProviderBlock can inherit the same way temperature etc. do —
   // a per-provider copy is what actually ships in requests.
-  if (inf.isMember("reasoning_effort"))
-    cfg.reasoningEffort = inf["reasoning_effort"].asString();
+  if (inf.HasMember("reasoning_effort"))
+    cfg.reasoningEffort = nexus::getString(inf, "reasoning_effort");
   // GLM clear_thinking: rotation-wide default, inherited by every provider
   // block (applyProviderBlock), overridable per-provider.
-  if (inf.isMember("clear_thinking"))
-    cfg.clearThinking = inf["clear_thinking"].asBool();
-  if (inf.isMember("send_clear_thinking"))
-    cfg.sendClearThinking = inf["send_clear_thinking"].asBool();
+  if (inf.HasMember("clear_thinking"))
+    cfg.clearThinking = nexus::getBool(inf, "clear_thinking");
+  if (inf.HasMember("send_clear_thinking"))
+    cfg.sendClearThinking = nexus::getBool(inf, "send_clear_thinking");
   // Silent-stream stall budget: rotation-wide default for both zombie
   // guards (LOW_SPEED + appdata clock). Reasoning endpoints with minute-scale
   // TTFB raise this once here instead of per provider.
-  if (inf.isMember("stall_timeout_s"))
-    cfg.stallTimeoutS = inf["stall_timeout_s"].asInt();
-  // Native OpenAI tool calling: rotation-wide default (industry standard;
-  // per-provider overrides). true = tools+tool_choice shipped, envelope
-  // response_format dropped, prose replies are final.
-  if (inf.isMember("send_native_tools"))
-    cfg.sendNativeTools = inf["send_native_tools"].asBool();
-  if (inf.isMember("reasoning_budget_tokens"))
-    cfg.reasoningBudgetTokens = inf["reasoning_budget_tokens"].asInt64();
-  if (inf.isMember("reasoning_budget_param"))
-    cfg.reasoningBudgetParam = inf["reasoning_budget_param"].asString();
-  if (inf.isMember("send_reasoning_budget"))
-    cfg.sendReasoningBudget = inf["send_reasoning_budget"].asBool();
-  if (inf.isMember("providers") && inf["providers"].isArray()) {
+  if (inf.HasMember("stall_timeout_s"))
+    cfg.stallTimeoutS = nexus::getInt(inf, "stall_timeout_s");
+  // Tool-call carrier: rotation-wide default (industry standard = native;
+  // per-provider overrides). Both modes ship the tools catalog and produce
+  // the same native assistant message; schema adds response_format.
+  cfg.toolCallMode = legacyNativeTools(inf, cfg.toolCallMode);
+  cfg.toolCallMode = readToolCallMode(inf, cfg.toolCallMode);
+  if (inf.HasMember("send_tools"))
+    cfg.sendTools = nexus::getBool(inf, "send_tools");
+  if (inf.HasMember("reasoning_budget_tokens"))
+    cfg.reasoningBudgetTokens = nexus::getInt64(inf, "reasoning_budget_tokens");
+  if (inf.HasMember("reasoning_budget_param"))
+    cfg.reasoningBudgetParam = nexus::getString(inf, "reasoning_budget_param");
+  if (inf.HasMember("send_reasoning_budget"))
+    cfg.sendReasoningBudget = nexus::getBool(inf, "send_reasoning_budget");
+  if (inf.HasMember("providers") && inf["providers"].IsArray()) {
     cfg.providers.clear();
-    for (const auto& p : inf["providers"]) {
+    for (const auto& p : inf["providers"].GetArray()) {
       nexus::Provider prov;  // defaults; per-provider overrides win
       applyProviderBlock(p, prov, cfg);
       cfg.providers.push_back(prov);
@@ -228,28 +306,29 @@ void applyInference(const Json::Value& inf, nexus::LlamaConfig& cfg) {
 // schema file degrades to structural-only validation (parse already ran);
 // a schema that EXISTS but rejects the config is fatal — bad knobs must not
 // reach LlamaClient.
-bool validateAgainstSchema(const Json::Value& merged) {
+bool validateAgainstSchema(const rapidjson::Value& merged) {
   std::ifstream sf("schemas/config.schema.json");
   if (!sf.is_open()) {
     Logger::log("config schema file not found; skipping valijson check", Logger::WARN, "config");
     return true;
   }
-  Json::Value schemaJson;
-  Json::CharReaderBuilder rb;
+  const std::string schemaText((std::istreambuf_iterator<char>(sf)),
+                               std::istreambuf_iterator<char>());
+  rapidjson::Document schemaJson;
   std::string errs;
-  if (!Json::parseFromStream(rb, sf, &schemaJson, &errs)) {
+  if (!nexus::parseJson(schemaText, schemaJson, &errs)) {
     Logger::log("config schema parse error: " + errs, Logger::ERROR, "config");
     return false;
   }
   try {
     valijson::Schema schema;
     valijson::SchemaParser parser;
-    valijson::adapters::JsonCppAdapter schemaAdapter(schemaJson);
+    valijson::adapters::RapidJsonAdapter schemaAdapter(schemaJson);
     parser.populateSchema(schemaAdapter, schema);
 
     valijson::Validator validator;
     valijson::ValidationResults results;
-    valijson::adapters::JsonCppAdapter configAdapter(merged);
+    valijson::adapters::RapidJsonAdapter configAdapter(merged);
     if (!validator.validate(schema, configAdapter, &results)) {
       for (const auto& e : results) {
         std::string pointer;
@@ -269,7 +348,7 @@ bool validateAgainstSchema(const Json::Value& merged) {
   return true;
 }
 #else
-bool validateAgainstSchema(const Json::Value&) { return true; }
+bool validateAgainstSchema(const rapidjson::Value&) { return true; }
 #endif
 
 // Substitute ${NEXUS_*} placeholders in a system prompt template. Mirrors
@@ -355,7 +434,8 @@ std::string renderSystemPrompt(const std::string& path) {
 }  // namespace
 
 bool loadConfig(const std::string& path, const std::string& overlayPath, Config& out) {
-  Json::Value base(Json::objectValue), overlay(Json::objectValue);
+  rapidjson::Document base;
+  rapidjson::Document overlay;
   std::string err;
   if (!readJsonFile(path, base, err)) {
     Logger::log("config load failed: " + err, Logger::ERROR, "config");
@@ -375,9 +455,24 @@ bool loadConfig(const std::string& path, const std::string& overlayPath, Config&
   }
 
   // Merge shallowly: overlay wins field-by-field; providers replace.
-  Json::Value merged = base;
+  // (Documents own their trees — every merged value is a deep copy.)
+  rapidjson::Document merged;
+  merged.CopyFrom(base, merged.GetAllocator());
   if (haveOverlay) {
-    for (const auto& k : overlay.getMemberNames()) merged[k] = overlay[k];
+    for (auto it = overlay.MemberBegin(); it != overlay.MemberEnd(); ++it) {
+      const std::string key(it->name.GetString(), it->name.GetStringLength());
+      auto mit = merged.FindMember(key.c_str());
+      if (mit != merged.MemberEnd()) {
+        mit->value.CopyFrom(it->value, merged.GetAllocator());
+      } else {
+        rapidjson::Value keyV(key.c_str(),
+                              static_cast<rapidjson::SizeType>(key.size()),
+                              merged.GetAllocator());
+        rapidjson::Value val;
+        val.CopyFrom(it->value, merged.GetAllocator());
+        merged.AddMember(keyV, val, merged.GetAllocator());
+      }
+    }
   }
 
   if (!validateAgainstSchema(merged)) return false;
@@ -386,69 +481,82 @@ bool loadConfig(const std::string& path, const std::string& overlayPath, Config&
   // inline config string. Absent/missing path degrades to an empty prompt —
   // no fallback persona lives in code.
   out.systemPrompt =
-      renderSystemPrompt(merged.get("system_prompt_path", "").asString());
-  out.dbPath = merged.get("db_path", out.dbPath).asString();
+      renderSystemPrompt(nexus::getString(merged, "system_prompt_path"));
+  out.dbPath = nexus::getString(merged, "db_path", out.dbPath);
   // Tool-plugin paths (optional; defaults in config.h).
-  if (merged.isMember("tools_config_path"))
-    out.toolsConfigPath = merged["tools_config_path"].asString();
-  if (merged.isMember("tools_lib_dir"))
-    out.toolsLibDir = merged["tools_lib_dir"].asString();
-  out.theme = merged.get("theme", out.theme).asString();
+  if (merged.HasMember("tools_config_path"))
+    out.toolsConfigPath = nexus::getString(merged, "tools_config_path");
+  if (merged.HasMember("tools_lib_dir"))
+    out.toolsLibDir = nexus::getString(merged, "tools_lib_dir");
+  out.theme = nexus::getString(merged, "theme", out.theme);
   // MCP serve surface: non-empty array REPLACES the curated defaults;
   // absent or empty leaves the curated list (empty vector = defaults).
-  if (merged.isMember("mcp") && merged["mcp"].isObject()) {
-    const Json::Value& expose = merged["mcp"].get("expose", Json::Value());
-    if (expose.isArray()) {
-      out.mcpExpose.clear();
-      for (const auto& name : expose) {
-        if (name.isString()) out.mcpExpose.push_back(name.asString());
-      }
+  if (merged.HasMember("mcp") && merged["mcp"].IsObject() &&
+      merged["mcp"].HasMember("expose") &&
+      merged["mcp"]["expose"].IsArray()) {
+    out.mcpExpose.clear();
+    for (const auto& name : merged["mcp"]["expose"].GetArray()) {
+      if (name.IsString())
+        out.mcpExpose.emplace_back(name.GetString(), name.GetStringLength());
     }
   }
   // MCP inbound servers (Stage 2): keyed objects; `command` required
   // (schema-enforced), the rest defaulted in the struct.
-  if (merged.isMember("mcp_servers") && merged["mcp_servers"].isObject()) {
-    for (const auto& key : merged["mcp_servers"].getMemberNames()) {
-      const Json::Value& sc = merged["mcp_servers"][key];
-      if (!sc.isObject()) continue;
+  if (merged.HasMember("mcp_servers") && merged["mcp_servers"].IsObject()) {
+    for (auto sit = merged["mcp_servers"].MemberBegin();
+         sit != merged["mcp_servers"].MemberEnd(); ++sit) {
+      const std::string key(sit->name.GetString(), sit->name.GetStringLength());
+      const rapidjson::Value& sc = sit->value;
+      if (!sc.IsObject()) continue;
       McpServerConfig cfg;
-      cfg.command = sc.get("command", "").asString();
-      const Json::Value& args = sc.get("args", Json::Value());
-      if (args.isArray())
-        for (const auto& a : args)
-          if (a.isString()) cfg.args.push_back(a.asString());
-      const Json::Value& env = sc.get("env", Json::Value());
-      if (env.isObject())
-        for (const auto& k : env.getMemberNames())
-          if (env[k].isString()) cfg.env[k] = env[k].asString();
-      cfg.enabled = sc.get("enabled", true).asBool();
-      const Json::Value& allow = sc.get("allow", Json::Value());
-      if (allow.isArray())
-        for (const auto& a : allow)
-          if (a.isString()) cfg.allow.push_back(a.asString());
-      if (sc.isMember("timeout_ms") && sc["timeout_ms"].isIntegral())
-        cfg.timeoutMs = sc["timeout_ms"].asInt();
+      cfg.command = nexus::getString(sc, "command");
+      if (sc.HasMember("args") && sc["args"].IsArray())
+        for (const auto& a : sc["args"].GetArray())
+          if (a.IsString())
+            cfg.args.emplace_back(a.GetString(), a.GetStringLength());
+      if (sc.HasMember("env") && sc["env"].IsObject())
+        for (auto eit = sc["env"].MemberBegin(); eit != sc["env"].MemberEnd();
+             ++eit)
+          if (eit->value.IsString())
+            cfg.env[std::string(eit->name.GetString(),
+                                eit->name.GetStringLength())] =
+                std::string(eit->value.GetString(),
+                            eit->value.GetStringLength());
+      cfg.enabled = nexus::getBool(sc, "enabled", true);
+      if (sc.HasMember("allow") && sc["allow"].IsArray())
+        for (const auto& a : sc["allow"].GetArray())
+          if (a.IsString())
+            cfg.allow.emplace_back(a.GetString(), a.GetStringLength());
+      if (sc.HasMember("timeout_ms") && sc["timeout_ms"].IsInt())
+        cfg.timeoutMs = sc["timeout_ms"].GetInt();
       out.mcpServers[key] = std::move(cfg);
     }
   }
-  if (merged.isMember("permissions") && merged["permissions"].isObject()) {
-    const Json::Value& perm = merged["permissions"];
-    if (perm.isMember("mode") && perm["mode"].isString())
-      out.permissionMode = perm["mode"].asString();
-    if (perm.isMember("gated_tools") && perm["gated_tools"].isArray()) {
+  if (merged.HasMember("permissions") && merged["permissions"].IsObject()) {
+    const rapidjson::Value& perm = merged["permissions"];
+    if (perm.HasMember("mode") && perm["mode"].IsString())
+      out.permissionMode = nexus::getString(perm, "mode");
+    if (perm.HasMember("gated_tools") && perm["gated_tools"].IsArray()) {
       out.permissionGatedTools.clear();
-      for (const auto& t : perm["gated_tools"])
-        if (t.isString()) out.permissionGatedTools.push_back(t.asString());
+      for (const auto& t : perm["gated_tools"].GetArray())
+        if (t.IsString())
+          out.permissionGatedTools.emplace_back(t.GetString(),
+                                               t.GetStringLength());
     }
   }
-  if (merged.isMember("subagent") && merged["subagent"].isObject()) {
-    const Json::Value& sa = merged["subagent"];
-    if (sa.isMember("max_parallel") && sa["max_parallel"].isIntegral())
-      out.subagent.maxParallel = sa["max_parallel"].asInt();
-    if (sa.isMember("max_depth") && sa["max_depth"].isIntegral())
-      out.subagent.maxDepth = sa["max_depth"].asInt();
+  if (merged.HasMember("subagent") && merged["subagent"].IsObject()) {
+    const rapidjson::Value& sa = merged["subagent"];
+    if (sa.HasMember("max_parallel") && sa["max_parallel"].IsInt())
+      out.subagent.maxParallel = sa["max_parallel"].GetInt();
+    if (sa.HasMember("max_depth") && sa["max_depth"].IsInt())
+      out.subagent.maxDepth = sa["max_depth"].GetInt();
   }
-  applyInference(merged.get("inference", Json::Value()), out.llama);
+  if (merged.HasMember("inference")) {
+    applyInference(merged["inference"], out.llama);
+  } else {
+    static const rapidjson::Value kNoInference(rapidjson::kNullType);
+    applyInference(kNoInference, out.llama);
+  }
   return true;
 }
 

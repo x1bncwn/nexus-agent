@@ -26,7 +26,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -40,10 +40,11 @@ namespace {
 using namespace nexus;  // schema helpers + policy types
 class ReadFileTool {
 public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("path") || !args["path"].isString())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("path") ||
+        !args["path"].IsString())
       return "Error: `path` required";
-    const std::string path = args["path"].asString();
+    const std::string path = getString(args, "path");
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return "Error: cannot open " + path;
     // BINARY DETECTION (content-decided, no name/extension lists): a NUL
@@ -64,14 +65,19 @@ public:
     int offset = 1, maxLines = 1000;
     // Canonical first, then aliases (claudex naming).
     {
-      const Json::Value ov = args.get("offset_line", args.get("offset", 1));
-      // jsoncpp casts throw on wrong shapes; degrade to defaults instead.
-      offset = (ov.isIntegral() || ov.isNumeric()) ? ov.asInt() : 1;
+      // Canonical key first, then the alias; a wrong-typed value degrades
+      // to the default (getInt never throws).
+      const char* key = args.HasMember("offset_line")
+                            ? "offset_line"
+                            : (args.HasMember("offset") ? "offset" : nullptr);
+      offset = key ? getInt(args, key, 1) : 1;
     }
     if (offset < 1) offset = 1;
     {
-      const Json::Value mv = args.get("max_lines", args.get("limit", 1000));
-      maxLines = (mv.isIntegral() || mv.isNumeric()) ? mv.asInt() : 1000;
+      const char* key = args.HasMember("max_lines")
+                            ? "max_lines"
+                            : (args.HasMember("limit") ? "limit" : nullptr);
+      maxLines = key ? getInt(args, key, 1000) : 1000;
     }
     if (maxLines < 1) maxLines = 1000;
     constexpr std::size_t kMaxBytes = 512 * 1024;
@@ -93,6 +99,6 @@ public:
 
 }  // namespace
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return ReadFileTool().execute(args);
 }

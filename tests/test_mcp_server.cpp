@@ -13,7 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 
 #include "config.h"
 #include "mcp/mcp_server.h"
@@ -43,19 +43,19 @@ static std::shared_ptr<nexus::ToolManager> loadedToolManager() {
 // Feed one ndjson line through the server and parse the response. Fails
 // the test (via CHECK) when handleLine returns nullopt or unparseable
 // output — every request-type line here MUST produce a response object.
-static Json::Value call(mcp::McpServer& s, const std::string& line) {
+static rapidjson::Document call(mcp::McpServer& s, const std::string& line) {
   auto resp = s.handleLine(line);
   CHECK(resp.has_value());
-  if (!resp.has_value()) return Json::Value();
-  Json::CharReaderBuilder b;
-  std::unique_ptr<Json::CharReader> r(b.newCharReader());
-  Json::Value out;
-  std::string errs;
-  CHECK(r->parse(resp->data(), resp->data() + resp->size(), &out, &errs));
+  if (!resp.has_value()) return rapidjson::Document();
+  rapidjson::Document out;
+  CHECK(nexus::parseJson(*resp, out));
   return out;
 }
 
-static std::string jstr(const Json::Value& v) { return v.asString(); }
+static std::string jstr(const rapidjson::Value& v) {
+  if (!v.IsString()) return std::string();
+  return std::string(v.GetString(), v.GetStringLength());
+}
 
 int main() {
   auto tm = loadedToolManager();
@@ -63,17 +63,17 @@ int main() {
 
   // --- 1/2. initialize: version negotiation -------------------------------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":)"
         R"({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":)"
         R"({"name":"test","version":"0"}}})");
     CHECK(jstr(r["result"]["protocolVersion"]) == "2025-03-26");
-    CHECK(jstr(r["result"]["capabilities"]["tools"].toStyledString()) != "");
+    CHECK(r["result"]["capabilities"]["tools"].IsObject());
     CHECK(jstr(r["result"]["serverInfo"]["name"]) == "nexus-agent");
-    CHECK(r["result"]["serverInfo"].isMember("version"));
+    CHECK(r["result"]["serverInfo"].HasMember("version"));
   }
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":2,"method":"initialize","params":)"
         R"({"protocolVersion":"1999-01-01","capabilities":{},"clientInfo":)"
         R"({"name":"test","version":"0"}}})");
@@ -90,22 +90,22 @@ int main() {
     CHECK(!resp.has_value());
   }
 
-  // --- 5. tools/list: curated 15, sorted, schemas present ------------------
+  // --- 5. tools/list: curated 14, sorted, schemas present ------------------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":3,"method":"tools/list"})");
-    const Json::Value& tools = r["result"]["tools"];
-    CHECK(tools.isArray());
-    CHECK(tools.size() == 15);
+    const rapidjson::Value& tools = r["result"]["tools"];
+    CHECK(tools.IsArray());
+    CHECK(tools.Size() == 14);
     static const std::vector<std::string> kExpected = {
-        "edit_file", "glob", "grep", "history", "job_kill", "job_list",
-        "job_output", "read_file", "remember", "shell", "think", "todo",
-        "web_fetch", "web_search", "write_file"};
+        "edit_file", "glob", "grep", "job_kill", "job_list",
+        "job_output", "read_file", "remember", "shell", "think",
+        "todo", "web_fetch", "web_search", "write_file"};
     bool sawShell = false, sawAskUser = false, sawSubagent = false;
     std::string prev;
-    for (const auto& t : tools) {
-      CHECK(t["inputSchema"].isObject());
-      CHECK(t["inputSchema"].isMember("properties"));
+    for (const auto& t : tools.GetArray()) {
+      CHECK(t["inputSchema"].IsObject());
+      CHECK(t["inputSchema"].HasMember("properties"));
       const std::string name = jstr(t["name"]);
       if (name == "shell") sawShell = true;
       if (name == "ask_user") sawAskUser = true;
@@ -118,17 +118,17 @@ int main() {
 
   // --- 6. string id echoed verbatim (type preserved) ----------------------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":"abc","method":"tools/list"})");
-    CHECK(r["id"].isString());
+    CHECK(r["id"].IsString());
     CHECK(jstr(r["id"]) == "abc");
   }
 
   // --- 7. ping -> empty result ---------------------------------------------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":4,"method":"ping"})");
-    CHECK(r["result"] == Json::Value(Json::objectValue));
+    CHECK(r["result"].IsObject() && r["result"].ObjectEmpty());
   }
 
   // --- 8. tools/call happy path: read_file on a temp file --------------
@@ -141,10 +141,10 @@ int main() {
     std::ostringstream req;
     req << R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read_file","arguments":{"path":")"
         << tmpPath << R"("}}})";
-    Json::Value r = call(server, req.str());
-    CHECK(!r["result"]["isError"].asBool());
-    const Json::Value& content = r["result"]["content"];
-    CHECK(content.isArray() && content.size() > 0);
+    rapidjson::Document r = call(server, req.str());
+    CHECK(!r["result"]["isError"].GetBool());
+    const rapidjson::Value& content = r["result"]["content"];
+    CHECK(content.IsArray() && content.Size() > 0);
     CHECK(jstr(content[0]["type"]) == "text");
     CHECK(jstr(content[0]["text"]).find("mcp stage1 hello") !=
           std::string::npos);
@@ -152,25 +152,25 @@ int main() {
 
   // --- 9. tools/call on a missing path -> isError ------------------------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/nonexistent-file-xyz"}}})");
-    CHECK(r["result"]["isError"].asBool());
+    CHECK(r["result"]["isError"].GetBool());
     CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
   }
 
   // --- 10. tools/call failing schema validation -> isError ---------------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"read_file","arguments":{"bogus_key":1}}})");
-    CHECK(r["result"]["isError"].asBool());
+    CHECK(r["result"]["isError"].GetBool());
     CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
   }
 
   // --- 11. tools/call with unknown tool name -> isError ------------------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"not_a_tool","arguments":{}}})");
-    CHECK(r["result"]["isError"].asBool());
+    CHECK(r["result"]["isError"].GetBool());
     CHECK(jstr(r["result"]["content"][0]["text"]).find("tool not loaded") !=
           std::string::npos);
   }
@@ -178,29 +178,29 @@ int main() {
   // --- 12. request before initialize -> -32002, state intact -------------
   {
     mcp::McpServer fresh(tm, {});
-    Json::Value r = call(fresh,
+    rapidjson::Document r = call(fresh,
         R"({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc/hostname"}}})");
-    CHECK(r["error"]["code"].asInt() == -32002);
-    Json::Value ok = call(fresh,
+    CHECK(r["error"]["code"].GetInt() == -32002);
+    rapidjson::Document ok = call(fresh,
         R"({"jsonrpc":"2.0","id":21,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})");
-    CHECK(ok["result"].isMember("serverInfo"));
+    CHECK(ok["result"].HasMember("serverInfo"));
   }
 
   // --- 13. unknown method (with id) -> -32601 -----------------------------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":22,"method":"resources/list","params":{}})");
-    CHECK(r["error"]["code"].asInt() == -32601);
+    CHECK(r["error"]["code"].GetInt() == -32601);
   }
 
   // --- 14. malformed line -> -32600 with id null, loop survives -----------
   {
-    Json::Value r = call(server, "{not json");
-    CHECK(r["error"]["code"].asInt() == -32600);
-    CHECK(r["id"].isNull());
-    Json::Value ok = call(server,
+    rapidjson::Document r = call(server, "{not json");
+    CHECK(r["error"]["code"].GetInt() == -32600);
+    CHECK(r["id"].IsNull());
+    rapidjson::Document ok = call(server,
         R"({"jsonrpc":"2.0","id":23,"method":"ping"})");
-    CHECK(ok["result"].isObject());
+    CHECK(ok["result"].IsObject());
   }
 
   // --- 15. unknown notification (no id) -> silence ------------------------
@@ -212,17 +212,17 @@ int main() {
 
   // --- 16. tools/call with NO arguments member -> validation isError ------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"read_file"}})");
-    CHECK(r["result"]["isError"].asBool());
+    CHECK(r["result"]["isError"].GetBool());
     CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
   }
 
   // --- 17. tools/call with STRING arguments -> same coercion path ---------
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"read_file","arguments":"foo"}})");
-    CHECK(r["result"]["isError"].asBool());
+    CHECK(r["result"]["isError"].GetBool());
   }
 
   // --- 18/19/20/21. run() loop: EOF, jobs, lifecycle, oversized lines ----
@@ -250,21 +250,19 @@ int main() {
       CHECK(jobsServer.run(jin, jout) == 0);
       std::istringstream lines(jout.str());
       std::string l;
-      std::vector<Json::Value> rs;
+      std::vector<rapidjson::Document> rs;
       while (std::getline(lines, l)) {
-        Json::CharReaderBuilder b;
-        std::unique_ptr<Json::CharReader> r(b.newCharReader());
-        Json::Value v;
-        CHECK(r->parse(l.data(), l.data() + l.size(), &v, nullptr));
-        rs.push_back(v);
+        rapidjson::Document v;
+        CHECK(nexus::parseJson(l, v));
+        rs.push_back(std::move(v));
       }
       CHECK(rs.size() == 3);  // notification produced no line
-      CHECK(rs[0]["id"].asInt() == 1);
-      CHECK(rs[1]["id"].asInt() == 2);
+      CHECK(rs[0]["id"].GetInt() == 1);
+      CHECK(rs[1]["id"].GetInt() == 2);
       CHECK(jstr(rs[1]["result"]["content"][0]["text"]).find(
                 "Background job shell-1 started") != std::string::npos);
-      CHECK(rs[2]["id"].asInt() == 3);
-      CHECK(!rs[2]["result"]["isError"].asBool());
+      CHECK(rs[2]["id"].GetInt() == 3);
+      CHECK(!rs[2]["result"]["isError"].GetBool());
       CHECK(jstr(rs[2]["result"]["content"][0]["text"]).find(
                 "hello-from-job") != std::string::npos);
     }
@@ -298,16 +296,14 @@ int main() {
       std::string l;
       int n = 0;
       while (std::getline(lines, l)) {
-        Json::CharReaderBuilder b;
-        std::unique_ptr<Json::CharReader> r(b.newCharReader());
-        Json::Value v;
-        CHECK(r->parse(l.data(), l.data() + l.size(), &v, nullptr));
+        rapidjson::Document v;
+        CHECK(nexus::parseJson(l, v));
         if (n == 0) {
-          CHECK(v["error"]["code"].asInt() == -32600);
-          CHECK(v["id"].isNull());
+          CHECK(v["error"]["code"].GetInt() == -32600);
+          CHECK(v["id"].IsNull());
         } else {
-          CHECK(v["id"].asInt() == 1);
-          CHECK(v["result"].isObject());
+          CHECK(v["id"].GetInt() == 1);
+          CHECK(v["result"].IsObject());
         }
         ++n;
       }
@@ -354,31 +350,31 @@ int main() {
   // --- 28. exposeList replaces the default surface ------------------------
   {
     mcp::McpServer one(tm, {"read_file"});
-    Json::Value r = call(one,
+    rapidjson::Document r = call(one,
         R"({"jsonrpc":"2.0","id":30,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})");
     (void)r;
-    Json::Value list = call(one,
+    rapidjson::Document list = call(one,
         R"({"jsonrpc":"2.0","id":31,"method":"tools/list"})");
-    const Json::Value& tools = list["result"]["tools"];
-    CHECK(tools.size() == 1);
+    const rapidjson::Value& tools = list["result"]["tools"];
+    CHECK(tools.Size() == 1);
     CHECK(jstr(tools[0]["name"]) == "read_file");
   }
 
   // --- 29-32. malformed params/method shapes must not kill the server ----
   // (review C1: non-object params / non-string method previously threw
-  // Json::LogicError -> std::terminate -> SIGABRT on the real binary)
+  // through the untyped accessor -> std::terminate -> SIGABRT)
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":40,"method":"tools/call","params":5})");
-    CHECK(r["error"]["code"].asInt() == -32602);  // coerced {}: name missing
-    Json::Value ok = call(server,
+    CHECK(r["error"]["code"].GetInt() == -32602);  // coerced {}: name missing
+    rapidjson::Document ok = call(server,
         R"({"jsonrpc":"2.0","id":41,"method":"ping"})");
-    CHECK(ok["result"].isObject());  // loop survived
+    CHECK(ok["result"].IsObject());  // loop survived
   }
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":42,"method":"initialize","params":5})");
-    CHECK(r["result"]["protocolVersion"].asString() == "2025-06-18");
+    CHECK(jstr(r["result"]["protocolVersion"]) == "2025-06-18");
   }
   {
     auto resp = server.handleLine(
@@ -386,9 +382,9 @@ int main() {
     CHECK(!resp.has_value());  // malformed notification: silence, no death
   }
   {
-    Json::Value r = call(server,
+    rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":43,"method":["x"]})");
-    CHECK(r["error"]["code"].asInt() == -32601);
+    CHECK(r["error"]["code"].GetInt() == -32601);
   }
 
   // --- 33. exposed ask_user must answer isError (review I1) ---------------
@@ -396,9 +392,9 @@ int main() {
     mcp::McpServer askServer(tm, {"ask_user"});
     (void)call(askServer,
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})");
-    Json::Value r = call(askServer,
+    rapidjson::Document r = call(askServer,
         R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ask_user","arguments":{"question":"hi"}}})");
-    CHECK(r["result"]["isError"].asBool());
+    CHECK(r["result"]["isError"].GetBool());
     CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
   }
 
@@ -419,9 +415,9 @@ int main() {
     mcp::McpServer deadSurface(tmBroken, {});
     (void)call(deadSurface,
         R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})");
-    Json::Value list = call(deadSurface,
+    rapidjson::Document list = call(deadSurface,
         R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
-    CHECK(list["result"]["tools"].size() == 0);  // dead .so must not be advertised
+    CHECK(list["result"]["tools"].Size() == 0);  // dead .so must not be advertised
     std::filesystem::current_path(preCwd);
     std::filesystem::remove_all(emptyDir);
   }

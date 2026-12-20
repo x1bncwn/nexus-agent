@@ -9,16 +9,8 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "messages": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "message": { "type": "string" }
-              },
-              "required": ["message"]
-            }
+          "content": {
+            "type": "string"
           },
           "tool_calls": {
             "type": "array",
@@ -26,15 +18,44 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "id":        { "type": "string" },
-                "name":      { "type": "string" },
-                "arguments": { "type": "string" }
+                "id": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "function"
+                  ]
+                },
+                "function": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "arguments": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "arguments"
+                  ]
+                }
               },
-              "required": ["id", "name", "arguments"]
+              "required": [
+                "id",
+                "type",
+                "function"
+              ]
             }
           }
         },
-        "required": ["messages", "tool_calls"]
+        "required": [
+          "content",
+          "tool_calls"
+        ]
       }
     }
   }

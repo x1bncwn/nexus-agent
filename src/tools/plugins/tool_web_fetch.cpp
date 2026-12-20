@@ -27,7 +27,7 @@
 
 #include <curl/curl.h>
 
-#include <json/json.h>
+#include "core/json_util.h"
 #include "core/logger.hpp"
 
 namespace fs = std::filesystem;
@@ -123,10 +123,11 @@ bool proxyEnvActive() {
 
 class WebFetchTool {
  public:
-  std::string execute(const Json::Value& args) {
-    if (!args.isMember("url") || !args["url"].isString())
+  std::string execute(const rapidjson::Value& args) {
+    if (!args.IsObject() || !args.HasMember("url") ||
+        !args["url"].IsString())
       return "Error: url parameter required";
-    std::string urlStr = args["url"].asString();
+    std::string urlStr = getString(args, "url");
     if (urlStr.empty()) return "Error: url must be a non-empty string";
 
     const bool proxied = proxyEnvActive();
@@ -300,6 +301,6 @@ class WebFetchTool {
 
 }  // namespace
 
-extern "C" std::string tool_execute(const Json::Value& args) {
+extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return WebFetchTool().execute(args);
 }

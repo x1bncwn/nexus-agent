@@ -10,6 +10,9 @@
 #           repro: NIM LB idle-kill shape; verifies the LOW_SPEED_* guard
 #           aborts + rotation recovers. Server holds the socket open —
 #           NOT TCP_RST — exactly like a half-killed LB connection).
+#   compactmd - the 'compact' mode with a MARKDOWN summarizer answer (the
+#           2026-12-12 B1 live pin: the compaction summary renders as
+#           markdown — a heading + a bold run ✓).
 # Self-test: python3 fake_sse_server.py --self-test
 import json
 import os
@@ -62,7 +65,25 @@ CRLF = chr(13) + chr(10)
 
 
 def envelope(text):
-    return json.dumps({'messages': [{'message': text}], 'tool_calls': []})
+    """THE one assistant message (2026-12-04): {content, tool_calls[]} — the
+    native shape. The OLD private envelope ({messages:[{message}]}) is
+    dead: the model writes THIS message, whether the server structures it
+    (the native carrier) or the model writes it inside response_format
+    (the schema carrier)."""
+    return json.dumps({'content': text, 'tool_calls': []})
+
+
+def native_entry(call_id, name, args):
+    """ONE native tool-call entry: {id,type:'function',function:{name,
+    arguments}} — `arguments` is a JSON-ENCODED STRING (the OpenAI-native
+    wire form)."""
+    return {'id': call_id, 'type': 'function',
+            'function': {'name': name, 'arguments': json.dumps(args)}}
+
+
+def native_message(text, calls=()):
+    """THE one assistant message: {content, tool_calls[]}."""
+    return {'content': text, 'tool_calls': list(calls)}
 
 
 def sse_chunk(content=None, finish=None, usage=None, reasoning=None,
@@ -121,6 +142,114 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(('%x' % len(data)).encode() + CRLF.encode()
                          + data + CRLF.encode())
 
+    def _carrier(self):
+        """THE CARRIER the request asked for (2026-12-04, one transport
+        shape):
+          - 'schema': the request carries response_format — the MODEL writes
+            the native assistant message (as TEXT);
+          - 'native': no response_format — the SERVER structures the call
+            (native tool_calls deltas) and the prose is the reply.
+        One shape, two carriers — the harness speaks whichever the engine
+        asked for, so the SAME scenario proves both paths."""
+        raw = self._raw_req
+        if isinstance(raw, bytes):
+            # The stashed body is BYTES (the socket read) — comparing it
+            # against a str raised TypeError and killed the response
+            # before a single SSE byte reached the client.
+            raw = raw.decode('utf-8', 'replace')
+        return 'schema' if '"response_format"' in raw else 'native'
+
+    def _send_message(self, message_json, frag=64, pause=0.0, finish=None,
+                      reasoning=None, reason_pause=0.01, overlap=None,
+                      reason_frag=24, reasoning_chunks=None,
+                      on_reasoning_sent=None, reason_empty_first=False):
+        """Emit ONE assistant turn (the native message JSON) in the
+        request's carrier form:
+          - schema: the message as TEXT (the MODEL writes it — the
+            response_format carrier);
+          - native: the content as prose deltas + the tool_calls as
+            server-structured deltas (the SERVER writes it — the native
+            carrier).
+        ONE shape, two carriers — the harness speaks whichever the engine
+        asked for, so the SAME scenario proves both paths.
+
+        `reasoning` streams BEFORE the turn (the thinking block, in
+        `reason_frag`-sized deltas); `reasoning_chunks` is the same stream
+        as an explicit list of deltas (the per-chunk instrumented rigs);
+        `on_reasoning_sent(idx)` fires AFTER each reasoning delta reached
+        the socket (the THINKLOG timestamp probe);
+        `overlap` streams DURING it (the operator's interleaved shape).
+
+        THE RESPONSE HEADERS BELOW ARE THE ONLY ONES: a mode that also
+        emitted its own status line produced TWO HTTP responses in one
+        stream (the second status line read as body garbage)."""
+        carrier = self._carrier()
+        if isinstance(message_json, dict):
+            message_json = json.dumps(message_json)
+        try:
+            msg = json.loads(message_json)
+        except ValueError:
+            msg = {}
+        if not isinstance(msg, dict):
+            msg = {}
+        text = msg.get('content') or ''
+        calls = msg.get('tool_calls') or []
+        finish = finish or ('tool_calls' if calls else 'stop')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Transfer-Encoding', 'chunked')
+        self.end_headers()
+        try:
+            if reasoning_chunks is not None:
+                # The INSTRUMENTED stream (thinklong): the mode owns the
+                # delta bodies, the helper owns the wire.
+                for idx, chunk in enumerate(reasoning_chunks):
+                    self._send(sse_chunk(reasoning=chunk).encode())
+                    if on_reasoning_sent is not None:
+                        on_reasoning_sent(idx)
+            elif reasoning:
+                if reason_empty_first:
+                    # The EMPTY first delta (the original think-mode wire):
+                    # it opens the reasoning block before the text lands.
+                    self._send(sse_chunk(reasoning='').encode())
+                for i in range(0, len(reasoning), reason_frag):
+                    self._send(sse_chunk(
+                        reasoning=reasoning[i:i + reason_frag]).encode())
+                    time.sleep(reason_pause)
+            if carrier == 'schema':
+                body = message_json
+                self._send(sse_chunk(content='').encode())
+                for i in range(0, len(body), frag):
+                    self._send(sse_chunk(content=body[i:i + frag]).encode())
+                    if overlap and i % (frag * 4) == 0:
+                        self._send(sse_chunk(
+                            reasoning=overlap % i).encode())
+                    if pause:
+                        time.sleep(pause)
+                self._send(sse_chunk(content='', finish=finish,
+                                     usage=usage_payload(self._raw_req)).encode())
+            else:
+                if text:
+                    self._send(sse_chunk(content='').encode())
+                    for i in range(0, len(text), frag):
+                        self._send(sse_chunk(content=text[i:i + frag]).encode())
+                        if overlap and i % (frag * 4) == 0:
+                            self._send(sse_chunk(
+                                reasoning=overlap % i).encode())
+                        if pause:
+                            time.sleep(pause)
+                for idx, call in enumerate(calls):
+                    fn = call.get('function') or {}
+                    self._send(sse_chunk(tool_calls=[
+                        {'index': idx, 'id': call.get('id', ''),
+                         'type': 'function', 'function': fn}]).encode())
+                self._send(sse_chunk(content='', finish=finish,
+                                     usage=usage_payload(self._raw_req)).encode())
+            self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_POST(self):
         mode = self._mode()
         if mode == '429':
@@ -167,15 +296,30 @@ class Handler(BaseHTTPRequestHandler):
         # non-streaming one-shots (the compaction summarizer's generateRaw
         # sends stream:false; the ok-branch below used to swallow those
         # and hand the summarizer canned JSON).
-        if mode == 'compact' and not want_stream:
+        if mode in ('compact', 'compactmd') and not want_stream:
             global _compact_pass
             _compact_pass += 1
-            body = ('Compaction harness summary %d: a durable prose '
-                    'checkpoint of the session so the next request can '
-                    'build on this established background — the deploy '
-                    'window is Friday, the merge freeze holds, and every '
-                    'open thread carries forward without restating the '
-                    'context behind it.' % _compact_pass) * 2
+            if mode == 'compactmd':
+                # The MARKDOWN summary (2026-12-12, the B1 ruling): the
+                # compaction summary is CONTENT — the UI renders it through
+                # the markdown renderer ✓. This mode answers the summarizer
+                # with a markdown body (a heading + a bold run ✓) so the
+                # live pane shows the rendering ✓. The prose summary above
+                # stays the 'compact' mode's ✓ (the older e2e asserts on
+                # its wording ✓).
+                body = ('## Compaction harness summary %d: a durable '
+                        'checkpoint of the session\n\n'
+                        '- the deploy window is **Friday**\n'
+                        '- the merge freeze holds until then\n'
+                        '- every open thread carries forward'
+                        % _compact_pass)
+            else:
+                body = ('Compaction harness summary %d: a durable prose '
+                        'checkpoint of the session so the next request can '
+                        'build on this established background — the deploy '
+                        'window is Friday, the merge freeze holds, and every '
+                        'open thread carries forward without restating the '
+                        'context behind it.' % _compact_pass) * 2
             payload = json.dumps({
                 'id': 'chatcmpl-loadtest',
                 'object': 'chat.completion',
@@ -259,6 +403,10 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
         if mode == 'ok' or not want_stream:
+            # THE ONE MESSAGE, BOTH CARRIERS: the native carrier's reply
+            # channel is PROSE; the schema carrier's is the native message.
+            content = ('loadtest ok' if self._carrier() == 'native'
+                       else json.dumps(native_message('loadtest ok')))
             payload = json.dumps({
                 'id': 'chatcmpl-loadtest',
                 'object': 'chat.completion',
@@ -266,7 +414,7 @@ class Handler(BaseHTTPRequestHandler):
                 'model': MODEL,
                 'choices': [{'index': 0,
                              'message': {'role': 'assistant',
-                                         'content': envelope('loadtest ok')},
+                                         'content': content},
                              'finish_reason': 'stop'}],
                 'usage': usage_payload()}).encode()
             self.send_response(200)
@@ -284,8 +432,8 @@ class Handler(BaseHTTPRequestHandler):
             global _length_pass
             first = (_length_pass == 0)
             _length_pass += 1
-            part_a = '{"messages": [{"message": "Part one of the'
-            part_b = ' reply, continued after the token-limit cut."}], "tool_calls": []}'
+            part_a = '{"content": "Part one of the'
+            part_b = ' reply, continued after the token-limit cut.", "tool_calls": []}'
             payload = (part_a if first else part_b)
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
@@ -319,12 +467,12 @@ class Handler(BaseHTTPRequestHandler):
             _sublane_pass += 1
             if which == 0:
                 call = json.dumps({
-                    'messages': [],
+                    'content': '',
                     'tool_calls': [
-                        {'id': 'call_lane', 'name': 'shell',
-                         'arguments': json.dumps(
+                        {'id': 'call_lane', 'type': 'function',
+                         'function': {'name': 'shell', 'arguments': json.dumps(
                              {'bin': 'sh',
-                              'args': ['-c', 'echo sublane-tool-ok']})}
+                              'args': ['-c', 'echo sublane-tool-ok']})}}
                     ]})
             else:
                 paras = []
@@ -336,20 +484,7 @@ class Handler(BaseHTTPRequestHandler):
                         'render has something to measure.' % i, 72))
                 call = envelope('CHILD-HEAD-LONG\n\n' + '\n\n'.join(paras) +
                                 '\n\nCHILD-TAIL-LONG-END')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                for i in range(0, len(call), 24):
-                    self._send(sse_chunk(content=call[i:i + 24]).encode())
-                    time.sleep(0.001)
-                self._send(sse_chunk(content='', finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call, frag=24, pause=0.001)
             return
         if mode == 'sublane':
             # Subagent child-event lane (2026-10-26 plan, Task 1): the
@@ -365,35 +500,16 @@ class Handler(BaseHTTPRequestHandler):
                       'tool, then wrap up' % which)
             if which == 0:
                 call = json.dumps({
-                    'messages': [],
+                    'content': '',
                     'tool_calls': [
-                        {'id': 'call_lane', 'name': 'shell',
-                         'arguments': json.dumps(
+                        {'id': 'call_lane', 'type': 'function',
+                         'function': {'name': 'shell', 'arguments': json.dumps(
                              {'bin': 'sh',
-                              'args': ['-c', 'echo sublane-tool-ok']})}
+                              'args': ['-c', 'echo sublane-tool-ok']})}}
                     ]})
             else:
                 call = envelope('sublane child reply')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                for i in range(0, len(reason), 24):
-                    self._send(sse_chunk(
-                        reasoning=reason[i:i + 24]).encode())
-                    time.sleep(0.01)
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call, reasoning=reason, reason_pause=0.01)
             return
         if mode == 'subbg':
             # BACKGROUND subagent (the 2026-10-26 plan, Task 3/4): the
@@ -422,48 +538,29 @@ class Handler(BaseHTTPRequestHandler):
             if is_child:
                 if which == 0:
                     call = json.dumps({
-                        'messages': [],
+                        'content': '',
                         'tool_calls': [
-                            {'id': 'call_lane_bg', 'name': 'shell',
-                             'arguments': json.dumps(
+                            {'id': 'call_lane_bg', 'type': 'function',
+                             'function': {'name': 'shell', 'arguments': json.dumps(
                                  {'bin': 'sh',
-                                  'args': ['-c', 'echo subbg-tool-ok']})}
+                                  'args': ['-c', 'echo subbg-tool-ok']})}}
                         ]})
                 else:
                     call = envelope('background child reply')
             else:
                 if which == 0:
                     call = json.dumps({
-                        'messages': [],
+                        'content': '',
                         'tool_calls': [
-                            {'id': 'call_subbg', 'name': 'subagent',
-                             'arguments': json.dumps(
+                            {'id': 'call_subbg', 'type': 'function',
+                             'function': {'name': 'subagent', 'arguments': json.dumps(
                                  {'description': 'bg lane',
                                   'prompt': 'do the background work',
-                                  'background': True})}
+                                  'background': True})}}
                         ]})
                 else:
                     call = envelope('parent saw the background child settle')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                for i in range(0, len(reason), 24):
-                    self._send(sse_chunk(
-                        reasoning=reason[i:i + 24]).encode())
-                    time.sleep(0.01)
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call, reasoning=reason, reason_pause=0.01)
             return
         if mode == 'subbg2':
             # PARALLEL background children (the 2026-10-30 nav verification):
@@ -495,18 +592,18 @@ class Handler(BaseHTTPRequestHandler):
                           % which)
                 if which == 0:
                     call = json.dumps({
-                        'messages': [],
+                        'content': '',
                         'tool_calls': [
-                            {'id': 'call_subbg_alpha', 'name': 'subagent',
-                             'arguments': json.dumps(
+                            {'id': 'call_subbg_alpha', 'type': 'function',
+                             'function': {'name': 'subagent', 'arguments': json.dumps(
                                  {'description': 'alpha',
                                   'prompt': 'do the alpha work',
-                                  'background': True})},
-                            {'id': 'call_subbg_beta', 'name': 'subagent',
-                             'arguments': json.dumps(
+                                  'background': True})}},
+                            {'id': 'call_subbg_beta', 'type': 'function',
+                             'function': {'name': 'subagent', 'arguments': json.dumps(
                                  {'description': 'beta',
                                   'prompt': 'do the beta work',
-                                  'background': True})}
+                                  'background': True})}}
                         ]})
                 else:
                     call = envelope('parent saw the background children settle')
@@ -518,12 +615,12 @@ class Handler(BaseHTTPRequestHandler):
                               % key)
                     delay = 0.05
                     call = json.dumps({
-                        'messages': [],
+                        'content': '',
                         'tool_calls': [
-                            {'id': 'call_lane_' + key, 'name': 'shell',
-                             'arguments': json.dumps(
+                            {'id': 'call_lane_' + key, 'type': 'function',
+                             'function': {'name': 'shell', 'arguments': json.dumps(
                                  {'bin': 'sh',
-                                  'args': ['-c', 'echo %s-tool-ok' % key]})}
+                                  'args': ['-c', 'echo %s-tool-ok' % key]})}}
                         ]})
                 else:
                     # The final round streams SLOWLY: the child stays LIVE
@@ -539,26 +636,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 reason = 'unknown requester reasoning'
                 call = envelope('unknown requester reply')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                for i in range(0, len(reason), 24):
-                    self._send(sse_chunk(
-                        reasoning=reason[i:i + 24]).encode())
-                    time.sleep(delay)
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call, reasoning=reason, reason_pause=delay)
             return
         if mode == 'sublanenative':
             # THE LANE'S 1:1 PARITY PROOF (2026-11-19): the child's lane
@@ -733,32 +811,17 @@ class Handler(BaseHTTPRequestHandler):
             _subcall_pass += 1
             if which == 0:
                 call = json.dumps({
-                    'messages': [],
+                    'content': '',
                     'tool_calls': [
-                        {'id': 'call_sub', 'name': 'subagent',
-                         'arguments': json.dumps({'description': 'research',
-                                                  'prompt': 'go research'})}
+                        {'id': 'call_sub', 'type': 'function',
+                         'function': {'name': 'subagent', 'arguments': json.dumps({'description': 'research',
+                                                  'prompt': 'go research'})}}
                     ]})
             else:
                 call = envelope('child reply %d' % which)
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call)
             return
-        if mode == 'compact':
+        if mode in ('compact', 'compactmd'):
             # Compaction e2e (2026-10-25, the memory-system fixes plan):
             # every request replies with PROSE (native transport + the
             # tiny window in config.compact.json) — the auto trigger fires
@@ -767,6 +830,8 @@ class Handler(BaseHTTPRequestHandler):
             # JSON), so the checkpoint records and the next request ships
             # [checkpoint + tail]. (_compact_pass is declared global at the
             # non-stream branch above — one declaration per function.)
+            # 'compactmd' is the same turn shape with a MARKDOWN summarizer
+            # answer ✓ (the 2026-12-12 B1 live pin ✓).
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')
@@ -932,14 +997,13 @@ class Handler(BaseHTTPRequestHandler):
                 _ordermix_pass += 1
             if which == 0:
                 call = json.dumps({
-                    'messages': [{'message':
-                                  'Round one message: the reply row that '
-                                  'must stay ABOVE the reasoning block.'}],
+                    'content': ('Round one message: the reply row that '
+                                'must stay ABOVE the reasoning block.'),
                     'tool_calls': [
-                        {'id': 'c1', 'name': 'think',
-                         'arguments': json.dumps({'thought': 'one'})},
-                        {'id': 'c2', 'name': 'think',
-                         'arguments': json.dumps({'thought': 'two'})}]})
+                        {'id': 'c1', 'type': 'function',
+                         'function': {'name': 'think', 'arguments': json.dumps({'thought': 'one'})}},
+                        {'id': 'c2', 'type': 'function',
+                         'function': {'name': 'think', 'arguments': json.dumps({'thought': 'two'})}}]})
             else:
                 paras = []
                 for i in range(30):
@@ -950,44 +1014,19 @@ class Handler(BaseHTTPRequestHandler):
                                  'against the rows above it.' % i)
                 call = envelope('\n\n'.join(paras) +
                                 '\n\nRound two final message.')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                if which == 1:
-                    # OVERLAP is the bug condition (operator's live GLM
-                    # turns interleave reasoning AND content deltas in one
-                    # stream): reasoning keeps dripping WHILE the content
-                    # envelope streams beneath/around it.
-                    body, tailfrag = call[:-frag], call[-frag:]
-                    for i in range(0, len(body), frag):
-                        self._send(sse_chunk(content=body[i:i + frag]).encode())
-                        if i % (frag * 4) == 0:
-                            self._send(sse_chunk(
-                                reasoning='Overlap reasoning %d keeps '
-                                          'dripping while the reply '
-                                          'content streams, growing the '
-                                          'active thinking block under '
-                                          'live-turn conditions.\n\n' % i
-                            ).encode())
-                        time.sleep(0.03)
-                    self._send(sse_chunk(content=tailfrag, finish='stop',
-                                         usage=usage_payload(self._raw_req)).encode())
-                    self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-                    return
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                    time.sleep(0.01)
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            if which == 1:
+                # OVERLAP is the bug condition (the operator's live GLM
+                # turns interleave reasoning AND content deltas in one
+                # stream): reasoning keeps dripping WHILE the content
+                # streams beneath/around it.
+                self._send_message(
+                    call, pause=0.03,
+                    overlap='Overlap reasoning %d keeps dripping while '
+                            'the reply content streams, growing the '
+                            'active thinking block under live-turn '
+                            'conditions.\n\n')
+            else:
+                self._send_message(call, pause=0.01)
             return
         if mode == 'longreply':
             # Reply-tail rendering pin (2026-10-12): a long PROSE reply
@@ -1010,126 +1049,46 @@ class Handler(BaseHTTPRequestHandler):
                 paras.append('\n\n'.join(_tw.wrap(body, 72)))
             call = envelope('HEAD-LONGREPLY\n\n' + '\n\n'.join(paras) +
                             '\n\nTAIL-LONGREPLY-END')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                    time.sleep(0.01)
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call, pause=0.01)
             return
         if mode == 'bigreply':
             # Output-surfacing bound pin: a single ~100KB envelope reply.
             big = 'B' * 100000
             call = json.dumps({
-                'messages': [{'message': 'HEAD-' + big + '-TAIL'}],
+                'content': 'HEAD-' + big + '-TAIL',
                 'tool_calls': []})
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 4096
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call, frag=4096)
             return
         if mode == 'emptyreply':
             # Empty-output guard pin: a well-formed envelope with an
             # EMPTY message text.
             call = json.dumps({
-                'messages': [{'message': ''}], 'tool_calls': []})
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 32
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                'content': '', 'tool_calls': []})
+            self._send_message(call, frag=32)
             return
         if mode == 'exact64k':
             # Boundary pin: EXACTLY 65536 bytes of reply — not truncated.
             fill = 'E' * (65536 - len('EXACT-H-') - len('-EXACT-T'))
             call = json.dumps({
-                'messages': [{'message': 'EXACT-H-' + fill + '-EXACT-T'}],
+                'content': 'EXACT-H-' + fill + '-EXACT-T',
                 'tool_calls': []})
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 4096
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call, frag=4096)
             return
         if mode == 'toolslow':
-            # P3 mid-wave-cancel pin: tool-calls envelope on pass 0 (child
-            # emits tool events), then a 2s-held final reply — the flip
-            # fires mid-tool, the child stays live long enough to abort.
+            # P3 mid-wave-cancel pin: a tool call on pass 0 (child emits
+            # tool events), then a 2s-held final reply — the flip fires
+            # mid-tool, the child stays live long enough to abort.
             global _toolslow_pass
             with _pass_lock:
                 which = _toolslow_pass
                 _toolslow_pass += 1
             if which == 0:
-                call = json.dumps({
-                    'messages': [],
-                    'tool_calls': [
-                        {'id': 'call_ts', 'name': 'think',
-                         'arguments': json.dumps({'thought': 'x'})}
-                    ]})
+                self._send_message(native_message('', [
+                    native_entry('call_ts', 'think', {'thought': 'x'})]))
             else:
                 time.sleep(2)
-                call = envelope('toolslow final %d' % which)
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                self._send_message(native_message(
+                    'toolslow final %d' % which))
             return
         if mode == 'mixedcall':
             # P3 grouping: pass 0 -> ONE envelope with [think, subagent A,
@@ -1148,36 +1107,14 @@ class Handler(BaseHTTPRequestHandler):
                 # two child arrivals by >= 2s; the grouped wave overlaps).
                 time.sleep(2)
             if which == 0:
-                call = json.dumps({
-                    'messages': [],
-                    'tool_calls': [
-                        {'id': 'call_think', 'name': 'think',
-                         'arguments': json.dumps({'thought': 'x'})},
-                        {'id': 'call_sa', 'name': 'subagent',
-                         'arguments': json.dumps({'description': 'child A',
-                                                  'prompt': 'do A'})},
-                        {'id': 'call_sb', 'name': 'subagent',
-                         'arguments': json.dumps({'description': 'child B',
-                                                  'prompt': 'do B'})}
-                    ]})
+                self._send_message(native_message('', [
+                    native_entry('call_think', 'think', {'thought': 'x'}),
+                    native_entry('call_sa', 'subagent',
+                                 {'description': 'child A', 'prompt': 'do A'}),
+                    native_entry('call_sb', 'subagent',
+                                 {'description': 'child B', 'prompt': 'do B'})]))
             else:
-                call = envelope('Done mixed %d' % which)
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                self._send_message(native_message('Done mixed %d' % which))
             return
         if mode == 'subparallel':
             # P3 overlap proof: stamp EVERY request arrival to
@@ -1187,23 +1124,7 @@ class Handler(BaseHTTPRequestHandler):
             with open(stamp, 'a') as f:
                 f.write('%.3f\n' % time.time())
             time.sleep(2)
-            call = envelope('subchild reply')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(native_message('subchild reply'))
             return
         if mode == 'nativemix':
             # REPRO MODE (2026-10-17 live crash): a content+tool_calls
@@ -1311,31 +1232,23 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
         if mode == 'toolloop':
-            # P3 iteration-cap pin: EVERY request returns a tool_calls
-            # envelope (cheap think tool) — never a final. The external
-            # drive must hit MAX_TOOL_ITERATIONS and surface the cap error.
-            call = json.dumps({
-                'messages': [],
-                'tool_calls': [
-                    {'id': 'call_lp', 'name': 'think',
-                     'arguments': json.dumps({'thought': 'loop'})}
-                ]})
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
+            # Tool-loop cap pin: EVERY tool-shipping request returns a tool
+            # call (cheap think tool) — never a final. The external drive
+            # must reach the configured `max_tool_iterations` cap and then
+            # take ONE tool-free final step: the turn ends gracefully with
+            # the model's summary (never the old cap error). The tool-free
+            # request (no `tools` member) is answered as a final.
+            has_tools = False
             try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
+                has_tools = 'tools' in json.loads(self._raw_req or b'{}')
+            except (ValueError, TypeError):
                 pass
+            if not has_tools:
+                self._send_message(native_message(
+                    'the step limit was reached; work done so far; none remains'))
+                return
+            self._send_message(native_message('', [
+                native_entry('call_lp', 'think', {'thought': 'loop'})]))
             return
         if mode == 'dupemit':
             # Verbatim re-emit suppression check (2026-10-02): pass 0 ->
@@ -1351,30 +1264,15 @@ class Handler(BaseHTTPRequestHandler):
                     'the call and must appear exactly once.')
             if which == 0:
                 call = json.dumps({
-                    'messages': [{'message': text}],
+                    'content': text,
                     'tool_calls': [
-                        {'id': 'call_d', 'name': 'think',
-                         'arguments': json.dumps({'thought': 'x'})}
+                        {'id': 'call_d', 'type': 'function',
+                         'function': {'name': 'think', 'arguments': json.dumps({'thought': 'x'})}}
                     ]})
             else:
                 call = json.dumps({
-                    'messages': [{'message': text}], 'tool_calls': []})
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                    'content': text, 'tool_calls': []})
+            self._send_message(call)
             return
         if mode == 'selfcall':
             # self_prompt wiring check: pass 0 -> the model calls the
@@ -1389,30 +1287,15 @@ class Handler(BaseHTTPRequestHandler):
                   flush=True)
             if which == 0:
                 call = json.dumps({
-                    'messages': [],
+                    'content': '',
                     'tool_calls': [
-                        {'id': 'call_sp', 'name': 'self_prompt',
-                         'arguments': json.dumps({'prompt':
-                             'self prompt test: say ACK'})}
+                        {'id': 'call_sp', 'type': 'function',
+                         'function': {'name': 'self_prompt', 'arguments': json.dumps({'prompt':
+                             'self prompt test: say ACK'})}}
                     ]})
             else:
                 call = envelope('ACK-selfcall-%d' % which)
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call)
             return
         if mode == 'mcpcall':
             # Stage-2 inbound live check (plans/2026-10-01-...): pass 0 ->
@@ -1426,30 +1309,15 @@ class Handler(BaseHTTPRequestHandler):
                 _mcpcall_pass += 1
             if which == 0:
                 call = json.dumps({
-                    'messages': [{'message': 'Calling the MCP tool now.'}],
+                    'content': 'Calling the MCP tool now.',
                     'tool_calls': [
-                        {'id': 'call_mcp', 'name': 'mcp__fixture__read_file',
-                         'arguments': json.dumps({
-                             'path': 'scripts/loadtest/README'})}
+                        {'id': 'call_mcp', 'type': 'function',
+                         'function': {'name': 'mcp__fixture__read_file', 'arguments': json.dumps({
+                             'path': 'scripts/loadtest/README'})}}
                     ]})
             else:
                 call = envelope('Done after the mcp call.')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call)
             return
         if mode == 'badargs':
             # Failed-tool-call repeat repro (2026-09-28 live incident x2):
@@ -1464,32 +1332,19 @@ class Handler(BaseHTTPRequestHandler):
             _badargs_pass += 1
             if which < 2:
                 call = json.dumps({
-                    'messages': [{'message':
-                        'Announcing the tool call for pass %d now.' % which}],
+                    'content': ('Announcing the tool call for pass %d now.'
+                                % which),
                     'tool_calls': [
-                        {'id': 'call_bad_%d' % which, 'name': 'grep',
-                         # Bad escape \q — the live "Bad escape sequence"
-                         # rejection shape.
-                         'arguments': '{\"pattern\": \"foo\\q bar\"}'}]
+                        {'id': 'call_bad_%d' % which, 'type': 'function',
+                         'function': {'name': 'grep',
+                                      # Bad escape \q — the live "Bad escape
+                                      # sequence" rejection shape.
+                                      'arguments':
+                                      '{\"pattern\": \"foo\\q bar\"}'}}]
                 })
             else:
                 call = envelope('Done after the failures.')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call)
             return
         if mode == 'jobsnotice':
             # P3 follow-up (2026-10-06): the SETTLE-NOTICE-as-next-turn
@@ -1505,15 +1360,15 @@ class Handler(BaseHTTPRequestHandler):
                 _jobsnotice_pass += 1
             if which == 0:
                 call = json.dumps({
-                    'messages': [{'message': 'Launching the bg job now.'}],
+                    'content': 'Launching the bg job now.',
                     'tool_calls': [
-                        {'id': 'call_bg', 'name': 'shell',
-                         'arguments': json.dumps({'bin': 'sh',
+                        {'id': 'call_bg', 'type': 'function',
+                         'function': {'name': 'shell', 'arguments': json.dumps({'bin': 'sh',
                                                   'args': ['-c',
                                                            'sleep 2; '
                                                            'seq 1 500 | tr \\n . ; '
                                                            'echo job-done'],
-                                                  'background': True})}
+                                                  'background': True})}}
                     ]})
             elif which == 1:
                 call = envelope('Turn closed; the job settles next turn.')
@@ -1521,22 +1376,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = self._raw_req or b''
                 call = envelope('SETTLE-TURN-ARRIVED (notice-in-req: %s)' %
                                 (b'background job' in raw))
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call)
             return
         if mode == 'jobcall':
             # Background-jobs runtime live check (plans/2026-09-22 #5):
@@ -1550,24 +1390,24 @@ class Handler(BaseHTTPRequestHandler):
             _jobcall_pass += 1
             if which == 0:
                 call = json.dumps({
-                    'messages': [],
+                    'content': '',
                     'tool_calls': [
-                        {'id': 'call_bg', 'name': 'shell',
-                         'arguments': json.dumps({'bin': 'sh',
+                        {'id': 'call_bg', 'type': 'function',
+                         'function': {'name': 'shell', 'arguments': json.dumps({'bin': 'sh',
                                                   'args': ['-c', 'sleep 1; echo job-done'],
-                                                  'background': True})}
+                                                  'background': True})}}
                     ]})
             elif which == 1:
                 # The exact call shape that failed live (2026-09-25): a
                 # NUMERIC timeout_ms + BOOLEAN wait must pass validation
                 # against the SHIPPED binary's schema.
                 call = json.dumps({
-                    'messages': [],
+                    'content': '',
                     'tool_calls': [
-                        {'id': 'call_jo', 'name': 'job_output',
-                         'arguments': json.dumps({'job_id': 'shell-1',
+                        {'id': 'call_jo', 'type': 'function',
+                         'function': {'name': 'job_output', 'arguments': json.dumps({'job_id': 'shell-1',
                                                  'timeout_ms': 10000,
-                                                 'wait': True})}
+                                                 'wait': True})}}
                     ]})
             else:
                 # Mirror the tool RESULT: pass only when the wait-mode read
@@ -1575,22 +1415,7 @@ class Handler(BaseHTTPRequestHandler):
                 raw = self._raw_req or b''
                 waited = b'job-done' in raw
                 call = envelope('job_output-wait-in-result: %s' % waited)
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call)
             return
         if mode == 'webcall':
             # Two-phase web_fetch exercise: request 1 -> the model calls
@@ -1603,31 +1428,16 @@ class Handler(BaseHTTPRequestHandler):
             _webcall_pass += 1
             if first:
                 call = json.dumps({
-                    'messages': [],
+                    'content': '',
                     'tool_calls': [
-                        {'id': 'call_fetch', 'name': 'web_fetch',
-                         'arguments': json.dumps({'url': 'https://example.com'})}
+                        {'id': 'call_fetch', 'type': 'function',
+                         'function': {'name': 'web_fetch', 'arguments': json.dumps({'url': 'https://example.com'})}}
                     ]})
             else:
                 raw = self._raw_req or b''
                 seen = b'Fetched https://example.com' in raw
                 call = envelope('Fetch-result-in-request: %s' % seen)
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call)
             return
         if mode == 'skillcall':
             # Exercise the two-phase skill loader: request 1 → the model
@@ -1639,10 +1449,10 @@ class Handler(BaseHTTPRequestHandler):
             _skillcall_pass += 1
             if first:
                 call = json.dumps({
-                    'messages': [],
+                    'content': '',
                     'tool_calls': [
-                        {'id': 'call_skill', 'name': 'skill',
-                         'arguments': json.dumps({'name': 'demo-skill'})}
+                        {'id': 'call_skill', 'type': 'function',
+                         'function': {'name': 'skill', 'arguments': json.dumps({'name': 'demo-skill'})}}
                     ]})
             else:
                 # Verify the tool result reached the model-side request:
@@ -1650,57 +1460,24 @@ class Handler(BaseHTTPRequestHandler):
                 raw = self._raw_req or b''
                 seen_body = b'Demo skill body' in raw
                 call = envelope('Tool-result-in-request: %s' % seen_body)
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            self._send_message(call)
             return
         if mode == 'tool':
-            # Two-phase: 1st request → shell tool-call envelope (result is
-            # multi-line, exercises the fold + click-to-expand); 2nd →
-            # final reply.
+            # Two-phase: 1st request → shell + glob tool calls (the result
+            # is multi-line, exercises the fold + click-to-expand); 2nd →
+            # final reply. ONE shape, both carriers (the request decides).
             global _tool_pass
             first = (_tool_pass == 0)
             _tool_pass += 1
             if first:
-                call = json.dumps({
-                    'messages': [],
-                    'tool_calls': [
-                        {'id': 'call_1', 'name': 'shell',
-                         'arguments': json.dumps({'bin': 'seq', 'args': ['1', '40']})},
-                        {'id': 'call_2', 'name': 'glob',
-                         'arguments': json.dumps({'pattern': 'plans/*.md'})}
-                    ]})
+                self._send_message(native_message('', [
+                    native_entry('call_1', 'shell',
+                                 {'bin': 'seq', 'args': ['1', '40']}),
+                    native_entry('call_2', 'glob',
+                                 {'pattern': 'plans/*.md'})]))
             else:
-                call = envelope('Tool ran. Output was 40 numbered lines.')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            try:
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                self._send_message(native_message(
+                    'Tool ran. Output was 40 numbered lines.'))
             return
         if mode == 'stall':
             # Zombie connection: one reasoning delta, then the socket stays
@@ -1734,53 +1511,44 @@ class Handler(BaseHTTPRequestHandler):
                 'It has enough words to wrap a couple of lines at '
                 'column 80 in the terminal, which exercises both the '
                 'wrap cache and the block-close amortization path.\n\n')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
+            # THINKLOG (2026-10-31): per-chunk SEND timestamps. The gap
+            # between two sends shows whether the SERVER was blocked
+            # writing (the client is not reading) or whether the server
+            # delivered at pace and the CLIENT is the slow side. The
+            # app-span vs server-span comparison is the discriminator for
+            # the delivery-rate gap.
+            thinklog = os.environ.get('THINKLOG')
+            tf = open(thinklog, 'a') if thinklog else None
+            t_start = time.time()
+            if tf is not None:
+                tf.write('# server pid=%d start=%.3f\n'
+                         % (os.getpid(), t_start))
+                tf.flush()
+            # Benchmark knobs (2026-12-02): the default is the original
+            # 500 x 30ms (~15s). Longer streams give a stable CPU window
+            # across phone frequency changes.
+            chunks = int(os.environ.get('THINK_CHUNKS', '500'))
+            delay_s = float(os.environ.get('THINK_DELAY_MS', '30')) / 1000.0
+            reasoning_chunks = []
+            if not _thinklong_sent:
+                _thinklong_sent = True
+                for i in range(chunks):
+                    reasoning_chunks.append(para if custom else para % i)
+
+            def on_sent(idx):
+                if tf is not None:
+                    tf.write('%d %.3f\n' % (idx, time.time() - t_start))
+                    tf.flush()
+                time.sleep(delay_s)
+
             try:
-                if not _thinklong_sent:
-                    _thinklong_sent = True
-                    # THINKLOG (2026-10-31): per-chunk SEND timestamps.
-                    # The gap between two sends shows whether the SERVER was
-                    # blocked writing (the client is not reading) or whether
-                    # the server delivered at pace and the CLIENT is the slow
-                    # side. The app-span vs server-span comparison is the
-                    # discriminator for the delivery-rate gap.
-                    thinklog = os.environ.get('THINKLOG')
-                    tf = open(thinklog, 'a') if thinklog else None
-                    t_start = time.time()
-                    if tf is not None:
-                        tf.write('# server pid=%d start=%.3f\n'
-                                 % (os.getpid(), t_start))
-                        tf.flush()
-                    # Benchmark knobs (2026-12-02): the default is the
-                    # original 500 x 30ms (~15s). Longer streams give a
-                    # stable CPU window across phone frequency changes.
-                    chunks = int(os.environ.get('THINK_CHUNKS', '500'))
-                    delay_s = float(os.environ.get('THINK_DELAY_MS', '30')) / 1000.0
-                    for i in range(chunks):
-                        self._send(sse_chunk(
-                            reasoning=(para if custom else para % i)).encode())
-                        if tf is not None:
-                            tf.write('%d %.3f\n'
-                                     % (i, time.time() - t_start))
-                            tf.flush()
-                        time.sleep(delay_s)
-                    if tf is not None:
-                        tf.close()
-                call = envelope('long think done')
-                self._send(sse_chunk(content='').encode())
-                frag = 64
-                body, tailfrag = call[:-frag], call[-frag:]
-                for i in range(0, len(body), frag):
-                    self._send(sse_chunk(content=body[i:i + frag]).encode())
-                self._send(sse_chunk(content=tailfrag, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+                self._send_message(native_message('long think done'),
+                                   reasoning_chunks=reasoning_chunks,
+                                   on_reasoning_sent=on_sent)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            if tf is not None:
+                tf.close()
             return
         if mode == 'think':
             # Reasoning-visible stream: reasoning_content deltas carry a
@@ -1827,26 +1595,12 @@ class Handler(BaseHTTPRequestHandler):
                 '}\n'
                 '```\n'
             )
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
+            frag = 160
             try:
-                self._send(sse_chunk(reasoning='').encode())
-                frag = 160
-                for i in range(0, len(think), frag):
-                    self._send(sse_chunk(reasoning=think[i:i + frag]).encode())
-                    time.sleep(0.03)
-                full = envelope(think)
-                for i in range(0, len(full), frag):
-                    self._send(sse_chunk(content=full[i:i + frag]).encode())
-                    time.sleep(0.03)
-                # NIM terminal shape: last fragment + finish_reason together.
-                body, tail = full[:-frag], full[-frag:]
-                self._send(sse_chunk(content=tail, finish='stop',
-                                     usage=usage_payload(self._raw_req)).encode())
-                self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+                self._send_message(native_message(think), frag=frag,
+                                   pause=0.03, reasoning=think,
+                                   reason_frag=frag, reason_pause=0.03,
+                                   reason_empty_first=True)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
@@ -1854,21 +1608,8 @@ class Handler(BaseHTTPRequestHandler):
         total = 200 * 1024 if mode == 'flood' else 2048
         frag = 2048
         text = ('lorem ipsum loadtest ' * (total // 19 + 1))[:total]
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/event-stream')
-        self.send_header('Cache-Control', 'no-cache')
-        self.send_header('Transfer-Encoding', 'chunked')
-        self.end_headers()
         try:
-            self._send(sse_chunk(content='').encode())
-            full = envelope(text)
-            for i in range(0, len(full), frag):
-                self._send(sse_chunk(content=full[i:i + frag]).encode())
-                if delay:
-                    time.sleep(delay)
-            self._send(sse_chunk(finish='stop',
-                                 usage=usage_payload(self._raw_req)).encode())
-            self.wfile.write(b'0' + CRLF.encode() + CRLF.encode())
+            self._send_message(native_message(text), frag=frag, pause=delay)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -1893,8 +1634,10 @@ def self_test():
 
     with urllib.request.urlopen(post('ok', False)) as r:
         data = json.loads(r.read())
+        # The NATIVE carrier's reply channel is PROSE (the request carries
+        # no response_format) — the old private envelope is dead.
         good = (r.status == 200
-                and 'messages' in data['choices'][0]['message']['content']
+                and data['choices'][0]['message']['content'] == 'loadtest ok'
                 and data['usage']['prompt_tokens'] == 1200)
         print('ok mode: ' + ('PASS' if good else 'FAIL'))
         ok = ok and good

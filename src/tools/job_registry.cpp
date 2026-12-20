@@ -15,6 +15,9 @@
 #include <ctime>
 
 #include "core/logger.hpp"
+// The BINARY GATE for the settle notice's tails (the 2026-12-12 I3 fix ✓)
+// — the same content-decided guard the tool result uses ✓.
+#include "core/tool_output.h"
 
 // POSIX process environment at TRANSLATION-UNIT scope: the extern must sit
 // OUTSIDE every named namespace to bind to libc's symbol (a
@@ -53,6 +56,21 @@ long long nowMs() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(system_clock::now().time_since_epoch())
       .count();
+}
+
+/// Drop the orphaned UTF-8 continuation bytes at the FRONT of a byte-sliced
+/// tail ✓ (the 2026-12-12 review: a slice can start MID-GLYPH ✓ — the head
+/// then decodes as garbage ✓, and for the settle tails the binary gate would
+/// replace the WHOLE legitimate text with the omission marker ✓). A glyph is
+/// at most 4 bytes ✓, so ≤3 steps reach a lead byte ✓ or ASCII ✓.
+void trimLeadingUtf8Continuation(std::string& tail) {
+  std::size_t trim = 0;
+  while (trim < 3 && tail.size() > trim + 1) {
+    const unsigned char b = static_cast<unsigned char>(tail[trim]);
+    if ((b & 0xC0) != 0x80) break;  // lead or ASCII
+    ++trim;
+  }
+  if (trim) tail.erase(0, trim);
 }
 
 void scrubNexusEnvInChild() {
@@ -426,24 +444,29 @@ void JobRegistry::settle(ShellJob& j, JobStatus status, std::string detail) {
       // UTF-8 boundary: a byte-slice can split a multibyte glyph — the
       // head of the tail then renders as garbage (the vendored TUI counts
       // CHARS for exactly this reason). Back up ≤3 bytes to a lead byte.
-      std::size_t trim = 0;
-      while (trim < 3 && tail.size() > trim + 1) {
-        const unsigned char b = (unsigned char)tail[trim];
-        if ((b & 0xC0) != 0x80) break;  // lead or ASCII
-        ++trim;
-      }
-      if (trim) tail.erase(0, trim);
+      trimLeadingUtf8Continuation(tail);
     }
-    settle.outTail = tail;
+    settle.outTail = nexus::textOnlyOrBinaryMarker(tail);
     // Review finding (2026-10-08): a stderr-only failure must surface its
     // REASON inline — gates and builds error on stderr; a stdout-only
     // tail would hide it. Last 1024 bytes of the retained stderr.
     std::string errTail;
     for (const auto& c : j.ring)
       if (c.channel == JobChannel::Stderr) errTail += c.text;
-    if (errTail.size() > 1024)
+    if (errTail.size() > 1024) {
       errTail = errTail.substr(errTail.size() - 1024);
-    settle.errTail = errTail;
+      // The SAME boundary rule as the stdout tail (the 2026-12-12 review's
+      // MINOR): without it a mid-glyph slice is invalid UTF-8 and the
+      // binary gate below would replace a legitimate text tail wholesale.
+      trimLeadingUtf8Continuation(errTail);
+    }
+    // THE BINARY GATE (2026-12-12, the I3 fix ✓): the notice rides into
+    // the MODEL's context ✓ (a steer or the next turn ✓) — so a job that
+    // printed the ELF header would reproduce the 422 ✓ (the whole guard
+    // bypassed ✓). Both tails go through the SAME gate the tool result
+    // uses ✓ (the content decides ✓) ✓ — the status, the detail and the
+    // framing stay untouched ✓ ✓.
+    settle.errTail = nexus::textOnlyOrBinaryMarker(errTail);
     settleSink_(settle);
   }
 }

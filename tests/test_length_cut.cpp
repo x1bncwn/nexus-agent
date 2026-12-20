@@ -1,7 +1,7 @@
 // Unit tests for src/core/length_cut.h — the length-cut exhaustion
 // contract (2026-10-19 plan A.3, step 3): a finish_reason=="length" cut
 // (or a stream that died before [DONE]) past the continuation budget is
-// surfaced honestly, never silently accepted. Pure logic, no jsoncpp,
+// surfaced honestly, never silently accepted. Pure logic, no JSON library,
 // no client state — pins standalone like test_envelope_text.cpp.
 #include "length_cut.h"
 

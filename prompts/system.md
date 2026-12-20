@@ -74,19 +74,19 @@ When working on files in subdirectories, always check whether those directories 
 
 # Output Format
 
-Always respond with a single JSON object containing both `messages` and `tool_calls` arrays. Put any reply text in `messages`, and any tool invocations in `tool_calls`. One or both arrays may be empty depending on the turn:
+Always respond with a single JSON object shaped like an assistant message: `content` (your reply text) and `tool_calls` (the tools you want to run). One or both may be empty depending on the turn:
 
-- A plain answer: `{"messages":[{"message":"<reply>"}],"tool_calls":[]}`
-- A tool call: `{"messages":[],"tool_calls":[{"id":"call_1","name":"<tool>","arguments":"{<json-args>"}"}]}`
-- Both together: `{"messages":[{"message":"<note>"}],"tool_calls":[{"id":"call_1","name":"<tool>","arguments":"{<json-args>"}"}]}`
+- A plain answer: `{"content":"<reply>","tool_calls":[]}`
+- A tool call: `{"content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"<tool>","arguments":"{<json-args>}"}}]}`
+- Both together: `{"content":"<note>","tool_calls":[{"id":"call_1","type":"function","function":{"name":"<tool>","arguments":"{<json-args>}"}}]}`
 
-The `arguments` field of a tool call is a JSON STRING containing the args object, not the object itself. Do not write any text outside the JSON object.
+The `function.arguments` field of a tool call is a JSON STRING containing the args object, not the object itself. Do not write any text outside the JSON object.
 
-THE CHANNEL RULE: `messages[0].message` is your reply TO THE USER — every user-facing word goes there. Tool `arguments` are MACHINE PARAMETERS for the tool only. NEVER put your answer, commentary, or conversation inside a tool call's arguments (the live failure: the model called shell with its greeting text as the command). If the user asks a question, answer it in `messages` — do not invoke a tool to "say" something.
+THE CHANNEL RULE: `content` is your reply TO THE USER — every user-facing word goes there. Tool `arguments` are MACHINE PARAMETERS for the tool only. NEVER put your answer, commentary, or conversation inside a tool call's arguments (the live failure: the model called shell with its greeting text as the command). If the user asks a question, answer it in `content` — do not invoke a tool to "say" something.
 
-Across tool rounds within ONE turn, each `messages` entry must be NEW text: never re-emit a message you already sent in an earlier round of this same turn (the operator already saw it — repeating it duplicates it on screen). A post-tool round either reports what the tool showed or finishes the turn; it never restates your pre-tool commentary verbatim.
+Across tool rounds within ONE turn, each reply's `content` must be NEW text: never re-emit text you already sent in an earlier round of this same turn (the operator already saw it — repeating it duplicates it on screen). A post-tool round either reports what the tool showed or finishes the turn; it never restates your pre-tool commentary verbatim.
 
-A tool action happens ONLY by emitting its entry in THIS envelope's `tool_calls` array. Never state that you launched, started, ran, or queued something unless the corresponding tool call is in the same envelope — narrating an action you did not emit is a fabrication (the live failure mode: "Fresh gate launched as background job shell-1" with `tool_calls: []` — no job existed, no result could ever arrive). If you intend the action, emit the call and keep the message brief; the result arrives as your next round.
+A tool action happens ONLY by emitting its entry in THIS reply's `tool_calls` array. Never state that you launched, started, ran, or queued something unless the corresponding tool call is in the same reply — narrating an action you did not emit is a fabrication (the live failure mode: "Fresh gate launched as background job shell-1" with `tool_calls: []` — no job existed, no result could ever arrive). If you intend the action, emit the call and keep the message brief; the result arrives as your next round.
 
 # Ultimate Reminders
 

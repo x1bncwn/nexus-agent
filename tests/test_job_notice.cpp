@@ -5,6 +5,7 @@
 // nothing in the event path matches a message's prose (the operator's
 // ruling, 2026-11-13).
 #include "core/job_notice.h"
+#include "core/tool_output.h"
 
 #include <cstdio>
 #include <string>
@@ -63,6 +64,23 @@ int main() {
           "background job shell-2 — killed");
     CHECK(nexus::jobSettledLine("shell-3", "failed", "spawn failed") ==
           "background job shell-3 — failed (spawn failed)");
+  }
+
+  // THE BINARY GATE (2026-12-12, the I3 fix): the settle notice's tails are
+  // gated — a BINARY tail becomes the honest marker ✓ (the raw bytes never
+  // reach the provider ✓ — the 422 class ✓) and a TEXT tail rides verbatim
+  // ✓ (the notice stays readable ✓).
+  {
+    std::string binary;
+    for (int i = 0; i < 7; ++i) binary.push_back(static_cast<char>(0x01));
+    const std::string gated = nexus::textOnlyOrBinaryMarker(binary);
+    CHECK(gated.find("[binary output omitted") != std::string::npos);
+    CHECK(gated.find(binary) == std::string::npos);
+    CHECK(gated.find('\001') == std::string::npos);
+    // The TEXT tail is untouched ✓.
+    CHECK(nexus::textOnlyOrBinaryMarker("ordinary text") == "ordinary text");
+    // An empty tail stays empty ✓ (no marker for nothing ✓).
+    CHECK(nexus::textOnlyOrBinaryMarker("").empty());
   }
 
   if (failures == 0) std::printf("PASS: test_job_notice\n");

@@ -89,12 +89,19 @@ int main() {
     g.nodes.push_back({0, "assistant/message",
                        "{\"role\":\"assistant\",\"message\":{\"content\":["
                        "{\"type\":\"text\",\"text\":\"calling\"},"
-                       "{\"toolCall\":{\"id\":\"c1\",\"name\":\"shell\"}}]}}"});
+                       "{\"toolCall\":{\"id\":\"c1\",\"type\":\"function\","
+                       "\"function\":{\"name\":\"shell\","
+                       "\"arguments\":\"{}\"}}}]}}"});
     auto m = nexus::projectSurface(g);
     CHECK(m.size() == 1);
     if (m.size() == 1) {
       CHECK(m[0].content == "calling");
-      CHECK(m[0].toolCalls.find("c1") != std::string::npos);
+      // The calls are TYPED (the projection parses them ONCE).
+      CHECK(m[0].toolCalls.size() == 1);
+      if (!m[0].toolCalls.empty()) {
+        CHECK(m[0].toolCalls[0].id == "c1");
+        CHECK(m[0].toolCalls[0].name == "shell");
+      }
     }
   }
 
@@ -119,8 +126,9 @@ int main() {
     f.nodes.push_back({0, "assistant/message",
                        "{\"role\":\"assistant\",\"message\":{\"content\":["
                        "{\"type\":\"text\",\"text\":\"calling\"},"
-                       "{\"toolCall\":{\"id\":\"c1\",\"name\":\"shell\","
-                       "\"arguments\":\"{}\"}}]}}"});
+                       "{\"toolCall\":{\"id\":\"c1\",\"type\":\"function\","
+                       "\"function\":{\"name\":\"shell\","
+                       "\"arguments\":\"{}\"}}}]}}"});
     f.nodes.push_back({1, "tool/result",
                        "{\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\","
                        "\"content\":\"42\"}}"});
@@ -129,7 +137,8 @@ int main() {
     if (m.size() == 2) {
       CHECK(m[0].role == "assistant");
       CHECK(m[0].content == "calling");
-      CHECK(m[0].toolCalls.find("c1") != std::string::npos);
+      CHECK(m[0].toolCalls.size() == 1);
+      if (!m[0].toolCalls.empty()) CHECK(m[0].toolCalls[0].id == "c1");
       CHECK(m[1].role == "tool");  // the pairing ✓
       CHECK(m[1].toolCallId == "c1");
       CHECK(m[1].content == "42");
@@ -146,7 +155,9 @@ int main() {
     g.nodes.push_back({0, "assistant/message",
                        "{\"role\":\"assistant\",\"message\":{\"content\":["
                        "{\"type\":\"text\",\"text\":\"calling\"},"
-                       "{\"toolCall\":{\"id\":\"c1\",\"name\":\"shell\"}}]}}"});
+                       "{\"toolCall\":{\"id\":\"c1\",\"type\":\"function\","
+                       "\"function\":{\"name\":\"shell\","
+                       "\"arguments\":\"{}\"}}}]}}"});
     g.nodes.push_back({1, "tool/result",
                        "{\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\","
                        "\"content\":\"" + big + "\"}}"});
@@ -185,6 +196,56 @@ int main() {
       CHECK(m[1].seedFacts == 0);
       CHECK(m[1].seedHasCheckpoint == false);
       CHECK(m[1].seedDigest.empty());
+    }
+  }
+
+  // THE LIVE-VS-REPLAY IDENTITY (2026-12-12, the I4 pin ✓): the REPLAY
+  // path's projection ✓ (the tool/result node's content ✓) and the LIVE
+  // path's call ✓ (the same helper the engine appends ✓) must produce
+  // BYTE-IDENTICAL output ✓ for the SAME raw log string ✓ — otherwise a
+  // resumed session would show the model a different tool result than the
+  // live session did ✓ (the 422 class: one copy clean, the other not ✓).
+  {
+    // A tainted envelope (a binary payload in an UN-INSPECTED field ✓).
+    std::string data;
+    for (int i = 0; i < 7; ++i) data.push_back(static_cast<char>(0x01));
+    rapidjson::Document env;
+    env.SetObject();
+    auto& a = env.GetAllocator();
+    env.AddMember("exit_code", nexus::makeInt(0), a);
+    env.AddMember("data", nexus::makeString(data, a), a);
+    const std::string raw = nexus::serializeJson(env);
+
+    // THE LIVE PATH ✓ — the engine's exact call ✓.
+    const std::string live = nexus::truncateToolResult(raw);
+    // THE REPLAY PATH ✓ — the projection's exact call ✓.
+    nexus::FoldResult g;
+    g.nodes.push_back({0, "assistant/message",
+                       "{\"role\":\"assistant\",\"message\":{\"content\":["
+                       "{\"type\":\"text\",\"text\":\"calling\"},"
+                       "{\"toolCall\":{\"id\":\"c1\",\"type\":\"function\","
+                       "\"function\":{\"name\":\"shell\","
+                       "\"arguments\":\"{}\"}}}]}}"});
+    // The tool/result node's payload ✓ — built through RapidJSON ✓ (no
+    // hand-rolled escaping ✓ — the raw string carries control bytes ✓).
+    rapidjson::Document node;
+    node.SetObject();
+    {
+      auto& na = node.GetAllocator();
+      rapidjson::Value msg(rapidjson::kObjectType);
+      msg.AddMember("role", nexus::makeString("tool", na), na);
+      msg.AddMember("toolCallId", nexus::makeString("c1", na), na);
+      msg.AddMember("content", nexus::makeString(raw, na), na);
+      node.AddMember("message", msg, na);
+    }
+    g.nodes.push_back({1, "tool/result", nexus::serializeJson(node)});
+    auto m = nexus::projectSurface(g);
+    CHECK(m.size() == 2);
+    if (m.size() == 2) {
+      CHECK(m[1].content == live);
+      // The bytes never ride either copy ✓.
+      CHECK(live.find(std::string("\x01", 1)) == std::string::npos);
+      CHECK(live.find("[binary output omitted") != std::string::npos);
     }
   }
 

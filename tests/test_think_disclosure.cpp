@@ -59,6 +59,34 @@ int main() {
     auto st = nexus::buildThinkBlockText("t", 61.0f, "", true, mini, dim, &bg);
     CHECK(contains(st, "1m 1s"));
   }
+  // --- THE SEPARATOR BETWEEN TWO RENDERED BLOCKS (the 2026-12-13 live
+  //     audit): the blank line between two reasoning paragraphs is the
+  //     EARLIER block's TRAILING newline — and the paragraph layout DROPS
+  //     a trailing newline. The live body renders each closed block
+  //     SEPARATELY (the amortization cache), so without an explicit
+  //     separator the live body reads as one blob while the settled body
+  //     (one renderMarkdown pass) keeps the blank lines.
+  {
+    StyledText blockA;
+    nexus::appendSpans(blockA, nexus::renderMarkdown("A\n\n", mini));
+    StyledText blockB;
+    nexus::appendSpans(blockB, nexus::renderMarkdown("B\n\n", mini));
+    // WITHOUT the separator: the blank line between the blocks is GONE.
+    StyledText joined;
+    nexus::appendSpans(joined, blockA);
+    nexus::appendSpans(joined, blockB);
+    CHECK(joined.plain_text() == "A\nB\n");
+    // WITH the separator: the blank line survives ("A", "", "B").
+    StyledText sep;
+    nexus::appendSpans(sep, nexus::thinkBlockSeparator());
+    StyledText joinedWithSep;
+    nexus::appendSpans(joinedWithSep, blockA);
+    nexus::appendSpans(joinedWithSep, sep);
+    nexus::appendSpans(joinedWithSep, blockB);
+    CHECK(joinedWithSep.plain_text() == "A\n\nB\n");
+    // The separator is ONE newline (a blank line, not a page of space).
+    CHECK(sep.plain_text() == "\n");
+  }
   // --- An UNKNOWN duration omits the timer (no fake 0ms). ---------------
   {
     auto st = nexus::buildThinkBlockText("t", -1.0f, "", false, mini, dim,

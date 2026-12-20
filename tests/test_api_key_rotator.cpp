@@ -263,6 +263,159 @@ static void test_start_index_seeds_per_prompt_round_robin() {
 }
 
 
+// THE RESERVATION CONTRACT (the operator's rule, 2026-12-17): a provider is
+// HELD for its holder until it is released — the next request gets a
+// DIFFERENT provider. Two concurrent workers must never share one provider
+// (the live evidence: eight parallel children over a four-provider pool →
+// "stream stalled ... all providers exhausted").
+static void test_acquire_hands_out_distinct_providers() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c", "d"}));
+  const std::size_t i0 = r.acquireProviderIndex();
+  const std::size_t i1 = r.acquireProviderIndex();
+  const std::size_t i2 = r.acquireProviderIndex();
+  const std::size_t i3 = r.acquireProviderIndex();
+  CHECK(i0 != nexus::ApiKeyRotator::kNoProvider);
+  CHECK(i1 != nexus::ApiKeyRotator::kNoProvider);
+  CHECK(i2 != nexus::ApiKeyRotator::kNoProvider);
+  CHECK(i3 != nexus::ApiKeyRotator::kNoProvider);
+  // All four are DISTINCT — no two workers share a provider.
+  CHECK(i0 != i1 && i0 != i2 && i0 != i3);
+  CHECK(i1 != i2 && i1 != i3);
+  CHECK(i2 != i3);
+  // Every provider is held → the pool is exhausted → the next worker WAITS.
+  CHECK_EQ(r.acquireProviderIndex(), nexus::ApiKeyRotator::kNoProvider);
+}
+
+static void test_release_frees_the_provider_for_the_next_worker() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  const std::size_t i0 = r.acquireProviderIndex();
+  const std::size_t i1 = r.acquireProviderIndex();
+  CHECK(i0 != nexus::ApiKeyRotator::kNoProvider);
+  CHECK(i1 != nexus::ApiKeyRotator::kNoProvider);
+  CHECK(i0 != i1);
+  CHECK_EQ(r.acquireProviderIndex(), nexus::ApiKeyRotator::kNoProvider);
+  // The holder completes → the provider is free again.
+  r.releaseProviderIndex(i0);
+  const std::size_t i2 = r.acquireProviderIndex();
+  CHECK_EQ(i2, i0);
+  // Releasing an index nobody holds is a no-op.
+  r.releaseProviderIndex(999);
+  r.releaseProviderIndex(i1);
+  CHECK_EQ(r.acquireProviderIndex(), i1);
+}
+
+static void test_preferred_provider_is_taken_when_free() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
+  const std::size_t got = r.acquireProviderIndex(2);
+  CHECK_EQ(got, 2);
+}
+
+static void test_preferred_provider_that_is_held_is_skipped() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
+  const std::size_t held = r.acquireProviderIndex(1);
+  CHECK_EQ(held, 1);
+  // The preferred index is held by another worker → the next FREE one.
+  const std::size_t got = r.acquireProviderIndex(1);
+  CHECK(got != nexus::ApiKeyRotator::kNoProvider);
+  CHECK(got != held);
+}
+
+static void test_held_state_is_observable() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b"}));
+  CHECK(!r.isProviderHeld(0));
+  const std::size_t i0 = r.acquireProviderIndex();
+  CHECK(r.isProviderHeld(i0));
+  r.releaseProviderIndex(i0);
+  CHECK(!r.isProviderHeld(i0));
+}
+
+// THE CROSS-CLIENT RESERVATION (the operator's rule, 2026-12-17).
+//
+// THE LIVE EVIDENCE (the operator's own DB, read-only): the agent and its
+// SIX subagent children each build their OWN LlamaClient + rotator from the
+// SAME config — so every child started on pool index 0 and ALL SIX hit
+// "nim-pool-2" (the three-provider chat pool's first entry) at once. The
+// endpoint's concurrency limit answered 429, every child walked the pool,
+// and the turn died with "stream stalled ... all providers exhausted".
+//
+// THE FIX: the reservation is PROCESS-WIDE — every rotator built from the
+// same pool shares ONE lease, so a child NEVER takes the provider another
+// worker is using.
+
+static void test_rotators_from_the_same_pool_share_the_reservation() {
+  const auto pool = mkProviders({"a", "b", "c"});
+  nexus::ApiKeyRotator parent(pool);   // the agent's client
+  nexus::ApiKeyRotator child(pool);    // a subagent child's OWN client
+  const std::size_t p0 = parent.acquireProviderIndex();
+  const std::size_t p1 = child.acquireProviderIndex();
+  CHECK(p0 != nexus::ApiKeyRotator::kNoProvider);
+  CHECK(p1 != nexus::ApiKeyRotator::kNoProvider);
+  // THE REGRESSION PIN: the child must NOT take the provider the parent
+  // holds. Before the shared lease both rotators started at index 0.
+  CHECK(p0 != p1);
+}
+
+static void test_rotators_from_different_pools_do_not_share() {
+  nexus::ApiKeyRotator a(mkProviders({"a", "b"}));
+  nexus::ApiKeyRotator b(mkProviders({"x", "y"}));
+  CHECK_EQ(a.acquireProviderIndex(), 0);
+  // A DIFFERENT pool (different endpoints) has its own lease → index 0 is
+  // free for it.
+  CHECK_EQ(b.acquireProviderIndex(), 0);
+}
+
+static void test_release_by_one_client_frees_it_for_another() {
+  const auto pool = mkProviders({"a", "b"});
+  nexus::ApiKeyRotator parent(pool);
+  nexus::ApiKeyRotator child(pool);
+  const std::size_t p0 = parent.acquireProviderIndex();
+  const std::size_t p1 = child.acquireProviderIndex();
+  CHECK(p0 != nexus::ApiKeyRotator::kNoProvider);
+  CHECK(p1 != nexus::ApiKeyRotator::kNoProvider);
+  CHECK(p0 != p1);
+  // The pool is saturated (2 providers, 2 holders).
+  CHECK_EQ(child.acquireProviderIndex(), nexus::ApiKeyRotator::kNoProvider);
+  // The parent's flight lands → the provider is free → the child takes it.
+  parent.releaseProviderIndex(p0);
+  const std::size_t p2 = child.acquireProviderIndex();
+  CHECK_EQ(p2, p0);
+}
+
+static void test_the_shared_lease_hands_out_the_next_provider_index() {
+  const auto pool = mkProviders({"a", "b", "c"});
+  nexus::ApiKeyRotator parent(pool);
+  nexus::ApiKeyRotator child(pool);
+  // THE ROUND-ROBIN (the operator: "it should advance to next provider
+  // index"): the hand-out cursor is process-wide, so the workers take the
+  // pool in order — index 0, 1, 2 — not all index 0.
+  CHECK_EQ(parent.acquireProviderIndex(), 0);
+  CHECK_EQ(child.acquireProviderIndex(), 1);
+  CHECK_EQ(parent.acquireProviderIndex(), 2);
+}
+
+// THE ONE-PROVIDER POOL: there is no "next provider index" to advance to —
+// the workers keep the old shared behavior ✓ (the parallel subagent waves
+// stay parallel ✓ — the overlap contract the subagent test pins ✓).
+static void test_single_provider_pool_is_not_reserved() {
+  nexus::ApiKeyRotator r(mkProviders({"only"}));
+  const std::size_t i0 = r.acquireProviderIndex();
+  CHECK_EQ(i0, 0);
+  // The pool is NOT saturated — a second worker may use it ✓ (there is no
+  // other provider to advance to ✓).
+  const std::size_t i1 = r.acquireProviderIndex();
+  CHECK_EQ(i1, 0);
+  CHECK(!r.isProviderHeld(0));
+}
+
+static void test_set_current_index_repoints_the_rotator() {  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
+  r.setCurrentIndex(2);
+  CHECK_EQ(r.currentProvider().apiKey, "c");
+  // Out-of-range → ignored (the rotator keeps its position).
+  r.setCurrentIndex(99);
+  CHECK_EQ(r.currentProvider().apiKey, "c");
+}
+
+
 int main() {
   test_empty_rotator_is_a_noop();
   test_single_key_pool_does_not_rotate_immediately();
@@ -281,6 +434,17 @@ int main() {
   test_parse_retry_after_invalid_returns_nullopt();
   test_retry_after_hint_records_latest_for_exhaustion_wait();
   test_retry_after_fallback_when_no_hint_seen();
+  test_acquire_hands_out_distinct_providers();
+  test_release_frees_the_provider_for_the_next_worker();
+  test_preferred_provider_is_taken_when_free();
+  test_preferred_provider_that_is_held_is_skipped();
+  test_held_state_is_observable();
+  test_rotators_from_the_same_pool_share_the_reservation();
+  test_rotators_from_different_pools_do_not_share();
+  test_release_by_one_client_frees_it_for_another();
+  test_the_shared_lease_hands_out_the_next_provider_index();
+  test_single_provider_pool_is_not_reserved();
+  test_set_current_index_repoints_the_rotator();
 
   if (g_failures == 0) {
     std::printf("ALL TESTS PASSED\n");
