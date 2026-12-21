@@ -163,7 +163,8 @@ add_test(NAME reply_parse COMMAND test_reply_parse)
 # THE one assistant-message shape (2026-12-04 one-transport-shape plan):
 # both carriers (native + schema) parse into the same typed reply; the
 # writer emits the native assistant message. Header-only, pinned standalone.
-add_executable(test_assistant_reply EXCLUDE_FROM_ALL test_assistant_reply.cpp)
+add_executable(test_assistant_reply EXCLUDE_FROM_ALL test_assistant_reply.cpp
+  ../src/core/session_projection.cpp)
 target_include_directories(test_assistant_reply PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_assistant_reply PRIVATE rapidjson)
 add_test(NAME assistant_reply COMMAND test_assistant_reply)
@@ -663,6 +664,65 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME steer_rearm COMMAND test_steer_rearm)
 
+# THE ERROR-CLOSE STEER DRAIN (2026-12-21): a steer queued while the turn's
+# request was in flight must not be stranded by an ERROR close — the close
+# drains + re-arms, exactly like the interrupt/clean-final/abort siblings.
+# Drives the real async dispatch loop against a fake server that answers
+# 504 three times (the gateway-timeout shape) and then the 200 answer;
+# NEXUS_TEST_RETRY_ATTEMPTS=3 reaches the error close in ~2 s.
+add_executable(test_steer_error_close EXCLUDE_FROM_ALL test_steer_error_close.cpp
+  ../src/core/context_manager.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_steer_error_close PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_steer_error_close PRIVATE DEBUG_MESSAGEQUEUE)
+target_link_libraries(test_steer_error_close PRIVATE rapidjson SQLite::SQLite3 CURL::libcurl
+                                          OpenSSL::Crypto)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_steer_error_close PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME steer_error_close COMMAND test_steer_error_close)
+
+# THE SET-MODEL LOCK CONTRACT (the 2026-12-15 audit, P1 #3): setModel must
+# NOT hold mutex_ across the (blocking) catalog resolve — a resolver seam
+# + snapshot/release/resolve/re-acquire with a model-changed re-check.
+# The fake resolver is a condition-variable barrier (deterministic, no
+# network): the pin's try_lock probe SUCCEEDS while the resolver is parked
+# (RED before the fix — setModel held the lock for the resolver's whole
+# duration), the window installs after release, and a stale resolution
+# never clobbers a newer setModel.
+add_executable(test_set_model_lock EXCLUDE_FROM_ALL test_set_model_lock.cpp
+  ../src/core/context_manager.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_set_model_lock PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_set_model_lock PRIVATE rapidjson SQLite::SQLite3
+  CURL::libcurl OpenSSL::Crypto)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_set_model_lock PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME set_model_lock COMMAND test_set_model_lock)
+
 # The tool-loop cap (2026-12-12): the graceful final step (opencode parity)
 # — at the cap the tools are disabled for ONE more request and the model
 # answers with a text-only summary, never an error row.
@@ -833,7 +893,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_lane_status test_picker_activation
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window
-  test_steer_coalesce test_steer_rearm test_paint_target test_tool_loop_cap test_transcript_layout test_job_owner
+  test_steer_coalesce test_steer_rearm test_steer_error_close test_set_model_lock test_paint_target test_tool_loop_cap test_transcript_layout test_job_owner
   test_compaction_summary
   test_compaction_banner
   test_memory_sketch test_memory_store test_memory_capture

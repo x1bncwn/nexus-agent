@@ -532,50 +532,90 @@ void LlamaClient::resetContextGauge() {
   usageTotals_.lastContextTokens = 0;
 }
 
+void LlamaClient::setCatalogResolver(CatalogResolver resolver) {
+  // INIT-TIME-ONLY by contract (see catalogResolver_'s doc): the swap is
+  // not atomic and setModel reads the hook outside mutex_.
+  catalogResolver_ = std::move(resolver);
+}
+
+bool LlamaClient::tryLockMutexForTest() { return mutex_.try_lock(); }
+
+void LlamaClient::unlockMutexForTest() { mutex_.unlock(); }
+
 void LlamaClient::setModel(const std::string& model) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.model = model;
-  for (auto& p : config_.providers) p.model = model;
-  // A different model counts the same history differently (a different
-  // tokenizer) — the previous model's measurement says nothing about this one,
-  // and its gauge occupancy is not this model's count.
-  promptMeasurement_ = PromptMeasurement();
-  usageTotals_.lastInputTokens = 0;
-  usageTotals_.lastOutputTokens = 0;
-  usageTotals_.lastCacheReadTokens = 0;
-  usageTotals_.lastPromptTokens = 0;
-  usageTotals_.lastContextTokens = 0;
-  // Context window precedence (same as init, since /model and /sessions can
-  // switch models live): the PROVIDER POOL's floor → an explicit
-  // inference.max_context_tokens → the catalog → 0 = unresolved + loud
-  // warning. Never carry the previous model's window over.
+  // PHASE 1 — under the lock: install the model + reset the gauge state
+  // (the same resets as before). The BLOCKING work (the catalog resolve)
+  // is NOT here anymore — see phase 2 (the 2026-12-15 audit, P1 #3: the
+  // picker calls this on the UI thread; the old lock scope froze the UI
+  // for the fetch's duration and starved the worker's usage writes).
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.model = model;
+    for (auto& p : config_.providers) p.model = model;
+    // A different model counts the same history differently (a different
+    // tokenizer) — the previous model's measurement says nothing about this
+    // one, and its gauge occupancy is not this model's count.
+    promptMeasurement_ = PromptMeasurement();
+    usageTotals_.lastInputTokens = 0;
+    usageTotals_.lastOutputTokens = 0;
+    usageTotals_.lastCacheReadTokens = 0;
+    usageTotals_.lastPromptTokens = 0;
+    usageTotals_.lastContextTokens = 0;
+    // Snapshot what the resolution needs; the pool floor can CHANGE in the
+    // gap (a concurrent setModel for another model), so the re-check in
+    // phase 3 re-snapshots instead of trusting this copy.
+  }
   const std::string catalogProvider = catalogProviderFor(config_);
-  const std::string where = "provider=" +
-                            (catalogProvider.empty() ? std::string("<none>")
-                                                     : catalogProvider) +
-                            " model=" + model;
-  const long long cat =
-      resolveCatalogForModel(model, catalogProvider);  // refresh-on-miss inside
-  const nexus::ContextWindow win = nexus::resolveContextWindow(
-      config_.providers,
-      config_.maxContextTokensSet ? config_.maxContextTokens : 0, cat);
-  config_.maxContextTokens = win.tokens;
-  config_.maxContextTokensSet = win.tokens > 0;
-  if (win.tokens > 0) {
-    Logger::log("[catalog] " + where + " → context=" +
-                    std::to_string(win.tokens) + " tokens (" +
-                    nexus::contextWindowSourceName(win.source) +
-                    (win.partialPool
-                         ? "; PARTIAL POOL — some endpoints declare no window"
-                         : "") +
-                    "; catalog " +
-                    (cat > 0 ? std::to_string(cat) : std::string("n/a")) + ")",
-                Logger::INFO, "llama_client");
-  } else {
-    Logger::log("[catalog] UNKNOWN " + where +
-                    ": context window unresolved; set a provider block's "
-                    "max_context_tokens or inference.max_context_tokens",
-                Logger::WARN, "llama_client");
+
+  // PHASE 2 — NO LOCK: the resolver may block (a models.dev refresh on a
+  // catalog miss). The member read is safe by the seam's init-time-only
+  // contract; an absent hook (production before any setter call) uses the
+  // default static resolver.
+  const long long cat = catalogResolver_
+                            ? catalogResolver_(model, catalogProvider)
+                            : resolveCatalogForModel(model, catalogProvider);
+
+  // PHASE 3 — under the lock again: install the resolved window UNLESS the
+  // model moved underneath us (a concurrent setModel(B) completed while
+  // this call resolved A — A's stale install must not clobber B: the model
+  // check IS the install gate).
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (config_.model != model) {
+      Logger::log("[catalog] dropped the stale resolution for model=" +
+                      model + " — the model moved to " + config_.model +
+                      " while the resolver ran",
+                  Logger::INFO, "llama_client");
+      if (!config_.providers.empty()) rebuildKeyPool();
+      return;
+    }
+    const std::string where = "provider=" +
+                              (catalogProvider.empty()
+                                   ? std::string("<none>")
+                                   : catalogProvider) +
+                              " model=" + model;
+    const nexus::ContextWindow win = nexus::resolveContextWindow(
+        config_.providers,
+        config_.maxContextTokensSet ? config_.maxContextTokens : 0, cat);
+    config_.maxContextTokens = win.tokens;
+    config_.maxContextTokensSet = win.tokens > 0;
+    if (win.tokens > 0) {
+      Logger::log("[catalog] " + where + " → context=" +
+                      std::to_string(win.tokens) + " tokens (" +
+                      nexus::contextWindowSourceName(win.source) +
+                      (win.partialPool
+                           ? "; PARTIAL POOL — some endpoints declare no window"
+                           : "") +
+                      "; catalog " +
+                      (cat > 0 ? std::to_string(cat) : std::string("n/a")) +
+                      ")",
+                  Logger::INFO, "llama_client");
+    } else {
+      Logger::log("[catalog] UNKNOWN " + where +
+                      ": context window unresolved; set a provider block's "
+                      "max_context_tokens or inference.max_context_tokens",
+                  Logger::WARN, "llama_client");
+    }
   }
   if (!config_.providers.empty()) rebuildKeyPool();
 }
@@ -2662,6 +2702,44 @@ bool LlamaClient::stepInflight(InflightRequest& req) {
   return false;  // unreachable; silences -Wreturn-type
 }
 
+// THE ERROR-CLOSE STEER DRAIN (the operator's 2026-12-21 ruling: "steer
+// was sent, error, turn end … its supposed to drain before turn end which
+// would keep the turn open"). A turn must never end with an unconsumed
+// steer — the interrupt (async-cancel), the clean final, the
+// finalStepNoTools and the abort closes all drain; the ERROR closes were
+// the last gaps (the live incident: the retry-budget error ended the turn
+// with the operator's Ctrl+S stranded in the queue until the NEXT prompt's
+// boundary finally consumed it).
+//
+// Shape (the sibling sites'): the error becomes the ASSISTANT ECHO in the
+// context (the model must know the previous attempt failed), the pending
+// steers become the next user messages (drainSteers persists them to the
+// typed log and echoes them to the UI), and the request re-arms ONCE
+// (BuildingBody). Bounded by construction: the drain EMPTIES the queue, so
+// if the re-armed attempt fails the same way the close proceeds with the
+// queue empty — one extra attempt, never a loop.
+bool LlamaClient::keepOpenForSteers(InflightRequest& req,
+                                    const std::string& errorText) {
+  if (steerPending() == 0) return false;
+  auto& alloc = req.messages.GetAllocator();
+  rapidjson::Value echo(rapidjson::kObjectType);
+  echo.AddMember("role", makeString("assistant", alloc), alloc);
+  echo.AddMember("content", makeString(errorText, alloc), alloc);
+  req.messages.PushBack(echo, alloc);
+  req.msgRowIds.push_back(0);  // the echo is not a durable row
+  if (drainSteers(req, req.messages, &req.msgRowIds,
+                  &req.promptAnchorRowId) <= 0)
+    return false;
+  Logger::log("[async-http] req=" + std::to_string(req.reqId) +
+                  " kept open: drained pending steer(s) at an error close; "
+                  "re-arming",
+              Logger::INFO, "llama_client");
+  req.nudgeCount = 0;  // a fresh nudge budget for the re-arm (the abort
+                       // site's contract)
+  req.phase = InflightPhase::BuildingBody;
+  return true;
+}
+
 // Steer drain: each steered line becomes a user-role message on
 // req.messages AND is persisted to the conversation db; the InfoSink echo
 // tells the UI it landed. `ids` (when given) rides along so the request's
@@ -3255,6 +3333,9 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
         return false;  // parked; the dispatch loop re-arms at the deadline
       }
     }
+    if (keepOpenForSteers(
+            req, "Error: request failed (no response from server)"))
+      return false;  // the steer re-arms the turn
     req.phase = InflightPhase::Done;
     req.finalReply.content = "CURL error: request failed (no response from server)";
   req.finalReply.toolCalls.clear();
@@ -3279,34 +3360,32 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
                     " retry_after=" + retryAfterStr + "s" +
                     " disposition=" + (tryNext ? "rotate" : "cooldown"));
 
-    // THE RETRY BUDGET: bound the wall clock + attempts BEFORE spending
-    // another rotation or cooldown. Without it a provider answering
-    // 429/5xx forever parks this request forever. The clock starts at the
-    // FIRST retryable response.
-    const auto retryNow = std::chrono::steady_clock::now();
-    if (!req.retryBudgetStarted) {
-      req.retryBudgetStarted = true;
-      req.retryBudgetStart = retryNow;
-    }
+    // THE RETRY BUDGET (attempts-only, 2026-12-21): bound the retries
+    // BEFORE spending another rotation or cooldown. Without it a provider
+    // answering 429/5xx forever parks this request forever. There is NO
+    // wall clock: the original 300 s clock counted each attempt's WIRE
+    // TIME and abandoned a live stepped-backoff retry after two ~5-minute
+    // 504s (the operator's incident) — the attempt backstop alone catches
+    // the original 93-minute pathology (19 retryable responses > 16) and
+    // never punishes slow wire.
     ++req.retryableResponses;
-    const auto retryElapsed = retryNow - req.retryBudgetStart;
-    if (nexus::asyncRetryBudgetExhausted(req.retryableResponses,
-                                         retryElapsed)) {
-      const auto elapsedSecs = std::chrono::duration_cast<std::chrono::seconds>(
-                                   retryElapsed)
-                                   .count();
+    if (nexus::asyncRetryBudgetExhausted(req.retryableResponses)) {
       Logger::log("[async-http] retry budget exhausted (attempts=" +
-                      std::to_string(req.retryableResponses) + " over " +
-                      std::to_string(elapsedSecs) + "s): " +
+                      std::to_string(req.retryableResponses) + "): " +
                       httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
                                            req.lastCurlRes, req.easy,
                                            req.responseBody),
                   Logger::WARN, "llama_client");
+      const std::string budgetError =
+          "Error: the provider kept answering 429/5xx past the retry budget "
+          "(" + std::to_string(req.retryableResponses) +
+          " attempts); the request was abandoned — try again in a moment";
+      // THE ERROR-CLOSE STEER DRAIN: never end the turn with an unconsumed
+      // steer — the operator's Ctrl+S queued while this request was in
+      // flight must be answered, not stranded until the next prompt.
+      if (keepOpenForSteers(req, budgetError)) return false;
       req.phase = InflightPhase::Done;
-      req.finalReply.content = "Error: the provider kept answering 429/5xx past the retry budget "
-          "(" + std::to_string(req.retryableResponses) + " attempts over " +
-          std::to_string(elapsedSecs) +
-          "s); the request was abandoned — try again in a moment";
+      req.finalReply.content = budgetError;
   req.finalReply.toolCalls.clear();
   req.finalOk = false;
       return false;  // completion-pull drains Done
@@ -3338,20 +3417,9 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
     } else {
       waitMs = backoffFor429(req.rateLimitedAttempts++);
     }
-    // A wait that would CROSS the budget deadline must not be slept: the
-    // request would wake up only to fail, burning the operator's time for
-    // nothing. Clamp to the remaining budget (the check on wake-up then
-    // fires with the honest envelope).
-    const auto remaining = (req.retryBudgetStart +
-                            nexus::kAsyncRetryBudget) -
-                           std::chrono::steady_clock::now();
-    if (remaining <= std::chrono::steady_clock::duration::zero()) {
-      waitMs = std::chrono::milliseconds(0);
-    } else {
-      const auto remainingMs =
-          std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
-      if (waitMs > remainingMs) waitMs = remainingMs;
-    }
+    // NO DEADLINE CLAMP: the budget is attempts-only (2026-12-21) — there
+    // is no wall-clock deadline the wait could cross, so the full backoff
+    // step is slept.
     req.retryReadyAt = std::chrono::steady_clock::now() + waitMs;
     req.phase = InflightPhase::AwaitingRetryBackoff;
     return false;  // no immediate re-add
@@ -3387,6 +3455,8 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
       req.phase = InflightPhase::BuildingBody;
       return false;
     }
+    if (keepOpenForSteers(req, "Error: HTTP " + std::to_string(code)))
+      return false;  // the steer re-arms the turn
     req.phase = InflightPhase::Done;
     req.finalReply.content = "HTTP error: " + std::to_string(code);
   req.finalReply.toolCalls.clear();
@@ -3397,7 +3467,6 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
   // A 200 ends the retry STORM: the budget bounds CONTINUOUS 429/5xx
   // effort, not the request's total lifetime (a long tool loop with
   // occasional rate limits must not add up to a false abandonment).
-  req.retryBudgetStarted = false;
   req.retryableResponses = 0;
 
   // 200 OK — if this attempt streamed over SSE, fold the adapter's
@@ -3477,6 +3546,8 @@ bool LlamaClient::stepParsingReply(InflightRequest& req) {
   }
   if (!root.HasMember("choices") || !root["choices"].IsArray() ||
       root["choices"].Empty()) {
+    if (keepOpenForSteers(req, "Error: empty choices in response"))
+      return false;  // the steer re-arms the turn
     req.finalReply.content = "Error: empty choices in response";
     req.finalReply.toolCalls.clear();
     req.finalOk = false;
@@ -4216,6 +4287,10 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
                   " iter=" + std::to_string(req.iteration) +
                   " session=" + req.sessionIdSnap,
                   Logger::WARN, "llama_client");
+      if (keepOpenForSteers(
+              req, "Error: tool-call loop body-size cap exceeded; too much "
+                   "tool I/O for one turn"))
+        return false;  // the steer re-arms the turn
       req.phase = InflightPhase::Done;
       req.finalReply.content = "Error: tool-call loop body-size cap exceeded (" +
           std::to_string(projected.size()) + " > " +
@@ -4432,8 +4507,19 @@ bool LlamaClient::stepAwaitingRetryBackoff(InflightRequest& req) {
   // Called by the dispatch loop when retryReadyAt <= now. Re-arm a fresh
   // HTTP attempt on the new (rotated) provider.
   //
+  // THE ROUND RESET (2026-12-21): the cooldown just SLEPT a full retry
+  // round — the rotator's tried-since-reset state is stale by definition
+  // (the provider that failed minutes ago may be healthy again). Reset the
+  // round so the re-armed attempt can ROTATE again instead of parking on
+  // cooldown forever. The operator's live incident: the overnight DNS
+  // outage burned the rotations through the transport path; the morning
+  // 504s could not rotate — the first one landed "cooldown" on a pool
+  // whose other providers were fine. The CURSOR survives the reset (it
+  // moved past the last-failed provider), so the fresh round resumes there.
+  //
   // THE RESERVATION ✓ — the retry INSISTS on the rotated provider ✓ (the
   // 429'd one must not be retried ✓); the pool takes it when it is free ✓.
+  req.perRequestRotator->reset();
   if (!armAttempt(req, req.perRequestRotator->currentKeyIndex())) {
     return false;  // parked at AwaitingProvider ✓ (the pump re-kicks ✓)
   }

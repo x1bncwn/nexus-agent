@@ -332,6 +332,26 @@ bool ApiKeyRotator::isProviderHeld(std::size_t index) const {
   return lease->isHeld(index);
 }
 
+std::size_t ApiKeyRotator::leaseHeldCount() const {
+  std::shared_ptr<ProviderPoolLease> lease;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lease = lease_;
+  }
+  if (!lease) return 0;
+  return lease->heldCount();
+}
+
+std::size_t ApiKeyRotator::leasePoolSize() const {
+  std::shared_ptr<ProviderPoolLease> lease;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lease = lease_;
+  }
+  if (!lease) return 0;
+  return lease->poolSize();
+}
+
 void ApiKeyRotator::setCurrentIndex(std::size_t index) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (keys_.empty() || index >= keys_.size()) return;

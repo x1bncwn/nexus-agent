@@ -311,6 +311,22 @@ public:
   // status bar divides against. 0 = unresolved — the UI must surface that.
   long long getMaxContextTokens() const { std::lock_guard<std::mutex> lock(mutex_); return config_.maxContextTokens; }
   void setModel(const std::string& model);
+  /// THE CATALOG RESOLVER SEAM (the 2026-12-15 audit, P1 #3): setModel's
+  /// context-window resolution runs through this hook, OUTSIDE mutex_ (the
+  /// default resolves through the model catalog — a blocking network fetch
+  /// on a miss — and must never do that under the lock: the picker calls
+  /// setModel on the UI thread and the worker needs the lock for usage
+  /// bookkeeping mid-turn). Tests inject a controllable fake. The
+  /// signature is (model, catalogProvider) -> catalog window (0 = none).
+  using CatalogResolver = std::function<long long(const std::string&,
+                                                  const std::string&)>;
+  void setCatalogResolver(CatalogResolver resolver);
+  /// TEST-ONLY contention probe: try_lock/unlock on the client's mutex_ —
+  /// the pin's proof that setModel does not hold the lock across the
+  /// resolver (a successful try_lock both proves it and releases it).
+  /// Never call from production code.
+  bool tryLockMutexForTest();
+  void unlockMutexForTest();
   /// Clear the context gauge for a sanctioned shape change (session switch or
   /// model switch): the last response's occupancy belongs to the previous
   /// shape, and the next response re-establishes it. Also drops the measured
@@ -526,6 +542,12 @@ private:
   JobPumpHook subagentPump_;
   JobFdsHook subagentFdsHook_;
   JobDeadlineHook subagentDeadlineHook_;
+  // The setModel catalog resolver (see the seam's doc above). Read WITHOUT
+  // mutex_ — setModel publishes it before any concurrent caller can reach
+  // setModel (tests install it right after init, single-threaded), and
+  // std::function swap is not atomic, so the setter is init-time-only BY
+  // CONTRACT (documented on setCatalogResolver).
+  CatalogResolver catalogResolver_;
 
   // Steer queue (see steer() above) — own mutex; the tool loop drains it
   // without touching mutex_, so no interaction with config locks.
@@ -885,14 +907,14 @@ private:
 
     // THE 429/5xx RETRY BUDGET. The async engine has no retry driver above
     // it: without this budget a rate-limited request is parked on backoff
-    // and retried FOREVER. The wall clock starts at the FIRST retryable
-    // response (time spent building the request is not the provider's fault)
-    // and the counter backstops a fast origin that can spin the pool.
-    // Exhaustion ships an honest error envelope — never silence, never an
-    // infinite wait. Guarded by http_retry.h's asyncRetryBudgetExhausted,
-    // the single source of truth for the limits.
-    std::chrono::steady_clock::time_point retryBudgetStart{};
-    bool retryBudgetStarted = false;
+    // and retried FOREVER. ATTEMPTS-ONLY since 2026-12-21 (the operator's
+    // ruling: a stepped backoff retry is not a hard limit — the original
+    // 300 s wall clock counted each attempt's WIRE TIME and abandoned a
+    // live retry after two ~5-minute 504s). The counter backstops a fast
+    // origin that can spin the pool; exhaustion ships an honest error
+    // envelope — after the error-close steer drain (never an unconsumed
+    // steer). Guarded by http_retry.h's asyncRetryBudgetExhausted, the
+    // single source of truth for the limit.
     int retryableResponses = 0;
 
     // Zombie-stream rotations used (LOW_SPEED abort recovery): caps the
@@ -1050,6 +1072,16 @@ private:
   /// notice) stays its own developer message and BREAKS the operator run.
   ///
   /// Returns the number of groups appended. Worker-thread only.
+  /// THE ERROR-CLOSE STEER DRAIN: called at a turn-ending ERROR close
+  /// right before the honest envelope. When a steer is pending, the error
+  /// becomes the assistant echo in the context, the pending steers become
+  /// the next user messages (persisted + UI-echoed by drainSteers), and
+  /// the request re-arms ONCE (BuildingBody) — the turn stays open and the
+  /// model answers the steer. @return true when the turn was kept open
+  /// (the caller returns immediately; the BuildingBody kick re-drives).
+  /// Worker-thread only (the dispatch loop's close paths).
+  bool keepOpenForSteers(InflightRequest& req, const std::string& errorText);
+
   int drainSteers(InflightRequest& req, rapidjson::Document& msgs,
                   std::vector<long long>* ids, long long* anchor);
 

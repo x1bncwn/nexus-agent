@@ -209,6 +209,12 @@ public:
   /// Whether the provider at `index` is currently held by a worker.
   bool isProviderHeld(std::size_t index) const;
 
+  /// Diagnostics: the shared lease's live occupancy (how many providers are
+  /// held right now) and the pool's size. Worker-thread diagnostics and the
+  /// tests' flake probes.
+  std::size_t leaseHeldCount() const;
+  std::size_t leasePoolSize() const;
+
   /// The process-wide lease this rotator draws from (the pool's shared
   /// reservation). A caller that holds a provider releases it through THIS
   /// lease — never through a rotator whose pool may have been reloaded.

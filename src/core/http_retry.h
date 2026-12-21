@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
 #include <string>
 
@@ -61,22 +62,44 @@ std::chrono::milliseconds backoffFor429(std::size_t attemptIndex);
 // engine's transient-transport backoff passes (single source of truth).
 std::chrono::milliseconds backoffFor5xx(std::size_t attemptIndex);
 
-// THE ASYNC ENGINE'S RETRY BUDGET (2026-11-20). The async engine does not
-// run driveHttpRetry (that driver owns the sync path): once its provider
-// pool is exhausted it parks the request on backoffFor429 and retries
-// forever. The live 2026-11-19 run proved the cost — one child request
-// retried the same reqId for 93 minutes (19 retryable responses) and the
-// parent's turn waited on it. A retry budget is a WALL CLOCK (the failure
-// was time, not attempts) plus an attempt backstop (a fast origin cannot
-// spin the pool). Exhaustion is an honest error envelope, never silence.
-inline constexpr std::chrono::seconds kAsyncRetryBudget{300};
+// THE ASYNC ENGINE'S RETRY BUDGET (2026-11-20; ATTEMPTS-ONLY since the
+// operator's 2026-12-21 ruling: "its supposed to be a stepped backoff
+// retry, not a hard limit" — "we arent trying to interrupt live agents
+// work"). The async engine does not run driveHttpRetry (that driver owns
+// the sync path): on 429/5xx it rotates through the pool and parks on the
+// stepped backoff curve, and without a bound it retried forever — the live
+// 2026-11-19 run kept one child request retrying for 93 minutes (19
+// retryable responses) while the parent's turn waited on it.
+//
+// The ORIGINAL budget was a 300 s WALL CLOCK plus an attempt backstop. The
+// wall clock counted each attempt's WIRE TIME, and that was the wrong
+// instrument: a gateway that answers 504 after ~5 minutes on the wire
+// burned the whole budget in TWO attempts and abandoned a live
+// stepped-backoff retry (the operator's 2026-12-21 incident: "2 attempts
+// over 336s; the request was abandoned" — the backoff had climbed exactly
+// one 2 s step). The budget is therefore the ATTEMPT BACKSTOP only: the
+// 93-minute incident was 19 retryable responses — caught at 16 — and wire
+// time never kills a retry again. The backoff curve's own caps (60 s for
+// the 429 shape, 30 s for the 5xx shape) bound the sleeps.
 inline constexpr int kAsyncRetryAttempts = 16;
 
-/// TRUE when the request's 429/5xx retries must stop: the wall clock has
-/// spent the budget or the attempt backstop is reached.
-inline bool asyncRetryBudgetExhausted(
-    int attempts, std::chrono::steady_clock::duration elapsed) {
-  return attempts >= kAsyncRetryAttempts || elapsed >= kAsyncRetryBudget;
+/// THE TEST SEAM (the NEXUS_TEST_SHELL_TIMEOUT_S pattern): an engine test
+/// that must reach the retry-budget error close quickly sets a smaller
+/// attempt cap. Read PER CHECK (no latching — a test binary sets the env
+/// before driving the engine and needs no call-ordering care).
+inline int asyncRetryAttempts() {
+  if (const char* env = std::getenv("NEXUS_TEST_RETRY_ATTEMPTS")) {
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end != nullptr && *end == '\0' && v > 0) return static_cast<int>(v);
+  }
+  return kAsyncRetryAttempts;
+}
+
+/// TRUE when the request's 429/5xx retries must stop: the attempt backstop
+/// is reached. There is NO wall clock — the attempts are the only verdict.
+inline bool asyncRetryBudgetExhausted(int attempts) {
+  return attempts >= asyncRetryAttempts();
 }
 
 // Drives the retry policy for an HTTP request against an API that may rate

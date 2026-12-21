@@ -19,6 +19,9 @@
 //  8. assistantMessageSchema() carries `required` at every object level
 //     (the strict-mode pin).
 #include "core/assistant_reply.h"
+#include "core/history_message.h"
+#include "core/session_fold.h"
+#include "core/session_projection.h"
 
 #include <cstdio>
 #include <string>
@@ -223,6 +226,157 @@ void test_schema_required_at_every_level() {
   CHECK(item["properties"]["function"].HasMember("required"));
 }
 
+// ---------- THE CALL-ID CONTRACT (the 2026-12-15 audit, P1 #1) ----------
+// A tool call with a MISSING / NULL / EMPTY id used to parse with an empty
+// ToolCall::id. The live writer then shipped tool_call_id:"" while the
+// replay projection's pairing guard rejected the empty id and downgraded
+// the result to a user turn — the live and replay histories DIVERGED, and
+// the unaddressed tool result could draw an HTTP 400. The parse gate now
+// SYNTHESIZES a stable id (call_<entry index>) so every downstream writer
+// agrees. The projection's orphan guard stays the ONLY downgrade path.
+
+void test_missing_id_synthesized() {
+  rapidjson::Document msg = parse(
+      R"({"role":"assistant","content":"go","tool_calls":[)"
+      R"({"type":"function","function":{"name":"shell","arguments":"{}"}}]})");
+  nexus::AssistantReply out;
+  std::string err;
+  CHECK(nexus::parseNativeMessage(msg, out, err));
+  CHECK_EQ(out.toolCalls.size(), 1u);
+  if (!out.toolCalls.empty())
+    CHECK_EQ(out.toolCalls[0].id, std::string("call_0"));
+}
+
+void test_null_and_empty_id_synthesized() {
+  nexus::AssistantReply out;
+  std::string err;
+  rapidjson::Document nul = parse(
+      R"({"content":"","tool_calls":[{"id":null,"type":"function",)"
+      R"("function":{"name":"shell","arguments":"{}"}}]})");
+  CHECK(nexus::parseNativeMessage(nul, out, err));
+  CHECK_EQ(out.toolCalls.size(), 1u);
+  if (!out.toolCalls.empty())
+    CHECK_EQ(out.toolCalls[0].id, std::string("call_0"));
+
+  out = nexus::AssistantReply();
+  rapidjson::Document empty = parse(
+      R"({"content":"","tool_calls":[{"id":"","type":"function",)"
+      R"("function":{"name":"shell","arguments":"{}"}}]})");
+  CHECK(nexus::parseNativeMessage(empty, out, err));
+  CHECK_EQ(out.toolCalls.size(), 1u);
+  if (!out.toolCalls.empty())
+    CHECK_EQ(out.toolCalls[0].id, std::string("call_0"));
+}
+
+void test_synthesis_uses_entry_index() {
+  // A present id keeps ITS value; a missing one takes the entry's index —
+  // stable across re-parses (the replay re-parses the logged entry).
+  rapidjson::Document msg = parse(
+      R"({"content":"","tool_calls":[)"
+      R"({"id":"own_1","type":"function","function":{"name":"a","arguments":"{}"}},)"
+      R"({"type":"function","function":{"name":"b","arguments":"{}"}},)"
+      R"({"id":"own_3","type":"function","function":{"name":"c","arguments":"{}"}},)"
+      R"({"type":"function","function":{"name":"d","arguments":"{}"}}]})");
+  nexus::AssistantReply out;
+  std::string err;
+  CHECK(nexus::parseNativeMessage(msg, out, err));
+  CHECK_EQ(out.toolCalls.size(), 4u);
+  if (out.toolCalls.size() == 4u) {
+    CHECK_EQ(out.toolCalls[0].id, std::string("own_1"));
+    CHECK_EQ(out.toolCalls[1].id, std::string("call_1"));
+    CHECK_EQ(out.toolCalls[2].id, std::string("own_3"));
+    CHECK_EQ(out.toolCalls[3].id, std::string("call_3"));
+  }
+}
+
+void test_schema_carrier_synthesizes_identically() {
+  // The carriers converge: the schema carrier's text parses through the
+  // SAME entry gate, so a missing id synthesizes the SAME value.
+  const std::string text =
+      R"({"content":"go","tool_calls":[)"
+      R"({"type":"function","function":{"name":"shell","arguments":"{}"}}]})";
+  nexus::AssistantReply nativeOut, schemaOut;
+  std::string err;
+  rapidjson::Document msg = parse(text);
+  CHECK(nexus::parseNativeMessage(msg, nativeOut, err));
+  CHECK(nexus::parseSchemaMessage(text, schemaOut, err));
+  CHECK_EQ(nativeOut.toolCalls.size(), 1u);
+  CHECK_EQ(schemaOut.toolCalls.size(), 1u);
+  if (!nativeOut.toolCalls.empty() && !schemaOut.toolCalls.empty()) {
+    CHECK_EQ(nativeOut.toolCalls[0].id, std::string("call_0"));
+    CHECK_EQ(schemaOut.toolCalls[0].id, nativeOut.toolCalls[0].id);
+  }
+}
+
+void test_live_and_replay_agree_on_synthesized_id() {
+  // THE PARITY PIN (end to end, pure logic): the live round's history
+  // writer and the replay projection must ship the SAME addressed result
+  // for a logged call whose id was missing.
+  //
+  // The LOG writer's tool-call block (llama_client.cpp's assistant/message
+  // event) with NO id — the shape the 2026-12-15 audit proved diverged.
+  const char* kLoggedCall =
+      R"({"type":"function","function":{"name":"shell","arguments":"{}"}})";
+  std::string entryText = std::string(kLoggedCall);
+
+  // LIVE: parse the entry (the engine's gate) -> the history writer. The
+  // gate's input is the whole assistant MESSAGE wrapping the entry.
+  rapidjson::Document msg = parse(
+      std::string(R"({"role":"assistant","content":"","tool_calls":[)") +
+                  entryText + R"(]})");
+  nexus::AssistantReply live;
+  std::string err;
+  CHECK(nexus::parseNativeMessage(msg, live, err));
+  CHECK_EQ(live.toolCalls.size(), 1u);
+  if (live.toolCalls.size() != 1u) return;
+
+  rapidjson::Document liveMsgs;
+  liveMsgs.SetArray();
+  auto& la = liveMsgs.GetAllocator();
+  nexus::appendAssistantHistoryMessage(liveMsgs, la, live);
+  nexus::appendToolResultMessage(liveMsgs, la, live.toolCalls[0].id, "out");
+
+  // REPLAY: the same entry rides the logged block -> the projection
+  // (toolCallsOf) -> the projected writer.
+  std::string payload = std::string(
+      R"({"role":"assistant","message":{"content":[{"toolCall":)") +
+      entryText + R"(}]}})";
+  nexus::FoldResult fold;
+  fold.nodes.push_back({1, "assistant/message", payload});
+  fold.nodes.push_back(
+      {2, "tool/result",
+       R"({"message":{"role":"tool","toolCallId":"call_0","content":"out"}})"});
+  auto proj = nexus::projectSurface(fold);
+  CHECK_EQ(proj.size(), 2u);
+
+  rapidjson::Document replayMsgs;
+  replayMsgs.SetArray();
+  auto& ra = replayMsgs.GetAllocator();
+  for (const auto& m : proj)
+    nexus::appendProjectedHistoryMessage(replayMsgs, ra, m);
+
+  CHECK_EQ(liveMsgs.Size(), replayMsgs.Size());
+  if (liveMsgs.Size() == replayMsgs.Size() && liveMsgs.Size() == 2) {
+    // The assistant turns are byte-identical (the ONE writer).
+    CHECK(nexus::serializeJson(liveMsgs[0]) == nexus::serializeJson(replayMsgs[0]));
+    // The result is ADDRESSED on both paths — role "tool" (never the
+    // user-turn downgrade) with the SAME tool_call_id. Member access is
+    // guarded (IsObject/HasMember) — a failed assertion must never crash.
+    const auto isTool = [](const rapidjson::Value& v) {
+      return v.IsObject() && v.HasMember("role") && v["role"].IsString() &&
+             std::string(v["role"].GetString()) == "tool";
+    };
+    CHECK(isTool(liveMsgs[1]));
+    CHECK(isTool(replayMsgs[1]));
+    if (isTool(liveMsgs[1]) && isTool(replayMsgs[1]) &&
+        liveMsgs[1].HasMember("tool_call_id") &&
+        replayMsgs[1].HasMember("tool_call_id")) {
+      CHECK(std::string(replayMsgs[1]["tool_call_id"].GetString()) ==
+            std::string(liveMsgs[1]["tool_call_id"].GetString()));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -239,6 +393,11 @@ int main() {
   test_write_assistant_message();
   test_write_empty_reply();
   test_schema_required_at_every_level();
+  test_missing_id_synthesized();
+  test_null_and_empty_id_synthesized();
+  test_synthesis_uses_entry_index();
+  test_schema_carrier_synthesizes_identically();
+  test_live_and_replay_agree_on_synthesized_id();
   if (g_failures) {
     std::fprintf(stderr, "assistant_reply: %d failure(s)\n", g_failures);
     return 1;

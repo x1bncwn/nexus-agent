@@ -101,6 +101,32 @@ static void test_wraps_around_when_pool_exhausted() {
   CHECK_EQ(r.currentRetryAfter().count(), 3);
 }
 
+// THE ROUND-RESET CONTRACT (2026-12-21): a cooldown SLEPT a full retry
+// round — the engine's backoff re-arm (stepAwaitingRetryBackoff) resets
+// the rotator so the NEXT round can rotate again instead of parking on
+// cooldown forever. The operator's live incident: the overnight DNS outage
+// burned the rotations through the transport path; the morning 504s could
+// not rotate — the first one landed "cooldown" on a pool whose other
+// providers were fine (stale tried-since-reset). Pin the exact shape the
+// engine relies on: exhaustion → reset() → rotation works again, and the
+// cursor resumes PAST the last-failed provider (no immediate re-hit).
+static void test_reset_reopens_the_round_after_exhaustion() {
+  nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
+  // Walk the whole pool: two rotations, then exhaustion (the third call
+  // wraps the cursor back to the pool's head and returns false).
+  CHECK(r.onRateLimited(std::nullopt) == true);   // a → b
+  CHECK(r.onRateLimited(std::nullopt) == true);   // b → c
+  CHECK(r.onRateLimited(std::nullopt) == false);  // pool exhausted
+  CHECK_EQ(currentKeyStr(r), std::string("a"));   // the wrap: c → a
+  // THE ENGINE'S RE-ARM (stepAwaitingRetryBackoff): reset reopens the
+  // round — the re-arm reads the cursor (a: the wrapped position, NOT
+  // stuck at the last-failed c) and the new round rotates normally.
+  r.reset();
+  CHECK_EQ(currentKeyStr(r), std::string("a"));
+  CHECK(r.onRateLimited(std::nullopt) == true);   // rotates again: a → b
+  CHECK_EQ(currentKeyStr(r), std::string("b"));
+}
+
 static void test_reset_clears_bookkeeping() {
   nexus::ApiKeyRotator r(mkProviders({"a", "b", "c"}));
   r.onRateLimited();      // a -> b
@@ -422,6 +448,7 @@ int main() {
   test_rotates_to_next_key_without_sleeping();
   test_wraps_around_when_pool_exhausted();
   test_reset_clears_bookkeeping();
+  test_reset_reopens_the_round_after_exhaustion();
   test_blanks_dropped_from_pool();
   test_set_keys_replaces_and_resets();
   test_advance_for_next_request_round_robins();

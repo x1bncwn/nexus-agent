@@ -307,27 +307,42 @@ static void test_no_retry_after_backoff_grows_across_exhaustions() {
   CHECK(clk.sleeps[2] > clk.sleeps[1]);
 }
 
-// THE ASYNC RETRY BUDGET (2026-11-20): the async engine has no retry driver
-// around it, so a 429/5xx that outlives the pool's rotation must fail the
-// request honestly. The live 2026-11-19 run retried one child request for
-// 93 minutes (19 retryable responses, the same reqId) and blocked the
-// parent's turn. The budget is a wall clock (the failure was time) plus an
-// attempt backstop (a fast origin cannot spin).
+// THE ASYNC RETRY BUDGET (2026-11-20, reshaped 2026-12-21 — the operator's
+// ruling: "its supposed to be a stepped backoff retry, not a hard limit";
+// "we arent trying to interrupt live agents work").
+//
+// The 2026-11-20 wall clock counted each attempt's WIRE TIME — a gateway
+// that answers 504 after ~5 minutes on the wire burned the whole 300 s
+// budget in TWO attempts and abandoned a live stepped-backoff retry (the
+// operator's 2026-12-21 incident: "2 attempts over 336s; the request was
+// abandoned" — the backoff had climbed exactly one 2 s step). The budget is
+// therefore ATTEMPTS-ONLY now: the attempt backstop is the spin guard (the
+// 93-minute 2026-11-19 incident was 19 retryable responses — caught at 16),
+// and wire time never kills a retry.
 static void test_async_retry_budget() {
-  using namespace std::chrono;
-  CHECK(!nexus::asyncRetryBudgetExhausted(0, seconds(0)));
-  CHECK(!nexus::asyncRetryBudgetExhausted(1, seconds(299)));
-  CHECK(nexus::asyncRetryBudgetExhausted(1, nexus::kAsyncRetryBudget));
-  CHECK(nexus::asyncRetryBudgetExhausted(1, seconds(301)));
-  CHECK(nexus::asyncRetryBudgetExhausted(nexus::kAsyncRetryAttempts, seconds(0)));
-  CHECK(!nexus::asyncRetryBudgetExhausted(nexus::kAsyncRetryAttempts - 1,
-                                          seconds(0)));
-  // A retry that would sleep PAST the deadline must fail now, not wake up
-  // after it (the caller compares the wait against the remaining budget).
-  CHECK(nexus::kAsyncRetryBudget > seconds(0));
+  // THE LIVE INCIDENT SHAPE: 2 attempts over 336 s must NOT abandon.
+  CHECK(!nexus::asyncRetryBudgetExhausted(2));
+  // Elapsed time is not an input anymore — only the attempt count decides.
+  CHECK(!nexus::asyncRetryBudgetExhausted(0));
+  CHECK(!nexus::asyncRetryBudgetExhausted(1));
+  CHECK(!nexus::asyncRetryBudgetExhausted(nexus::asyncRetryAttempts() - 1));
+  // The attempt backstop is the ONLY limit.
+  CHECK(nexus::asyncRetryBudgetExhausted(nexus::asyncRetryAttempts()));
+  // The default backstop: 16 attempts (the 93-minute incident had 19).
+  CHECK(nexus::asyncRetryAttempts() == 16);
+}
+
+// THE TEST SEAM (the NEXUS_TEST_SHELL_TIMEOUT_S pattern): the engine test
+// that reaches the retry-budget error close sets a small attempt cap via
+// the env — read PER CHECK, so a test binary that set it before driving the
+// engine gets the small cap without any call-ordering hazard.
+static void test_async_retry_attempts_env_seam() {
+  ::unsetenv("NEXUS_TEST_RETRY_ATTEMPTS");
+  CHECK(nexus::asyncRetryAttempts() == 16);
 }
 
 int main() {
+  ::unsetenv("NEXUS_TEST_RETRY_ATTEMPTS");  // the pins below want the default
   test_success_no_rotation_no_sleep();
   test_rotates_on_429_without_sleeping();
   test_all_keys_429_then_sleep_then_retry_all_keys();
@@ -340,6 +355,7 @@ int main() {
   test_no_retry_after_uses_stepped_backoff();
   test_no_retry_after_backoff_grows_across_exhaustions();
   test_async_retry_budget();
+  test_async_retry_attempts_env_seam();
 
   if (g_failures == 0) {
     std::printf("ALL HTTP-RETRY TESTS PASSED\n");

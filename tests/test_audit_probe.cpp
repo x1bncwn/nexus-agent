@@ -87,7 +87,8 @@ void test_d1_log_writer_empty_arguments() {
 
   nexus::ToolCall parsed;
   std::string err;
-  const bool ok = nexus::parseNativeToolCallEntry(entry, parsed, err);
+  const bool ok = nexus::parseNativeToolCallEntry(entry, /*entryIndex=*/0,
+                                                  parsed, err);
   std::printf("D1: the projection's re-parse of the logged entry: ok=%d err=%s\n",
               ok ? 1 : 0, err.c_str());
   // THE PIN: the round trip SURVIVES ✓ — with arguments:"" the parse

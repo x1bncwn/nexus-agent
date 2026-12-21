@@ -91,6 +91,13 @@ struct RunResult {
   bool timed_out = false;
   long timed_out_ms = 0;
   std::string signalName;           // e.g. "TERM"; empty when none
+  // THE DETACHED-HOLDER FLAG (the 2026-12-15 audit, P1): true when every
+  // direct stage was reaped but a capture pipe never reached EOF — a
+  // process that left the group (setsid/daemonize) is still holding the
+  // pipe. The stages' exits are real, but the run is NOT clean: the
+  // envelope surfaces this (the `detached` field + the in-band marker) so
+  // the model never mistakes an escaped process for a finished run.
+  bool detached = false;
   std::string error;
 };
 
@@ -366,18 +373,55 @@ RunResult runPipeline(const std::vector<Stage>& stages) {
       term_at = std::chrono::steady_clock::now();
       // Staged kill, wave 1: TERM the process GROUP (each child did
       // setpgid(0,0), so pgid == child's own pid) — a trapping child gets
-      // its grace window to unwind.
-      for (pid_t cch : children) if (cch > 0) kill(-cch, SIGTERM);
+      // its grace window to unwind — AND the direct child itself
+      // (job_registry killAll parity, :659): a child that re-grouped
+      // itself (setpgid to another pgid, same session) is outside the
+      // group we signal but still ours to stop. The group wave covers the
+      // trapping child's grandchildren; the direct wave covers the
+      // re-grouped child.
+      for (pid_t cch : children) {
+        if (cch > 0) {
+          kill(-cch, SIGTERM);
+          kill(cch, SIGTERM);
+        }
+      }
     }
     if (timed_out && !killed_hard &&
         std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - term_at).count() >=
             kShellTermGraceSeconds) {
       killed_hard = true;
-      // Wave 2: grace expired; KILL the group.
-      for (pid_t cch : children) if (cch > 0) kill(-cch, SIGKILL);
+      // Wave 2: grace expired; KILL the group AND the direct child (same
+      // two-target rule as wave 1).
+      for (pid_t cch : children) {
+        if (cch > 0) {
+          kill(-cch, SIGKILL);
+          kill(cch, SIGKILL);
+        }
+      }
     }
     // fd-driven: poll() above owns the wait; no progress-fallback sleep.
+  }
+  // THE DETACHED-HOLDER DETECTION (the 2026-12-15 audit, P1): the loop
+  // exited because every DIRECT stage was reaped — so every stage's copy
+  // of the capture write-ends is closed. Drain each pipe ONE final pass:
+  //   - EOF (read returns 0)  → all writers are gone → clean pipeline end;
+  //   - EAGAIN (nothing buffered, fd still open) → a NON-stage writer
+  //     holds the write end — a process that left the group
+  //     (setsid/daemonize) inherited the fd and escaped every kill wave.
+  // EAGAIN here is not a timing race: once all stages are reaped, "a write
+  // end is open" has exactly one meaning. Flag the run — the stages' exits
+  // are real, but the envelope must report the escapee (`detached` field +
+  // in-band marker), never present it as a clean run. (A plain `fd >= 0`
+  // check here would misfire on EVERY run — the read end is always
+  // technically open until we close it; EOF-vs-EAGAIN is the signal.)
+  {
+    const bool outEof = cap[0] < 0 || drainFd(cap[0], outCap);
+    const bool errEof = errcap[0] < 0 || drainFd(errcap[0], errCap);
+    // NO !timed_out guard: a timed-out run whose kill waves missed a
+    // session-leaver is EQUALLY an escapee — the envelope then reports
+    // timed_out:true AND detached:true (both honest first-cause fields).
+    if (!outEof || !errEof) r.detached = true;
   }
   for (int pfd : pidfds) if (pfd >= 0) close(pfd);
   if (cap[0] >= 0) drainFd(cap[0], outCap);
@@ -506,6 +550,7 @@ public:
     std::string aggOut, aggErr;
     std::vector<std::string> outSpills, errSpills;
     bool timedOut = false;
+    bool seqDetached = false;
     long timedOutMs = 0;
     std::string signalName;  // first non-empty stage signal wins
     int finalCode = 0;
@@ -549,6 +594,10 @@ public:
         }
         timedOut = timedOut || res.timed_out;
         if (res.timed_out) timedOutMs = res.timed_out_ms;
+        // THE DETACHED-HOLDER FLAG rides the sequence envelope too — any
+        // stage that spawned an escapee marks the whole run (&& stops at
+        // the first failure, so later stages may not have run at all).
+        seqDetached = seqDetached || res.detached;
         if (signalName.empty()) signalName = res.signalName;
         // Per-stage truncation notices stay in-band (streamText parity)
         // — the sequence aggregation carries each stage's spill notice.
@@ -569,6 +618,7 @@ public:
         out.AddMember("stderr", makeString(aggErr, alloc), alloc);
         out.AddMember("timed_out", makeBool(timedOut), alloc);
         out.AddMember("timed_out_ms", makeInt64(timedOutMs), alloc);
+        out.AddMember("detached", makeBool(seqDetached), alloc);
         out.AddMember("signal", makeString(signalName, alloc), alloc);
         if (!outSpills.empty()) {
           std::string joined;
@@ -609,6 +659,11 @@ public:
     out.AddMember("timed_out", makeBool(res.timed_out), alloc);
     out.AddMember("timed_out_ms", makeInt64(res.timed_out_ms), alloc);
     out.AddMember("signal", makeString(res.signalName, alloc), alloc);
+    // THE DETACHED-HOLDER FIELD (the 2026-12-15 audit, P1): true when a
+    // process left the group and still holds the output pipe — the stages'
+    // exits are real but the run is not clean. Always present (a `false`
+    // is a POSITIVE all-stages-accounted-for, not a missing field).
+    out.AddMember("detached", makeBool(res.detached), alloc);
     out.AddMember("stdout_truncated", makeBool(res.outTruncated), alloc);
     out.AddMember("stderr_truncated", makeBool(res.errTruncated), alloc);
     if (!res.outSpill.empty())
@@ -640,7 +695,8 @@ public:
                    alloc),
         alloc);
     // render.ts marker parity (no sandbox/stopped here): timeout marker
-    // first, signal marker, then the exit marker LAST.
+    // first, the detached-process marker, signal marker, then the exit
+    // marker LAST.
     {
       rapidjson::Value markers(rapidjson::kArrayType);
       if (res.timed_out)
@@ -649,6 +705,13 @@ public:
                            std::to_string(res.timed_out_ms) + "ms]",
                        alloc),
             alloc);
+      if (res.detached) {
+        markers.PushBack(
+            makeString("[a detached process left the group and still holds "
+                       "the output pipe — it may still be running]",
+                       alloc),
+            alloc);
+      }
       if (!res.signalName.empty()) {
         markers.PushBack(
             makeString("[killed by signal: " + res.signalName + "]", alloc),

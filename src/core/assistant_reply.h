@@ -63,8 +63,21 @@ struct AssistantReply {
 /// string or an inline object. Names/ids carrying JSON-structural or
 /// control bytes are rejected via the shared nameOrIdIsCorrupted gate (the
 /// poisoned-echo loop of 2026-10-16). Thread-safe: no shared state.
+///
+/// THE CALL-ID CONTRACT (the 2026-12-15 audit, P1): a MISSING, NULL or
+/// EMPTY `id` is SYNTHESIZED as "call_<entryIndex>" — never shipped empty.
+/// The id is the address every downstream writer uses: the live round's
+/// role:"tool" result (llama_client), the logged toolCall block, the
+/// replay projection's pairing guard (which rejects an empty id and would
+/// downgrade the result to a user turn — a live/replay history DIVERGENCE
+/// and a potential provider HTTP 400). `entryIndex` is the call's position
+/// in the round's tool_calls array (the log writer emits one block per
+/// call in order, so the projection's block counter aligns with it). A
+/// non-string `id` stays an ERROR — synthesis repairs the shape, not the
+/// type. A present non-empty id is kept verbatim.
 inline bool parseNativeToolCallEntry(const rapidjson::Value& entry,
-                                     ToolCall& out, std::string& err) {
+                                     std::size_t entryIndex, ToolCall& out,
+                                     std::string& err) {
   if (!entry.IsObject()) {
     err = "tool call entry is not an object";
     return false;
@@ -99,6 +112,15 @@ inline bool parseNativeToolCallEntry(const rapidjson::Value& entry,
             "(corrupted emission — re-emit the whole tool_calls entry)";
       return false;
     }
+  }
+  if (id.empty()) {
+    // THE SYNTHESIS ✓ (the call-id contract above): the address must exist
+    // at parse time — the live result, the log block and the replay
+    // projection all derive from THIS field ✓. "call_<index>" mirrors the
+    // providers' own convention (call_1, call_pane_ls — the [A-Za-z0-9_.:-]
+    // shape nameOrIdIsCorrupted was built around ✓) and is stable across
+    // re-parses (the index is the entry's position in the array ✓).
+    id = "call_" + std::to_string(entryIndex);
   }
 
   out.args.SetObject();
@@ -176,7 +198,7 @@ inline bool parseNativeMessage(const rapidjson::Value& message,
     for (const auto& entry : message["tool_calls"].GetArray()) {
       ToolCall call;
       std::string entryErr;
-      if (!parseNativeToolCallEntry(entry, call, entryErr)) {
+      if (!parseNativeToolCallEntry(entry, index, call, entryErr)) {
         err = "tool_calls[" + std::to_string(index) + "]: " + entryErr;
         out.content.clear();
         out.toolCalls.clear();

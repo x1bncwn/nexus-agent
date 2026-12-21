@@ -39,6 +39,14 @@ std::string contentOf(const rapidjson::Value& payload) {
 /// (the native entries the round wrote). A block that fails the structural
 /// gate is skipped — the projection is best-effort, and the pairing guard
 /// below then refuses to address a result to it (the safe direction).
+///
+/// THE BLOCK INDEX IS THE ENTRY INDEX (the call-id contract,
+/// assistant_reply.h): the live round's log writer emits one toolCall
+/// block per call, in call order, so block i IS entry i — a call whose id
+/// the provider omitted synthesizes "call_<i>" on BOTH paths (the live
+/// parse and this replay parse) and the pairing guard addresses the
+/// result identically (the live/replay parity pin,
+/// tests/test_assistant_reply.cpp).
 void toolCallsOf(const rapidjson::Value& payload,
                  std::vector<ToolCall>& out) {
   const rapidjson::Value& msg =
@@ -47,12 +55,14 @@ void toolCallsOf(const rapidjson::Value& payload,
   if (!msg.IsObject() || !msg.HasMember("content")) return;
   const rapidjson::Value& c = msg["content"];
   if (!c.IsArray()) return;
+  std::size_t blockIndex = 0;
   for (const auto& block : c.GetArray()) {
     if (!block.IsObject() || !block.HasMember("toolCall")) continue;
     ToolCall call;
     std::string err;
-    if (parseNativeToolCallEntry(block["toolCall"], call, err))
+    if (parseNativeToolCallEntry(block["toolCall"], blockIndex, call, err))
       out.push_back(std::move(call));
+    ++blockIndex;
   }
 }
 

@@ -255,6 +255,10 @@ int main(int argc, char** argv) {
           "the wait loop must not sleep to the deadline after the child exits");
   }
 
+  // ---------- THE DETACHED-PROCESS CONTRACT (the 2026-12-15 audit P1) ----
+  // (Pinned below via shEnvelope + envelope FIELDS — the field-based pin
+  // is the keeper; an early prose-matching draft was removed.)
+
   // shell: pipeline = unix `|` — stage output feeds the next stage.
   {
     rapidjson::Document a(rapidjson::kObjectType);
@@ -539,6 +543,45 @@ int main(int argc, char** argv) {
     CHECK(nexus::getBool(out, "timed_out") == true);
     CHECK(nexus::getString(out, "signal") == "KILL" &&
           "grace expired -> SIGKILL escalation");
+  }
+  {
+    // THE DETACHED-PROCESS CONTRACT (the 2026-12-15 audit, P1 #2). The
+    // repro is the DIRECT setsid exec (NOT sh -c: a shell forks and WAITS
+    // for the command, so the grandchild is a synchronous descendant and
+    // the pipes close legitimately). bin=setsid: the plugin's child is a
+    // group leader (setpgid(0,0)), so setsid MUST fork — the intermediate
+    // exits instantly and the grandchild `sleep 3` holds the capture-pipe
+    // write ends from a NEW SESSION, beyond both kill waves (they signal
+    // only the group + the direct child). The old behavior: all direct
+    // stages reaped → the loop breaks → the envelope reports exit 0 /
+    // timed_out:false / no trace while the escapee lives.
+    //
+    // THE PINS (fields, not prose):
+    //   - the tool returns PROMPTLY (no wait on the holder's pipes);
+    //   - timed_out stays FALSE (the stages really did exit);
+    //   - a `detached` field is present and true (the honest report).
+    setenv("NEXUS_TEST_SHELL_TIMEOUT_S", "5", 1);
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "bin", "setsid");
+    setArray(a, "args", {"sleep", "3"});
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string raw = tm.executeTool("shell", a);
+    const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    unsetenv("NEXUS_TEST_SHELL_TIMEOUT_S");
+    rapidjson::Document out;
+    CHECK(nexus::parseJson(raw, out));
+    CHECK(dt < 2000 && "a detached pipe-holder must not stall the tool");
+    CHECK(nexus::getBool(out, "timed_out") == false);
+    CHECK(out.HasMember("detached") && nexus::getBool(out, "detached") &&
+          "a process left the group — the envelope must say so");
+    CHECK(nexus::getInt(out, "exit_code") == 0);
+    // The escapee lingers up to 3 s — reap it so the test leaves no
+    // orphan (comm-exact match; the anchored/child-cmdline self-match
+    // trap does not apply to -x).
+    rapidjson::Document reaped;
+    CHECK(shEnvelope("pkill -x sleep || true", reaped));
   }
 
   {
