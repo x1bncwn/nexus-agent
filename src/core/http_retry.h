@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace nexus {
@@ -31,6 +32,11 @@ struct HttpAttemptResult {
   HttpAttemptOutcome outcome;
   long httpCode = 0;
   std::string retryAfterHeader; // raw header value (may be empty)
+  // The X-RateLimit-Reset header value (epoch ms; empty when the server
+  // did not send it — the OpenRouter finding, 2026-12-22). Captured by the
+  // engine's header callback; the sync retry driver does not consume it yet
+  // (driveHttpRetry waits on Retry-After only).
+  std::string rateLimitResetMs;
   std::string body;
 };
 
@@ -100,6 +106,60 @@ inline int asyncRetryAttempts() {
 /// is reached. There is NO wall clock — the attempts are the only verdict.
 inline bool asyncRetryBudgetExhausted(int attempts) {
   return attempts >= asyncRetryAttempts();
+}
+
+// ---------------------------------------------------------------------------
+// THE RATE-LIMIT RESET (the operator's OpenRouter finding, 2026-12-22).
+// ---------------------------------------------------------------------------
+// A live 429 probe (bounded, loopback-free — the operator's own account)
+// proved OpenRouter does NOT send Retry-After on free-model/daily limits
+// (their docs: only per-IP burst limits and "every provider returned a hint"
+// carry it) — it sends X-RateLimit-Reset (epoch MILLISECONDS) instead. The
+// engine ignored it and hammered a 9-hour daily window with the 2s..60s
+// curve. The docs' decision order, which this implements: Retry-After first
+// (parseRetryAfter, capped), THEN X-RateLimit-Reset (below), THEN the
+// stepped backoff curve.
+
+/// The response headers a 429/5xx retry cares about. The curl header
+/// callback fills BOTH (case-insensitive match); a header the server did
+/// not send stays empty.
+struct RetryHeaderCapture {
+  std::string retryAfter;        ///< the Retry-After header value
+  std::string rateLimitResetMs;  ///< the X-RateLimit-Reset value (epoch ms)
+};
+
+/// The cap on a server-directed wait (Retry-After AND X-RateLimit-Reset):
+/// 120 s — the same ceiling parseRetryAfter enforces, so a pathological
+/// header value cannot park a request for hours. A DAILY quota (the reset
+/// hours out) is capped to this, retries against it, and the attempts
+/// backstop ends the loop with the honest envelope — the log carries the
+/// true reset time.
+inline constexpr long long kRetryWaitCapMs{120'000};
+
+/// Parse X-RateLimit-Reset (epoch MILLISECONDS — OpenRouter's shape:
+/// "1797984000000"). Empty/garbage/negative → nullopt (the caller falls
+/// to the backoff curve).
+inline std::optional<long long> parseRateLimitResetMs(const std::string& v) {
+  if (v.empty()) return std::nullopt;
+  char* end = nullptr;
+  const long long ms = std::strtoll(v.c_str(), &end, 10);
+  if (end == nullptr || *end != '\0' || ms < 0) return std::nullopt;
+  return ms;
+}
+
+/// The wait until an X-RateLimit-Reset, in milliseconds: reset - now,
+/// clamped to [0, capMs] (a reset in the past → 0: retry now; a reset far
+/// out is capped — the attempts backstop + the honest error bound a daily
+/// quota, not an hours-long park). Garbage → nullopt.
+/// @param nowEpochMs the current wall-clock epoch-ms (system_clock::now()).
+inline std::optional<std::chrono::milliseconds> resetWaitMs(
+    const std::string& resetMsValue, long long nowEpochMs, long long capMs) {
+  const auto reset = parseRateLimitResetMs(resetMsValue);
+  if (!reset) return std::nullopt;
+  const long long diff = *reset - nowEpochMs;
+  if (diff <= 0) return std::chrono::milliseconds(0);
+  if (capMs > 0 && diff > capMs) return std::chrono::milliseconds(capMs);
+  return std::chrono::milliseconds(diff);
 }
 
 // Drives the retry policy for an HTTP request against an API that may rate

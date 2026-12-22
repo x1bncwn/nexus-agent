@@ -673,25 +673,41 @@ std::string boundedResultPreview(const std::string& result,
 }  // namespace
 
 namespace {
-// curl header callback: captures the value of a "Retry-After:" header into
-// the `std::string` pointed to by `userptr`.
+// curl header callback: captures the 429/5xx-relevant response headers into
+// the `nexus::RetryHeaderCapture` pointed to by `userptr` — "Retry-After:"
+// AND "X-RateLimit-Reset:" (the operator's OpenRouter finding, 2026-12-22:
+// OpenRouter sends the RESET header, NOT Retry-After, on free-model/daily
+// limits; the engine now honors both in the docs' order). Both matches are
+// case-insensitive; every other header passes through unchanged.
 size_t retryAfterHeaderCallback(char* buffer, size_t size, size_t nitems, void* userptr) {
   const size_t len = size * nitems;
-  auto* out = static_cast<std::string*>(userptr);
+  auto* out = static_cast<nexus::RetryHeaderCapture*>(userptr);
   if (!out || len == 0) return len;
 
-  // Match "Retry-After:" prefix case-insensitively.
-  static const char kPrefix[] = "retry-after:";
-  const size_t kPrefixLen = sizeof(kPrefix) - 1;
-  if (len < kPrefixLen) return len;
-  for (size_t i = 0; i < kPrefixLen; ++i) {
-    if (std::tolower(static_cast<unsigned char>(buffer[i])) !=
-        kPrefix[i]) {
-      return len; // some other header — pass through unchanged.
+  static const char kRetryAfter[] = "retry-after:";
+  static const char kRateLimitReset[] = "x-ratelimit-reset:";
+  std::string* target = nullptr;
+  size_t prefixLen = 0;
+  if (len >= sizeof(kRetryAfter) - 1) {
+    const size_t n = sizeof(kRetryAfter) - 1;
+    bool m = true;
+    for (size_t i = 0; i < n; ++i) {
+      if (std::tolower(static_cast<unsigned char>(buffer[i])) != kRetryAfter[i]) { m = false; break; }
     }
+    if (m) { target = &out->retryAfter; prefixLen = n; }
   }
+  if (!target && len >= sizeof(kRateLimitReset) - 1) {
+    const size_t n = sizeof(kRateLimitReset) - 1;
+    bool m = true;
+    for (size_t i = 0; i < n; ++i) {
+      if (std::tolower(static_cast<unsigned char>(buffer[i])) != kRateLimitReset[i]) { m = false; break; }
+    }
+    if (m) { target = &out->rateLimitResetMs; prefixLen = n; }
+  }
+  if (!target) return len;  // some other header — pass through unchanged.
+
   // Value = everything after the colon up to (and excluding) the newline.
-  const char* start = buffer + kPrefixLen;
+  const char* start = buffer + prefixLen;
   const char* end = buffer + len;
   // Strip leading whitespace.
   while (start < end && (*start == ' ' || *start == '\t')) ++start;
@@ -700,7 +716,7 @@ size_t retryAfterHeaderCallback(char* buffer, size_t size, size_t nitems, void* 
                          end[-1] == ' ' || end[-1] == '\t')) {
     --end;
   }
-  out->assign(start, static_cast<std::size_t>(end - start));
+  target->assign(start, static_cast<std::size_t>(end - start));
   return len;
 }
 }  // namespace
@@ -887,13 +903,15 @@ std::string LlamaClient::buildAndStartAttempt(InflightRequest& req,
   req.requestBody = std::move(body);
   curl_easy_setopt(req.easy, CURLOPT_POSTFIELDS, req.requestBody.c_str());
 
-  // Capture Retry-After for THIS attempt only.
-  req.retryAfterThisAttempt.clear();
+  // Capture the 429/5xx headers for THIS attempt only (Retry-After AND
+  // X-RateLimit-Reset — the OpenRouter finding, 2026-12-22).
+  req.retryHeaders.retryAfter.clear();
+  req.retryHeaders.rateLimitResetMs.clear();
   // The response accumulator is per-ATTEMPT: the streaming branch never
   // writes it, so a stale success body from an earlier attempt surfaced in
   // the 429 diagnostics. Clearing here covers BOTH branches.
   req.responseBody.clear();
-  curl_easy_setopt(req.easy, CURLOPT_HEADERDATA, &req.retryAfterThisAttempt);
+  curl_easy_setopt(req.easy, CURLOPT_HEADERDATA, &req.retryHeaders);
 
   // Per-attempt response accumulator. We reset + bind fresh on every attempt
   // so a re-armament (tool iteration, 429 retry, nudge) doesn't concatenate a
@@ -1005,7 +1023,8 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
     HttpAttemptResult result;
     result.httpCode = httpCode;
     result.body = std::move(reqCarrier.responseBody);
-    result.retryAfterHeader = reqCarrier.retryAfterThisAttempt;
+    result.retryAfterHeader = reqCarrier.retryHeaders.retryAfter;
+    result.rateLimitResetMs = reqCarrier.retryHeaders.rateLimitResetMs;
     // A streaming attempt never fills responseBody (the SSE callback owns the
     // bytes), so fall back to the raw wire head for the diagnostic.
     if (result.body.empty() && httpCode != 200 && !sse.rawHead.empty())
@@ -1056,7 +1075,8 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
         curlRes = curlRes2;
         httpCode = httpCode2;
         result.httpCode = httpCode;
-        result.retryAfterHeader = reqCarrier.retryAfterThisAttempt;
+        result.retryAfterHeader = reqCarrier.retryHeaders.retryAfter;
+    result.rateLimitResetMs = reqCarrier.retryHeaders.rateLimitResetMs;
         result.body = std::move(reqCarrier.responseBody);
       }
     }
@@ -3346,18 +3366,32 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
     // Retryable failure — let ApiKeyRotator decide: rotate to next
     // provider immediately if the pool isn't exhausted, or signal
     // cooldown if it is. The hint is THIS attempt's Retry-After.
-    auto retryAfterHint = ApiKeyRotator::parseRetryAfter(req.retryAfterThisAttempt);
+    auto retryAfterHint =
+        ApiKeyRotator::parseRetryAfter(req.retryHeaders.retryAfter);
     bool tryNext = req.perRequestRotator->onRateLimited(retryAfterHint);
+    // THE RATE-LIMIT RESET (the operator's OpenRouter finding, 2026-12-22):
+    // OpenRouter sends X-RateLimit-Reset (epoch ms) — NOT Retry-After — on
+    // free-model/daily limits. The raw seconds-until-reset ride in the log
+    // (compact; the wait decision happens at the cooldown site below).
+    std::string resetStr;
+    if (const auto resetMs =
+            nexus::parseRateLimitResetMs(req.retryHeaders.rateLimitResetMs)) {
+      const long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+      resetStr = " reset_in=" + std::to_string((*resetMs - nowMs) / 1000) + "s";
+    }
     // Structured log for retryable HTTP failures: which provider returned
-    // 429/5xx, what the Retry-After header said (if any), and whether the
-    // rotator is advancing to the next provider vs parking on cooldown.
+    // 429/5xx, what the Retry-After header said (if any), the rate-limit
+    // reset when the server sent one, and whether the rotator is advancing
+    // to the next provider vs parking on cooldown.
     std::string retryAfterStr = std::to_string(
         retryAfterHint.value_or(std::chrono::seconds(0)).count());
     Logger::log("[async-http] retryable " +
                     httpDiagnosticSuffix(req.reqId, req.sessionIdSnap, code,
                                          req.lastCurlRes, req.easy,
                                          req.responseBody) +
-                    " retry_after=" + retryAfterStr + "s" +
+                    " retry_after=" + retryAfterStr + "s" + resetStr +
                     " disposition=" + (tryNext ? "rotate" : "cooldown"));
 
     // THE RETRY BUDGET (attempts-only, 2026-12-21): bound the retries
@@ -3376,10 +3410,27 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
                                            req.lastCurlRes, req.easy,
                                            req.responseBody),
                   Logger::WARN, "llama_client");
-      const std::string budgetError =
+      std::string budgetError =
           "Error: the provider kept answering 429/5xx past the retry budget "
           "(" + std::to_string(req.retryableResponses) +
           " attempts); the request was abandoned — try again in a moment";
+      // THE RESET IS THE ANSWER when the server sent one (the operator's
+      // OpenRouter daily-quota incident: "resets in 8h52m" beats
+      // "try again in a moment" — the quota is DAILY).
+      if (const auto resetMs =
+              nexus::parseRateLimitResetMs(req.retryHeaders.rateLimitResetMs)) {
+        const long long nowMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+        const long long diffSecs = (*resetMs - nowMs) / 1000;
+        if (diffSecs > 0) {
+          const long long h = diffSecs / 3600;
+          const long long m = (diffSecs % 3600) / 60;
+          budgetError += "; the rate-limit window resets in " +
+                         (h > 0 ? std::to_string(h) + "h " : std::string()) +
+                         std::to_string(m) + "m";
+        }
+      }
       // THE ERROR-CLOSE STEER DRAIN: never end the turn with an unconsumed
       // steer — the operator's Ctrl+S queued while this request was in
       // flight must be answered, not stranded until the next prompt.
@@ -3405,15 +3456,26 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
       }
       return true;  // caller adds to multi
     }
-    // Pool exhausted — sleep Retry-After (if origin sent one) or stepped
-    // fallback, then retry. The dispatch loop's retry-backoff sweep calls
+    // Pool exhausted — sleep Retry-After (if origin sent one), THEN the
+    // X-RateLimit-Reset (OpenRouter's free-model/daily limits send the RESET
+    // and NOT Retry-After — the operator's finding, 2026-12-22), THEN the
+    // stepped fallback. The dispatch loop's retry-backoff sweep calls
     // stepInflight again when retryReadyAt elapses (it stays at
-    // AwaitingRetryBackoff until then). When the origin did NOT send
-    // Retry-After, use backoffFor429(req.rateLimitedAttempts++).
+    // AwaitingRetryBackoff until then). The reset wait does NOT advance the
+    // backoff index — it is a server-directed wait, not a curve step; the
+    // attempts backstop still bounds the loop.
     std::chrono::milliseconds waitMs;
+    const long long nowEpochMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto resetWait = nexus::resetWaitMs(
+        req.retryHeaders.rateLimitResetMs, nowEpochMs,
+        kRetryWaitCapMs);
     if (retryAfterHint) {
       auto waitSecs = req.perRequestRotator->currentRetryAfter(*retryAfterHint);
       waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(waitSecs);
+    } else if (resetWait) {
+      waitMs = *resetWait;
     } else {
       waitMs = backoffFor429(req.rateLimitedAttempts++);
     }

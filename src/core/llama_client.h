@@ -19,6 +19,7 @@
 #include "core/json_util.h"
 #include "tools/tool_manager.h"
 #include "api_key_rotator.h"
+#include "http_retry.h"  // RetryHeaderCapture (the 429/5xx header pair)
 #include "provider.h"
 #include "messagequeue.hpp"  // concurrency::Tid, MessageQueue<PromptRequest>
 
@@ -725,7 +726,10 @@ private:
 
     // Per-attempt HTTP response accumulators. Reset on each re-arm.
     std::string responseBody;
-    std::string retryAfterThisAttempt;
+    // The 429/5xx-relevant response headers of THIS attempt (the curl
+    // header callback fills both — Retry-After AND X-RateLimit-Reset; the
+    // OpenRouter finding, 2026-12-22).
+    nexus::RetryHeaderCapture retryHeaders;
     long lastHttpCode = 0;
     CURLcode lastCurlRes = CURLE_OK;
 

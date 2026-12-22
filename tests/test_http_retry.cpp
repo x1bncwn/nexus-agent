@@ -341,6 +341,35 @@ static void test_async_retry_attempts_env_seam() {
   CHECK(nexus::asyncRetryAttempts() == 16);
 }
 
+// THE X-RATELIMIT-RESET HONORING (the operator's OpenRouter finding,
+// 2026-12-22): a bounded live probe proved OpenRouter's free-model/daily
+// 429s carry X-RateLimit-Reset (epoch ms) and NO Retry-After. The engine
+// now honors the reset in the docs' order (Retry-After first, then the
+// reset, then the curve).
+static void test_rate_limit_reset_wait() {
+  // THE PARSE: epoch-ms, or nullopt.
+  CHECK(nexus::parseRateLimitResetMs("1797984000000") == 1797984000000LL);
+  CHECK(!nexus::parseRateLimitResetMs(""));
+  CHECK(!nexus::parseRateLimitResetMs("nope"));
+  CHECK(!nexus::parseRateLimitResetMs("-5"));
+  // The wait: reset 30s out → 30000ms.
+  const long long now = 1797983970000LL;
+  CHECK(nexus::resetWaitMs("1797984000000", now,
+                           nexus::kRetryWaitCapMs) ==
+        std::chrono::milliseconds(30000));
+  // A reset FAR out is capped (a daily quota must not park for hours).
+  CHECK(nexus::resetWaitMs("1797984900000", now,
+                           nexus::kRetryWaitCapMs) ==
+        std::chrono::milliseconds(nexus::kRetryWaitCapMs));
+  // A reset in the PAST → 0 (retry now).
+  CHECK(nexus::resetWaitMs("1797983900000", now,
+                           nexus::kRetryWaitCapMs) ==
+        std::chrono::milliseconds(0));
+  // Garbage → nullopt (the caller falls to the backoff curve).
+  CHECK(!nexus::resetWaitMs("nope", now, nexus::kRetryWaitCapMs));
+  CHECK(!nexus::resetWaitMs("", now, nexus::kRetryWaitCapMs));
+}
+
 int main() {
   ::unsetenv("NEXUS_TEST_RETRY_ATTEMPTS");  // the pins below want the default
   test_success_no_rotation_no_sleep();
@@ -356,6 +385,7 @@ int main() {
   test_no_retry_after_backoff_grows_across_exhaustions();
   test_async_retry_budget();
   test_async_retry_attempts_env_seam();
+  test_rate_limit_reset_wait();
 
   if (g_failures == 0) {
     std::printf("ALL HTTP-RETRY TESTS PASSED\n");
