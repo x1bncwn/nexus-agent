@@ -863,7 +863,7 @@ add_executable(test_tool_abi_atomic EXCLUDE_FROM_ALL test_tool_abi_atomic.cpp
 # binary).
 add_dependencies(test_tool_abi_atomic tool_job_list tool_job_kill
   tool_job_output tool_shell tool_skill tool_remember tool_subagent
-  tool_subagent_status)
+  tool_subagent_status tool_ask_user tool_self_prompt)
 target_include_directories(test_tool_abi_atomic PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_tool_abi_atomic PRIVATE
   NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}"

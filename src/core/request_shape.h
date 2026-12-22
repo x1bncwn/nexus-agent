@@ -4,13 +4,17 @@
 /** @file request_shape.h
  *  @brief The request's shape in one line (the operator's observability).
  *
- *  WHAT IT REPORTS: the message count ✓, the roles ✓, and the SEED's
- *  identity when the request carries one ✓ (the format id ✓, the fact
- *  count ✓, whether the parent's checkpoint rode along ✓, the digest's
- *  head ✓). The seed's identity comes from the PROJECTION's structured
- *  fields ✓ — lifted from the seed event's payload ✓ — never matched out
- *  of a message's text ✓ (the operator's ruling: structured data, not
- *  flaky string matching ✓).
+ *  WHAT IT REPORTS: the message count ✓ and the SEED's identity when the
+ *  request carries one ✓ (the format id ✓, the fact count ✓, whether the
+ *  parent's checkpoint rode along ✓, the digest's head ✓). The seed's
+ *  identity comes from the PROJECTION's structured fields ✓ — lifted from
+ *  the seed event's payload ✓ — never matched out of a message's text ✓
+ *  (the operator's ruling: structured data, not flaky string matching ✓).
+ *
+ *  NO ROLE DUMP (the operator's 2026-12-21 ruling: "what in the hell is
+ *  this logging" — a 559-message turn dumped 559 role names into the log;
+ *  "compact useful info is fine"): the per-message roles array is the one
+ *  thing the line must NOT carry.
  *
  *  The rule is header-only and pure: the line is unit-tested without a
  *  client, a provider or a network (tests/test_request_shape.cpp).
@@ -38,16 +42,9 @@ inline constexpr std::size_t kRequestShapeDigestChars = 12;
 inline std::string requestShapeSummary(
     const rapidjson::Value& shipped,
     const std::vector<nexus::ProjectedMessage>& projected) {
-  std::string roles;
-  if (shipped.IsArray()) {
-    for (const auto& m : shipped.GetArray()) {
-      if (!m.IsObject() || !m.HasMember("role")) continue;
-      if (!roles.empty()) roles += ",";
-      roles += getString(m, "role");
-    }
-  }
-  std::string out = "msgs=" + std::to_string(shipped.IsArray() ? shipped.Size() : 0) +
-                    " roles=[" + roles + "] seed=";
+  std::string out = "msgs=" +
+                    std::to_string(shipped.IsArray() ? shipped.Size() : 0) +
+                    " seed=";
   // THE SEED (structured ✓ — the projection's fields ✓).
   const nexus::ProjectedMessage* seed = nullptr;
   for (const auto& m : projected) {

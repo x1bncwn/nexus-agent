@@ -254,7 +254,10 @@ int main() {
 
     const std::string line = nexus::requestShapeSummary(shipped, projected);
     CHECK(line.find("msgs=2") != std::string::npos);
-    CHECK(line.find("roles=[system,user]") != std::string::npos);
+    // NO ROLE DUMP (the operator's 2026-12-21 ruling — a 559-message turn
+    // dumped 559 role names into the log): the roles array is the one
+    // thing the line must NOT carry.
+    CHECK(line.find("roles=") == std::string::npos);
     CHECK(line.find("seed=nexus-seed-v1 facts=3 checkpoint=yes "
                     "digest=deadbeefcafe") != std::string::npos);
   }
@@ -278,7 +281,7 @@ int main() {
         nexus::requestShapeSummary(shipped, std::vector<nexus::ProjectedMessage>());
     CHECK(line.find("seed=absent") != std::string::npos);
     CHECK(line.find("msgs=2") != std::string::npos);
-    CHECK(line.find("roles=[system,user]") != std::string::npos);
+    CHECK(line.find("roles=") == std::string::npos);
   }
 
   // The digest is BOUNDED (the line stays readable ✓ — the full digest

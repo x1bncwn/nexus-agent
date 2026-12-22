@@ -9,21 +9,30 @@
 // execution only (tool_abi.h contract).
 #include "tool_abi.h"
 
+#include <atomic>
 #include <string>
 
 #include "core/json_util.h"
 
 namespace {
 
-NexusToolSelfPromptFn g_selfPromptFn = nullptr;
-void* g_selfPromptUserData = nullptr;
+// The self-prompt handler is published on the UI thread (tool_set_self_prompt_handler /
+// ToolManager::pushStateToPlugins) and consumed on the worker thread (tool_execute).
+// Publish/consume ATOMICALLY as a (fn, userData) pair so a consumer never observes a
+// mismatched pair straddling two publishes — the C1 use-after-free / torn-read race
+// (the other eight plugin collaborators already use PluginOwner<T>; function pointers
+// need an atomic pair instead).
+struct SelfPromptHandlerSlot {
+  NexusToolSelfPromptFn fn = nullptr;
+  void* userData = nullptr;
+};
+std::atomic<SelfPromptHandlerSlot> g_selfPromptSlot{SelfPromptHandlerSlot{}};
 
 }  // namespace
 
 extern "C" void tool_set_self_prompt_handler(NexusToolSelfPromptFn fn,
                                              void* userData) {
-  g_selfPromptFn = fn;
-  g_selfPromptUserData = userData;
+  g_selfPromptSlot.store(SelfPromptHandlerSlot{fn, userData});
 }
 
 extern "C" std::string tool_execute(const rapidjson::Value& args) {
@@ -34,9 +43,12 @@ extern "C" std::string tool_execute(const rapidjson::Value& args) {
   if (prompt.empty() ||
       prompt.find_first_not_of(" \t\r\n") == std::string::npos)
     return "Error: self_prompt prompt must be non-empty";
-  if (!g_selfPromptFn)
+  // Atomic snapshot: the copy holds fn + userData from a SINGLE publish,
+  // so the call can never observe a torn or mismatched pair.
+  const SelfPromptHandlerSlot h = g_selfPromptSlot.load();
+  if (!h.fn)
     return "Error: no self-prompt channel wired (host not running?)";
-  if (g_selfPromptFn(prompt.c_str(), g_selfPromptUserData) != 0)
+  if (h.fn(prompt.c_str(), h.userData) != 0)
     return "Error: self-prompt rejected — the consecutive self-prompt chain "
            "cap was reached; an operator prompt must intervene. Finish this "
            "turn with your best answer instead.";

@@ -36,6 +36,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -58,11 +59,8 @@ int failures = 0;
   } while (0)
 
 /// A payload whose DESTRUCTOR flips a flag — the POISONING DELETER.
-/// A premature free is then an OBSERVABLE event ✓ (not a heap corruption
-/// that may or may not crash ✓).
 struct Poisoned {
-  int value = 0;
-  bool* freed = nullptr;
+  int value = 0;  bool* freed = nullptr;
   ~Poisoned() {
     if (freed) *freed = true;
   }
@@ -163,6 +161,10 @@ struct PoisonContextDeleter {
 };
 
 }  // namespace
+
+// Forward declaration: the C1 pin (ask_user / self_prompt atomic slots) is
+// defined after main() so the real-race fixtures keep reading top-to-bottom.
+void test_c1_atomic_ask_self_prompt();
 
 int main() {
   // --- 1. LIFETIME: the acquired copy keeps the pointee alive ---
@@ -369,10 +371,247 @@ int main() {
     }
   }
 
+  // --- C1 pin: the ask_user / self_prompt handler slots are atomic -------
+  // The ask and self-prompt handlers are function-pointer pairs published on
+  // the UI thread (tool_set_*_handler / ToolManager::pushStateToPlugins) and
+  // consumed on the worker thread (tool_execute). This fixture verifies each
+  // plugin observes a CONSISTENT (fn, userData) pair from a SINGLE publish —
+  // never a torn mix straddling two publishes (the C1 race). It dlopens the
+  // REAL plugin binaries (the same ones the host loads) and calls their
+  // exported ABI symbols directly.
+  test_c1_atomic_ask_self_prompt();
+
   if (failures > 0) {
     std::printf("tool_abi_atomic: %d failure(s)\n", failures);
     return 1;
   }
   std::printf("tool_abi_atomic: all passed\n");
   return 0;
+}
+
+// --- helpers for the C1 pin (defined here so they can be forward-declared)
+// The ask capture callback: echoes the tag + question so the test can verify
+// the SAME (fn, userData) pair was observed by both calls. Returns 0 on
+// success per the NexusToolAskFn contract.
+static int askCapture(const char* q, char* out, int outCap, void* ud) {
+  const char* tag = static_cast<const char*>(ud);
+  std::snprintf(out, (std::size_t)outCap, "asked:%s:%s", tag, q);
+  return 0;
+}
+
+/// The CONTENTION ask captures — two DISTINCT fns + two DISTINCT userData
+/// tags. A torn slot load pairs fnA with tagB and the executor's exact-match
+/// invariant fails (the result string names BOTH the fn and the tag).
+static int askCaptureA(const char* q, char* out, int outCap, void* ud) {
+  const char* tag = static_cast<const char*>(ud);
+  std::snprintf(out, (std::size_t)outCap, "askA:%s:%s", tag, q);
+  return 0;
+}
+static int askCaptureB(const char* q, char* out, int outCap, void* ud) {
+  const char* tag = static_cast<const char*>(ud);
+  std::snprintf(out, (std::size_t)outCap, "askB:%s:%s", tag, q);
+  return 0;
+}
+
+/// C1 CONTENTION helpers. The self_prompt plugin's result string is a
+/// constant — the observed pair must come from a SIDE CHANNEL: each fn
+/// records (its own id << 8) | the userData byte into this slot, and the
+/// executor asserts the value is one of the two legal published combos.
+/// Only the executor thread writes/reads it through the plugin call, so a
+/// plain atomic store/load pair is sufficient.
+static std::atomic<int> g_c1SpObserved{0};
+
+/// The contention hammer's round count. The publisher thread alternates two
+/// distinct (fn, userData) pairs this many times; the executor loops until
+/// the publisher finishes. Sized so the whole hammer stays well under a
+/// second (the suite's budget is dominated by the subagent tests).
+constexpr int kC1HammerRounds = 200000;
+static int spCapture(const char* p, void* ud) {
+  const char* tag = static_cast<const char*>(ud);
+  (void)p;
+  (void)tag;
+  return 0;
+}
+
+/// The CONTENTION self-prompt captures — two DISTINCT fns + two DISTINCT
+/// userData values. Each records its (fnId, userData) combo into the shared
+/// observation slot; a torn read would land on an ILLEGAL combo (fnA with
+/// udB, or fnB with udA) and the hammer's invariant check fails.
+static int spCaptureA(const char* p, void* ud) {
+  (void)p;
+  const int u = static_cast<int>(reinterpret_cast<std::intptr_t>(ud));
+  g_c1SpObserved.store(0xA00 | u);
+  return 0;
+}
+static int spCaptureB(const char* p, void* ud) {
+  (void)p;
+  const int u = static_cast<int>(reinterpret_cast<std::intptr_t>(ud));
+  g_c1SpObserved.store(0xB00 | u);
+  return 0;
+}
+
+// C1 pin: ask_user and self_prompt handler slots are atomic.
+void test_c1_atomic_ask_self_prompt() {
+  // --- ask_user ---
+  {
+    const std::string libPath =
+        std::string(NEXUS_PLUGIN_LIB_DIR) + "/libtool_ask_user.so";
+    void* h = dlopen(libPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+      std::printf("C1 ask_user: dlopen failed: %s\n", dlerror());
+      ++failures;
+      return;
+    }
+    using SetAsk = void (*)(NexusToolAskFn, void*);
+    using Exec = std::string (*)(const rapidjson::Value&);
+    auto setAsk = reinterpret_cast<SetAsk>(dlsym(h, "tool_set_ask_handler"));
+    auto exec = reinterpret_cast<Exec>(dlsym(h, "tool_execute"));
+    if (!setAsk || !exec) {
+      std::printf("C1 ask_user: missing symbols\n");
+      ++failures;
+      dlclose(h);
+      return;
+    }
+    const char* tag = "ask-tag";
+    setAsk(askCapture, (void*)tag);
+    rapidjson::Document args(rapidjson::kObjectType);
+    auto& alloc = args.GetAllocator();
+    args.AddMember("question", nexus::makeString("what is 2+2", alloc), alloc);
+    const std::string r1 = exec(args);
+    const std::string r2 = exec(args);
+    if (r1 != "asked:ask-tag:what is 2+2" || r2 != "asked:ask-tag:what is 2+2") {
+      std::printf("C1 ask_user: inconsistent pair r1=%s r2=%s\n", r1.c_str(),
+                  r2.c_str());
+      ++failures;
+    }
+    setAsk(nullptr, nullptr);
+    const std::string r3 = exec(args);
+    if (r3.find("no user interface registered") == std::string::npos) {
+      std::printf("C1 ask_user: cleared-slot answer=%s\n", r3.c_str());
+      ++failures;
+    }
+
+    // --- C1 CONTENTION (ask_user): the REAL production race, hammered -----
+    // Same shape as the self_prompt hammer below, but the observation is the
+    // RESULT STRING itself: two DISTINCT fns with distinct output formats,
+    // each published with its OWN userData tag. A torn load pairs fnA with
+    // tagB and the exact-string comparison fails — no side channel needed.
+    {
+      // Re-seed with a live pair so a null observation is impossible once
+      // the hammer begins.
+      setAsk(askCaptureA, (void*)"tagA");
+      std::atomic<bool> stopPub{false};
+      std::atomic<long> torn{0};
+      std::atomic<long> calls{0};
+      std::thread pub([&] {
+        for (int i = 0; i < kC1HammerRounds; ++i) {
+          setAsk(askCaptureA, (void*)"tagA");
+          setAsk(askCaptureB, (void*)"tagB");
+        }
+        stopPub.store(true);
+      });
+      while (!stopPub.load()) {
+        const std::string r = exec(args);
+        ++calls;
+        // The two LEGAL answers — anything else (fnA with tagB, fnB with
+        // tagA, a null fn) is a TORN observation.
+        if (r != "askA:tagA:what is 2+2" && r != "askB:tagB:what is 2+2")
+          ++torn;
+      }
+      pub.join();
+      CHECK(calls.load() > 0);
+      CHECK(torn.load() == 0);  // every observed pair was a LEGAL pair
+    }
+    dlclose(h);
+  }
+
+  // --- self_prompt ---
+  {
+    const std::string libPath =
+        std::string(NEXUS_PLUGIN_LIB_DIR) + "/libtool_self_prompt.so";
+    void* h = dlopen(libPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+      std::printf("C1 self_prompt: dlopen failed: %s\n", dlerror());
+      ++failures;
+      return;
+    }
+    using SetSp = void (*)(NexusToolSelfPromptFn, void*);
+    using Exec = std::string (*)(const rapidjson::Value&);
+    auto setSp =
+        reinterpret_cast<SetSp>(dlsym(h, "tool_set_self_prompt_handler"));
+    auto exec = reinterpret_cast<Exec>(dlsym(h, "tool_execute"));
+    if (!setSp || !exec) {
+      std::printf("C1 self_prompt: missing symbols\n");
+      ++failures;
+      dlclose(h);
+      return;
+    }
+    const char* tag = "sp-tag";
+    setSp(spCapture, (void*)tag);
+    rapidjson::Document args(rapidjson::kObjectType);
+    auto& alloc = args.GetAllocator();
+    args.AddMember("prompt",
+                   nexus::makeString("do the follow-up review", alloc), alloc);
+    const std::string r1 = exec(args);
+    const std::string r2 = exec(args);
+    const std::string expect =
+        "Self-prompt queued — it runs as your next turn after this one "
+        "completes. Finish your current reply normally; do not re-send the "
+        "same self_prompt this turn.";
+    if (r1 != expect || r2 != expect) {
+      std::printf("C1 self_prompt: inconsistent result r1=%s r2=%s\n",
+                  r1.c_str(), r2.c_str());
+      ++failures;
+    }
+    setSp(nullptr, nullptr);
+    const std::string r3 = exec(args);
+    if (r3.find("no self-prompt channel wired") == std::string::npos) {
+      std::printf("C1 self_prompt: cleared-slot answer=%s\n", r3.c_str());
+      ++failures;
+    }
+
+    // --- C1 CONTENTION: the REAL production race, hammered ---------------
+    // The host re-publishes the (fn, userData) pair on the UI thread
+    // (ToolManager::pushStateToPlugins, no mutex_ — by the 2026-12-08
+    // contract, executeTool holds mutex_ across the plugin run) while the
+    // worker executes tool_execute. A non-atomic slot lets the executor
+    // observe fnA with udB — a TORN PAIR. This hammer alternates two
+    // distinct pairs against a looping executor and asserts every observed
+    // combo is one of the two LEGAL ones.
+    {
+      // PRE-SEED the slot with a live pair BEFORE the threads start: the
+      // publisher alternates live pairs only, so a null observation is
+      // impossible once the hammer begins (without this, the window between
+      // the cleared-slot check above and the publisher's first store could
+      // false-positive as torn).
+      setSp(spCaptureA, reinterpret_cast<void*>(0x11));
+      g_c1SpObserved.store(0);
+      std::atomic<bool> stopPub{false};
+      std::atomic<long> torn{0};
+      std::atomic<long> calls{0};
+      // The two legal pairs: (fnA, udA=0x11), (fnB, udB=0x22).
+      std::thread pub([&] {
+        for (int i = 0; i < kC1HammerRounds; ++i) {
+          setSp(spCaptureA, reinterpret_cast<void*>(0x11));
+          setSp(spCaptureB, reinterpret_cast<void*>(0x22));
+        }
+        stopPub.store(true);
+      });
+      while (!stopPub.load()) {
+        const std::string r = exec(args);
+        ++calls;
+        if (r.find("Self-prompt queued") == std::string::npos) {
+          // The publisher alternates two LIVE pairs, never a null — any
+          // other answer means a torn/cleared slot observation.
+          ++torn;
+        }
+        const int obs = g_c1SpObserved.load();
+        if (obs != (0xA00 | 0x11) && obs != (0xB00 | 0x22)) ++torn;
+      }
+      pub.join();
+      CHECK(calls.load() > 0);
+      CHECK(torn.load() == 0);  // every observed combo was a LEGAL pair
+    }
+    dlclose(h);
+  }
 }

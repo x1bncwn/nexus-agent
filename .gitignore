@@ -33,3 +33,6 @@ session-*.json
 
 # ctest scratch (Temporary/LastTest.log etc.) — build artifacts, never commit
 tests/Testing/
+
+# saved config backups — carry the live API keys, never commit
+config.json.backup
