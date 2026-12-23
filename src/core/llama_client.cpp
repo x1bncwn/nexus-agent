@@ -4179,7 +4179,14 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
     std::string label, tool_result;
     std::tie(label, tool_result) = runOneCall(*e);
     const long long seq = appendToolResult(e->id, e->name, tool_result);
-    callResults.push_back({e->id, tool_result, seq});
+    // THE MODEL-VISIBLE RESULT (the think-tool finding, 2026-12-23): the
+    // log/UI carry the tool's REAL result above ("noted." for think ✓ —
+    // user-facing feedback); the model's context carries the model-visible
+    // one — EMPTY for think, because the model INTERPRETED the ack as user
+    // input and answered it instead of continuing its reasoning. Every
+    // other tool rides as-is.
+    callResults.push_back(
+        {e->id, nexus::modelVisibleToolResult(e->name, tool_result), seq});
   }
 
   // Pass 2b: the subagent wave.

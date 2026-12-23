@@ -397,6 +397,23 @@ inline std::string truncateToolResult(const std::string& result,
   return cut + truncationMarker(cut.size(), result.size());
 }
 
+/// THE MODEL-VISIBLE RESULT (the operator's think-tool finding, 2026-12-23):
+/// the result a tool call's entry carries in the MODEL's context. Most tools
+/// ride as-is; the `think` tool is the exception. The think tool exists for
+/// the MODEL to internalize its own reasoning — its acknowledgement
+/// ("noted.") is USER-FACING feedback (the UI tool row), and the model
+/// INTERPRETED that human-sounding ack as USER INPUT (it answered the ack
+/// instead of continuing its reasoning). The model's context therefore gets
+/// an EMPTY result for `think` — nothing to interpret — while the LOG and
+/// the UI keep "noted." (the decoupling is at the call site: the log/UI
+/// carry the tool's real result via appendToolResult, the model's context
+/// carries this one via appendToolResultMessage).
+inline std::string modelVisibleToolResult(const std::string& toolName,
+                                          const std::string& result) {
+  if (toolName == "think") return std::string();  // UI-only acknowledgement
+  return result;
+}
+
 }  // namespace nexus
 
 #endif  // NEXUS_TOOL_OUTPUT_H

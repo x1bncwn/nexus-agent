@@ -170,6 +170,33 @@ int main() {
     }
   }
 
+  // THE THINK TOOL'S MODEL-VISIBLE RESULT IN THE REPLAY (the operator's
+  // finding, 2026-12-23): a resumed session reconstructs the model's context
+  // from the log via projectSurface — the think ack ("noted.") must NOT ride
+  // the model's copy there either (the model INTERPRETED it as user input
+  // and answered the ack). The projection carries the tool NAME, so the same
+  // decoupling applies: think → empty; every other tool rides (bounded). The
+  // UI is unaffected — it paints from the log EVENTS (which keep "noted.").
+  {
+    nexus::FoldResult t;
+    t.nodes.push_back({0, "assistant/message",
+                       "{\"role\":\"assistant\",\"message\":{\"content\":["
+                       "{\"type\":\"text\",\"text\":\"thinking\"},"
+                       "{\"toolCall\":{\"id\":\"c1\",\"type\":\"function\","
+                       "\"function\":{\"name\":\"think\","
+                       "\"arguments\":\"{\\\"thought\\\":\\\"hmm\\\"}\"}}}]}}"});
+    t.nodes.push_back({1, "tool/result",
+                       "{\"message\":{\"role\":\"tool\",\"toolCallId\":\"c1\","
+                       "\"name\":\"think\",\"content\":\"noted.\"}}"});
+    auto m = nexus::projectSurface(t);
+    CHECK(m.size() == 2);
+    if (m.size() == 2) {
+      CHECK(m[1].role == "tool");
+      CHECK(m[1].name == "think");
+      CHECK(m[1].content == "");  // the ack does NOT ride the model's copy
+    }
+  }
+
   // THE SEED'S STRUCTURED DESCRIPTOR (2026-11-19 — the single child path):
   // the seed event's payload carries the handoff's identity as STRUCTURED
   // data ✓ — the format id ✓, the fact count ✓, whether the parent's

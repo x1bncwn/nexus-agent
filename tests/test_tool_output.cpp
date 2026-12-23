@@ -456,6 +456,23 @@ int main() {
     CHECK(nexus::tool_output_detail::isValidUtf8(out));
   }
 
+  // 21. THE THINK TOOL'S MODEL-VISIBLE RESULT (the operator's finding,
+  //     2026-12-23): the ack is USER-FACING feedback (the UI tool row) —
+  //     the model INTERPRETED "noted." as user input and answered the ack
+  //     instead of continuing its reasoning. The model's context therefore
+  //     gets an EMPTY result for `think` (nothing to interpret); every
+  //     other tool's result rides as-is. The LOG and the UI keep "noted."
+  //     (the decoupling is at the call site: the log/UI carry the tool's
+  //     real result, the model's context carries this one).
+  {
+    CHECK(nexus::modelVisibleToolResult("think", "noted.") == "");
+    CHECK(nexus::modelVisibleToolResult("think", "") == "");
+    CHECK(nexus::modelVisibleToolResult("shell", "output") == "output");
+    CHECK(nexus::modelVisibleToolResult("read_file", "content") == "content");
+    CHECK(nexus::modelVisibleToolResult("subagent", "the answer") ==
+          "the answer");
+  }
+
   if (failures == 0) std::printf("PASS: test_tool_output\n");
   return failures == 0 ? 0 : 1;
 }

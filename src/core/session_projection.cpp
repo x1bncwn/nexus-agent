@@ -127,8 +127,16 @@ std::vector<ProjectedMessage> projectSurface(const FoldResult& fold) {
       // the full output ✓ (the record is complete ✓). The head AND the
       // tail survive ✓ (the file's start ✓ and the shell's errors + its
       // spill marker ✓).
-      m.content = nexus::truncateToolResult(contentOf(payload));
       m.name = getString(msg, "name");
+      // THE MODEL-VISIBLE RESULT (the think-tool finding, 2026-12-23): the
+      // replay reconstructs the model's context from the log — the think ack
+      // ("noted.") must NOT ride it (the model INTERPRETED it as user input
+      // and answered the ack). The tool name is right here, so the same
+      // decoupling as the live round applies: think → empty; everything else
+      // rides (bounded). The UI is unaffected — it paints from the log EVENTS
+      // (which keep "noted.").
+      m.content = nexus::modelVisibleToolResult(
+          m.name, nexus::truncateToolResult(contentOf(payload)));
     } else if (node.type == "system/message") {
       m.role = "system";
       m.content = contentOf(payload);
