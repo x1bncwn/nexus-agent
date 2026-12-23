@@ -36,3 +36,7 @@ tests/Testing/
 
 # saved config backups — carry the live API keys, never commit
 config.json.backup
+# the config writer's transient temp files (the atomic-swap .bak/.new pair)
+# — a leftover .bak carries the live API keys verbatim
+config.json.bak
+config.json.new

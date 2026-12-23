@@ -843,6 +843,17 @@ add_executable(test_provider_pool EXCLUDE_FROM_ALL test_provider_pool.cpp)
 target_include_directories(test_provider_pool PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME provider_pool COMMAND test_provider_pool)
 
+# The CONFIG WRITER (the config-interface pass, Task 1): every UI-driven
+# config.json write goes through ONE module — parse → patch the owned keys →
+# atomic rename, transient .bak restored on failure. The pins walk the DOM
+# (never string-match): key preservation against a file carrying live-shaped
+# keys, the atomic-swap failure path, the remove-patch semantics.
+add_executable(test_config_writer EXCLUDE_FROM_ALL test_config_writer.cpp
+  ../src/core/config_writer.cpp)
+target_include_directories(test_config_writer PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_config_writer PRIVATE rapidjson)
+add_test(NAME config_writer COMMAND test_config_writer)
+
 # The RATE-LIMITER's request-cost estimate is GONE (2026-11-19 — the single
 # child path): the pre-flight estimate belonged to the legacy sync engine
 # ✓ (its only caller ✓) — the async engine records the ACTUAL usage ✓
@@ -878,6 +889,7 @@ target_link_options(test_tool_abi_atomic PRIVATE "-rdynamic")
 add_test(NAME tool_abi_atomic COMMAND test_tool_abi_atomic)
 
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
+  test_config_writer
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
   test_request_shape
   test_compaction_store
