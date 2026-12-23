@@ -10,6 +10,7 @@
 
 #include "core/json_util.h"
 #include "core/logger.hpp"
+#include "core/provider_pool.h"  // isGeneralPoolRole (the role_models application)
 
 #ifdef HAVE_VALIJSON
 #include <valijson/schema.hpp>
@@ -81,6 +82,18 @@ void applyProviderBlock(const rapidjson::Value& p, nexus::Provider& prov,
   prov.apiKey =
       nexus::getString(p, "api_key", nexus::getString(p, "key", prov.apiKey));
   prov.model = nexus::getString(p, "model", modelDefault);
+  // THE PER-ROLE MODEL DEFAULT (`inference.role_models`, the
+  // config-interface pass Task 2): a RESERVED provider that declares NO
+  // explicit `model` takes its role's default — the role's model outranks
+  // the general `inference.model` for a reserved provider (the distill
+  // pool's small fast model is declarable here, no hand-editing every
+  // block). An explicit `providers[].model` already won above (the line
+  // before); a GENERAL-pool provider is NEVER touched by role_models (its
+  // model is the chat surface's business — the clobber class, in reverse).
+  if (!p.HasMember("model") && !nexus::isGeneralPoolRole(prov.role)) {
+    const auto roleIt = tld.roleModels.find(prov.role);
+    if (roleIt != tld.roleModels.end()) prov.model = roleIt->second;
+  }
   // The USER-AGENT: inherits the rotation-wide `user_agent` knob; a
   // per-provider key overrides it (empty = the built-in default).
   prov.userAgent = nexus::getString(p, "user_agent", tld.userAgent);
@@ -169,6 +182,18 @@ void applyProviderBlock(const rapidjson::Value& p, nexus::Provider& prov,
     prov.sendSeed = nexus::getBool(p, "send_seed");
   if (p.IsObject() && p.HasMember("send_response_format"))
     prov.sendResponseFormat = nexus::getBool(p, "send_response_format");
+  // THE L3 HONESTY WARN (the audit's finding, config-interface pass Task
+  // 2): a provider block that resolves to NO api_url (no block url AND no
+  // top-level default) used to vanish SILENTLY from the rotation (the
+  // rotator drops empty-url providers). Now it is loud: the load succeeds
+  // (the warn is the honesty fix, not a new failure) but the operator sees
+  // exactly which provider will not ride.
+  if (prov.apiUrl.empty()) {
+    Logger::log("config: provider '" + prov.name +
+                    "' has no api_url (no block url and no top-level "
+                    "default) — it will be DROPPED from the rotation",
+                Logger::WARN, "config");
+  }
 }
 
 // Apply the `inference` object onto cfg. Called for base file and overlay;
@@ -180,6 +205,20 @@ void applyInference(const rapidjson::Value& inf, nexus::LlamaConfig& cfg) {
                                 nexus::getString(inf, "url", cfg.apiUrl));
   cfg.apiKey = nexus::getString(inf, "api_key", cfg.apiKey);
   cfg.model = nexus::getString(inf, "model", cfg.model);
+  // THE PER-ROLE MODEL DEFAULTS (`inference.role_models`, the
+  // config-interface pass Task 2): an object mapping a role tag to the
+  // model its RESERVED providers run. Applied at applyProviderBlock (a
+  // reserved provider with no explicit model takes its role's model; an
+  // explicit providers[].model still wins; the general pool is untouched).
+  if (inf.HasMember("role_models") && inf["role_models"].IsObject()) {
+    cfg.roleModels.clear();
+    for (const auto& m : inf["role_models"].GetObject()) {
+      if (!m.value.IsString()) continue;
+      cfg.roleModels[std::string(m.name.GetString(),
+                                 m.name.GetStringLength())] =
+          std::string(m.value.GetString(), m.value.GetStringLength());
+    }
+  }
   // The USER-AGENT knob (rotation-wide default): the chat client must
   // identify itself instead of riding libcurl's anonymous "curl/<version>".
   cfg.userAgent = nexus::getString(inf, "user_agent", cfg.userAgent);
@@ -472,6 +511,35 @@ bool loadConfig(const std::string& path, const std::string& overlayPath, Config&
         val.CopyFrom(it->value, merged.GetAllocator());
         merged.AddMember(keyV, val, merged.GetAllocator());
       }
+    }
+  }
+
+  // THE OVERLAY-SHADOW WARN (the config-interface pass Task 2): the merge
+  // is SHALLOW per top-level member — an overlay carrying an `inference`
+  // block REPLACES the entire subtree. If the overlay's inference block
+  // LACKS a key the baseline carried that the UI owns (model / role_models),
+  // a UI write to that key would silently no-op (the overlay hides it). The
+  // overlay still wins (it is the operator's); the shadow is WARNED, never
+  // silent.
+  if (haveOverlay && overlay.IsObject() && overlay.HasMember("inference") &&
+      overlay["inference"].IsObject() && base.IsObject() &&
+      base.HasMember("inference") && base["inference"].IsObject()) {
+    const rapidjson::Value& ovInf = overlay["inference"];
+    const rapidjson::Value& bsInf = base["inference"];
+    std::string shadowed;
+    for (const char* owned : {"model", "role_models"}) {
+      if (bsInf.HasMember(owned) && !ovInf.HasMember(owned)) {
+        if (!shadowed.empty()) shadowed += ", ";
+        shadowed += owned;
+      }
+    }
+    if (!shadowed.empty()) {
+      Logger::log("config: the overlay shadows the UI-owned inference key(s) " +
+                      shadowed +
+                      " — the overlay wins, but UI writes to those keys will "
+                      "not take effect (the merge replaces the whole inference "
+                      "subtree)",
+                  Logger::WARN, "config");
     }
   }
 

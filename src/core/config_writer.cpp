@@ -26,6 +26,21 @@ bool readAllBytes(const std::string& path, std::string& out) {
   return true;
 }
 
+/// fsync the DIRECTORY containing `path` — the completion of the atomic
+/// rename pattern: the rename's metadata must reach the disk too, or a
+/// power loss right after the rename can revert to the old file. (The file
+/// itself is fsynced by writeAllBytesDurable; this syncs the entry.)
+bool fsyncDirectory(const std::string& path) {
+  const std::string::size_type slash = path.find_last_of('/');
+  const std::string dir =
+      (slash == std::string::npos) ? std::string(".") : path.substr(0, slash);
+  const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+  if (fd < 0) return false;
+  const bool ok = ::fsync(fd) == 0;
+  ::close(fd);
+  return ok;
+}
+
 /// Write `bytes` to `path` (truncate) + fsync — the durable write the
 /// rename-then-delete sequence needs (a crash after the rename must not
 /// leave the new file's contents unsynced).
@@ -168,6 +183,12 @@ bool saveConfigKeys(const std::string& path,
     ::unlink(bak.c_str());
     return false;
   }
+  // The rename's METADATA must be durable too (a power loss right after
+  // the rename can otherwise revert to the old file) — fsync the directory,
+  // BEST-EFFORT: the rename is the commit point and already succeeded, so a
+  // failed sync is a durability caveat, not a write failure (the writer
+  // stays Logger-free; the config is correct on disk either way).
+  (void)fsyncDirectory(path);
 
   // 7. Success: the backup goes away (transient by design — "no clutter").
   ::unlink(bak.c_str());

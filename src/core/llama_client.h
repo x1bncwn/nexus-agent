@@ -38,6 +38,15 @@ struct LlamaConfig {
   std::vector<std::string> apiKeys;   // legacy pool (one URL, multiple keys); superseded by `providers` when non-empty
   std::vector<Provider> providers;    // multi-provider pool; when non-empty, used for 429 rotation across providers
   std::string model;
+  /// THE PER-ROLE MODEL DEFAULTS (`inference.role_models`, the
+  /// config-interface pass Task 2): role tag → the model its RESERVED
+  /// providers run. Applied at load (config.cpp applyProviderBlock): a
+  /// role-reserved provider that declares NO explicit `model` takes its
+  /// role's model here; an explicit `providers[].model` still wins, and a
+  /// GENERAL-pool provider is never touched (its model is the chat
+  /// surface's business). Makes the distill pool's small fast model
+  /// declarable without hand-editing every provider block.
+  std::map<std::string, std::string> roleModels;
   /// Rotation-wide User-Agent for outgoing chat requests. Empty = the
   /// built-in default (Provider::kDefaultUserAgent). Per-provider
   /// `user_agent` overrides it.

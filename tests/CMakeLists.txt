@@ -854,6 +854,19 @@ target_include_directories(test_config_writer PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_config_writer PRIVATE rapidjson)
 add_test(NAME config_writer COMMAND test_config_writer)
 
+# The role_models pins (Task 2): the loader applies a role's default model to
+# a reserved provider with no explicit model; the L3 + overlay-shadow warns
+# are captured through the Logger test seam. config.cpp guards its valijson
+# includes behind HAVE_VALIJSON (the main build has it — the schema check
+# degrades to a skip when the schema file is not found from the test's cwd,
+# which the role_models pins do not depend on).
+add_executable(test_config_role_models EXCLUDE_FROM_ALL test_config_role_models.cpp
+  ../src/config.cpp)
+target_include_directories(test_config_role_models PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_config_role_models PRIVATE HAVE_VALIJSON)
+target_link_libraries(test_config_role_models PRIVATE rapidjson)
+add_test(NAME config_role_models COMMAND test_config_role_models)
+
 # The RATE-LIMITER's request-cost estimate is GONE (2026-11-19 — the single
 # child path): the pre-flight estimate belonged to the legacy sync engine
 # ✓ (its only caller ✓) — the async engine records the ACTUAL usage ✓
@@ -889,7 +902,7 @@ target_link_options(test_tool_abi_atomic PRIVATE "-rdynamic")
 add_test(NAME tool_abi_atomic COMMAND test_tool_abi_atomic)
 
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
-  test_config_writer
+  test_config_writer test_config_role_models
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
   test_request_shape
   test_compaction_store

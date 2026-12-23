@@ -85,6 +85,13 @@
         "catalog_provider": {
           "type": "string"
         },
+        "role_models": {
+          "type": "object",
+          "description": "Per-role model defaults (the config-interface pass): role tag → the model its RESERVED providers run. A role-reserved provider with no explicit model takes its role's model; an explicit providers[].model still wins; the general (chat) pool is never touched by this map.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "temperature": {
           "type": "number",
           "minimum": 0,
@@ -326,9 +333,15 @@
                 ]
               }
             },
+            "patternProperties": {
+              "^comment_": {}
+            },
             "additionalProperties": false
           }
         }
+      },
+      "patternProperties": {
+        "^comment_": {}
       },
       "additionalProperties": false
     },

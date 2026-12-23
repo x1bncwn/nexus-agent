@@ -11,6 +11,7 @@
 
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -28,6 +29,16 @@ public:
     {
         output(std::string(message), level, std::string(module));
     }
+
+    /// THE TEST SEAM (the config-interface pass, Task 2): install a sink to
+    /// CAPTURE every logged line — the loader's WARN pins (the L3
+    /// provider-without-api_url warn, the overlay-shadow warn) are asserted
+    /// through it. Null by default; production never sets it. The sink is
+    /// invoked under the same logMutex as the file write (thread-safe), and
+    /// a null sink is a single branch (no measurable cost).
+    using LogSink = std::function<void(const std::string&, Level,
+                                       const std::string&)>;
+    static void setTestSink(LogSink sink) { sinkRef() = std::move(sink); }
 
     // Lazily opened, append-mode log file. Never closed explicitly — the
     // process-lifetime static keeps it open until exit.
@@ -49,6 +60,13 @@ public:
     }
 
 private:
+    /// The sink storage (function-local static — header-only, no ODR issue).
+    static LogSink& sinkRef()
+    {
+        static LogSink s;
+        return s;
+    }
+
     static void output(const std::string &message, Level level, const std::string &module)
     {
         static std::mutex logMutex;
@@ -61,6 +79,9 @@ private:
                            : level == WARN ? "[WARNING]"
                            : "[ERROR]");
         stream() << ts << " [" << module << "] " << lvl << " " << message << std::endl;
+        // THE TEST SEAM: a captured sink sees every line (under logMutex ✓).
+        LogSink& sink = sinkRef();
+        if (sink) sink(message, level, module);
     }
 };
 

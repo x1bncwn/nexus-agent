@@ -4,6 +4,10 @@
   "inference": {
     "model": "openai/gpt-oss-120b",
     "catalog_provider": "nvidia",
+    "comment_role_models": "Per-role model defaults (the config-interface pass): role tag → the model its RESERVED providers run. A role-reserved provider with no explicit model takes its role's model here; an explicit providers[].model still wins; the general (chat) pool is NEVER touched by this map. Lets the distill pool's small fast model be declared once instead of hand-editing every reserved block.",
+    "role_models": {
+      "distill": "nvidia/nemotron-3.5-lightning-30b-a3b"
+    },
     "temperature": 0.2,
     "top_p": 0.9,
     "max_tokens": 8192,
