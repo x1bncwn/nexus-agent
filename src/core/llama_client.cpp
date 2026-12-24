@@ -551,16 +551,32 @@ void LlamaClient::setModel(const std::string& model) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     config_.model = model;
-    for (auto& p : config_.providers) p.model = model;
-    // A different model counts the same history differently (a different
-    // tokenizer) — the previous model's measurement says nothing about this
-    // one, and its gauge occupancy is not this model's count.
+    // POOL-SCOPED (the operator, 2026-12-24: "if we update model via picker
+    // it should not apply to distill or other roles, they should have their
+    // own config"): the picker sets the CHAT model — only the GENERAL-pool
+    // providers ("" / "assistant") follow it. Role-RESERVED providers (the
+    // distiller etc.) keep their own model / `role_models` default; the
+    // picker never clobbers them. (The old shape clobbered every provider's
+    // model, silently re-pointing the distiller at the chat model.)
+    for (auto& p : config_.providers)
+      if (nexus::isGeneralPoolRole(p.role)) p.model = model;
+    // THE GAUGE PERSISTS across a model switch (the operator, 2026-12-24:
+    // "picking a new model should not reset context occupancy … it should
+    // just be there"). The conversation is the SAME history; zeroing the
+    // gauge both misreports the context (it is still there — the bar would
+    // read 0%) and DISARMS the compaction trigger, which compares the
+    // occupancy against the NEW window (the old count against the new window
+    // is the safe comparison; a zeroed gauge defers compaction and the next
+    // request can blow past a smaller window). The last response's occupancy
+    // stays until the next response re-measures under the new model.
+    //
+    // promptMeasurement_ IS reset: it is the compaction trigger's MEASURED
+    // prompt-token count, which is tokenizer-specific — a measurement taken
+    // under the old model is invalid for the new one, so the trigger falls
+    // back to its estimate until the next response re-measures. (The
+    // trigger's model check also rejects a stale-model measurement; the
+    // reset just keeps the state clean.)
     promptMeasurement_ = PromptMeasurement();
-    usageTotals_.lastInputTokens = 0;
-    usageTotals_.lastOutputTokens = 0;
-    usageTotals_.lastCacheReadTokens = 0;
-    usageTotals_.lastPromptTokens = 0;
-    usageTotals_.lastContextTokens = 0;
     // Snapshot what the resolution needs; the pool floor can CHANGE in the
     // gap (a concurrent setModel for another model), so the re-check in
     // phase 3 re-snapshots instead of trusting this copy.

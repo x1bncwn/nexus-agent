@@ -723,6 +723,31 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME set_model_lock COMMAND test_set_model_lock)
 
+# THE setModel POOL-SCOPE (the operator, 2026-12-24): the picker sets the CHAT
+# model — only the general pool follows it; role-reserved providers keep their
+# own model. Deterministic (a fake catalog resolver, no network).
+add_executable(test_set_model_scope EXCLUDE_FROM_ALL test_set_model_scope.cpp
+  ../src/core/context_manager.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_set_model_scope PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_set_model_scope PRIVATE rapidjson SQLite::SQLite3
+  CURL::libcurl OpenSSL::Crypto)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_set_model_scope PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME set_model_scope COMMAND test_set_model_scope)
+
 # The tool-loop cap (2026-12-12): the graceful final step (opencode parity)
 # — at the cap the tools are disabled for ONE more request and the model
 # answers with a text-only summary, never an error row.
@@ -918,7 +943,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_lane_status test_picker_activation
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window
-  test_steer_coalesce test_steer_rearm test_steer_error_close test_set_model_lock test_paint_target test_tool_loop_cap test_transcript_layout test_job_owner
+  test_steer_coalesce test_steer_rearm test_steer_error_close test_set_model_lock test_set_model_scope test_paint_target test_tool_loop_cap test_transcript_layout test_job_owner
   test_compaction_summary
   test_compaction_banner
   test_memory_sketch test_memory_store test_memory_capture

@@ -344,6 +344,21 @@ public:
   void resetContextGauge();
   std::string getModel() const { std::lock_guard<std::mutex> lock(mutex_); return config_.model; }
 
+  /// The providers' (role, model) pairs as configured, in order. The
+  /// /config UI's per-role model view + the pool-scope pin read this: the
+  /// picker sets the CHAT model (the general pool), role-reserved providers
+  /// keep their own model / `role_models` default (the operator, 2026-12-24:
+  /// "if we update model via picker it should not apply to distill or other
+  /// roles").
+  std::vector<std::pair<std::string, std::string>> providerRoleModel() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::pair<std::string, std::string>> out;
+    out.reserve(config_.providers.size());
+    for (const auto& p : config_.providers)
+      out.emplace_back(p.role, p.model);
+    return out;
+  }
+
   // One-shot synchronous GET <first-provider-apiUrl>/models, returning the
   // catalog of model IDs the active pool exposes. Empty on failure.
   std::vector<std::string> listModels();

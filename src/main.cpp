@@ -17,6 +17,7 @@
 
 #include "agent.h"
 #include "config.h"
+#include "core/provider_pool.h"  // generalProviderPool — the status bar reads the CHAT pool
 #include "mcp/mcp_server.h"
 #include "core/logger.hpp"
 #include "core/cpu_probe.hpp"
@@ -1980,12 +1981,32 @@ int main(int argc, char** argv) {
     };
     std::string modelName = humanize(cfg.llama.model);
 
+    // The status bar reflects the CHAT pool — the GENERAL pool (the providers
+    // the chat rotation rides), NEVER providers[0] by array position (the
+    // operator, 2026-12-24: "we should not be relying on array position,
+    // first provider could be distill"). providers[0] is very often the
+    // role-reserved distiller (thinking disabled), which would hide the chat
+    // model's real thinking state.
+    const std::vector<nexus::Provider> general =
+        nexus::generalProviderPool(cfg.llama.providers);
+
     // Reasoning effort label (free-form passthrough; show only when set).
-    std::string effort = cfg.llama.providers.empty()
-                             ? std::string()
-                             : cfg.llama.providers[0].reasoningEffort;
+    std::string effort =
+        general.empty() ? std::string() : general[0].reasoningEffort;
+
+    // THINKING-ENABLED indicator (the operator, 2026-12-23: "show that
+    // thinking is enabled — it should show something"). The thinking state
+    // lives on the provider (enableThinking default true / disableThinking);
+    // surface it in the status bar so the operator sees reasoning is live.
+    // OpenCode parity: thinking is on/off (no effort level) — the effort
+    // label above shows ONLY when a per-provider reasoning_effort is set
+    // (a capability some models accept, some do not).
+    const bool thinkingOn =
+        !general.empty() && general[0].enableThinking &&
+        !general[0].disableThinking;
 
     std::string title = modelName;
+    if (thinkingOn) title += " · thinking";
     if (!effort.empty()) title += " · " + effort;
     liveTitle = " " + title + " ";
     // Model identity reads in bold foreground — the brightest non-accent
