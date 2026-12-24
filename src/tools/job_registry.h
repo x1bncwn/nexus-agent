@@ -168,6 +168,16 @@ class JobRegistry {
   JobId startShellJob(const std::vector<std::vector<std::string>>& stages,
                       const std::string& label, std::string& error);
 
+  // Start a SEQUENCE (&&) background job: the stages run ONE AT A TIME
+  // (stage N+1 only after stage N exits 0; the run stops at the first
+  // failure), each stage's stdout/stderr feeding the job's rings. Unlike
+  // startShellJob (a concurrent pipeline with inter-stage pipes), a sequence
+  // has no pipes between stages — pump()'s reap drives the stage
+  // transitions. Returns the job id; `error` set on refusal (admission cap,
+  // bad shape). The label is the one-line model-facing command string.
+  JobId startSequenceJob(const std::vector<std::vector<std::string>>& stages,
+                         const std::string& label, std::string& error);
+
   // Live read-fds (stdout/stderr capture pipes of Running/Stopping jobs)
   // for the worker's single blocking wait — the event loop registers them
   // as CURL_WAIT_POLLIN entries so job output wakes it the moment bytes
@@ -261,6 +271,19 @@ class JobRegistry {
 
     bool resultDelivered = false;
     std::string result;           // unused by shell jobs (subagent #6)
+
+    // SEQUENCE (&&) support (the operator's 2026-12-23 "can't run bg
+    // sequence" finding): a sequence job runs its stages ONE AT A TIME —
+    // stage N+1 starts only after stage N exits 0, and the run stops at the
+    // first failure. A pipeline job (startShellJob) forks all stages at once
+    // with inter-stage pipes (| semantics); a sequence job has NO inter-stage
+    // pipes (each stage's stdout/stderr feed the job's rings) and pump()'s
+    // reap drives the stage transitions (startSequenceStage). `isSequence`
+    // gates the pump's transition branch; `seqIndex` is the live stage.
+    bool isSequence = false;
+    std::vector<std::vector<std::string>> seqStages;  // the && stages
+    std::size_t seqIndex = 0;                          // the current stage
+    std::vector<int> seqCodes;                         // per-stage exit codes
   };
 
   void appendChunk(ShellJob& j, const char* data, std::size_t n,
@@ -271,6 +294,12 @@ class JobRegistry {
   // the first byte (complete-stream guarantee), feeds the ring, closes on
   // EOF/hard error. Returns when no more bytes are available right now.
   void drainStream(ShellJob& j, int& fd, bool& open, JobChannel ch);
+  // Fork+execvp the sequence job's CURRENT stage (seqIndex) into fresh
+  // capture pipes (outFd/errFd) + a child + a pidfd. pump() calls this to
+  // advance a sequence (stage N+1 after stage N exits 0); startSequenceJob
+  // calls it for stage 0. Returns false on a fork/pipe failure (the caller
+  // settles the job Failed).
+  bool startSequenceStage(ShellJob& j);
   JobView viewOf(const ShellJob& j) const;
   ShellJob* find(const JobId& id, const std::string& caller,
                  std::string& error);

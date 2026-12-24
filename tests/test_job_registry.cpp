@@ -468,6 +468,79 @@ void test_exit_notification_fd() {
   assert(rd.job.detail == "exit code: 0");
 }
 
+// SEQUENCE (&&) background jobs (the operator's 2026-12-23 "can't run bg
+// sequence"): the stages run ONE AT A TIME — stage N+1 only after stage N
+// exits 0; the run stops at the first failure. Real child processes, driven
+// synchronously by pumpUntilIdle (the actor's pump loop does this in prod).
+void test_sequence_job_runs_stages_in_order() {
+  JobRegistry reg;
+  reg.setOwnerSession("s");
+  std::string err;
+  JobId id = reg.startSequenceJob(
+      {{std::vector<std::string>{"echo", "a"}},
+       std::vector<std::string>{"echo", "b"}},
+      "", err);
+  assert(!id.empty() && "the sequence job starts");
+  pumpUntilIdle(reg);
+  JobRead rd;
+  assert(reg.readJob("s", id, rd, err));
+  assert(rd.job.status == JobStatus::Completed);
+  assert(rd.job.detail == "exit code: 0");
+  std::string out;
+  for (const auto& c : rd.chunks)
+    if (c.channel == JobChannel::Stdout) out += c.text;
+  assert(out.find("a") != std::string::npos &&
+         out.find("b") != std::string::npos && "both stages ran");
+  assert(out.find("a") < out.find("b") && "&& is sequential: a before b");
+}
+
+void test_sequence_job_stops_at_first_failure() {
+  JobRegistry reg;
+  reg.setOwnerSession("s");
+  std::string err;
+  // echo a && false && echo c — stage 2 fails; stage 3 must NOT run.
+  JobId id = reg.startSequenceJob(
+      {{std::vector<std::string>{"echo", "a"}},
+       std::vector<std::string>{"false"},
+       std::vector<std::string>{"echo", "c"}},
+      "", err);
+  assert(!id.empty());
+  pumpUntilIdle(reg);
+  JobRead rd;
+  assert(reg.readJob("s", id, rd, err));
+  // The failing stage's exit code rides the detail (&& stops at the failure).
+  assert(rd.job.detail.find("exit code: 1") != std::string::npos &&
+         "the failing stage's exit code");
+  std::string out;
+  for (const auto& c : rd.chunks)
+    if (c.channel == JobChannel::Stdout) out += c.text;
+  assert(out.find("a") != std::string::npos && "stage 1 ran");
+  assert(out.find("c") == std::string::npos &&
+         "stage 3 never ran (&& stopped at the failure)");
+}
+
+void test_sequence_job_kill() {
+  JobRegistry reg;
+  reg.setOwnerSession("s");
+  std::string err;
+  // A long first stage — kill it mid-run; the second stage never runs.
+  JobId id = reg.startSequenceJob(
+      {{std::vector<std::string>{"sleep", "30"}},
+       std::vector<std::string>{"echo", "never"}},
+      "", err);
+  assert(!id.empty());
+  assert(reg.killJob("s", id, "test kill", err) == "requested");
+  pumpUntilIdle(reg);
+  JobRead rd;
+  assert(reg.readJob("s", id, rd, err));
+  assert(rd.job.status == JobStatus::Killed);
+  std::string out;
+  for (const auto& c : rd.chunks)
+    if (c.channel == JobChannel::Stdout) out += c.text;
+  assert(out.find("never") == std::string::npos &&
+         "the second stage never ran (killed mid-first)");
+}
+
 }  // namespace
 
 int main() {
@@ -483,6 +556,9 @@ int main() {
   test_admission_cap();
   test_kill_all_teardown();
   test_exit_notification_fd();
+  test_sequence_job_runs_stages_in_order();
+  test_sequence_job_stops_at_first_failure();
+  test_sequence_job_kill();
   std::printf("job_registry: all passed\n");
   return 0;
 }

@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "ask_user",
-      "description": "Ask the operator a question and wait for the answer. Arg: {\"question\": string}. Use sparingly \u2014 a paused agent is blocked.",
+      "description": "Ask the operator a question and wait for the answer. Arg: {\"question\": string}. Use sparingly — a paused agent is blocked.",
       "handler": "libtool_ask_user.so",
       "admin_only": false,
       "parameters": {
@@ -169,7 +169,7 @@
     },
     {
       "name": "shell",
-      "description": "Run commands directly via execvp (NO shell). Shapes \u2014 send EXACTLY ONE: {\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]} (one command); {\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",\"x\"]]} (unix |: each stage's stdout feeds the next's stdin \u2014 CONCURRENT, only for literal piping like curl | grep); {\"sequence\":[[\"cmake\",\"--build\",\"build\"],[\"ctest\",\"--test-dir\",\"build\"]]} (unix &&: stages run one after another, stop on first failure, outputs concatenate \u2014 use this for build \u2192 test \u2192 verify chains). A free-form `command` string is rejected by design (no shell). Anything with `||`, `&&`, `;`, redirects, or globbing must be decomposed into these shapes first.",
+      "description": "Run commands directly via execvp (NO shell). A free-form `command` string is REJECTED — you must use exactly one of the three shapes below.\n\nTHE CORE RULE — send EXACTLY ONE shape per call; never combine them:\n  • ONE COMMAND: {\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]}\n  • PIPELINE (unix |): {\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",\"x\"]]} — stages run CONCURRENTLY, each stage's stdout feeds the next's stdin. Use ONLY for literal piping.\n  • SEQUENCE (unix &&): {\"sequence\":[[\"cmake\",\"--build\",\"build\"],[\"ctest\",\"--test-dir\",\"build\"]]} — stages run ONE AFTER ANOTHER and STOP at the first failure; outputs concatenate. Use for build → test → verify chains.\n\nSending two shapes in one call (e.g. `bin` AND `pipeline`) is an ERROR — split them into separate calls. Commands needing `||`, `;`, redirects (`>`/`<`), globbing (`*`) or `$VAR` require a real shell; decompose them into these shapes or run the pieces as separate calls.\n\n`background:true` runs ANY shape detached (one command, pipeline, OR sequence): you'll be notified when it completes — do NOT poll; end your turn.",
       "handler": "libtool_shell.so",
       "admin_only": false,
       "parameters": {
@@ -180,14 +180,15 @@
               "description": "argv element",
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "description": "argv elements for `bin` (the ONE-COMMAND shape)"
           },
           "background": {
             "type": "boolean",
-            "description": "true: run detached; the completion notice carries the output tail \u2014 do not poll; end your turn."
+            "description": "true: run detached — works with ALL three shapes (one command, pipeline, or sequence). The completion notice carries the output tail; do NOT poll; end your turn."
           },
           "bin": {
-            "description": "binary to exec (resolved via $PATH)",
+            "description": "binary to exec (resolved via $PATH) — the ONE-COMMAND shape",
             "type": "string"
           },
           "pipeline": {
@@ -198,7 +199,8 @@
               },
               "type": "array"
             },
-            "type": "array"
+            "type": "array",
+            "description": "the PIPELINE shape (unix |): an array of argv arrays; stages run concurrently"
           },
           "sequence": {
             "items": {
@@ -208,7 +210,8 @@
               },
               "type": "array"
             },
-            "type": "array"
+            "type": "array",
+            "description": "the SEQUENCE shape (unix &&): an array of argv arrays; stages run in order, stop at the first failure"
           }
         },
         "required": [],
@@ -442,7 +445,7 @@
           },
           "prompt": {
             "type": "string",
-            "description": "The full task for the child agent. Include everything it needs \u2014 it starts from your context prefix but sees ONLY this prompt for its current turn."
+            "description": "The full task for the child agent. Include everything it needs — it starts from your context prefix but sees ONLY this prompt for its current turn."
           },
           "model": {
             "type": "string",
@@ -457,7 +460,7 @@
     },
     {
       "name": "subagent_status",
-      "description": "Check on the subagents you launched: whether each is still running, how long it has been running, and what it has produced so far. Args: {\"child_session\"?: string} \u2014 omit it for a summary of every child; pass a child session id (as given in the launch notice) for that child's detail, including the text it has streamed so far. Completion still arrives as a notice \u2014 this is for a progress check, not for waiting.",
+      "description": "Check on the subagents you launched: whether each is still running, how long it has been running, and what it has produced so far. Args: {\"child_session\"?: string} — omit it for a summary of every child; pass a child session id (as given in the launch notice) for that child's detail, including the text it has streamed so far. Completion still arrives as a notice — this is for a progress check, not for waiting.",
       "handler": "libtool_subagent_status.so",
       "admin_only": false,
       "parameters": {

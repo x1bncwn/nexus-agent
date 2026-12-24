@@ -261,6 +261,127 @@ JobId JobRegistry::startShellJob(
   return jobs_.back()->id;
 }
 
+// ---- sequence (&&) jobs ----------------------------------------------------
+
+JobId JobRegistry::startSequenceJob(
+    const std::vector<std::vector<std::string>>& stages,
+    const std::string& labelIn, std::string& error) {
+  if (stages.empty()) {
+    error = "empty sequence";
+    return {};
+  }
+  for (const auto& stg : stages)
+    if (stg.empty()) {
+      error = "empty sequence stage";
+      return {};
+    }
+  int live = 0;
+  for (const auto& j : jobs_)
+    if (j->status == JobStatus::Running || j->status == JobStatus::Stopping)
+      ++live;
+  if ((std::size_t)live >= kMaxRunningPerOwner) {
+    error = "too many running background jobs (" +
+            std::to_string(kMaxRunningPerOwner) + " max)";
+    return {};
+  }
+  auto j = std::make_unique<ShellJob>();
+  j->kind = "shell";
+  j->isSequence = true;
+  j->seqStages = stages;
+  j->seqIndex = 0;
+  j->label = labelIn.empty() ? joinLabel(stages) : labelIn;
+  j->owner = ownerSession_;
+  j->startedAtMs = nowMs();
+  if (!startSequenceStage(*j)) {
+    error = "failed to start the sequence";
+    return {};
+  }
+  j->id = "shell-" + std::to_string(nextShellId_++);
+  jobs_.push_back(std::move(j));
+  Logger::log("[jobs] started " + jobs_.back()->id + " (sequence: " +
+              jobs_.back()->label + ", " +
+              std::to_string(jobs_.back()->seqStages.size()) + " stage(s))",
+              Logger::INFO, "jobs");
+  return jobs_.back()->id;
+}
+
+bool JobRegistry::startSequenceStage(ShellJob& j) {
+  const std::vector<std::string>& stage = j.seqStages[j.seqIndex];
+  if (stage.empty() || stage.front().empty()) return false;
+  // FRESH capture pipes for THIS stage. A sequence has NO inter-stage pipes
+  // (unlike a pipeline): each stage's stdout/stderr feed the job's rings.
+  // The previous stage's outFd/errFd were closed at its reap (the pump
+  // closes them once drained), so this stage gets its own.
+  std::array<int, 2> cap{-1, -1}, errcap{-1, -1};
+  if (pipe(cap.data()) != 0) return false;
+  if (pipe(errcap.data()) != 0) {
+    close(cap[0]);
+    close(cap[1]);
+    return false;
+  }
+  const int devNullFd = open("/dev/null", O_RDONLY);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(cap[0]);
+    close(cap[1]);
+    close(errcap[0]);
+    close(errcap[1]);
+    if (devNullFd >= 0) close(devNullFd);
+    return false;
+  }
+  if (pid == 0) {
+    setpgid(0, 0);
+    if (devNullFd >= 0) dup2(devNullFd, STDIN_FILENO);
+    if (devNullFd >= 0) close(devNullFd);
+    dup2(cap[1], STDOUT_FILENO);
+    dup2(errcap[1], STDERR_FILENO);
+    close(cap[0]);
+    close(cap[1]);
+    close(errcap[0]);
+    close(errcap[1]);
+    scrubNexusEnvInChild();
+    std::vector<std::vector<char>> storage;
+    std::vector<char*> ptrs;
+    storage.reserve(stage.size());
+    ptrs.reserve(stage.size() + 1);
+    for (const auto& a : stage) {
+      storage.emplace_back(a.begin(), a.end());
+      storage.back().push_back('\0');
+      ptrs.push_back(storage.back().data());
+    }
+    ptrs.push_back(nullptr);
+    execvp(stage.front().c_str(), ptrs.data());
+    std::string e = "execvp failed: " + std::string(strerror(errno));
+    ssize_t w = write(STDERR_FILENO, e.data(), e.size());
+    (void)w;
+    _exit(127);
+  }
+  // Parent: keep the read ends, drop the write ends, nonblocking.
+  if (devNullFd >= 0) close(devNullFd);
+  close(cap[1]);
+  close(errcap[1]);
+  int cf = fcntl(cap[0], F_GETFL, 0);
+  if (cf >= 0) fcntl(cap[0], F_SETFL, cf | O_NONBLOCK);
+  int ef = fcntl(errcap[0], F_GETFL, 0);
+  if (ef >= 0) fcntl(errcap[0], F_SETFL, ef | O_NONBLOCK);
+  j.outFd = cap[0];
+  j.errFd = errcap[0];
+  j.outOpen = true;
+  j.errOpen = true;
+  j.children.assign(1, pid);
+  j.pidFds.assign(1, -1);
+  int pfd = openChildExitFd(pid);
+  if (pfd >= 0) j.pidFds[0] = pfd;
+  // The first-cause facts belong to the stage that is RUNNING now — reset
+  // them so the new stage's reap sets them fresh (the previous stage's
+  // facts were already recorded into seqCodes by the pump).
+  j.lastExitKnown = false;
+  j.lastBySignal = false;
+  j.lastExitCode = 0;
+  j.lastSignal = 0;
+  return true;
+}
+
 // ---- pump -----------------------------------------------------------------
 
 void JobRegistry::drainStream(ShellJob& j, int& fd, bool& open, JobChannel ch) {
@@ -383,7 +504,46 @@ int JobRegistry::pump() {
       }
 
       if (allReaped && !j.outOpen && !j.errOpen) {
-        if (j.status == JobStatus::Stopping) {
+        if (j.isSequence) {
+          // THE STAGE TRANSITION (the sequence's && semantics): the current
+          // stage is reaped + drained. Record its exit code, then:
+          //   killed mid-run        -> settle Killed
+          //   died by signal        -> settle Failed
+          //   exited non-zero       -> && stops at the first failure
+          //   exited 0, stages left -> start the NEXT stage (no settle)
+          //   exited 0, last stage  -> settle Completed
+          const int code =
+              (j.lastExitKnown && !j.lastBySignal) ? j.lastExitCode : -1;
+          j.seqCodes.push_back(code);
+          const std::string stageOf =
+              " (sequence stage " + std::to_string(j.seqIndex + 1) + "/" +
+              std::to_string(j.seqStages.size()) + ")";
+          if (j.status == JobStatus::Stopping) {
+            std::string detail = j.pendingReason;
+            if (j.lastBySignal && j.lastSignal != SIGKILL)
+              detail += (detail.empty() ? std::string() : std::string(", ")) +
+                        "killed by signal: " + shellSignalName(j.lastSignal);
+            settle(j, JobStatus::Killed, detail);
+          } else if (j.lastBySignal) {
+            settle(j, JobStatus::Failed,
+                   "killed by signal: " + shellSignalName(j.lastSignal) +
+                       stageOf);
+          } else if (j.lastExitKnown && j.lastExitCode != 0) {
+            settle(j, JobStatus::Completed,
+                   "exit code: " + std::to_string(j.lastExitCode) + stageOf);
+          } else if (j.seqIndex + 1 < j.seqStages.size()) {
+            // Advance: stage N+1 runs next (the pump re-drives this job —
+            // the new child + pidfd wake the actor's wait).
+            j.seqIndex++;
+            if (!startSequenceStage(j)) {
+              settle(j, JobStatus::Failed,
+                     "failed to start sequence stage " +
+                         std::to_string(j.seqIndex + 1));
+            }
+          } else {
+            settle(j, JobStatus::Completed, "exit code: 0");
+          }
+        } else if (j.status == JobStatus::Stopping) {
           // Signal beats reason wording when we saw one; dsh keeps the kill
           // reason merged: "[status: killed, <reason>]".
           std::string detail = j.pendingReason;

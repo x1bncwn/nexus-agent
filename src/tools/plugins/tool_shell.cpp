@@ -503,11 +503,6 @@ public:
     // foreground pipeline (dsh tool-bash background parity). Returns the
     // job id immediately; output flows through job_output.
     if (getBool(args, "background")) {
-      std::vector<std::vector<std::string>> stageArgv;
-      for (const auto& stg : stages)
-        stageArgv.push_back(stg.argv);
-      if (stageArgv.empty())
-        return "Error: background requires one of bin+args / pipeline";
       // THE ACQUIRED COPY (the plugin-ABI race, 2026-12-08): the host
       // re-publishes the registry on the UI thread while this call runs
       // on the worker. A method call straight through the global holds NO
@@ -517,7 +512,34 @@ public:
       if (!jobs)
         return "Error: background jobs are not available in this session";
       std::string jerr;
-      std::string id = jobs->startShellJob(stageArgv, std::string(), jerr);
+      std::string id;
+      if (hasSequence) {
+        // THE SEQUENCE BACKGROUND JOB (the operator's 2026-12-23 "can't run
+        // bg sequence"): the && stages run ONE AT A TIME in the background
+        // (startSequenceJob — stage N+1 only after stage N exits 0, stop at
+        // the first failure), each stage's output feeding the job's rings.
+        std::vector<std::vector<std::string>> seqArgv;
+        for (const auto& stg : args["sequence"].GetArray()) {
+          if (!stg.IsArray() || stg.Empty())
+            return "Error: each `sequence` stage must be a non-empty JSON array";
+          std::vector<std::string> argv;
+          for (const auto& e : stg.GetArray()) {
+            if (!e.IsString())
+              return "Error: each `sequence` argv element must be a string";
+            argv.emplace_back(e.GetString(), e.GetStringLength());
+          }
+          seqArgv.push_back(std::move(argv));
+        }
+        id = jobs->startSequenceJob(seqArgv, std::string(), jerr);
+      } else {
+        std::vector<std::vector<std::string>> stageArgv;
+        for (const auto& stg : stages)
+          stageArgv.push_back(stg.argv);
+        if (stageArgv.empty())
+          return "Error: background requires one of bin+args / pipeline / "
+                 "sequence";
+        id = jobs->startShellJob(stageArgv, std::string(), jerr);
+      }
       if (id.empty()) return "Error: " + jerr;
       std::ostringstream guid;
       // Output-surfacing contract (2026-10-08 spec): the launch result
