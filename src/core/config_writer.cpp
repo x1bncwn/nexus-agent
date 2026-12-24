@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -66,60 +67,111 @@ bool writeAllBytesDurable(const std::string& path, const std::string& bytes) {
 /// nothing itself (the caller logs `err` loudly — the design: "the
 /// operator must never see a silent config loss" fires at the call site).
 
-/// Apply one patch: walk `path` member-by-member; the LAST element names
-/// the member to set/remove on the walked object. A path that traverses
-/// THROUGH a non-object is a failure (never a silent skip — the operator's
-/// config must not mutate on a misaddressed patch).
-bool applyOne(rapidjson::Document& doc, ConfigPatch& p, std::string& err) {
-  if (p.path.empty()) {
-    err = "patch path is empty (a patch must name a member)";
-    return false;
+/// Parse a path segment as an ARRAY index: all digits, no sign, bounded
+/// (SizeType is 32-bit; a segment beyond it is not an index). False on a
+/// non-numeric segment.
+bool parsePathIndex(const std::string& s, rapidjson::SizeType* out) {
+  if (s.empty()) return false;
+  std::uint64_t v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    v = v * 10 + static_cast<unsigned>(c - '0');
+    if (v > 0x7fffffffu) return false;  // beyond SizeType's practical range
   }
-  rapidjson::Value* node = &doc;
-  for (std::size_t i = 0; i + 1 < p.path.size(); ++i) {
-    if (!node->IsObject()) {
-      err = "patch path traverses a non-object at '" + p.path[i] + "'";
-      return false;
-    }
-    auto it = node->FindMember(p.path[i].c_str());
-    if (it == node->MemberEnd()) {
-      // Create the intermediate object (a UI write may address a key the
-      // baseline file does not carry yet — e.g. role_models on a config
-      // written before the key existed).
-      rapidjson::Value key(p.path[i].c_str(),
-                           static_cast<rapidjson::SizeType>(p.path[i].size()),
-                           doc.GetAllocator());
-      rapidjson::Value obj(rapidjson::kObjectType);
-      node->AddMember(key, obj, doc.GetAllocator());
-      it = node->FindMember(p.path[i].c_str());
-    }
-    node = &it->value;
-  }
-  const std::string& leaf = p.path.back();
-  if (!node->IsObject()) {
-    err = "patch path traverses a non-object at '" + leaf + "'";
-    return false;
-  }
-  if (p.remove) {
-    // A missing key is a NO-OP SUCCESS (removing what a previous pick
-    // already cleared — the writer is idempotent on the owned surface).
-    auto it = node->FindMember(leaf.c_str());
-    if (it != node->MemberEnd()) node->EraseMember(it);
-    return true;
-  }
-  auto it = node->FindMember(leaf.c_str());
-  if (it != node->MemberEnd()) {
-    it->value = std::move(p.value);  // replace, order preserved
-    return true;
-  }
-  rapidjson::Value key(leaf.c_str(),
-                       static_cast<rapidjson::SizeType>(leaf.size()),
-                       doc.GetAllocator());
-  node->AddMember(key, std::move(p.value), doc.GetAllocator());
+  *out = static_cast<rapidjson::SizeType>(v);
   return true;
 }
 
 }  // namespace
+
+bool applyConfigPatches(rapidjson::Document& doc,
+                        const std::vector<ConfigPatch>& patches,
+                        std::string& err) {
+  err.clear();
+  for (const ConfigPatch& p : patches) {
+    if (p.path.empty()) {
+      err = "patch path is empty (a patch must name a member)";
+      return false;
+    }
+    // Walk the path to the PARENT of the leaf. Objects are addressed by
+    // member name (a missing intermediate member is CREATED — a UI write
+    // may address a key the baseline file does not carry yet, e.g.
+    // role_models on a config written before the key existed); ARRAYS by
+    // numeric index (the /config browser addresses provider knobs through
+    // the providers array). Traversing through a scalar is a FAILURE —
+    // the operator's config must not mutate on a misaddressed patch.
+    rapidjson::Value* node = &doc;
+    for (std::size_t i = 0; i + 1 < p.path.size(); ++i) {
+      if (node->IsObject()) {
+        auto it = node->FindMember(p.path[i].c_str());
+        if (it == node->MemberEnd()) {
+          rapidjson::Value key(p.path[i].c_str(),
+                               static_cast<rapidjson::SizeType>(
+                                   p.path[i].size()),
+                               doc.GetAllocator());
+          rapidjson::Value obj(rapidjson::kObjectType);
+          node->AddMember(key, obj, doc.GetAllocator());
+          it = node->FindMember(p.path[i].c_str());
+        }
+        node = &it->value;
+      } else if (node->IsArray()) {
+        rapidjson::SizeType idx = 0;
+        if (!parsePathIndex(p.path[i], &idx) || idx >= node->Size()) {
+          err = "array path segment '" + p.path[i] +
+                "' is not an in-range index";
+          return false;
+        }
+        node = &(*node)[idx];
+      } else {
+        err = "patch path traverses a non-object at '" + p.path[i] + "'";
+        return false;
+      }
+    }
+    const std::string& leaf = p.path.back();
+    if (node->IsObject()) {
+      if (p.remove) {
+        // A missing key is a NO-OP SUCCESS (removing what a previous pick
+        // already cleared — the writer is idempotent on the owned surface).
+        auto it = node->FindMember(leaf.c_str());
+        if (it != node->MemberEnd()) node->EraseMember(it);
+        continue;
+      }
+      auto it = node->FindMember(leaf.c_str());
+      if (it != node->MemberEnd()) {
+        // Replace, order preserved. DEEP COPY: the patch list is never
+        // consumed (the /config save validates with the list, then writes
+        // with the SAME list).
+        it->value.CopyFrom(p.value, doc.GetAllocator());
+        continue;
+      }
+      rapidjson::Value key(leaf.c_str(),
+                           static_cast<rapidjson::SizeType>(leaf.size()),
+                           doc.GetAllocator());
+      rapidjson::Value copied;
+      copied.CopyFrom(p.value, doc.GetAllocator());
+      node->AddMember(key, copied, doc.GetAllocator());
+    } else if (node->IsArray()) {
+      if (p.remove) {
+        // Refused: erasing an element renumbers every later index — a
+        // silent corruption of the addressed surface. Removal is for
+        // OBJECT members only.
+        err = "cannot remove an array element through a patch path "
+              "(indices would renumber)";
+        return false;
+      }
+      rapidjson::SizeType idx = 0;
+      if (!parsePathIndex(leaf, &idx) || idx >= node->Size()) {
+        err = "array index '" + leaf + "' is not in range";
+        return false;
+      }
+      (*node)[idx].CopyFrom(p.value, doc.GetAllocator());
+    } else {
+      err = "patch path traverses a non-object at '" + leaf + "'";
+      return false;
+    }
+  }
+  return true;
+}
 
 bool saveConfigKeys(const std::string& path,
                      std::vector<ConfigPatch> patches, std::string& err) {
@@ -148,13 +200,13 @@ bool saveConfigKeys(const std::string& path,
   }
 
   // 4. Apply the owned-key patches (any failure leaves the .bak for the
-  //    restore below — the original is untouched until the rename).
-  for (auto& p : patches) {
-    if (!applyOne(doc, p, err)) {
-      err = "patch did not apply: " + err;
-      ::unlink(bak.c_str());   // the original file was never touched
-      return false;
-    }
+  //    restore below — the original is untouched until the rename). The
+  //    SAME public apply the /config validation gate uses — one walk
+  //    implementation, one set of path semantics.
+  if (!applyConfigPatches(doc, patches, err)) {
+    err = "patch did not apply: " + err;
+    ::unlink(bak.c_str());   // the original file was never touched
+    return false;
   }
 
   // 5. Serialize: PrettyWriter, 2-space (the operator's file's shape).

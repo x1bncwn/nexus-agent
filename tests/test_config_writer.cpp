@@ -334,6 +334,148 @@ void test_missing_file_is_an_error() {
   CHECK(!fileExists(path + ".new"));
 }
 
+// --- 7. ARRAY-INDEX PATHS (the /config browser's prerequisite) ---------------
+// The browser addresses the providers ARRAY (the real config's
+// inference.providers.<i>.<knob>): a NUMERIC path segment indexes the
+// array. The element is replaced; the sibling element and every other
+// member survive (the key-preservation contract extends to arrays).
+void test_array_index_patch() {
+  const std::string path = g_dir + "/cfg-array.json";
+  CHECK(writeFile(path, kFixture));
+
+  std::vector<nexus::ConfigPatch> patches;
+  {
+    nexus::ConfigPatch p;
+    p.path = {"providers", "1", "model"};
+    p.value.SetString(rapidjson::StringRef("nvidia/nemotron-3.5-lightning-30b-a3b"));
+    patches.push_back(std::move(p));
+  }
+  std::string err;
+  CHECK(nexus::saveConfigKeys(path, std::move(patches), err));
+
+  const rapidjson::Document after = parseDoc(readFile(path));
+  const rapidjson::Document before = parseDoc(kFixture);
+  CHECK(nexus::getString(after["providers"][1], "model") ==
+        "nvidia/nemotron-3.5-lightning-30b-a3b");
+  // The sibling element is UNTOUCHED (the clobber class, in the writer).
+  CHECK(sameTree(after["providers"][0], before["providers"][0]));
+  CHECK(after["providers"].Size() == before["providers"].Size());
+  // And the rest of the file with it.
+  CHECK(sameTree(after["inference"], before["inference"]));
+  CHECK(sameTree(after["an_unknown_operator_key"],
+                 before["an_unknown_operator_key"]));
+}
+
+// --- 8. ARRAY PATH ERRORS: out of range, non-index, remove -------------------
+// An array path that does not resolve is a FAILURE (the original bytes
+// survive — the same atomicity contract as every other bad path), never a
+// silent skip or a renumbering surprise.
+void test_array_index_errors() {
+  const std::string path = g_dir + "/cfg-arrayerr.json";
+  CHECK(writeFile(path, kFixture));
+  const std::string originalBytes = readFile(path);
+
+  auto expectFail = [&](const std::vector<std::string> segs, bool remove) {
+    std::vector<nexus::ConfigPatch> patches;
+    nexus::ConfigPatch p;
+    p.path = segs;
+    p.remove = remove;
+    p.value.SetString(rapidjson::StringRef("x"));
+    patches.push_back(std::move(p));
+    std::string err;
+    CHECK(!nexus::saveConfigKeys(path, std::move(patches), err));
+    CHECK(!err.empty());
+    // The original file is byte-identical; no litter.
+    CHECK(readFile(path) == originalBytes);
+    CHECK(!fileExists(path + ".bak"));
+    CHECK(!fileExists(path + ".new"));
+  };
+
+  expectFail({"providers", "9", "model"}, false);   // out of range
+  expectFail({"providers", "name"}, false);         // non-numeric on an array
+  expectFail({"providers", "0"}, true);             // remove renumbers — refused
+}
+
+// --- 9. THE PUBLIC APPLY (the /config validation gate's seam) ----------------
+// applyConfigPatches applies the SAME list the writer will: it does NOT
+// consume the patches (values are deep-copied), so the save path can
+// validate a list and then write THAT list. Task 7 of the
+// config-interface pass depends on this.
+void test_apply_config_patches_public() {
+  rapidjson::Document doc = parseDoc(kFixture);
+  std::string err;
+  std::vector<nexus::ConfigPatch> patches = setModelPatch("new-model");
+
+  CHECK(nexus::applyConfigPatches(doc, patches, err));
+  CHECK(err.empty());
+  CHECK(nexus::getString(doc["inference"], "model") == "new-model");
+
+  // The list is INTACT after the apply — applying it again yields the
+  // same document (idempotent; the save path relies on it).
+  CHECK(nexus::applyConfigPatches(doc, patches, err));
+  CHECK(nexus::getString(doc["inference"], "model") == "new-model");
+
+  // A remove patch through the public apply works too.
+  std::vector<nexus::ConfigPatch> rm = removePatch({"inference", "model"});
+  CHECK(nexus::applyConfigPatches(doc, rm, err));
+  CHECK(!doc["inference"].HasMember("model"));
+
+  // A bad path fails loudly (traversal THROUGH a scalar; the intermediate
+  // CREATE makes a missing-member path a success by design).
+  std::vector<nexus::ConfigPatch> bad2;
+  nexus::ConfigPatch bp2;
+  bp2.path = {"providers", "0", "name", "deep"};  // traverses a STRING
+  bp2.value.SetString(rapidjson::StringRef("x"));
+  bad2.push_back(std::move(bp2));
+  CHECK(!nexus::applyConfigPatches(doc, bad2, err));
+  CHECK(!err.empty());
+}
+
+// --- 10. WHOLE-ARRAY VALUES (the string-array knobs) --------------------------
+// mcp.expose / gated_tools / args / allow are edited as ONE value (the
+// comma-joined list): the patch's value is an ARRAY and replaces the leaf
+// wholesale.
+void test_whole_array_replace() {
+  const std::string path = g_dir + "/cfg-arrayval.json";
+  CHECK(writeFile(path, kFixture));
+
+  // The array value borrows a Document-owned pool (a standalone Value's
+  // default allocator is a MemoryPoolAllocator — kNeedFree=false — so
+  // the pool must outlive every use of the patch value; saveConfigKeys
+  // deep-copies while it is alive). Function scope: it outlives the write.
+  rapidjson::Document arrDoc;
+  arrDoc.SetArray();
+  {
+    rapidjson::Value e1, e2;
+    e1.SetString(rapidjson::StringRef("x"));
+    e2.SetString(rapidjson::StringRef("y"));
+    arrDoc.PushBack(e1, arrDoc.GetAllocator());
+    arrDoc.PushBack(e2, arrDoc.GetAllocator());
+  }
+
+  std::vector<nexus::ConfigPatch> patches;
+  {
+    nexus::ConfigPatch p;
+    p.path = {"an_unknown_operator_key", "nested"};
+    p.value.CopyFrom(arrDoc, arrDoc.GetAllocator());
+    patches.push_back(std::move(p));
+  }
+  std::string err;
+  CHECK(nexus::saveConfigKeys(path, std::move(patches), err));
+
+  const rapidjson::Document after = parseDoc(readFile(path));
+  CHECK(after["an_unknown_operator_key"]["nested"].IsArray());
+  CHECK(after["an_unknown_operator_key"]["nested"].Size() == 2);
+  CHECK(std::strcmp(after["an_unknown_operator_key"]["nested"][0].GetString(),
+                    "x") == 0);
+  CHECK(std::strcmp(after["an_unknown_operator_key"]["nested"][1].GetString(),
+                    "y") == 0);
+  // The rest of the file survives.
+  const rapidjson::Document before = parseDoc(kFixture);
+  CHECK(sameTree(after["providers"], before["providers"]));
+  CHECK(sameTree(after["inference"], before["inference"]));
+}
+
 }  // namespace
 
 int main() {
@@ -350,23 +492,22 @@ int main() {
   test_rename_is_the_commit_point();
   test_remove_patch();
   test_missing_file_is_an_error();
+  test_array_index_patch();
+  test_array_index_errors();
+  test_apply_config_patches_public();
+  test_whole_array_replace();
 
   // Cleanup: the scratch files never outlive the run (the data-integrity
   // rule — no state left behind).
-  ::unlink((g_dir + "/cfg-preserve.json").c_str());
-  ::unlink((g_dir + "/cfg-order.json").c_str());
-  ::unlink((g_dir + "/cfg-atomic.json").c_str());
-  ::unlink((g_dir + "/cfg-commit.json").c_str());
-  ::unlink((g_dir + "/cfg-remove.json").c_str());
-  ::unlink((g_dir + "/does-not-exist.json").c_str());
-  // Any litter a buggy writer might leave behind.
-  for (const char* suffix : {".bak", ".new"}) {
-    ::unlink((g_dir + "/cfg-preserve.json" + suffix).c_str());
-    ::unlink((g_dir + "/cfg-order.json" + suffix).c_str());
-    ::unlink((g_dir + "/cfg-atomic.json" + suffix).c_str());
-    ::unlink((g_dir + "/cfg-commit.json" + suffix).c_str());
-    ::unlink((g_dir + "/cfg-remove.json" + suffix).c_str());
-    ::unlink((g_dir + "/does-not-exist.json" + suffix).c_str());
+  for (const char* base : {"/cfg-preserve.json", "/cfg-order.json",
+                           "/cfg-atomic.json", "/cfg-commit.json",
+                           "/cfg-remove.json", "/does-not-exist.json",
+                           "/cfg-array.json", "/cfg-arrayerr.json",
+                           "/cfg-arrayval.json"}) {
+    ::unlink((g_dir + base).c_str());
+    // Any litter a buggy writer might leave behind.
+    ::unlink((g_dir + base + ".bak").c_str());
+    ::unlink((g_dir + base + ".new").c_str());
   }
   ::rmdir(g_dir.c_str());
 
