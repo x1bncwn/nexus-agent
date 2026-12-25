@@ -34,6 +34,10 @@ session-*.json
 # ctest scratch (Temporary/LastTest.log etc.) — build artifacts, never commit
 tests/Testing/
 
+# plugin binaries — build artifacts (2026-12-25 operator ruling: untracked,
+# built on demand); CMake's POST_BUILD copies the freshly built ones in
+tools/lib/*.so
+
 # saved config backups — carry the live API keys, never commit
 config.json.backup
 # the config writer's transient temp files (the atomic-swap .bak/.new pair)
