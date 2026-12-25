@@ -892,6 +892,18 @@ target_compile_definitions(test_config_role_models PRIVATE HAVE_VALIJSON)
 target_link_libraries(test_config_role_models PRIVATE rapidjson)
 add_test(NAME config_role_models COMMAND test_config_role_models)
 
+# The schema-driven config-browser seam (the config-interface pass, Task 6):
+# rows from the schema (a new knob appears automatically), the staged-edit
+# store (stage/undo/serialize to the writer's ConfigPatch list), the secret
+# masking rule, and the models surface (chat + per-role rows). Pure — no
+# TUI, no terminal, no network; the REAL schema file pins the walker.
+add_executable(test_config_browser EXCLUDE_FROM_ALL test_config_browser.cpp)
+target_include_directories(test_config_browser PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_config_browser PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_config_browser PRIVATE rapidjson)
+add_test(NAME config_browser COMMAND test_config_browser)
+
 # The RATE-LIMITER's request-cost estimate is GONE (2026-11-19 — the single
 # child path): the pre-flight estimate belonged to the legacy sync engine
 # ✓ (its only caller ✓) — the async engine records the ACTUAL usage ✓
@@ -927,7 +939,7 @@ target_link_options(test_tool_abi_atomic PRIVATE "-rdynamic")
 add_test(NAME tool_abi_atomic COMMAND test_tool_abi_atomic)
 
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
-  test_config_writer test_config_role_models
+  test_config_writer test_config_role_models test_config_browser
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
   test_request_shape
   test_compaction_store
