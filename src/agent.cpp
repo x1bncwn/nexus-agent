@@ -981,7 +981,7 @@ void Agent::onControlPayload(const std::string& verb) {
     // honored by curl's XFERINFO callback, which only fires from
     // curl_multi_perform. The event-driven loop performs on WAKE — during
     // a silent provider stall the flag could sit unchecked forever and
-    // Esc/Ctrl+G would not interrupt. cancelCurrent() enqueues this verb;
+    // Esc would not interrupt. cancelCurrent() enqueues this verb;
     // the doorbell wake guarantees a perform pass, the callback sees the
     // flag, and the transfer aborts. The verb itself does nothing — the
     // wake IS the fix.

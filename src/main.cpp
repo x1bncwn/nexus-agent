@@ -5561,9 +5561,8 @@ int main(int argc, char** argv) {
   };
   app.register_key(13, onEnter, false, false, false, /*consume=*/false);
   app.register_key(10, onEnter, false, false, false, /*consume=*/false);
-  // Allow both ESC (kbd-aware terminals send bare ESC) and Ctrl+G (a more
-  // terminal-safe alternative: consult the key_codes binding for details —
-  // either works to interrupt a running generation.
+  // ESC is the interrupt (kbd-aware terminals send bare ESC; the cancel
+  // lambda opts out below so an open dialog still receives the keypress).
   auto cancel = [&]() {
     // An open picker owns Esc (dismiss + return focus to the input).
     if (g_activePicker && g_activePicker->is_open) {

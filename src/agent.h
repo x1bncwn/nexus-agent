@@ -248,16 +248,16 @@ class Agent {
   void start();
   void stop();
 
-  // Interrupt the currently-running LLM turn (ESC/Ctrl+G in the TUI). Sets
+  // Interrupt the currently-running LLM turn (ESC in the TUI). Sets
   // the cancel flag read by the curl progress callback; generate() unwinds.
-  // Operator interrupt (Esc/Ctrl+G): latch the cancel flag AND nudge the
+  // Operator interrupt (Esc): latch the cancel flag AND nudge the
   // worker awake — the flag is only honored by curl's progress callback,
   // which fires from curl_multi_perform inside the dispatch loop; a silent
   // provider stall would otherwise leave it unchecked (2026-09-25).
   void interrupt() {
     // A pending ask (ask_user / the permission gate) parks the WORKER on
     // its promise — cancel must resolve it with a DENY answer or the ask
-    // swallows all input and Ctrl+G goes dead while it waits (operator
+    // swallows all input and the interrupt goes dead while it waits (operator
     // report 2026-10-14). The deny refuses the permission; the tool-loop
     // then sees the cancel below and aborts the turn.
     answerAsk("(cancelled)");
