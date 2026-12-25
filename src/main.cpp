@@ -4,7 +4,9 @@
 #include "core/json_util.h"
 #include <deque>
 #include <filesystem>
+#include <fstream>     // the /config browser's config + schema reads
 #include <functional>
+#include <iterator>    // istreambuf_iterator (the /config reads)
 #include <tuple>
 #include <memory>
 #include <mutex>
@@ -48,6 +50,8 @@ using nexus::ThinkBlock;
 #include "tui/prompt_history.h"
 #include "tui/think_block.h"
 #include "tui/compaction_banner.h"
+#include "tui/config_browser.h"   // the /config browser's pure seam (Task 6)
+#include "core/config_writer.h"   // the atomic-swap save (Task 1) + the patch apply
 #include "tui/child_lane_text.h"
 #include "tui/live_reply_text.h"
 #include "tui/status_fit.h"
@@ -4526,6 +4530,481 @@ int main(int argc, char** argv) {
     return ok;
   };
 
+  // ==== The /config browser (the config-interface pass, Task 7) =============
+  //
+  // The schema-driven browser + editor for the whole configuration surface
+  // (plans/2026-12-22-config-interface-pass-design.md §"The full
+  // configuration UI"): the SEAM (src/tui/config_browser.h ✓ — Task 6 ✓)
+  // renders the rows from schemas/config.schema.json + the config file;
+  // edits STAGE in memory (the file is untouched until save); /config save
+  // validates the staged config against the schema (the same valijson gate
+  // the loader runs — a failure NAMES the offending knob and blocks the
+  // write) and writes through the atomic-swap writer (saveConfigKeys ✓).
+  // Secret (api_key/key) rows are masked in the display and need a
+  // two-press confirmation to edit (the operator's file, their keys).
+  //
+  // The browser edits the BASE config file (configPath — what the writer
+  // writes); the .local.json overlay still wins at load (the design's N2 —
+  // the load-time overlay-shadow warn names the shadowing).
+  //
+  // THE MODELS SURFACE lives in the browser (the design §6 + the
+  // operator's per-role requirement): the chat row stages inference.model
+  // (the save applies it LIVE through the pool-scoped setModel ✓ —
+  // role-reserved providers keep their own models — NEVER providers[0] by
+  // position); a role row stages inference.role_models.<role> by MANUAL
+  // text entry (the operator's choice — reserved models are specific known
+  // ids; no per-role catalog fetch) and applies at the next launch.
+
+  nexus::ConfigEditStore configStore;  ///< the staged edits (survive close)
+  rapidjson::Document configDoc;       ///< the config file's document (the
+                                       ///< browser's value source; re-read
+                                       ///< on every open/save)
+
+  /// The inline-edit field state (the input line is the field ✓ — the
+  /// rename-flow pattern ✓): the row awaiting its value + whether the
+  /// browser reopens after the commit/cancel.
+  struct PendingConfigEdit {
+    bool active = false;
+    bool reopenBrowser = false;
+    nexus::ConfigBrowserRow row;
+  };
+  PendingConfigEdit pendingConfigEdit;
+
+  /// The editor entry points + the browser opener (the row actions and the
+  /// editors reference each other — std::function slots break the
+  /// lambda-in-own-initializer cycle; every slot is assigned before any is
+  /// called). UI-thread-only (the browser owns all of it).
+  std::function<void(const nexus::ConfigBrowserRow&)> openConfigValueEditor;
+  std::function<void(const nexus::ConfigBrowserRow&)> openConfigInlineEditor;
+  std::function<void(const nexus::ConfigBrowserRow&)> openConfigSecretConfirm;
+  std::function<void()> openConfigBrowser;
+
+  /// The browser title — ONE source ✓ (openConfigBrowser sets it on open;
+  /// the 'u' row key refreshes it after an unstage, so the staged count is
+  /// never stale ✓).
+  auto configTitle = [](std::size_t staged) -> std::string {
+    return staged > 0
+               ? " config — " + std::to_string(staged) +
+                     " staged — Enter edits · u unstages · s saves · "
+                     "Esc closes "
+               : " config — Enter edits · u unstages · s saves · Esc closes ";
+  };
+
+  /// Re-read the config file into configDoc (the typed-parse gate ✓).
+  auto loadConfigDoc = [&]() -> bool {
+    std::ifstream f(configPath);
+    if (!f.is_open()) {
+      appendLine("!error", "cannot open " + configPath);
+      return false;
+    }
+    const std::string text((std::istreambuf_iterator<char>(f)),
+                           std::istreambuf_iterator<char>());
+    rapidjson::Document doc;
+    std::string err;
+    if (!nexus::parseJsonObject(text, doc, &err)) {
+      appendLine("!error", configPath + " is not a JSON object: " + err);
+      return false;
+    }
+    configDoc = std::move(doc);
+    return true;
+  };
+
+  /// THE SAVE (the /config save command + the browser's 's' key — ONE
+  /// implementation ✓): validate the staged patches against the schema on
+  /// a COPY of the file's document, then write through the atomic-swap
+  /// writer. A failed validation NAMES the offending knob and blocks the
+  /// write (the staged edits stay — fix or undo, then save again).
+  /// @return true when the staged edits were WRITTEN to the file (the
+  /// browser's 's' key reopens fresh on true ✓); false on no-edits, a
+  /// validation block, or a write failure (the browser stays as-is ✓).
+  auto saveStagedConfig = [&]() -> bool {
+    auto patches = configStore.patches();
+    if (patches.empty()) {
+      appendLine("·info",
+                 "no staged config edits — open /config to stage them");
+      return false;
+    }
+    if (!loadConfigDoc()) return false;
+    // The staged config = the file's document + the patches, validated
+    // with the SAME gate the loader runs (a failed validation blocks the
+    // save and names the knob).
+    rapidjson::Document staged;
+    staged.CopyFrom(configDoc, staged.GetAllocator());
+    std::string err;
+    if (!nexus::applyConfigPatches(staged, patches, err)) {
+      appendLine("!error", "the staged edits could not be applied: " + err);
+      return false;
+    }
+    std::string verr;
+    if (!agent::validateAgainstSchema(staged, &verr)) {
+      appendLine("!error",
+                 "save blocked — the staged config is invalid: " + verr);
+      return false;
+    }
+    // The chat model takes effect LIVE after the write (the pool-scoped
+    // setModel ✓ — role-reserved providers keep their own models); a
+    // role-model change applies at the next launch (the running engine
+    // holds its loaded config).
+    std::string newModel;
+    bool roleTouched = false;
+    for (const auto& p : patches) {
+      if (p.remove) continue;
+      if (p.path.size() == 2 && p.path[0] == "inference" &&
+          p.path[1] == "model" && p.value.IsString()) {
+        newModel = std::string(p.value.GetString(),
+                               p.value.GetStringLength());
+      }
+      if (p.path.size() >= 2 && p.path[0] == "inference" &&
+          p.path[1] == "role_models")
+        roleTouched = true;
+    }
+    if (!nexus::saveConfigKeys(configPath, std::move(patches), err)) {
+      // The operator must NEVER see a silent config loss (the design).
+      Logger::log("config save failed: " + err, Logger::ERROR, "config");
+      appendLine("!error", "the config write failed: " + err);
+      return false;
+    }
+    configStore.clear();
+    appendLine("·cmd",
+               "config saved — staged edits written to " + configPath);
+    if (roleTouched)
+      appendLine("·info",
+                 "role-model changes apply at the next launch (the running "
+                 "engine keeps its loaded model)");
+    if (!newModel.empty()) {
+      agent.setModel(newModel);
+      cfg.llama.model = newModel;
+      setStatus(busyNow.load(), /*tickSpinner=*/false);
+      appendLine("·cmd", "model set to " + newModel);
+    }
+    return true;
+  };
+
+  // The VALUE editor (enums + booleans): a PickerDialog of the choices ✓.
+  // The browser was dismissed before this runs (the picker yields ✓ — the
+  // app's ONE global picker slot ✓); the close hook reopens it ✓.
+  openConfigValueEditor = [&](const nexus::ConfigBrowserRow& row) {
+    std::vector<std::string> options;
+    if (row.type == nexus::ConfigRowType::kBoolean) {
+      options = {"true", "false"};
+    } else {
+      options = row.enumValues;
+    }
+    if (options.empty()) {
+      appendLine("!error", row.pathText + " has no choices to pick from");
+      openConfigBrowser();
+      return;
+    }
+    auto dlg = std::make_shared<PickerDialog>(&app);
+    dlg->set_title(" " + row.pathText + " — Up/Down, Enter picks, Esc ");
+    std::weak_ptr<PickerDialog> dlg_weak = dlg;
+    auto list = std::make_shared<ScrollableVertical>();
+    for (const auto& opt : options) {
+      std::string label = opt.empty() ? "(empty)" : opt;
+      if (opt == row.rawText) label += "  (current)";
+      auto btn = std::make_shared<Button>(label);
+      btn->fixed_height = 1;
+      btn->alignment = Alignment::Left;
+      auto pick = [opt, row, dlg_weak, &configStore, &appendLine]() {
+        std::string err;
+        if (configStore.stage(row, opt, err)) {
+          appendLine("·cmd",
+                     "staged " + row.pathText + " = " +
+                         (row.secret ? "<masked>" : opt) +
+                         " — /config save writes it");
+        } else {
+          appendLine("!error", err);
+        }
+        if (auto d = dlg_weak.lock()) d->dismiss();
+        // on_close reopens the browser ✓
+      };
+      btn->set_on_click(dlg->registerPick(pick));
+      dlg->rows.push_back(btn);
+      list->add(btn);
+    }
+    auto sz = Terminal::getSize();
+    dlg->fixed_height =
+        std::min((int)options.size() + 4, std::max(5, sz.second - 4));
+    dlg->fixed_width = std::min(64, std::max(20, sz.first - 4));
+    dlg->height = dlg->fixed_height;
+    dlg->width = dlg->fixed_width;
+    dlg->add(list);
+    dlg->list = list;  // select() dereferences dlg->list->scroll_offset
+    // NO armGhostEnter HERE ✓: this picker is opened from the POST queue
+    // (a separate loop iteration from the triggering Enter ✓ — the action
+    // that scheduled the post already returned), so NO Enter is in flight
+    // when it opens. Arming the ghost would drop the operator's FIRST real
+    // Enter (the pick) ✓ — the 2026-12-03 ghost class applies only to
+    // pickers opened INSIDE an Enter dispatch (the /config browser itself ✓,
+    // whose ghost lands on a header no-op ✓).
+    input->set_focus(false);  // keep arrows/Enter off the input
+    dlg->on_close = [&openConfigBrowser]() { openConfigBrowser(); };
+    dlg->open();
+    dlg->select(0);  // after open() so the list height is real
+  };
+
+  // The INLINE editor (strings + numbers + lists): the app's INPUT LINE is
+  // the field ✓ (the rename-flow pattern ✓) — the next Enter stages, Esc
+  // cancels (the submitInput / cancel handlers own those paths ✓).
+  openConfigInlineEditor = [&](const nexus::ConfigBrowserRow& row) {
+    pendingConfigEdit.active = true;
+    pendingConfigEdit.reopenBrowser = true;
+    pendingConfigEdit.row = row;
+    input->placeholder =
+        " " + row.pathText +
+        (row.secret ? " (secret — the typed value stages as-is)" : "") +
+        " — Enter stages, Esc cancels";
+    appendLine("·info",
+               "editing " + row.pathText +
+                   " — type the new value and press Enter (Esc cancels)");
+    requestInputFocus();
+  };
+
+  // The SECRET CONFIRM (the design §5: "editing one is allowed but
+  // requires an explicit confirmation — the operator's file, their keys").
+  // A two-row picker: "yes" opens the inline editor for the new value,
+  // "no"/Esc cancels and reopens the browser. The browser was dismissed
+  // before this runs (the post yielded it ✓), so the dialog stack is empty
+  // here ✓. This dialog is opened from the POST queue (a separate loop
+  // iteration from the triggering Enter ✓) — NO ghost Enter is in flight,
+  // so armGhostEnter is NOT armed (it would drop the operator's first real
+  // Enter ✓).
+  openConfigSecretConfirm = [&](const nexus::ConfigBrowserRow& row) {
+    auto dlg = std::make_shared<PickerDialog>(&app);
+    dlg->set_title(" CONFIRM — edit the secret " + row.pathText + "? ");
+    auto list = std::make_shared<ScrollableVertical>();
+    std::weak_ptr<PickerDialog> dlg_weak = dlg;
+    struct ConfirmState {
+      bool confirmed = false;
+    };
+    auto conf = std::make_shared<ConfirmState>();
+    auto addRow = [&](const std::string& label, bool isConfirm) {
+      auto btn = std::make_shared<Button>(label);
+      btn->fixed_height = 1;
+      btn->alignment = Alignment::Left;
+      auto pick = [isConfirm, conf, dlg_weak]() {
+        conf->confirmed = isConfirm;
+        if (auto d = dlg_weak.lock()) d->dismiss();
+        // on_close routes on conf->confirmed ✓
+      };
+      btn->set_on_click(dlg->registerPick(pick));
+      dlg->rows.push_back(btn);
+      list->add(btn);
+    };
+    addRow("yes — type the new value (Enter)", true);
+    addRow("no — cancel", false);
+    auto sz = Terminal::getSize();
+    dlg->fixed_height = std::min(6, std::max(5, sz.second - 4));
+    dlg->fixed_width = std::min(64, std::max(20, sz.first - 4));
+    dlg->height = dlg->fixed_height;
+    dlg->width = dlg->fixed_width;
+    dlg->add(list);
+    dlg->list = list;  // select() dereferences dlg->list->scroll_offset
+    input->set_focus(false);  // keep arrows/Enter off the input
+    // on_close: confirm → the inline editor; cancel/Esc → reopen the
+    // browser ✓. The hook is TAKEN OUT before the close (picker_close.h ✓),
+    // so it survives the dialog's destruction ✓; its captures are by value
+    // or main-scope references ✓.
+    dlg->on_close =
+        [conf, row, &openConfigInlineEditor, &openConfigBrowser]() {
+          if (conf->confirmed)
+            openConfigInlineEditor(row);
+          else
+            openConfigBrowser();
+        };
+    dlg->open();
+    dlg->select(0);  // after open() so the list height is real
+  };
+
+  // THE BROWSER (the /config command + every editor's reopen path).
+  openConfigBrowser = [&]() {
+    if (!loadConfigDoc()) return;
+    // The schema is the single source of the surface ✓.
+    rapidjson::Document schema;
+    {
+      std::ifstream sf("schemas/config.schema.json");
+      if (!sf.is_open()) {
+        appendLine("!error",
+                   "the config schema is missing "
+                   "(schemas/config.schema.json) — /config renders its "
+                   "surface from the schema");
+        return;
+      }
+      const std::string stext((std::istreambuf_iterator<char>(sf)),
+                              std::istreambuf_iterator<char>());
+      std::string serr;
+      if (!nexus::parseJsonObject(stext, schema, &serr)) {
+        appendLine("!error", "the config schema does not parse: " + serr);
+        return;
+      }
+    }
+    const auto rows = nexus::buildConfigBrowserRows(schema, configDoc);
+    if (rows.empty()) {
+      appendLine("!error", "the config browser rendered no rows");
+      return;
+    }
+
+    auto dlg = std::make_shared<PickerDialog>(&app);
+    std::weak_ptr<PickerDialog> dlg_weak = dlg;
+    dlg->set_title(configTitle(configStore.size()));
+    auto list = std::make_shared<ScrollableVertical>();
+
+    // THE ROW STATE IS OWNED (the sessions-picker pattern ✓): the row keys
+    // and the actions run LONG AFTER this lambda returned — the state lives
+    // in a shared struct, captured BY VALUE ✓.
+    struct CfgBrowserRows {
+      std::vector<nexus::ConfigBrowserRow> rows;     ///< the knob rows
+      std::vector<std::shared_ptr<Button>> buttons;  ///< display rows
+                                                     ///< (headers + knobs),
+                                                     ///< parallel to the
+                                                     ///< dialog's rows/actions
+      std::vector<int> knobIndexOf;  ///< display row → rows index (-1: header)
+    };
+    auto state = std::make_shared<CfgBrowserRows>();
+    state->rows = rows;
+
+    // The row label: "label = value" (+ " *" when staged — the staged text
+    // wins; secrets stay masked ✓).
+    auto rowLabel = [&](const nexus::ConfigBrowserRow& row) -> StyledText {
+      const auto& th = Theme::current();
+      const bool staged = configStore.hasStaged(row.path);
+      std::string val = row.valueText;
+      if (staged) {
+        const std::string st = configStore.stagedTextOf(row.path);
+        val = row.secret ? nexus::maskSecretValue(st) : st;
+      }
+      const std::string text =
+          " " + row.label + " = " + val + (staged ? "  *" : "");
+      if (row.secret) return StyledText().colored(text, th.warning);
+      return StyledText().add(text);
+    };
+
+    std::string lastSection;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      const auto& row = rows[i];
+      if (row.section != lastSection) {
+        lastSection = row.section;
+        const auto& th = Theme::current();
+        auto hdr = std::make_shared<Button>(StyledText().colored_bold(
+            "\u2500\u2500 " + row.section + " \u2500\u2500", th.secondary));
+        hdr->fixed_height = 1;
+        hdr->alignment = Alignment::Left;
+        state->buttons.push_back(hdr);
+        state->knobIndexOf.push_back(-1);
+        dlg->rows.push_back(hdr);
+        list->add(hdr);
+        dlg->actions.push_back([]() {});  // the header is a no-op row
+      }
+      auto btn = std::make_shared<Button>(rowLabel(row));
+      btn->fixed_height = 1;
+      btn->alignment = Alignment::Left;
+      const int knobIdx = (int)state->rows.size();
+      state->rows.push_back(row);
+      state->buttons.push_back(btn);
+      state->knobIndexOf.push_back(knobIdx);
+      dlg->rows.push_back(btn);
+      list->add(btn);
+      // THE EDIT ACTION — wrapped in the ONE-SHOT CLAIM ✓
+      // (PickerActivation::wrap via wrapAction): nexustui dispatches Enter
+      // TWICE (the app's registered key → routeEnter, AND the dialog's own
+      // on_event — the focused-row Button does NOT consume, because the
+      // dispatch target App::focused_widget_ is only refreshed by the focus
+      // WALK, never by select()'s set_focus — the live probe's finding).
+      // The claim lets the action run EXACTLY ONCE per opening ✓ — the
+      // repo's canonical dedup (every existing picker relies on it ✓).
+      // One-shot is correct HERE: the action yields the browser (the post
+      // below dismisses it), so each opening carries one edit; the browser
+      // REOPENS after the editor with a FRESH claim ✓. The Button's own
+      // on_click stays EMPTY (the claim is the only gate ✓), and the ghost
+      // Enter (the one that typed /config) lands on a HEADER row (a raw
+      // no-op, never claimed ✓) — harmless ✓.
+      //
+      // THE PICKER YIELDS — DEFERRED (the 2026-11-23 picker segfault class
+      // ✓ — picker_close.h's banner): dismiss() drops the dialog's last
+      // references, so the dialog — and the actions vector HOLDING THIS
+      // VERY std::function — is destroyed inside the dismiss. An action
+      // that kept running afterwards would read its own freed captures.
+      // The yield is therefore POSTED ✓: the dismiss + the editor open run
+      // on the NEXT loop iteration (the app's post queue ✓ — outside any
+      // dialog dispatch ✓), everything they need copied BY VALUE ✓.
+      auto editAction = [state, knobIdx, dlg_weak, &app,
+                         &openConfigValueEditor, &openConfigInlineEditor,
+                         &openConfigSecretConfirm]() {
+        const nexus::ConfigBrowserRow& row = state->rows[knobIdx];
+        if (!row.editable) return;
+        const nexus::ConfigBrowserRow rowCopy = row;
+        app.post([dlg_weak, rowCopy, &openConfigValueEditor,
+                  &openConfigInlineEditor,
+                  &openConfigSecretConfirm]() {
+          if (auto d = dlg_weak.lock()) d->dismiss();
+          if (rowCopy.secret)
+            openConfigSecretConfirm(rowCopy);  // explicit confirmation ✓
+          else if (rowCopy.type == nexus::ConfigRowType::kEnum ||
+                   rowCopy.type == nexus::ConfigRowType::kBoolean)
+            openConfigValueEditor(rowCopy);
+          else
+            openConfigInlineEditor(rowCopy);
+        });
+      };
+      dlg->actions.push_back(dlg->wrapAction(editAction));
+    }
+
+    // THE ROW KEYS (the picker's own event path ✓ — the dialog NEVER
+    // registers keys on the app ✓): u = unstage the selected row, s = save
+    // the staged edits ✓.
+    dlg->on_row_key = [state, rowLabel, dlg_weak, &configStore, &appendLine,
+                       &saveStagedConfig, &app, &configTitle,
+                       &openConfigBrowser](char key, int row) {
+      if (row < 0 || row >= (int)state->buttons.size()) return;
+      const int knobIdx = state->knobIndexOf[row];
+      if (key == 'u') {
+        if (knobIdx < 0) return;
+        const auto& r = state->rows[knobIdx];
+        if (configStore.undo(r.path)) {
+          state->buttons[row]->set_label(rowLabel(r));
+          // Refresh the title (the staged count changed ✓ — never stale).
+          if (auto d = dlg_weak.lock())
+            d->set_title(configTitle(configStore.size()));
+          appendLine("·cmd", "unstaged " + r.pathText);
+        } else {
+          appendLine("·info", r.pathText + " has no staged edit");
+        }
+      } else if (key == 's') {
+        if (saveStagedConfig()) {
+          // Success → REOPEN fresh, DEFERRED ✓: this runs inside the
+          // dialog's OWN dispatch (the 's' key), so dismissing + reopening
+          // synchronously would be the use-after-free / ghost class. The
+          // post reopens on the next iteration; the reopen reloads the
+          // SAVED file, so the rows show the written values with no staged
+          // markers and the title reads "0 staged" ✓.
+          app.post([dlg_weak, &openConfigBrowser]() {
+            if (auto d = dlg_weak.lock()) d->dismiss();
+            openConfigBrowser();
+          });
+        }
+        // Failure (validation block / write error): the browser stays open
+        // ✓ — the staged edits are intact (fix or undo, then save again).
+      }
+    };
+
+    auto sz = Terminal::getSize();
+    dlg->fixed_height = std::min((int)state->buttons.size() + 2,
+                                 std::max(6, sz.second - 4));
+    dlg->fixed_width = std::min(100, std::max(40, sz.first - 4));
+    dlg->height = std::max(6, dlg->fixed_height);
+    dlg->width = std::max(40, dlg->fixed_width);
+    dlg->add(list);
+    dlg->list = list;  // select() dereferences dlg->list->scroll_offset
+    input->set_focus(false);  // keep arrows/Enter off the input
+    dlg->on_close = [&requestInputFocus, &lastFocused, &reflectFocus]() {
+      requestInputFocus(/*afterDialogClose=*/true);
+      lastFocused = true;
+      reflectFocus();
+    };
+    dlg->open();
+    dlg->select(0);  // after open() so the list height is real
+  };
+
   const std::vector<SlashCommand> kSlashCommands = {
       {"/init", "", "/init",
        [&](const std::string&) {
@@ -4568,6 +5047,21 @@ int main(int argc, char** argv) {
          cfg.llama.model = arg;
          setStatus(busyNow.load(), /*tickSpinner=*/false);
          appendLine("·cmd", "model set to " + arg);
+       }},
+      {"/config", "", "/config | /config save",
+       [&](const std::string& arg) {
+         // The schema-driven browser + editor (the config-interface pass,
+         // Task 7): bare /config opens the browser; "/config save" writes
+         // the staged edits (validate → atomic swap).
+         if (arg == "save") {
+           saveStagedConfig();
+           return;
+         }
+         if (!arg.empty()) {
+           appendLine("·cmd", "usage: /config | /config save");
+           return;
+         }
+         openConfigBrowser();
        }},
       {"/session", "", "/session <name|new> | /session delete <name>",
        [&](const std::string& arg) {
@@ -4908,6 +5402,31 @@ int main(int argc, char** argv) {
       commitPendingRename(text);
       return;
     }
+    // THE PENDING CONFIG EDIT (the config-interface pass, Task 7): the
+    // input line is the config field ✓ — the next Enter STAGES the value ✓
+    // (a type error keeps the field armed ✓; Esc cancels ✓).
+    if (pendingConfigEdit.active) {
+      const nexus::ConfigBrowserRow row = pendingConfigEdit.row;
+      std::string err;
+      if (configStore.stage(row, text, err)) {
+        input->set_value("");
+        pendingConfigEdit.active = false;
+        input->placeholder = " Message the agent…";
+        appendLine("·cmd",
+                   "staged " + row.pathText + " = " +
+                       (row.secret ? "<masked>" : text) +
+                       " — /config save writes it");
+        // The reopen is DEFERRED ✓: this commit runs inside the Enter
+        // dispatch — opening the browser synchronously would leave the
+        // SAME Enter in flight to re-dispatch onto it (the ghost class).
+        // The post runs on the next iteration, once the keypress is done ✓.
+        if (pendingConfigEdit.reopenBrowser)
+          app.post([&openConfigBrowser]() { openConfigBrowser(); });
+      } else {
+        appendLine("!error", err + " — fix it and press Enter (Esc cancels)");
+      }
+      return;
+    }
     // Empty input + Ctrl+S + a non-empty queue = "steer the queued text in"
     // (kimi-code folds editor-draft INTO the queued window for Ctrl+S).
     if (text.empty()) {
@@ -5058,6 +5577,22 @@ int main(int argc, char** argv) {
       input->set_value("");
       input->placeholder = " Message the agent…";
       appendLine("·info", "the rename was cancelled");
+      return;
+    }
+    // THE PENDING CONFIG EDIT: Esc CANCELS the edit ✓ (it does NOT
+    // interrupt a turn ✓ — the input is a field ✓, not a prompt ✓).
+    if (pendingConfigEdit.active) {
+      pendingConfigEdit.active = false;
+      input->set_value("");
+      input->placeholder = " Message the agent…";
+      appendLine("·info", "the config edit was cancelled");
+      // The reopen is DEFERRED ✓ (the ghost-Esc class): this cancel runs
+      // inside the ESC dispatch — opening the browser synchronously would
+      // let the SAME Esc re-dispatch onto it (on_event → is_escape →
+      // dismiss), closing it the instant it opened (the live finding).
+      // The post runs on the next iteration, once the keypress is done ✓.
+      if (pendingConfigEdit.reopenBrowser)
+        app.post([&openConfigBrowser]() { openConfigBrowser(); });
       return;
     }
     // When a dialog (like the model picker) is on screen, Esc belongs to it

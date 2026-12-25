@@ -340,56 +340,6 @@ void applyInference(const rapidjson::Value& inf, nexus::LlamaConfig& cfg) {
   }
 }
 
-#ifdef HAVE_VALIJSON
-// Validate the merged config against schemas/config.schema.json. A missing
-// schema file degrades to structural-only validation (parse already ran);
-// a schema that EXISTS but rejects the config is fatal — bad knobs must not
-// reach LlamaClient.
-bool validateAgainstSchema(const rapidjson::Value& merged) {
-  std::ifstream sf("schemas/config.schema.json");
-  if (!sf.is_open()) {
-    Logger::log("config schema file not found; skipping valijson check", Logger::WARN, "config");
-    return true;
-  }
-  const std::string schemaText((std::istreambuf_iterator<char>(sf)),
-                               std::istreambuf_iterator<char>());
-  rapidjson::Document schemaJson;
-  std::string errs;
-  if (!nexus::parseJson(schemaText, schemaJson, &errs)) {
-    Logger::log("config schema parse error: " + errs, Logger::ERROR, "config");
-    return false;
-  }
-  try {
-    valijson::Schema schema;
-    valijson::SchemaParser parser;
-    valijson::adapters::RapidJsonAdapter schemaAdapter(schemaJson);
-    parser.populateSchema(schemaAdapter, schema);
-
-    valijson::Validator validator;
-    valijson::ValidationResults results;
-    valijson::adapters::RapidJsonAdapter configAdapter(merged);
-    if (!validator.validate(schema, configAdapter, &results)) {
-      for (const auto& e : results) {
-        std::string pointer;
-        for (const auto& c : e.context) {
-          pointer += "/" + c;
-        }
-        Logger::log("config schema violation at '" + pointer +
-                        "': " + e.description,
-                    Logger::ERROR, "config");
-      }
-      return false;
-    }
-  } catch (const std::exception& e) {
-    Logger::log(std::string("valijson threw while validating config: ") + e.what(), Logger::ERROR, "config");
-    return false;
-  }
-  return true;
-}
-#else
-bool validateAgainstSchema(const rapidjson::Value&) { return true; }
-#endif
-
 // Substitute ${NEXUS_*} placeholders in a system prompt template. Mirrors
 // kimi-code's system.md rendering (Jinja `${name}` placeholders) but with a
 // tiny fixed substitution set — no template engine dependency. Unknown
@@ -471,6 +421,63 @@ std::string renderSystemPrompt(const std::string& path) {
 }
 
 }  // namespace
+
+#ifdef HAVE_VALIJSON
+// Validate the config against schemas/config.schema.json. A missing schema
+// file degrades to structural-only validation (parse already ran); a schema
+// that EXISTS but rejects the config is fatal — bad knobs must not reach
+// LlamaClient. `err` (when given) names the FIRST violation (the JSON
+// pointer + the description) so the /config save gate can surface the
+// offending knob to the operator (the load path passes nullptr — it logs).
+bool validateAgainstSchema(const rapidjson::Value& merged, std::string* err) {
+  if (err) err->clear();
+  std::ifstream sf("schemas/config.schema.json");
+  if (!sf.is_open()) {
+    Logger::log("config schema file not found; skipping valijson check", Logger::WARN, "config");
+    return true;
+  }
+  const std::string schemaText((std::istreambuf_iterator<char>(sf)),
+                               std::istreambuf_iterator<char>());
+  rapidjson::Document schemaJson;
+  std::string errs;
+  if (!nexus::parseJson(schemaText, schemaJson, &errs)) {
+    Logger::log("config schema parse error: " + errs, Logger::ERROR, "config");
+    return false;
+  }
+  try {
+    valijson::Schema schema;
+    valijson::SchemaParser parser;
+    valijson::adapters::RapidJsonAdapter schemaAdapter(schemaJson);
+    parser.populateSchema(schemaAdapter, schema);
+
+    valijson::Validator validator;
+    valijson::ValidationResults results;
+    valijson::adapters::RapidJsonAdapter configAdapter(merged);
+    if (!validator.validate(schema, configAdapter, &results)) {
+      for (const auto& e : results) {
+        std::string pointer;
+        for (const auto& c : e.context) {
+          pointer += "/" + c;
+        }
+        const std::string violation =
+            "config schema violation at '" + pointer + "': " + e.description;
+        Logger::log(violation, Logger::ERROR, "config");
+        if (err && err->empty()) *err = violation;
+      }
+      return false;
+    }
+  } catch (const std::exception& e) {
+    Logger::log(std::string("valijson threw while validating config: ") + e.what(), Logger::ERROR, "config");
+    return false;
+  }
+  return true;
+}
+#else
+bool validateAgainstSchema(const rapidjson::Value&, std::string* err) {
+  if (err) err->clear();
+  return true;
+}
+#endif
 
 bool loadConfig(const std::string& path, const std::string& overlayPath, Config& out) {
   rapidjson::Document base;

@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include <rapidjson/document.h>
+
 #include "core/llama_client.h"
 
 namespace agent {
@@ -72,6 +74,16 @@ std::string expandEnvRefs(const std::string& in);
 // where live keys go — the committed file stays key-free). Returns false
 // with a logged reason on parse/validation failure.
 bool loadConfig(const std::string& path, const std::string& overlayPath, Config& out);
+
+/// Validate a config object against schemas/config.schema.json — THE gate
+/// the loader runs; the /config save path reuses it so a staged write can
+/// never bypass it. Returns true when valid; on failure `err` (when given)
+/// names the first violation (the JSON pointer + the description — the
+/// caller surfaces the offending knob and blocks the save). A missing
+/// schema file degrades to structural-only validation (true). Caller's
+/// thread (the /config save runs it on the UI thread).
+bool validateAgainstSchema(const rapidjson::Value& merged,
+                           std::string* err = nullptr);
 
 }  // namespace agent
 

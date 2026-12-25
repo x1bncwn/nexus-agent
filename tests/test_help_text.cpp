@@ -50,7 +50,7 @@ static void test_the_palette_lists_the_commands_and_the_tools() {
   const std::string tools = nexus::tui::helpToolsLine();
   CHECK(commands ==
         "/init | /compact | /models | /model <name> | /session <name> "
-        "| /sessions | /theme | /quit");
+        "| /sessions | /theme | /config | /quit");
   CHECK(tools ==
         "tools: shell read_file write_file edit_file glob grep "
         "web_search todo think remember ask_user");

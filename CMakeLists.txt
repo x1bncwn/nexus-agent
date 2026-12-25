@@ -138,6 +138,9 @@ nexus_tool_plugin(self_prompt src/tools/plugins/tool_self_prompt.cpp)
 add_executable(nexus-agent
   src/main.cpp
   src/core/api_key_rotator.cpp
+  src/core/config_writer.cpp  # the atomic-swap save (the /config UI's writer —
+                              # Task 1 of the config-interface pass; the main
+                              # binary links it from Task 7 on)
   src/core/http_retry.cpp
   src/core/build_request_body.cpp
   src/core/model_catalog.cpp
