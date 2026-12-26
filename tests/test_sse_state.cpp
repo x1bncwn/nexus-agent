@@ -10,6 +10,7 @@
  */
 #include "core/sse_state.h"
 
+#include "core/assistant_reply.h"
 #include "core/json_util.h"
 
 #include <cstdio>
@@ -154,6 +155,62 @@ void test_synthesize_body() {
   CHECK(v["usage"]["total_tokens"].GetInt() == 7);
 }
 
+/// Task 2 (the reasoning mirror, 2026-12-26): the synthesized body CARRIES
+/// the folded reasoning — the parse path assembles the Reasoning part (the
+/// parts union's live-round assembly). The sink contract is unchanged: the
+/// reasoning still reaches the UI live, delta by delta.
+void test_synthesize_carries_reasoning_into_parts() {
+  nexus::SseState s;
+  std::string reasoning;
+  std::function<void(const std::string&)> onReasoning =
+      [&](const std::string& v) { reasoning += v; };
+  s.onReasoning = &onReasoning;
+
+  nexus::SseEvent e;
+  e.kind = nexus::SseEvent::Kind::reasoning_delta;
+  e.content = "Let me think. ";
+  nexus::foldSseEvent(s, e);
+  e.content = "Done thinking.";
+  nexus::foldSseEvent(s, e);
+  e.kind = nexus::SseEvent::Kind::content_delta;
+  e.content = "Here is the answer.";
+  nexus::foldSseEvent(s, e);
+  e.kind = nexus::SseEvent::Kind::tool_call_delta;
+  e.toolIndex = 0;
+  e.toolId = "call_1";
+  e.toolName = "shell";
+  e.content = "{\"cmd\":";
+  nexus::foldSseEvent(s, e);
+  e.toolId.clear();
+  e.toolName.clear();
+  e.content = "\"ls\"}";
+  nexus::foldSseEvent(s, e);
+
+  // THE SINK STILL FIRED — the UI's live contract is unchanged.
+  CHECK(reasoning == "Let me think. Done thinking.");
+
+  const std::string body = nexus::synthesizeNonStreamingBody(s);
+  rapidjson::Document v;
+  CHECK(nexus::parseJson(body, v));
+  CHECK(v["choices"].IsArray());
+  CHECK(v["choices"].Size() == 1);
+  const rapidjson::Value& msg = v["choices"][0]["message"];
+
+  // The parse path assembles the ORDERED parts — reasoning first.
+  nexus::AssistantReply reply;
+  std::string err;
+  CHECK(nexus::parseNativeMessage(msg, reply, err));
+  CHECK(reply.parts.size() == 3);
+  if (reply.parts.size() == 3) {
+    CHECK(reply.parts[0].kind == nexus::AssistantPartKind::Reasoning);
+    CHECK(reply.parts[0].text == "Let me think. Done thinking.");
+    CHECK(reply.parts[1].kind == nexus::AssistantPartKind::Text);
+    CHECK(reply.parts[1].text == "Here is the answer.");
+    CHECK(reply.parts[2].kind == nexus::AssistantPartKind::ToolCall);
+    CHECK(reply.parts[2].call.name == "shell");
+  }
+}
+
 /// The finalizer flushes the adapter's trailing partial frame — a server
 /// that ends without a newline still delivers its last delta.
 void test_finish_flushes_trailing_frame() {
@@ -192,6 +249,7 @@ int main() {
   test_fold_done();
   test_fold_error();
   test_synthesize_body();
+  test_synthesize_carries_reasoning_into_parts();
   test_finish_flushes_trailing_frame();
   test_finish_rejects_non_sse();
 

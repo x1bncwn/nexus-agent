@@ -146,11 +146,14 @@ inline void foldSseEvent(SseState& s, const SseEvent& e) {
 /// Synthesize a non-streaming-shaped chat-completion body from the folded SSE
 /// state so the engine's parse path is reused verbatim.
 ///
-/// NOTE on reasoning_content: streaming already hand-carried those deltas to
-/// the UI via the reasoning sink, so they are NOT re-emitted into the
-/// synthesized body (that would double-publish). If reasoning_content shows
-/// up in the parse path, it came from a REAL non-streaming request (the
-/// stream-failure fallback) and the UI should surface it.
+/// NOTE on reasoning_content (2026-12-26 reasoning mirror, Task 2): the
+/// folded reasoning RIDES the synthesized body — the parse path assembles
+/// the Reasoning part (the parts union's live-round assembly), so a streamed
+/// round and a non-streaming one parse identically. The old double-publish
+/// concern is RESOLVED by design: writeAssistantMessage does NOT serialize
+/// reasoning (the wire carriage is the provider knob's — Task 4), so the
+/// reasoning rides the REPLY, never a second publish; the UI still gets it
+/// live, delta by delta, from the sink.
 inline std::string synthesizeNonStreamingBody(const SseState& s) {
   rapidjson::Document root;
   root.SetObject();
@@ -158,6 +161,12 @@ inline std::string synthesizeNonStreamingBody(const SseState& s) {
   rapidjson::Value msg(rapidjson::kObjectType);
   msg.AddMember("role", makeString("assistant", alloc), alloc);
   msg.AddMember("content", makeString(s.content, alloc), alloc);  // envelope JSON (or plain prose)
+  // THE REASONING CHANNEL ✓ — an empty reasoning adds NO member (the parse
+  // drops an empty part anyway; the member's absence keeps the wire-shape
+  // of a reasoning-free stream byte-identical to the pre-Task-2 shape).
+  if (!s.reasoning.empty())
+    msg.AddMember("reasoning_content", makeString(s.reasoning, alloc),
+                  alloc);
   if (s.toolCalls.IsArray()) {
     rapidjson::Value calls;
     calls.CopyFrom(s.toolCalls, alloc);
