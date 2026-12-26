@@ -546,13 +546,13 @@ static void test_disable_thinking_ships_chat_template_kwargs() {
 // send (a wrong field name is an instant 400 "Unsupported parameter",
 // verified live against NIM glm-5.3); bare = flat top-level; dotted =
 // nested (vLLM chat_template_kwargs pass-through).
-/// Task 4 (the reasoning mirror): the sendReasoningHistory knob — ON: an
-/// assistant message's `reasoning_content` rides the wire; OFF (the default):
-/// it is STRIPPED at build time (the wire is byte-identical to the pre-knob
-/// shape). The strip happens on the request's COPY — the caller's messages
-/// keep the member for a rotated attempt whose provider has a different
-/// capability.
-static void test_send_reasoning_history_knob() {
+/// Task 4 + the operator's ruling (2026-12-26): reasoning carriage is
+/// UNIVERSAL — an assistant message's `reasoning_content` ALWAYS rides the
+/// wire. There is NO per-provider knob: `reasoning_content` is part of the
+/// assistant reply the provider emitted, so threading it back is accepted (or
+/// harmlessly ignored) by the OpenAI-compatible shape — a provider does not
+/// reject its own emitted shape. The wire-occupancy estimator counts it.
+static void test_reasoning_content_always_rides() {
   auto msgs = sampleMessages();
   auto& a = msgs.GetAllocator();
   rapidjson::Value am(rapidjson::kObjectType);
@@ -561,30 +561,17 @@ static void test_send_reasoning_history_knob() {
   am.AddMember("reasoning_content", nexus::makeString("the thinking", a), a);
   msgs.PushBack(am, a);
 
-  // THE KNOB ON: reasoning_content rides.
-  auto pOn = defaultProvider();
-  pOn.sendReasoningHistory = true;
-  rapidjson::Document reqOn = nexus::buildRequestBody(
-      pOn, msgs, rapidjson::Value{}, rapidjson::Value{}, /*sendToolChoice=*/false);
-  bool rodeOn = false;
-  for (const auto& m : reqOn["messages"].GetArray())
-    if (m.IsObject() && nexus::getString(m, "role") == "assistant" &&
-        nexus::getString(m, "reasoning_content") == "the thinking")
-      rodeOn = true;
-  CHECK(rodeOn);
-
-  // THE KNOB OFF (the default): stripped — the rest of the message survives.
-  auto pOff = defaultProvider();
-  rapidjson::Document reqOff = nexus::buildRequestBody(
-      pOff, msgs, rapidjson::Value{}, rapidjson::Value{}, false);
-  bool rodeOff = false;
+  auto p = defaultProvider();
+  rapidjson::Document req = nexus::buildRequestBody(
+      p, msgs, rapidjson::Value{}, rapidjson::Value{}, /*sendToolChoice=*/false);
+  bool rode = false;
   bool contentSurvives = false;
-  for (const auto& m : reqOff["messages"].GetArray())
+  for (const auto& m : req["messages"].GetArray())
     if (m.IsObject() && nexus::getString(m, "role") == "assistant") {
-      if (m.HasMember("reasoning_content")) rodeOff = true;
+      if (nexus::getString(m, "reasoning_content") == "the thinking") rode = true;
       if (nexus::getString(m, "content") == "the answer") contentSurvives = true;
     }
-  CHECK(!rodeOff);
+  CHECK(rode);
   CHECK(contentSurvives);
 }
 
@@ -848,7 +835,7 @@ int main() {
   test_knob_serialization_has_no_float_artifacts();
   test_disable_thinking_ships_chat_template_kwargs();
   test_reasoning_knobs();
-  test_send_reasoning_history_knob();
+  test_reasoning_content_always_rides();
   test_clear_thinking();
   test_output_budget_clamp();
   test_wire_prompt_estimate();

@@ -111,6 +111,53 @@ void test_native_bad_entry_names_index() {
   CHECK(err.find("tool_calls[0]") != std::string::npos);
 }
 
+/// Task 6 extension (the schema-carrier lift, 2026-12-26): in SCHEMA mode
+/// the model's thinking channel (the synthesized message's reasoning_content)
+/// LIFTS onto the reply as the leading Reasoning part — the mirror works on
+/// BOTH carriers (the 2026-12-04 one-shape ruling: NO DIFFERENCE). The
+/// envelope (content) is the native message the model wrote as text; the
+/// thinking rides alongside it.
+void test_schema_lifts_reasoning_from_message() {
+  nexus::AssistantReply out;
+  std::string err;
+  rapidjson::Document msg =
+      parse(R"({"content":"env","reasoning_content":"the thinking"})");
+  CHECK(nexus::classifyReply(nexus::ToolCallMode::schema, msg,
+                             R"({"content":"hi","tool_calls":[]})", out,
+                             err) == nexus::ReplyOutcome::finalReply);
+  // The reasoning is the LEADING part; the envelope's prose follows.
+  CHECK(out.parts.size() == 2);
+  if (out.parts.size() == 2) {
+    CHECK(out.parts[0].kind == nexus::AssistantPartKind::Reasoning);
+    CHECK(out.parts[0].text == "the thinking");
+    CHECK(out.parts[1].kind == nexus::AssistantPartKind::Text);
+    CHECK(out.parts[1].text == "hi");
+  }
+  CHECK(out.reasoning() == "the thinking");
+  CHECK(out.text() == "hi");
+}
+
+/// The lift composes with tool calls: reasoning first, then the envelope's
+/// prose + calls (the order the writers + the parity test pin).
+void test_schema_lifts_reasoning_with_tool_calls() {
+  nexus::AssistantReply out;
+  std::string err;
+  rapidjson::Document msg = parse(R"({"reasoning_content":"the thinking"})");
+  const std::string envelope =
+      std::string(R"({"content":"working","tool_calls":[)") + kCall + "]}";
+  CHECK(nexus::classifyReply(nexus::ToolCallMode::schema, msg, envelope, out,
+                             err) == nexus::ReplyOutcome::toolCalls);
+  CHECK(out.reasoning() == "the thinking");
+  CHECK(out.text() == "working");
+  CHECK(out.toolCallCount() == 1);
+  CHECK(out.parts.size() == 3);
+  if (out.parts.size() == 3) {
+    CHECK(out.parts[0].kind == nexus::AssistantPartKind::Reasoning);
+    CHECK(out.parts[1].kind == nexus::AssistantPartKind::Text);
+    CHECK(out.parts[2].kind == nexus::AssistantPartKind::ToolCall);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -118,6 +165,8 @@ int main() {
   test_native_tool_calls();
   test_schema_final();
   test_schema_tool_calls();
+  test_schema_lifts_reasoning_from_message();
+  test_schema_lifts_reasoning_with_tool_calls();
   test_schema_malformed();
   test_native_bad_entry_names_index();
   if (g_failures) {

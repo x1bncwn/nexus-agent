@@ -102,14 +102,13 @@ struct Provider {
   // hand-constructed Providers (rebuildKeyPool's legacy path, tests).
   bool sendStream = true;
 
-  /// Carry `reasoning_content` on the assistant's HISTORY messages (2026-12-26
-  /// reasoning mirror, Task 4). Default OFF — NIM/qwen4's acceptance of the
-  /// field in history is UNVERIFIED; data-driven compat (AGENTS.md): the
-  /// operator flips it per-provider after a live check. The writers always
-  /// emit the member on the internal message shape; buildRequestBody STRIPS
-  /// it per-attempt when this is false — the rotator may move to a provider
-  /// with a different capability, so carriage is a per-attempt decision.
-  bool sendReasoningHistory = false;
+  // NOTE: reasoning carriage is UNIVERSAL (2026-12-26 reasoning mirror — the
+  // operator's ruling). `reasoning_content` is part of the assistant reply the
+  // provider emitted; threading it back is accepted (or harmlessly ignored) by
+  // the OpenAI-compatible shape, so there is NO per-provider knob — a provider
+  // does not reject its own emitted shape. The Anthropic-adapter future
+  // serializes the Reasoning PART as a thinking block (a different serializer
+  // over the same parts union), not this field.
 
   /// Tool-call CARRIER selector (2026-12-04: a capability knob, NOT a shape
   /// switch). native = the server writes the call; schema = the model writes

@@ -26,10 +26,12 @@ enum class ReplyOutcome {
   malformed    ///< Parse/validation failure — the caller nudges or salvages.
 };
 
-/// Classify one reply. `message` is the NATIVE carrier's chat-completion
-/// message object (ignored on the schema carrier); `content` is the SCHEMA
-/// carrier's JSON text (ignored on the native carrier). On success `out`
-/// owns the typed reply; on malformed `err` says why (entry index included).
+/// Classify one reply. `message` is the chat-completion message object — the
+/// NATIVE carrier's reply AND, on the SCHEMA carrier, the source of the
+/// model's separate THINKING channel (its `reasoning_content`; the envelope
+/// the model writes as text is `content`). `content` is the SCHEMA carrier's
+/// JSON text (ignored on the native carrier). On success `out` owns the typed
+/// reply; on malformed `err` says why (entry index included).
 inline ReplyOutcome classifyReply(ToolCallMode mode,
                                   const rapidjson::Value& message,
                                   const std::string& content,
@@ -38,6 +40,21 @@ inline ReplyOutcome classifyReply(ToolCallMode mode,
                       ? parseSchemaMessage(content, out, err)
                       : parseNativeMessage(message, out, err);
   if (!ok) return ReplyOutcome::malformed;
+  // THE SCHEMA CARRIER'S REASONING LIFT (2026-12-26 reasoning mirror, Task 6
+  // extension): in schema mode the model writes the native message as TEXT
+  // (the envelope `content`) and its THINKING channel is SEPARATE — the
+  // synthesized `message`'s reasoning_content, which parseSchemaMessage does
+  // not read (it parses the envelope). Lift it onto the reply as the leading
+  // Reasoning part so the mirror works on BOTH carriers (the 2026-12-04
+  // one-shape ruling: NO DIFFERENCE). The native carrier already reads it
+  // (parseNativeMessage reads message.reasoning_content).
+  if (mode == ToolCallMode::schema && message.IsObject() &&
+      message.HasMember("reasoning_content") &&
+      message["reasoning_content"].IsString()) {
+    const std::string r(message["reasoning_content"].GetString(),
+                        message["reasoning_content"].GetStringLength());
+    if (!r.empty()) out.parts.insert(out.parts.begin(), makeReasoningPart(r));
+  }
   return out.hasToolCalls() ? ReplyOutcome::toolCalls
                             : ReplyOutcome::finalReply;
 }
