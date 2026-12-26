@@ -449,9 +449,10 @@ void test_parts_schema_carrier_yields_parts() {
 }
 
 void test_parts_roundtrip_pin() {
-  // parse → write → re-parse: the text and the calls survive EXACTLY; the
-  // reasoning does NOT ride the wire yet (Task 4's knob governs carriage —
-  // until then the wire is byte-identical to the pre-parts shape).
+  // parse → write → re-parse: the text, the calls AND the reasoning survive
+  // EXACTLY — carriage is UNIVERSAL (the operator's 2026-12-26 ruling), so
+  // writeAssistantMessage emits reasoning_content (matching the production
+  // wire writer appendAssistantHistoryMessage) and the round-trip restores it.
   auto doc = parse(R"JSON({
     "role":"assistant","reasoning_content":"thinking...",
     "content":"prose","tool_calls":[{"id":"c1","type":"function",
@@ -466,8 +467,8 @@ void test_parts_roundtrip_pin() {
   CHECK(nexus::parseNativeMessage(doc2, again, err));
   CHECK_EQ(again.text(), reply.text());
   CHECK_EQ(again.toolCallCount(), reply.toolCallCount());
-  CHECK_EQ(again.reasoning(), std::string(""));  // not on the wire (yet)
-  CHECK_EQ(wire.find("reasoning"), std::string::npos);
+  CHECK_EQ(again.reasoning(), std::string("thinking..."));  // universal carriage
+  CHECK(wire.find("reasoning_content") != std::string::npos);
 }
 
 void test_settext_writer() {

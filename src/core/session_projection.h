@@ -43,8 +43,8 @@ struct ProjectedMessage {
   /// `reasoning` member — turn-atomic (one event holds the turn's reasoning
   /// + content + calls). Legacy events (pre-2026-12-26) lack the member →
   /// EMPTY (the resumed-pre-migration pin). This field PLUMBS the reasoning
-  /// to the replay writer; the wire carriage is the provider knob's (Task
-  /// 4) — the projection never ships it by itself.
+  /// to the replay writer; the wire carriage is universal (the operator's
+  /// 2026-12-26 ruling) — the history writers emit reasoning_content.
   std::string reasoning;
 
   /// The SEED HANDOFF's identity (2026-11-19 — the single child path): the

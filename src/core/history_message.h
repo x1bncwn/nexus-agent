@@ -70,10 +70,10 @@ inline std::string toolCallsJson(const std::vector<ToolCall>& calls) {
 /// summarizer (2026-12-26 reasoning mirror, Task 5): the content plus the
 /// REASONING plus the tool calls — the assistant's calls and thinking ARE
 /// part of what the model said. The summarizer sees the thinking (claude-
-/// code parity: durable decisions live there); the estimator counts it
-/// (conservative-safe: the wire knob is per-attempt and INVISIBLE at
-/// compaction time, so reasoning is ALWAYS counted — over-counting only
-/// makes compaction fire a touch earlier, the safe direction).
+/// code parity: durable decisions live there); the estimator counts it —
+/// carriage is UNIVERSAL (the operator's 2026-12-26 ruling: a provider does
+/// not reject its own emitted shape), so counting it is ACCURATE, not a
+/// conservative hedge.
 inline std::string messageText(const ProjectedMessage& m) {
   std::string text = m.content;
   if (!m.reasoning.empty()) text += "\n" + m.reasoning;
@@ -91,9 +91,9 @@ inline void appendAssistantHistoryMessage(
   rapidjson::Value msg(rapidjson::kObjectType);
   msg.AddMember("role", makeString("assistant", alloc), alloc);
   msg.AddMember("content", makeString(content, alloc), alloc);
-  // THE REASONING CHANNEL (2026-12-26 reasoning mirror, Task 4) — rides
-  // BETWEEN content and tool_calls (the writers' order is pinned by the
-  // parity test; the provider knob gates the wire carriage downstream).
+  // THE REASONING CHANNEL (2026-12-26 reasoning mirror) — rides BETWEEN
+  // content and tool_calls (the writers' order is pinned by the parity
+  // test; carriage is UNIVERSAL — no per-provider gate).
   if (!reasoning.empty())
     msg.AddMember("reasoning_content", makeString(reasoning, alloc), alloc);
   rapidjson::Value arr(rapidjson::kArrayType);
@@ -108,8 +108,8 @@ inline void appendAssistantHistoryMessage(
     const AssistantReply& reply) {
   // THE PARTS UNION on the wire ✓ (2026-12-26): content = the joined Text
   // parts, tool_calls = the ToolCall parts in order, reasoning_content =
-  // the Reasoning parts (Task 4 — the provider knob gates the wire carriage
-  // downstream in buildRequestBody).
+  // the Reasoning parts (UNIVERSAL carriage — the operator's 2026-12-26
+  // ruling; no per-provider gate).
   //
   // THE ORPHAN RULE (Task 4): a reasoning-only turn — no Text, no ToolCall —
   // carries NO wire message (the Esc-cut case; claude-code's
@@ -171,7 +171,11 @@ inline void appendProjectedHistoryMessage(
     return;
   }
   // THE ORPHAN RULE (Task 4): a reasoning-only assistant turn carries NO wire
-  // message — the live writer's mirror (the log keeps it; the wire drops it).
+  // message — the live writer's mirror. NOTE (the reviewer's I1): this is a
+  // WRITER-LEVEL guard; the ENGINE never produces a reasoning-only turn today
+  // (Esc-cut reasoning is display-only — the cancel path replaces the reply
+  // before any log write; a completed reasoning-only turn fails acceptFinal),
+  // so the guard is defense-in-depth, not a live "log keeps / wire drops" path.
   if (m.role == "assistant" && m.content.empty() && !m.reasoning.empty())
     return;
   rapidjson::Value msg(rapidjson::kObjectType);

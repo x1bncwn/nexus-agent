@@ -113,7 +113,8 @@ struct AssistantReply {
   }
 
   /// The thinking channel — the Reasoning parts concatenated (the live
-  /// round's display/logging view; the wire carriage is Task 4's knob).
+  /// round's display/logging view; the wire carriage is UNIVERSAL — every
+  /// assistant writer emits reasoning_content).
   std::string reasoning() const {
     std::string out;
     for (const auto& p : parts)
@@ -364,15 +365,21 @@ inline bool parseSchemaMessage(const std::string& text, AssistantReply& out,
 /// request validator rejects `arguments: ""` with HTTP 400). The
 /// `tool_calls` array is always present, even when empty.
 ///
-/// THE REASONING PART DOES NOT RIDE THIS SERIALIZER ✓ (2026-12-26): the
-/// wire carriage of reasoning is Task 4's provider knob — until then this
-/// writer is byte-identical to the pre-parts shape (content + tool_calls).
+/// THE REASONING CHANNEL ✓ (UNIVERSAL carriage — the operator's 2026-12-26
+/// ruling: reasoning_content is part of the reply the provider emitted, so
+/// threading it back is accepted or harmlessly ignored): it rides BETWEEN
+/// content and tool_calls, matching appendAssistantHistoryMessage's member
+/// order. An EMPTY reasoning adds NO member (a reasoning-free turn's shape is
+/// byte-identical to the pre-mirror one).
 inline std::string writeAssistantMessage(const AssistantReply& reply) {
   rapidjson::Document doc;
   doc.SetObject();
   auto& alloc = doc.GetAllocator();
   doc.AddMember("role", makeString("assistant", alloc), alloc);
   doc.AddMember("content", makeString(reply.text(), alloc), alloc);
+  if (!reply.reasoning().empty())
+    doc.AddMember("reasoning_content", makeString(reply.reasoning(), alloc),
+                  alloc);
   rapidjson::Value calls(rapidjson::kArrayType);
   for (const auto& part : reply.parts) {
     if (part.kind != AssistantPartKind::ToolCall) continue;

@@ -33,10 +33,14 @@ static int failures = 0;
 
 namespace {
 
-/// The typed reply the live round executes: one prose + one call.
+/// The typed reply the live round executes: one reasoning + one prose + one
+/// call. The reasoning part makes the PARITY test exercise the reasoning_content
+/// member order (the reviewer's I2: the fixture had no reasoning, so the
+/// byte-comparison never pinned {role, content, reasoning_content, tool_calls}).
 nexus::AssistantReply typedReply() {
   nexus::AssistantReply reply;
-  reply.setText("the answer");
+  reply.parts.push_back(nexus::makeReasoningPart("the thinking"));
+  reply.parts.push_back(nexus::makeTextPart("the answer"));
   nexus::ToolCall call;
   call.id = "call_1";
   call.name = "shell";
@@ -99,7 +103,7 @@ void test_projection_parity_with_live_writers() {
   assistantNode.seq = 11;
   assistantNode.type = "assistant/message";
   assistantNode.data =
-      R"({"message":{"content":[{"type":"text","text":"the answer"},)"
+      R"({"reasoning":"the thinking","message":{"content":[{"type":"text","text":"the answer"},)"
       R"({"toolCall":{"id":"call_1","type":"function",)"
       R"("function":{"name":"shell","arguments":"{\"cmd\":\"ls\"}"}}}]}})";
   nexus::SurfaceNode resultNode;
@@ -116,6 +120,7 @@ void test_projection_parity_with_live_writers() {
   if (projected.size() != 2) return;
   CHECK(projected[0].role == "assistant");
   CHECK(projected[0].content == "the answer");
+  CHECK(projected[0].reasoning == "the thinking");  // the lift, in the parity fixture
   CHECK(projected[0].toolCalls.size() == 1);
   if (!projected[0].toolCalls.empty()) {
     CHECK(projected[0].toolCalls[0].id == "call_1");

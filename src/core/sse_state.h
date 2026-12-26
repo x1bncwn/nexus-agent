@@ -150,10 +150,10 @@ inline void foldSseEvent(SseState& s, const SseEvent& e) {
 /// folded reasoning RIDES the synthesized body — the parse path assembles
 /// the Reasoning part (the parts union's live-round assembly), so a streamed
 /// round and a non-streaming one parse identically. The old double-publish
-/// concern is RESOLVED by design: writeAssistantMessage does NOT serialize
-/// reasoning (the wire carriage is the provider knob's — Task 4), so the
-/// reasoning rides the REPLY, never a second publish; the UI still gets it
-/// live, delta by delta, from the sink.
+/// concern is RESOLVED by design: the folded reasoning rides the REPLY (the
+/// parse assembles the Reasoning part); the UI gets reasoning live from the
+/// sink (delta by delta), and the wire carriage is universal — there is no
+/// second publish of the same reasoning to the UI.
 inline std::string synthesizeNonStreamingBody(const SseState& s) {
   rapidjson::Document root;
   root.SetObject();
