@@ -162,18 +162,18 @@ void test_schema_carrier_accepts_multiline_arguments() {
   const auto outcome =
       nexus::classifyReply(nexus::ToolCallMode::schema, doc, raw, reply, err);
   std::printf("schema carrier: outcome=%d err=%s calls=%zu\n",
-              static_cast<int>(outcome), err.c_str(), reply.toolCalls.size());
+              static_cast<int>(outcome), err.c_str(), reply.toolCallCount());
   CHECK(outcome == nexus::ReplyOutcome::toolCalls);
-  CHECK(reply.toolCalls.size() == 1);
+  CHECK(reply.toolCallCount() == 1);
   // GUARD ✓ — a regression must report a clean failure ✓, never a crash
   // ✓ (an unchecked index after a failed assertion is a crash, not a
   // diagnosis ✓ — the test's own bug would hide the real one ✓).
-  if (outcome != nexus::ReplyOutcome::toolCalls || reply.toolCalls.empty()) {
+  if (outcome != nexus::ReplyOutcome::toolCalls || !reply.hasToolCalls()) {
     return;
   }
-  CHECK(reply.toolCalls[0].name == "write_file");
+  CHECK(reply.toolCallViews()[0]->name == "write_file");
   // THE VALUE THE TOOL RECEIVES ✓ — the model's original text ✓.
-  const auto& args = reply.toolCalls[0].args;
+  const auto& args = reply.toolCallViews()[0]->args;
   CHECK(args.IsObject());
   CHECK(args.HasMember("content"));
   const std::string value(args["content"].GetString(),
@@ -191,12 +191,12 @@ void test_schema_carrier_accepts_tab_arguments() {
   const auto outcome =
       nexus::classifyReply(nexus::ToolCallMode::schema, doc, raw, reply, err);
   CHECK(outcome == nexus::ReplyOutcome::toolCalls);
-  CHECK(reply.toolCalls.size() == 1);
+  CHECK(reply.toolCallCount() == 1);
   // GUARD ✓ — a regression reports a clean failure ✓, never a crash ✓.
-  if (outcome != nexus::ReplyOutcome::toolCalls || reply.toolCalls.empty()) {
+  if (outcome != nexus::ReplyOutcome::toolCalls || !reply.hasToolCalls()) {
     return;
   }
-  const auto& args = reply.toolCalls[0].args;
+  const auto& args = reply.toolCallViews()[0]->args;
   CHECK(args.IsObject());
   const std::string value(args["content"].GetString(),
                           args["content"].GetStringLength());
@@ -219,15 +219,15 @@ void test_native_carrier_accepts_multiline_arguments() {
   const auto outcome = nexus::classifyReply(
       nexus::ToolCallMode::native, doc, std::string(), reply, err);
   std::printf("native carrier: outcome=%d err=%s calls=%zu\n",
-              static_cast<int>(outcome), err.c_str(), reply.toolCalls.size());
+              static_cast<int>(outcome), err.c_str(), reply.toolCallCount());
   CHECK(outcome == nexus::ReplyOutcome::toolCalls);
-  CHECK(reply.toolCalls.size() == 1);
+  CHECK(reply.toolCallCount() == 1);
   // GUARD ✓ — a regression reports a clean failure ✓, never a crash ✓.
-  if (outcome != nexus::ReplyOutcome::toolCalls || reply.toolCalls.empty()) {
+  if (outcome != nexus::ReplyOutcome::toolCalls || !reply.hasToolCalls()) {
     return;
   }
-  CHECK(reply.toolCalls[0].name == "write_file");
-  const auto& args = reply.toolCalls[0].args;
+  CHECK(reply.toolCallViews()[0]->name == "write_file");
+  const auto& args = reply.toolCallViews()[0]->args;
   CHECK(args.IsObject());
   const std::string value(args["content"].GetString(),
                           args["content"].GetStringLength());
@@ -250,7 +250,7 @@ void test_genuinely_malformed_arguments_still_rejected() {
   std::printf("malformed: outcome=%d err=%s\n", static_cast<int>(outcome),
               err.c_str());
   CHECK(outcome == nexus::ReplyOutcome::malformed);
-  CHECK(reply.toolCalls.empty());
+  CHECK(!reply.hasToolCalls());
   CHECK(err.find("not valid JSON") != std::string::npos);
 }
 
@@ -265,7 +265,7 @@ void test_truncated_arguments_still_rejected() {
   const auto outcome =
       nexus::classifyReply(nexus::ToolCallMode::schema, doc, raw, reply, err);
   CHECK(outcome == nexus::ReplyOutcome::malformed);
-  CHECK(reply.toolCalls.empty());
+  CHECK(!reply.hasToolCalls());
 }
 
 void test_non_object_arguments_still_rejected() {
@@ -294,13 +294,13 @@ void test_clean_call_unaffected() {
   const auto outcome =
       nexus::classifyReply(nexus::ToolCallMode::schema, doc, raw, reply, err);
   CHECK(outcome == nexus::ReplyOutcome::toolCalls);
-  CHECK(reply.toolCalls.size() == 1);
+  CHECK(reply.toolCallCount() == 1);
   // GUARD ✓ — a regression reports a clean failure ✓, never a crash ✓.
-  if (outcome != nexus::ReplyOutcome::toolCalls || reply.toolCalls.empty()) {
+  if (outcome != nexus::ReplyOutcome::toolCalls || !reply.hasToolCalls()) {
     return;
   }
-  CHECK(reply.toolCalls[0].name == "shell");
-  CHECK(reply.toolCalls[0].args["command"].GetString() == std::string("ls"));
+  CHECK(reply.toolCallViews()[0]->name == "shell");
+  CHECK(reply.toolCallViews()[0]->args["command"].GetString() == std::string("ls"));
 }
 
 // ---- 6. THE FULL ROUND TRIP -------------------------------------------
@@ -319,10 +319,10 @@ void test_round_trip_preserves_the_multiline_value() {
   const auto outcome =
       nexus::classifyReply(nexus::ToolCallMode::schema, doc, raw, reply, err);
   CHECK(outcome == nexus::ReplyOutcome::toolCalls);
-  if (outcome != nexus::ReplyOutcome::toolCalls || reply.toolCalls.empty()) {
+  if (outcome != nexus::ReplyOutcome::toolCalls || !reply.hasToolCalls()) {
     return;
   }
-  const auto& args = reply.toolCalls[0].args;
+  const auto& args = reply.toolCallViews()[0]->args;
   const std::string value(args["content"].GetString(),
                           args["content"].GetStringLength());
   CHECK(value == "line1\nline2");
@@ -341,10 +341,10 @@ void test_round_trip_preserves_the_multiline_value() {
   const auto outcome2 = nexus::classifyReply(
       nexus::ToolCallMode::schema, again, written, reply2, againErr);
   CHECK(outcome2 == nexus::ReplyOutcome::toolCalls);
-  if (outcome2 != nexus::ReplyOutcome::toolCalls || reply2.toolCalls.empty()) {
+  if (outcome2 != nexus::ReplyOutcome::toolCalls || !reply2.hasToolCalls()) {
     return;
   }
-  const auto& args2 = reply2.toolCalls[0].args;
+  const auto& args2 = reply2.toolCallViews()[0]->args;
   const std::string value2(args2["content"].GetString(),
                            args2["content"].GetStringLength());
   CHECK(value2 == value);

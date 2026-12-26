@@ -38,8 +38,8 @@ inline ReplyOutcome classifyReply(ToolCallMode mode,
                       ? parseSchemaMessage(content, out, err)
                       : parseNativeMessage(message, out, err);
   if (!ok) return ReplyOutcome::malformed;
-  return out.toolCalls.empty() ? ReplyOutcome::finalReply
-                               : ReplyOutcome::toolCalls;
+  return out.hasToolCalls() ? ReplyOutcome::toolCalls
+                            : ReplyOutcome::finalReply;
 }
 
 }  // namespace nexus

@@ -37,8 +37,8 @@ void test_native_final() {
   rapidjson::Document msg = parse(R"({"content":"hi"})");
   CHECK(nexus::classifyReply(nexus::ToolCallMode::native, msg, "", out, err) ==
         nexus::ReplyOutcome::finalReply);
-  CHECK(out.content == "hi");
-  CHECK(out.toolCalls.empty());
+  CHECK(out.text() == "hi");
+  CHECK(!out.hasToolCalls());
 }
 
 void test_native_tool_calls() {
@@ -48,9 +48,9 @@ void test_native_tool_calls() {
       parse(std::string(R"({"content":"","tool_calls":[)") + kCall + "]}");
   CHECK(nexus::classifyReply(nexus::ToolCallMode::native, msg, "", out, err) ==
         nexus::ReplyOutcome::toolCalls);
-  CHECK(out.content.empty());  // the prose channel is empty, calls survive
-  CHECK(out.toolCalls.size() == 1);
-  if (!out.toolCalls.empty()) CHECK(out.toolCalls[0].name == "shell");
+  CHECK(out.text().empty());  // the prose channel is empty, calls survive
+  CHECK(out.toolCallCount() == 1);
+  if (out.hasToolCalls()) CHECK(out.toolCallViews()[0]->name == "shell");
 }
 
 void test_schema_final() {
@@ -60,7 +60,7 @@ void test_schema_final() {
   CHECK(nexus::classifyReply(nexus::ToolCallMode::schema, msg,
                              R"({"content":"hi","tool_calls":[]})", out,
                              err) == nexus::ReplyOutcome::finalReply);
-  CHECK(out.content == "hi");
+  CHECK(out.text() == "hi");
 }
 
 void test_schema_tool_calls() {
@@ -71,7 +71,7 @@ void test_schema_tool_calls() {
       std::string(R"({"content":"","tool_calls":[)") + kCall + "]}";
   CHECK(nexus::classifyReply(nexus::ToolCallMode::schema, msg, text, out,
                              err) == nexus::ReplyOutcome::toolCalls);
-  CHECK(out.toolCalls.size() == 1);
+  CHECK(out.toolCallCount() == 1);
 }
 
 void test_schema_malformed() {

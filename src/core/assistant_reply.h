@@ -50,11 +50,122 @@ struct ToolCall {
   rapidjson::Document args;  ///< The arguments OBJECT (empty when omitted).
 };
 
-/// A whole assistant turn: the prose for the user plus the calls to run.
-/// Move-only (a Document forbids copying) — every assignment moves.
+/// The assistant turn's channel discriminant — the parts union's tags
+/// (2026-12-26 reasoning-mirror plan, Task 1). The vocabulary is wire-fixed
+/// at three channels (the OpenAI shape: reasoning / content / tool_calls);
+/// a future Anthropic-style adapter that interleaves thinking blocks between
+/// tool uses serializes FROM the ordered parts — the union is the internal
+/// model, the wire is one of its serializers.
+enum class AssistantPartKind {
+  Reasoning,  ///< the model's thinking channel (the wire's reasoning_content).
+  Text,       ///< the reply-channel prose.
+  ToolCall,   ///< one tool invocation.
+};
+
+/// One ordered piece of an assistant turn. Reasoning/Text carry `text`;
+/// ToolCall carries `call` (move-only — the whole reply is move-only).
+struct AssistantPart {
+  AssistantPartKind kind = AssistantPartKind::Text;
+  std::string text;  ///< the Reasoning/Text payload.
+  ToolCall call;     ///< the ToolCall payload (args owns its tree).
+};
+
+/// The part factories — the sole way parts are built (the parser and the
+/// error-path writers go through these; no stray AssistantPart{...} literals).
+inline AssistantPart makeReasoningPart(std::string text) {
+  AssistantPart p;
+  p.kind = AssistantPartKind::Reasoning;
+  p.text = std::move(text);
+  return p;
+}
+inline AssistantPart makeTextPart(std::string text) {
+  AssistantPart p;
+  p.kind = AssistantPartKind::Text;
+  p.text = std::move(text);
+  return p;
+}
+inline AssistantPart makeToolCallPart(ToolCall call) {
+  AssistantPart p;
+  p.kind = AssistantPartKind::ToolCall;
+  p.call = std::move(call);
+  return p;
+}
+
+/// A whole assistant turn: the ORDERED parts union (Reasoning / Text /
+/// ToolCall). THE PARTS ARE THE STORAGE — the channels are derived views
+/// (text()/reasoning()/toolCallViews()), so the order survives to any future
+/// adapter and no dual storage can drift. Move-only (a Document forbids
+/// copying) — every assignment moves.
+///
+/// THREAD SAFETY: pure data; the tool loop's executor takes STABLE POINTERS
+/// into the parts (toolCallViews()) and must not mutate the reply while they
+/// live (the same contract the old toolCalls vector had).
 struct AssistantReply {
-  std::string content;            ///< The reply-channel prose (may be empty).
-  std::vector<ToolCall> toolCalls;  ///< Zero or more calls, in model order.
+  std::vector<AssistantPart> parts;  ///< ordered; built via the factories.
+
+  /// The reply-channel prose — the Text parts concatenated (no separator:
+  /// the delta-assembly semantics — split content reassembles exactly).
+  std::string text() const {
+    std::string out;
+    for (const auto& p : parts)
+      if (p.kind == AssistantPartKind::Text) out += p.text;
+    return out;
+  }
+
+  /// The thinking channel — the Reasoning parts concatenated (the live
+  /// round's display/logging view; the wire carriage is Task 4's knob).
+  std::string reasoning() const {
+    std::string out;
+    for (const auto& p : parts)
+      if (p.kind == AssistantPartKind::Reasoning) out += p.text;
+    return out;
+  }
+
+  /// True when the turn carries at least one tool call.
+  bool hasToolCalls() const {
+    for (const auto& p : parts)
+      if (p.kind == AssistantPartKind::ToolCall) return true;
+    return false;
+  }
+
+  /// The tool-call count.
+  std::size_t toolCallCount() const {
+    std::size_t n = 0;
+    for (const auto& p : parts)
+      if (p.kind == AssistantPartKind::ToolCall) ++n;
+    return n;
+  }
+
+  /// STABLE pointers into the parts' ToolCall payloads (valid until the
+  /// parts mutate — the executor's input; ToolCall is move-only, so the
+  /// view is pointers, never a copied vector).
+  std::vector<const ToolCall*> toolCallViews() const {
+    std::vector<const ToolCall*> out;
+    for (const auto& p : parts)
+      if (p.kind == AssistantPartKind::ToolCall) out.push_back(&p.call);
+    return out;
+  }
+
+  /// Drop everything (the parsers' atomicity reset).
+  void clear() { parts.clear(); }
+
+  /// Drop the ToolCall parts, keep the rest (the final-step close at the
+  /// tools-disabled boundary: the model wrote a call it could not run — the
+  /// prose IS the answer, the call is dropped, the reasoning survives).
+  void dropToolCalls() {
+    std::vector<AssistantPart> kept;
+    kept.reserve(parts.size());
+    for (auto& p : parts)
+      if (p.kind != AssistantPartKind::ToolCall) kept.push_back(std::move(p));
+    parts = std::move(kept);
+  }
+
+  /// REPLACE the reply with one Text part — the error-path writer (the old
+  /// `content = X; toolCalls.clear()` pair, one call).
+  void setText(std::string t) {
+    parts.clear();
+    parts.push_back(makeTextPart(std::move(t)));
+  }
 };
 
 /// Parse ONE nested wire entry {id,type,function:{name,arguments}} into the
@@ -164,51 +275,61 @@ inline bool parseNativeToolCallEntry(const rapidjson::Value& entry,
   return true;
 }
 
-/// Parse the NATIVE carrier: a chat-completion body's `message` object.
-/// `content` null/absent reads as empty prose; a missing `tool_calls`
-/// reads as no calls. The error names the offending entry index.
+/// Parse the NATIVE carrier: a chat-completion body's `message` object into
+/// the ORDERED parts union. `reasoning_content` (a non-empty string) is the
+/// leading Reasoning part; `content` (a non-empty string) is the Text part;
+/// `tool_calls` becomes ToolCall parts in order. Null/absent/empty channels
+/// read as NO part (the derived views are "" either way — the round-trip is
+/// stable). The error names the offending entry index.
 ///
-/// ATOMIC: on failure the reply is left EMPTY (no prose, no calls) — the
+/// ATOMIC: on failure the reply is left EMPTY (no parts at all) — the
 /// executor must never see a half-parsed call list (a rejected entry
 /// poisons the whole turn, not just that entry).
 inline bool parseNativeMessage(const rapidjson::Value& message,
                                AssistantReply& out, std::string& err) {
   if (!message.IsObject()) {
     err = "assistant message is not a JSON object";
-    out.content.clear();
-    out.toolCalls.clear();
+    out.clear();
     return false;
   }
-  out.content.clear();
-  out.toolCalls.clear();
-  if (message.HasMember("content") && message["content"].IsString())
-    out.content.assign(message["content"].GetString(),
-                       message["content"].GetStringLength());
+  // The parts are collected LOCALLY and moved into `out` only when the
+  // WHOLE message parsed — a rejected entry leaves no parts behind.
+  std::vector<AssistantPart> parsed;
+  // THE REASONING CHANNEL ✓ — an EMPTY reasoning is DROPPED (opencode's
+  // to-llm-message :334 — an empty part is noise, not content).
+  if (message.HasMember("reasoning_content") &&
+      message["reasoning_content"].IsString()) {
+    const std::string r(message["reasoning_content"].GetString(),
+                        message["reasoning_content"].GetStringLength());
+    if (!r.empty()) parsed.push_back(makeReasoningPart(r));
+  }
+  // THE TEXT CHANNEL ✓ — the reply-channel prose.
+  if (message.HasMember("content") && message["content"].IsString()) {
+    const std::string c(message["content"].GetString(),
+                        message["content"].GetStringLength());
+    if (!c.empty()) parsed.push_back(makeTextPart(c));
+  }
+  // THE TOOL- CALL CHANNEL ✓ — the nested wire shape, one part per entry.
   if (message.HasMember("tool_calls") && !message["tool_calls"].IsNull()) {
     if (!message["tool_calls"].IsArray()) {
       err = "'tool_calls' must be an array";
-      out.content.clear();
-      out.toolCalls.clear();
+      out.clear();
       return false;
     }
-    // The calls are collected LOCALLY and moved into `out` only when the
-    // WHOLE list parsed — a rejected entry leaves no calls behind.
-    std::vector<ToolCall> calls;
     std::size_t index = 0;
     for (const auto& entry : message["tool_calls"].GetArray()) {
       ToolCall call;
       std::string entryErr;
       if (!parseNativeToolCallEntry(entry, index, call, entryErr)) {
         err = "tool_calls[" + std::to_string(index) + "]: " + entryErr;
-        out.content.clear();
-        out.toolCalls.clear();
+        out.clear();
         return false;
       }
-      calls.push_back(std::move(call));
+      parsed.push_back(makeToolCallPart(std::move(call)));
       ++index;
     }
-    out.toolCalls = std::move(calls);
   }
+  out.parts = std::move(parsed);
   return true;
 }
 
@@ -242,14 +363,20 @@ inline bool parseSchemaMessage(const std::string& text, AssistantReply& out,
 /// the empty string (`arguments` must be a JSON-encoded OBJECT; NVIDIA's
 /// request validator rejects `arguments: ""` with HTTP 400). The
 /// `tool_calls` array is always present, even when empty.
+///
+/// THE REASONING PART DOES NOT RIDE THIS SERIALIZER ✓ (2026-12-26): the
+/// wire carriage of reasoning is Task 4's provider knob — until then this
+/// writer is byte-identical to the pre-parts shape (content + tool_calls).
 inline std::string writeAssistantMessage(const AssistantReply& reply) {
   rapidjson::Document doc;
   doc.SetObject();
   auto& alloc = doc.GetAllocator();
   doc.AddMember("role", makeString("assistant", alloc), alloc);
-  doc.AddMember("content", makeString(reply.content, alloc), alloc);
+  doc.AddMember("content", makeString(reply.text(), alloc), alloc);
   rapidjson::Value calls(rapidjson::kArrayType);
-  for (const auto& call : reply.toolCalls) {
+  for (const auto& part : reply.parts) {
+    if (part.kind != AssistantPartKind::ToolCall) continue;
+    const ToolCall& call = part.call;
     rapidjson::Value entry(rapidjson::kObjectType);
     entry.AddMember("id", makeString(call.id, alloc), alloc);
     entry.AddMember("type", makeString("function", alloc), alloc);

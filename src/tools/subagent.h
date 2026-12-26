@@ -148,11 +148,11 @@ inline ChildOutcome childOutcome(const LlamaClient::TurnResult& result) {
   ChildOutcome out;
   out.ok = result.ok;
   if (result.ok) {
-    out.text = result.reply.content;
+    out.text = result.reply.text();
   } else {
-    out.error = result.reply.content.empty()
+    out.error = result.reply.text().empty()
                     ? "Error: child produced no output"
-                    : result.reply.content;
+                    : result.reply.text();
   }
   return out;
 }

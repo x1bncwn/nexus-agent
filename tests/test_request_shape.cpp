@@ -36,14 +36,14 @@ namespace {
 /// The typed reply the live round executes: one prose + one call.
 nexus::AssistantReply typedReply() {
   nexus::AssistantReply reply;
-  reply.content = "the answer";
+  reply.setText("the answer");
   nexus::ToolCall call;
   call.id = "call_1";
   call.name = "shell";
   call.args.SetObject();
   call.args.AddMember("cmd", nexus::makeString("ls", call.args.GetAllocator()),
                       call.args.GetAllocator());
-  reply.toolCalls.push_back(std::move(call));
+  reply.parts.push_back(nexus::makeToolCallPart(std::move(call)));
   return reply;
 }
 
@@ -158,12 +158,12 @@ void test_projection_parity_with_live_writers() {
 /// "{}"). The OpenAI-native wire form requires a JSON-encoded OBJECT.
 void test_no_argument_tool_call_ships_an_object() {
   nexus::AssistantReply reply;
-  reply.content = "checking jobs";
+  reply.setText("checking jobs");
   nexus::ToolCall call;
   call.id = "call_2";
   call.name = "job_list";
   call.args.SetObject();  // NO arguments at all
-  reply.toolCalls.push_back(std::move(call));
+  reply.parts.push_back(nexus::makeToolCallPart(std::move(call)));
 
   // The LIVE writer (history_message.h).
   rapidjson::Document messages;

@@ -85,8 +85,20 @@ inline void appendAssistantHistoryMessage(
 inline void appendAssistantHistoryMessage(
     rapidjson::Value& messages, rapidjson::Value::AllocatorType& alloc,
     const AssistantReply& reply) {
-  appendAssistantHistoryMessage(messages, alloc, reply.content,
-                                reply.toolCalls);
+  // THE PARTS UNION on the wire ✓ (2026-12-26): content = the joined Text
+  // parts, tool_calls = the ToolCall parts in order. The Reasoning part does
+  // NOT ride the wire (the provider knob governs carriage — the mirror plan's
+  // Task 4); the projection path keeps its own (content, toolCalls) shape.
+  rapidjson::Value msg(rapidjson::kObjectType);
+  msg.AddMember("role", makeString("assistant", alloc), alloc);
+  msg.AddMember("content", makeString(reply.text(), alloc), alloc);
+  rapidjson::Value arr(rapidjson::kArrayType);
+  for (const auto& part : reply.parts) {
+    if (part.kind != AssistantPartKind::ToolCall) continue;
+    appendNativeToolCall(arr, alloc, part.call);
+  }
+  msg.AddMember("tool_calls", arr, alloc);
+  messages.PushBack(msg, alloc);
 }
 
 /// Append ONE tool result, addressed to its call. Exactly three members.

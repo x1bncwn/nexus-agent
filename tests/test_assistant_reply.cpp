@@ -68,13 +68,13 @@ void test_native_message() {
   std::string err;
   rapidjson::Document msg = parse(kNative);
   CHECK(nexus::parseNativeMessage(msg, out, err));
-  CHECK_EQ(out.content, std::string("hi"));
-  CHECK_EQ(out.toolCalls.size(), 1u);
-  if (out.toolCalls.size() == 1) {
-    CHECK_EQ(out.toolCalls[0].id, std::string("call_1"));
-    CHECK_EQ(out.toolCalls[0].name, std::string("shell"));
-    CHECK(out.toolCalls[0].args.IsObject());
-    CHECK_EQ(str(out.toolCalls[0].args["cmd"]), std::string("ls"));
+  CHECK_EQ(out.text(), std::string("hi"));
+  CHECK_EQ(out.toolCallCount(), 1u);
+  if (out.toolCallCount() == 1) {
+    CHECK_EQ(out.toolCallViews()[0]->id, std::string("call_1"));
+    CHECK_EQ(out.toolCallViews()[0]->name, std::string("shell"));
+    CHECK(out.toolCallViews()[0]->args.IsObject());
+    CHECK_EQ(str(out.toolCallViews()[0]->args["cmd"]), std::string("ls"));
   }
 }
 
@@ -86,9 +86,9 @@ void test_native_inline_object_arguments() {
       R"({"id":"call_1","type":"function",)"
       R"("function":{"name":"shell","arguments":{"cmd":"ls"}}}]})");
   CHECK(nexus::parseNativeMessage(msg, out, err));
-  CHECK_EQ(out.toolCalls.size(), 1u);
-  if (out.toolCalls.size() == 1)
-    CHECK_EQ(str(out.toolCalls[0].args["cmd"]), std::string("ls"));
+  CHECK_EQ(out.toolCallCount(), 1u);
+  if (out.toolCallCount() == 1)
+    CHECK_EQ(str(out.toolCallViews()[0]->args["cmd"]), std::string("ls"));
 }
 
 void test_native_without_tool_calls() {
@@ -96,8 +96,8 @@ void test_native_without_tool_calls() {
   std::string err;
   rapidjson::Document msg = parse(R"({"role":"assistant","content":"hi"})");
   CHECK(nexus::parseNativeMessage(msg, out, err));
-  CHECK(out.toolCalls.empty());
-  CHECK_EQ(out.content, std::string("hi"));
+  CHECK(!out.hasToolCalls());
+  CHECK_EQ(out.text(), std::string("hi"));
 }
 
 void test_native_non_object() {
@@ -131,12 +131,12 @@ void test_schema_converges_with_native() {
       R"({"id":"call_1","type":"function",)"
       R"("function":{"name":"shell","arguments":"{\"cmd\":\"ls\"}"}}]})";
   CHECK(nexus::parseSchemaMessage(text, schema, err));
-  CHECK_EQ(schema.content, native.content);
-  CHECK_EQ(schema.toolCalls.size(), native.toolCalls.size());
-  if (schema.toolCalls.size() == 1) {
-    CHECK_EQ(schema.toolCalls[0].id, native.toolCalls[0].id);
-    CHECK_EQ(schema.toolCalls[0].name, native.toolCalls[0].name);
-    CHECK_EQ(str(schema.toolCalls[0].args["cmd"]), std::string("ls"));
+  CHECK_EQ(schema.text(), native.text());
+  CHECK_EQ(schema.toolCallCount(), native.toolCallCount());
+  if (schema.toolCallCount() == 1) {
+    CHECK_EQ(schema.toolCallViews()[0]->id, native.toolCallViews()[0]->id);
+    CHECK_EQ(schema.toolCallViews()[0]->name, native.toolCallViews()[0]->name);
+    CHECK_EQ(str(schema.toolCallViews()[0]->args["cmd"]), std::string("ls"));
   }
 }
 
@@ -165,8 +165,8 @@ void test_schema_prose_and_calls_survive() {
       R"({"id":"call_1","type":"function",)"
       R"("function":{"name":"shell","arguments":"{}"}}]})",
       out, err));
-  CHECK_EQ(out.content, std::string("let me check"));
-  CHECK_EQ(out.toolCalls.size(), 1u);
+  CHECK_EQ(out.text(), std::string("let me check"));
+  CHECK_EQ(out.toolCallCount(), 1u);
 }
 
 void test_schema_degenerate_empty_reply() {
@@ -176,20 +176,20 @@ void test_schema_degenerate_empty_reply() {
   // turn means; the parser must not invent an error.
   CHECK(nexus::parseSchemaMessage(R"({"content":"","tool_calls":[]})", out,
                                   err));
-  CHECK(out.content.empty());
-  CHECK(out.toolCalls.empty());
+  CHECK(out.text().empty());
+  CHECK(!out.hasToolCalls());
 }
 
 void test_write_assistant_message() {
   nexus::AssistantReply reply;
-  reply.content = "hi";
+  reply.setText("hi");
   nexus::ToolCall call;
   call.id = "call_1";
   call.name = "shell";
   call.args.SetObject();
   auto& a = call.args.GetAllocator();
   call.args.AddMember("cmd", nexus::makeString("ls", a), a);
-  reply.toolCalls.push_back(std::move(call));
+  reply.parts.push_back(nexus::makeToolCallPart(std::move(call)));
 
   const std::string wire = nexus::writeAssistantMessage(reply);
   rapidjson::Document d = parse(wire);
@@ -209,7 +209,7 @@ void test_write_assistant_message() {
 
 void test_write_empty_reply() {
   nexus::AssistantReply reply;
-  reply.content = "prose only";
+  reply.setText("prose only");
   const std::string wire = nexus::writeAssistantMessage(reply);
   rapidjson::Document d = parse(wire);
   CHECK(d["tool_calls"].IsArray());
@@ -242,9 +242,9 @@ void test_missing_id_synthesized() {
   nexus::AssistantReply out;
   std::string err;
   CHECK(nexus::parseNativeMessage(msg, out, err));
-  CHECK_EQ(out.toolCalls.size(), 1u);
-  if (!out.toolCalls.empty())
-    CHECK_EQ(out.toolCalls[0].id, std::string("call_0"));
+  CHECK_EQ(out.toolCallCount(), 1u);
+  if (out.hasToolCalls())
+    CHECK_EQ(out.toolCallViews()[0]->id, std::string("call_0"));
 }
 
 void test_null_and_empty_id_synthesized() {
@@ -254,18 +254,18 @@ void test_null_and_empty_id_synthesized() {
       R"({"content":"","tool_calls":[{"id":null,"type":"function",)"
       R"("function":{"name":"shell","arguments":"{}"}}]})");
   CHECK(nexus::parseNativeMessage(nul, out, err));
-  CHECK_EQ(out.toolCalls.size(), 1u);
-  if (!out.toolCalls.empty())
-    CHECK_EQ(out.toolCalls[0].id, std::string("call_0"));
+  CHECK_EQ(out.toolCallCount(), 1u);
+  if (out.hasToolCalls())
+    CHECK_EQ(out.toolCallViews()[0]->id, std::string("call_0"));
 
   out = nexus::AssistantReply();
   rapidjson::Document empty = parse(
       R"({"content":"","tool_calls":[{"id":"","type":"function",)"
       R"("function":{"name":"shell","arguments":"{}"}}]})");
   CHECK(nexus::parseNativeMessage(empty, out, err));
-  CHECK_EQ(out.toolCalls.size(), 1u);
-  if (!out.toolCalls.empty())
-    CHECK_EQ(out.toolCalls[0].id, std::string("call_0"));
+  CHECK_EQ(out.toolCallCount(), 1u);
+  if (out.hasToolCalls())
+    CHECK_EQ(out.toolCallViews()[0]->id, std::string("call_0"));
 }
 
 void test_synthesis_uses_entry_index() {
@@ -280,12 +280,12 @@ void test_synthesis_uses_entry_index() {
   nexus::AssistantReply out;
   std::string err;
   CHECK(nexus::parseNativeMessage(msg, out, err));
-  CHECK_EQ(out.toolCalls.size(), 4u);
-  if (out.toolCalls.size() == 4u) {
-    CHECK_EQ(out.toolCalls[0].id, std::string("own_1"));
-    CHECK_EQ(out.toolCalls[1].id, std::string("call_1"));
-    CHECK_EQ(out.toolCalls[2].id, std::string("own_3"));
-    CHECK_EQ(out.toolCalls[3].id, std::string("call_3"));
+  CHECK_EQ(out.toolCallCount(), 4u);
+  if (out.toolCallCount() == 4u) {
+    CHECK_EQ(out.toolCallViews()[0]->id, std::string("own_1"));
+    CHECK_EQ(out.toolCallViews()[1]->id, std::string("call_1"));
+    CHECK_EQ(out.toolCallViews()[2]->id, std::string("own_3"));
+    CHECK_EQ(out.toolCallViews()[3]->id, std::string("call_3"));
   }
 }
 
@@ -300,11 +300,11 @@ void test_schema_carrier_synthesizes_identically() {
   rapidjson::Document msg = parse(text);
   CHECK(nexus::parseNativeMessage(msg, nativeOut, err));
   CHECK(nexus::parseSchemaMessage(text, schemaOut, err));
-  CHECK_EQ(nativeOut.toolCalls.size(), 1u);
-  CHECK_EQ(schemaOut.toolCalls.size(), 1u);
-  if (!nativeOut.toolCalls.empty() && !schemaOut.toolCalls.empty()) {
-    CHECK_EQ(nativeOut.toolCalls[0].id, std::string("call_0"));
-    CHECK_EQ(schemaOut.toolCalls[0].id, nativeOut.toolCalls[0].id);
+  CHECK_EQ(nativeOut.toolCallCount(), 1u);
+  CHECK_EQ(schemaOut.toolCallCount(), 1u);
+  if (nativeOut.hasToolCalls() && schemaOut.hasToolCalls()) {
+    CHECK_EQ(nativeOut.toolCallViews()[0]->id, std::string("call_0"));
+    CHECK_EQ(schemaOut.toolCallViews()[0]->id, nativeOut.toolCallViews()[0]->id);
   }
 }
 
@@ -327,14 +327,14 @@ void test_live_and_replay_agree_on_synthesized_id() {
   nexus::AssistantReply live;
   std::string err;
   CHECK(nexus::parseNativeMessage(msg, live, err));
-  CHECK_EQ(live.toolCalls.size(), 1u);
-  if (live.toolCalls.size() != 1u) return;
+  CHECK_EQ(live.toolCallCount(), 1u);
+  if (live.toolCallCount() != 1u) return;
 
   rapidjson::Document liveMsgs;
   liveMsgs.SetArray();
   auto& la = liveMsgs.GetAllocator();
   nexus::appendAssistantHistoryMessage(liveMsgs, la, live);
-  nexus::appendToolResultMessage(liveMsgs, la, live.toolCalls[0].id, "out");
+  nexus::appendToolResultMessage(liveMsgs, la, live.toolCallViews()[0]->id, "out");
 
   // REPLAY: the same entry rides the logged block -> the projection
   // (toolCallsOf) -> the projected writer.
@@ -377,6 +377,116 @@ void test_live_and_replay_agree_on_synthesized_id() {
   }
 }
 
+// === The parts union (2026-12-26 reasoning-mirror plan, Task 1) ===
+// AssistantReply is an ORDERED parts union — Reasoning / Text / ToolCall —
+// the adapter-ready internal model (the OpenAI wire stays the serialization
+// target; a future Anthropic/Gemini adapter serializes FROM parts).
+
+void test_parts_ordered_reasoning_text_toolcall() {
+  auto doc = parse(R"JSON({
+    "role":"assistant",
+    "reasoning_content":"The user wants the audit. Let me explore.",
+    "content":"Here is the audit.",
+    "tool_calls":[{"id":"call_1","type":"function",
+      "function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]
+  })JSON");
+  nexus::AssistantReply reply;
+  std::string err;
+  CHECK(nexus::parseNativeMessage(doc, reply, err));
+  CHECK_EQ(err, std::string(""));
+  // THE ORDER: reasoning first, then the prose, then the calls.
+  CHECK_EQ(reply.parts.size(), (std::size_t)3);
+  CHECK(reply.parts[0].kind == nexus::AssistantPartKind::Reasoning);
+  CHECK(reply.parts[1].kind == nexus::AssistantPartKind::Text);
+  CHECK(reply.parts[2].kind == nexus::AssistantPartKind::ToolCall);
+  CHECK_EQ(reply.parts[0].text, std::string("The user wants the audit. Let me explore."));
+  CHECK_EQ(reply.parts[1].text, std::string("Here is the audit."));
+  CHECK_EQ(reply.parts[2].call.name, std::string("read_file"));
+  // The derived accessors reproduce the old channel fields exactly.
+  CHECK_EQ(reply.reasoning(), std::string("The user wants the audit. Let me explore."));
+  CHECK_EQ(reply.text(), std::string("Here is the audit."));
+  CHECK_EQ(reply.toolCallCount(), (std::size_t)1);
+  CHECK(reply.hasToolCalls());
+}
+
+void test_parts_empty_reasoning_dropped() {
+  auto doc = parse(R"JSON({
+    "role":"assistant","reasoning_content":"","content":"prose","tool_calls":[]
+  })JSON");
+  nexus::AssistantReply reply;
+  std::string err;
+  CHECK(nexus::parseNativeMessage(doc, reply, err));
+  // opencode :334 — an empty reasoning part is DROPPED at parse.
+  CHECK_EQ(reply.parts.size(), (std::size_t)1);
+  CHECK(reply.parts[0].kind == nexus::AssistantPartKind::Text);
+  CHECK_EQ(reply.reasoning(), std::string(""));
+}
+
+void test_parts_reasoning_absent() {
+  auto doc = parse(R"JSON({
+    "role":"assistant","content":"prose only","tool_calls":[]
+  })JSON");
+  nexus::AssistantReply reply;
+  std::string err;
+  CHECK(nexus::parseNativeMessage(doc, reply, err));
+  CHECK_EQ(reply.parts.size(), (std::size_t)1);
+  CHECK(reply.parts[0].kind == nexus::AssistantPartKind::Text);
+  CHECK_EQ(reply.reasoning(), std::string(""));
+  CHECK(!reply.hasToolCalls());
+  CHECK_EQ(reply.toolCallCount(), (std::size_t)0);
+}
+
+void test_parts_schema_carrier_yields_parts() {
+  // The schema carrier's text is the native message — it parses into the
+  // SAME parts (no reasoning: the response_format forbids the field, but a
+  // tolerant model including it parses as a Reasoning part).
+  nexus::AssistantReply a;
+  std::string err;
+  CHECK(nexus::parseSchemaMessage(
+      R"JSON({"content":"prose","tool_calls":[]})JSON", a, err));
+  CHECK_EQ(a.parts.size(), (std::size_t)1);
+  CHECK(a.parts[0].kind == nexus::AssistantPartKind::Text);
+}
+
+void test_parts_roundtrip_pin() {
+  // parse → write → re-parse: the text and the calls survive EXACTLY; the
+  // reasoning does NOT ride the wire yet (Task 4's knob governs carriage —
+  // until then the wire is byte-identical to the pre-parts shape).
+  auto doc = parse(R"JSON({
+    "role":"assistant","reasoning_content":"thinking...",
+    "content":"prose","tool_calls":[{"id":"c1","type":"function",
+      "function":{"name":"grep","arguments":"{\"pattern\":\"x\"}"}}]
+  })JSON");
+  nexus::AssistantReply reply;
+  std::string err;
+  CHECK(nexus::parseNativeMessage(doc, reply, err));
+  const std::string wire = nexus::writeAssistantMessage(reply);
+  auto doc2 = parse(wire);
+  nexus::AssistantReply again;
+  CHECK(nexus::parseNativeMessage(doc2, again, err));
+  CHECK_EQ(again.text(), reply.text());
+  CHECK_EQ(again.toolCallCount(), reply.toolCallCount());
+  CHECK_EQ(again.reasoning(), std::string(""));  // not on the wire (yet)
+  CHECK_EQ(wire.find("reasoning"), std::string::npos);
+}
+
+void test_settext_writer() {
+  // The error-path writer: setText REPLACES the reply with one Text part
+  // (the old `content = X; toolCalls.clear()` pair, one call).
+  nexus::AssistantReply reply;
+  std::string err;
+  auto doc = parse(R"JSON({"role":"assistant","content":"old",
+    "tool_calls":[{"id":"c","type":"function",
+      "function":{"name":"n","arguments":"{}"}}]})JSON");
+  CHECK(nexus::parseNativeMessage(doc, reply, err));
+  reply.setText("Error: bad_alloc");
+  CHECK_EQ(reply.parts.size(), (std::size_t)1);
+  CHECK(reply.parts[0].kind == nexus::AssistantPartKind::Text);
+  CHECK_EQ(reply.text(), std::string("Error: bad_alloc"));
+  CHECK(!reply.hasToolCalls());
+  CHECK_EQ(reply.reasoning(), std::string(""));
+}
+
 }  // namespace
 
 int main() {
@@ -398,6 +508,12 @@ int main() {
   test_synthesis_uses_entry_index();
   test_schema_carrier_synthesizes_identically();
   test_live_and_replay_agree_on_synthesized_id();
+  test_parts_ordered_reasoning_text_toolcall();
+  test_parts_empty_reasoning_dropped();
+  test_parts_reasoning_absent();
+  test_parts_schema_carrier_yields_parts();
+  test_parts_roundtrip_pin();
+  test_settext_writer();
   if (g_failures) {
     std::fprintf(stderr, "assistant_reply: %d failure(s)\n", g_failures);
     return 1;

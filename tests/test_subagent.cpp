@@ -694,12 +694,12 @@ void test_nudge_recovery_executes_the_tool_call() {
     CHECK(toolNames.size() == 1 && "the recovered tool call must run");
     if (!toolNames.empty())
       CHECK(toolNames[0] == "think");
-    CHECK(out.reply.content.find("Recovered from the nudge") !=
+    CHECK(out.reply.text().find("Recovered from the nudge") !=
           std::string::npos);
-    CHECK(out.reply.content.find("turn aborted after the nudge budget") ==
+    CHECK(out.reply.text().find("turn aborted after the nudge budget") ==
           std::string::npos);
     // The leak must NOT be shipped as the answer.
-    CHECK(out.reply.content.find("\"background\":false") == std::string::npos);
+    CHECK(out.reply.text().find("\"background\":false") == std::string::npos);
     // THE NUDGE REQUEST MUST SHIP THE TOOLS: the nudge asks the model to
     // use the tool-calling mechanism — a request WITHOUT the tool schema
     // gives it no mechanism to recover with (the recovery was impossible
@@ -739,7 +739,7 @@ void test_external_drive() {
     CHECK(h.client.beginTurn("hello external"));
     CHECK(h.client.turnActive());
     const auto ext = driveTurn(h.client);
-    CHECK(ext.reply.content.find("Tool ran.") != std::string::npos);
+    CHECK(ext.reply.text().find("Tool ran.") != std::string::npos);
     CHECK(!h.client.turnActive());
     std::filesystem::remove(db);
   }
@@ -762,7 +762,7 @@ void test_external_drive() {
     // bound is a STOP, not an error ✓: ok == true ✓, the turn is closed ✓
     // and the operator gets text ✓ (never silence ✓).
     CHECK(r.ok);
-    CHECK(!r.reply.content.empty());
+    CHECK(!r.reply.text().empty());
     CHECK(!h.client.turnActive());
     std::filesystem::remove(db);
   }
@@ -1236,7 +1236,7 @@ void test_engine_grouping() {
   CHECK(parent.beginTurn("run the mixed round"));
   const auto result = driveTurn(parent);
   // The final reply after the grouped round.
-  CHECK(result.reply.content.find("Done mixed") != std::string::npos);
+  CHECK(result.reply.text().find("Done mixed") != std::string::npos);
   // Both children ran through the runner's parallel path (the runner's
   // child requests hit the same server as later passes).
   // Concurrency proof: the two child requests stamp on arrival —
@@ -1670,7 +1670,7 @@ std::vector<std::string> dumpedRequests(const std::string& dir) {
 void test_typed_child_result() {
   LlamaClient::TurnResult ok;
   ok.ok = true;
-  ok.reply.content = "the answer";
+  ok.reply.setText("the answer");
   const auto good = childOutcome(ok);
   CHECK(good.ok);
   CHECK(good.text == "the answer");
@@ -1678,7 +1678,7 @@ void test_typed_child_result() {
 
   LlamaClient::TurnResult bad;
   bad.ok = false;
-  bad.reply.content = "Error: boom";
+  bad.reply.setText("Error: boom");
   const auto failed = childOutcome(bad);
   CHECK(!failed.ok);
   CHECK(failed.text.empty());

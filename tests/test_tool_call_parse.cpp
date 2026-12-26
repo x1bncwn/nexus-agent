@@ -168,10 +168,10 @@ void test_repairs_unescaped_arguments_envelope() {
   nexus::AssistantReply reply;
   std::string err;
   CHECK(nexus::parseSchemaMessage(repaired, reply, err));
-  CHECK(reply.toolCalls.size() == 1);
-  if (!reply.toolCalls.empty()) {
-    CHECK(reply.toolCalls[0].name == "get_current_time");
-    CHECK(nexus::getString(reply.toolCalls[0].args, "timezone") ==
+  CHECK(reply.toolCallCount() == 1);
+  if (reply.hasToolCalls()) {
+    CHECK(reply.toolCallViews()[0]->name == "get_current_time");
+    CHECK(nexus::getString(reply.toolCallViews()[0]->args, "timezone") ==
           "America/New_York");
   }
 }
@@ -225,13 +225,13 @@ void test_schema_message_arguments_as_json_string() {
       R"({"content":"","tool_calls":[{"id":"call_1","type":"function",)"
       R"("function":{"name":"shell","arguments":"{\"cmd\":\"ls\"}"}}]})";
   CHECK(nexus::parseSchemaMessage(text, reply, err));
-  CHECK(reply.content.empty());
-  CHECK(reply.toolCalls.size() == 1);
-  if (!reply.toolCalls.empty()) {
-    CHECK(reply.toolCalls[0].id == "call_1");
-    CHECK(reply.toolCalls[0].name == "shell");
-    CHECK(reply.toolCalls[0].args.IsObject());
-    CHECK(nexus::getString(reply.toolCalls[0].args, "cmd") == "ls");
+  CHECK(reply.text().empty());
+  CHECK(reply.toolCallCount() == 1);
+  if (reply.hasToolCalls()) {
+    CHECK(reply.toolCallViews()[0]->id == "call_1");
+    CHECK(reply.toolCallViews()[0]->name == "shell");
+    CHECK(reply.toolCallViews()[0]->args.IsObject());
+    CHECK(nexus::getString(reply.toolCallViews()[0]->args, "cmd") == "ls");
   }
 }
 
@@ -242,10 +242,10 @@ void test_schema_message_arguments_inline_object() {
       R"({"content":"","tool_calls":[{"id":"call_1","type":"function",)"
       R"("function":{"name":"shell","arguments":{"cmd":"ls"}}}]})";
   CHECK(nexus::parseSchemaMessage(text, reply, err));
-  CHECK(reply.toolCalls.size() == 1);
-  if (!reply.toolCalls.empty()) {
-    CHECK(reply.toolCalls[0].name == "shell");
-    CHECK(nexus::getString(reply.toolCalls[0].args, "cmd") == "ls");
+  CHECK(reply.toolCallCount() == 1);
+  if (reply.hasToolCalls()) {
+    CHECK(reply.toolCallViews()[0]->name == "shell");
+    CHECK(nexus::getString(reply.toolCallViews()[0]->args, "cmd") == "ls");
   }
 }
 
@@ -261,7 +261,7 @@ void test_schema_message_malformed_entry_names_index() {
       R"({"id":"call_2","type":"function","function":{"arguments":"{}"}}]})";
   CHECK(!nexus::parseSchemaMessage(text, reply, err));
   CHECK(err.find("tool_calls[1]") != std::string::npos);
-  CHECK(reply.toolCalls.empty());
+  CHECK(!reply.hasToolCalls());
 }
 
 void test_schema_message_prose_only_reply() {
@@ -269,8 +269,8 @@ void test_schema_message_prose_only_reply() {
   std::string err;
   CHECK(nexus::parseSchemaMessage(
       R"({"content":"the answer","tool_calls":[]})", reply, err));
-  CHECK(reply.content == "the answer");
-  CHECK(reply.toolCalls.empty());
+  CHECK(reply.text() == "the answer");
+  CHECK(!reply.hasToolCalls());
 }
 
 // ---------- repairUnescapedArguments: the NESTED native form ----------
@@ -296,9 +296,9 @@ void test_repair_repairs_nested_native_arguments() {
   nexus::AssistantReply reply;
   std::string err;
   CHECK(nexus::parseSchemaMessage(repaired, reply, err));
-  CHECK(reply.toolCalls.size() == 1);
-  if (!reply.toolCalls.empty())
-    CHECK(nexus::getString(reply.toolCalls[0].args, "cmd") == "ls");
+  CHECK(reply.toolCallCount() == 1);
+  if (reply.hasToolCalls())
+    CHECK(nexus::getString(reply.toolCallViews()[0]->args, "cmd") == "ls");
 }
 
 void test_repair_noop_on_wellformed_native_reply() {

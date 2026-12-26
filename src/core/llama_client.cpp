@@ -1609,16 +1609,14 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration),
                   Logger::ERROR, "llama_client");
       it->phase = InflightPhase::Done;
-      it->finalReply.content = std::string("Error: bad_alloc while waiting for a provider (") + e.what() + ")";
-      it->finalReply.toolCalls.clear();
+      it->finalReply.setText(std::string("Error: bad_alloc while waiting for a provider (") + e.what() + ")");
       it->finalOk = false;
     } catch (const std::exception& e) {
       Logger::log(std::string("[dispatch] AwaitingProvider kick armAttempt threw: ")
                   + e.what() + " session=" + it->sessionIdSnap,
                   Logger::ERROR, "llama_client");
       it->phase = InflightPhase::Done;
-      it->finalReply.content = std::string("Error: ") + e.what() + " (provider wait)";
-      it->finalReply.toolCalls.clear();
+      it->finalReply.setText(std::string("Error: ") + e.what() + " (provider wait)");
       it->finalOk = false;
     }
   } else {
@@ -1631,16 +1629,14 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   " session=" + it->sessionIdSnap + " iter=" + std::to_string(it->iteration),
                   Logger::ERROR, "llama_client");
       it->phase = InflightPhase::Done;
-      it->finalReply.content = std::string("Error: bad_alloc in BuildingBody phase (") + e.what() + ")";
-      it->finalReply.toolCalls.clear();
+      it->finalReply.setText(std::string("Error: bad_alloc in BuildingBody phase (") + e.what() + ")");
       it->finalOk = false;
     } catch (const std::exception& e) {
       Logger::log(std::string("[dispatch] BuildingBody kick stepInflight threw: ")
                   + e.what() + " session=" + it->sessionIdSnap,
                   Logger::ERROR, "llama_client");
       it->phase = InflightPhase::Done;
-      it->finalReply.content = std::string("Error: ") + e.what() + " (BuildingBody phase)";
-      it->finalReply.toolCalls.clear();
+      it->finalReply.setText(std::string("Error: ") + e.what() + " (BuildingBody phase)");
       it->finalOk = false;
     }
   }
@@ -1713,8 +1709,7 @@ while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
                 " httpCode=" + std::to_string(it->lastHttpCode),
                 Logger::ERROR, "llama_client");
     it->phase = InflightPhase::Done;
-    it->finalReply.content = std::string("Error: bad_alloc in post-HTTP phase (") + e.what() + ")";
-  it->finalReply.toolCalls.clear();
+    it->finalReply.setText(std::string("Error: bad_alloc in post-HTTP phase (") + e.what() + ")");
   it->finalOk = false;
   } catch (const std::exception& e) {
     Logger::log(std::string("[dispatch] completion-pull stepInflight threw: ")
@@ -1722,8 +1717,7 @@ while ((msg = curl_multi_info_read(multi, &msgsLeft)) != nullptr) {
                 " httpCode=" + std::to_string(it->lastHttpCode),
                 Logger::ERROR, "llama_client");
     it->phase = InflightPhase::Done;
-    it->finalReply.content = std::string("Error: ") + e.what() + " (post-HTTP phase)";
-  it->finalReply.toolCalls.clear();
+    it->finalReply.setText(std::string("Error: ") + e.what() + " (post-HTTP phase)");
   it->finalOk = false;
   }
   if (it->phase == InflightPhase::Done) {
@@ -1785,8 +1779,7 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   " session=" + r.sessionIdSnap + " iter=" + std::to_string(r.iteration),
                   Logger::ERROR, "llama_client");
       r.phase = InflightPhase::Done;
-      r.finalReply.content = std::string("Error: bad_alloc in backoff re-arm phase (") + e.what() + ")";
-  r.finalReply.toolCalls.clear();
+      r.finalReply.setText(std::string("Error: bad_alloc in backoff re-arm phase (") + e.what() + ")");
   r.finalOk = false;
       try {
         if (r.external) captureExternalResult(r);
@@ -1812,8 +1805,7 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   + e.what() + " session=" + r.sessionIdSnap,
                   Logger::ERROR, "llama_client");
       r.phase = InflightPhase::Done;
-      r.finalReply.content = std::string("Error: ") + e.what() + " (backoff re-arm phase)";
-  r.finalReply.toolCalls.clear();
+      r.finalReply.setText(std::string("Error: ") + e.what() + " (backoff re-arm phase)");
   r.finalOk = false;
       try {
         if (r.external) captureExternalResult(r);
@@ -1873,8 +1865,7 @@ for (auto it = inflight_.begin(); it != inflight_.end(); /* bumped in body */) {
                   "threw: ") + e.what() + " session=" + dit->sessionIdSnap,
                   Logger::ERROR, "llama_client");
       dit->phase = InflightPhase::Done;
-      dit->finalReply.content = std::string("Error: ") + e.what() + " (pre-wait drain)";
-  dit->finalReply.toolCalls.clear();
+      dit->finalReply.setText(std::string("Error: ") + e.what() + " (pre-wait drain)");
   dit->finalOk = false;
     }
     if (dit->phase == InflightPhase::Done) {
@@ -1945,9 +1936,8 @@ if (appdataStallDeadlineMs(inflight_) <= 1) {
     curl_multi_remove_handle(multi, r.easy);
     releaseHeldProvider(r);
     r.phase = InflightPhase::Done;
-    r.finalReply.content = "stream stalled (no data for " + std::to_string(budget / 1000) +
-        "s); all providers exhausted";
-  r.finalReply.toolCalls.clear();
+    r.finalReply.setText("stream stalled (no data for " +
+        std::to_string(budget / 1000) + "s); all providers exhausted");
   r.finalOk = true;
     try {
       if (r.external) captureExternalResult(r);
@@ -2835,8 +2825,7 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
     req.easy = curl_easy_init();
     if (!req.easy) {
       req.phase = InflightPhase::Done;
-      req.finalReply.content = "Error: curl_easy_init failed";
-  req.finalReply.toolCalls.clear();
+      req.finalReply.setText("Error: curl_easy_init failed");
   req.finalOk = false;
       return false;
     }
@@ -2853,8 +2842,7 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
         keyRotator_.keys(), keyRotator_.currentIndex());
     if (req.perRequestRotator->empty()) {
       req.phase = InflightPhase::Done;
-      req.finalReply.content = "Error: no LLM providers configured";
-  req.finalReply.toolCalls.clear();
+      req.finalReply.setText("Error: no LLM providers configured");
   req.finalOk = false;
       return false;
     }
@@ -3185,8 +3173,7 @@ bool LlamaClient::stepBuildingBody(InflightRequest& req) {
 bool LlamaClient::armAttempt(InflightRequest& req, std::size_t preferred) {
   if (!req.perRequestRotator) {
     req.phase = InflightPhase::Done;
-    req.finalReply.content = "Error: no LLM providers configured";
-    req.finalReply.toolCalls.clear();
+    req.finalReply.setText("Error: no LLM providers configured");
     req.finalOk = false;
     return false;
   }
@@ -3284,12 +3271,11 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
                     ") — no rotation left, bailing",
                 Logger::WARN, "llama_client");
     req.phase = InflightPhase::Done;
-    req.finalReply.content = "stream stalled (no data for " +
+    req.finalReply.setText("stream stalled (no data for " +
         std::to_string((req.sseState && req.sseState->stall.budgetMs > 0
                             ? req.sseState->stall.budgetMs
                             : 60000) / 1000) +
-        "s); rotation budget spent";
-  req.finalReply.toolCalls.clear();
+        "s); rotation budget spent");
   req.finalOk = true;
     return false;
   }
@@ -3318,8 +3304,7 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
         }
       }
       req.phase = InflightPhase::Done;
-      req.finalReply.content = "(turn interrupted)";
-  req.finalReply.toolCalls.clear();
+      req.finalReply.setText("(turn interrupted)");
   req.finalOk = false;
       return false;
     }
@@ -3373,8 +3358,7 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
             req, "Error: request failed (no response from server)"))
       return false;  // the steer re-arms the turn
     req.phase = InflightPhase::Done;
-    req.finalReply.content = "CURL error: request failed (no response from server)";
-  req.finalReply.toolCalls.clear();
+    req.finalReply.setText("CURL error: request failed (no response from server)");
   req.finalOk = false;
     return false;
   }
@@ -3452,8 +3436,7 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
       // flight must be answered, not stranded until the next prompt.
       if (keepOpenForSteers(req, budgetError)) return false;
       req.phase = InflightPhase::Done;
-      req.finalReply.content = budgetError;
-  req.finalReply.toolCalls.clear();
+      req.finalReply.setText(budgetError);
   req.finalOk = false;
       return false;  // completion-pull drains Done
     }
@@ -3536,8 +3519,7 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
     if (keepOpenForSteers(req, "Error: HTTP " + std::to_string(code)))
       return false;  // the steer re-arms the turn
     req.phase = InflightPhase::Done;
-    req.finalReply.content = "HTTP error: " + std::to_string(code);
-  req.finalReply.toolCalls.clear();
+    req.finalReply.setText("HTTP error: " + std::to_string(code));
   req.finalOk = false;
     return false;
   }
@@ -3626,8 +3608,7 @@ bool LlamaClient::stepParsingReply(InflightRequest& req) {
       root["choices"].Empty()) {
     if (keepOpenForSteers(req, "Error: empty choices in response"))
       return false;  // the steer re-arms the turn
-    req.finalReply.content = "Error: empty choices in response";
-    req.finalReply.toolCalls.clear();
+    req.finalReply.setText("Error: empty choices in response");
     req.finalOk = false;
     req.phase = InflightPhase::Done;
     return false;
@@ -3793,7 +3774,7 @@ bool LlamaClient::stepParsingReply(InflightRequest& req) {
                        : outcome == nexus::ReplyOutcome::finalReply
                              ? "finalReply"
                              : "malformed") +
-                  " calls=" + std::to_string(req.reply.toolCalls.size()) +
+                  " calls=" + std::to_string(req.reply.toolCallCount()) +
                   (err.empty() ? "" : " err=\"" + err + "\""),
               Logger::DEBUG, "llama_client");
 
@@ -3899,7 +3880,7 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
   // catalog shipped. The call is DROPPED (the tools are disabled for this
   // step) and the prose IS the answer.
   if (req.finalStepNoTools) {
-    req.reply.toolCalls.clear();
+    req.reply.dropToolCalls();
     // THE STEER DRAIN (the sibling close sites): a Ctrl+S that arrived
     // while the final step was in flight must NOT strand until the next
     // turn. Echo the just-finished prose and persist the steers.
@@ -3907,7 +3888,7 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
       auto& alloc = req.messages.GetAllocator();
       rapidjson::Value echo(rapidjson::kObjectType);
       echo.AddMember("role", makeString("assistant", alloc), alloc);
-      echo.AddMember("content", makeString(req.reply.content, alloc), alloc);
+      echo.AddMember("content", makeString(req.reply.text(), alloc), alloc);
       req.messages.PushBack(echo, alloc);
       req.msgRowIds.push_back(0);  // the echo is not a durable row
       const int n = drainSteers(req, req.messages, &req.msgRowIds,
@@ -3920,11 +3901,11 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
     // The model's prose is the turn's answer. A blank prose (the model
     // wrote ONLY a tool call) still closes the turn with an honest note —
     // never with silence.
-    if (req.reply.content.find_first_not_of(" \t\r\n") ==
+    if (req.reply.text().find_first_not_of(" \t\r\n") ==
         std::string::npos) {
-      req.reply.content =
+      req.reply.parts.push_back(nexus::makeTextPart(
           "(the step limit was reached — the model returned no summary; "
-          "the work above is complete up to that point)";
+          "the work above is complete up to that point)"));
     }
     req.phase = InflightPhase::Done;
     req.finalReply = std::move(req.reply);
@@ -3954,9 +3935,9 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
     // round emits it live ✓ and persists it ✓, so this branch must too ✓.
     // Otherwise the live transcript shows words a resumed session (the log
     // replay) never does ✓ — the same reply, two different records ✓.
-    if (!req.reply.content.empty() &&
-        req.reply.content.find_first_not_of(" \t\r\n") != std::string::npos) {
-      if (auto rs = replySinkSnapshot()) rs(req.reply.content);
+    if (!req.reply.text().empty() &&
+        req.reply.text().find_first_not_of(" \t\r\n") != std::string::npos) {
+      if (auto rs = replySinkSnapshot()) rs(req.reply.text());
       // The DURABLE record ✓: a TEXT-ONLY assistant surface event ✓ (the
       // final assistant message's shape ✓ — a plain string content ✓,
       // never the dropped round's tool-call blocks ✓).
@@ -3968,7 +3949,7 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
       a.AddMember("role", makeString("assistant", aalloc), aalloc);
       {
         rapidjson::Value msg(rapidjson::kObjectType);
-        msg.AddMember("content", makeString(req.reply.content, aalloc),
+        msg.AddMember("content", makeString(req.reply.text(), aalloc),
                       aalloc);
         a.AddMember("message", msg, aalloc);
       }
@@ -3982,7 +3963,7 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
         auto& alloc = req.messages.GetAllocator();
         rapidjson::Value m(rapidjson::kObjectType);
         m.AddMember("role", makeString("assistant", alloc), alloc);
-        m.AddMember("content", makeString(req.reply.content, alloc), alloc);
+        m.AddMember("content", makeString(req.reply.text(), alloc), alloc);
         req.messages.PushBack(m, alloc);
         req.msgRowIds.push_back(req.roundAssistantSeq);
         if (req.roundAssistantSeq > 0)
@@ -4016,18 +3997,20 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
   // Pre-tool-call feedback: the reply's prose rides above the tool rows —
   // the UI's ReplyChunk handler OVERWRITES the live-stream row when
   // liveConsumed=false and appends when it is already consumed.
-  if (!req.reply.content.empty() &&
-      req.reply.content.find_first_not_of(" \t\r\n") != std::string::npos) {
-    if (auto rs = replySinkSnapshot()) rs(req.reply.content);
+  if (!req.reply.text().empty() &&
+      req.reply.text().find_first_not_of(" \t\r\n") != std::string::npos) {
+    if (auto rs = replySinkSnapshot()) rs(req.reply.text());
   }
 
   // Execute the round's tool calls (P3: two-pass with subagent GROUPING).
-  // The entries point INTO req.reply.toolCalls (ToolCall is move-only — no
+  // The entries point INTO req.reply.parts (ToolCall is move-only — no
   // copies). Pass 2a: non-subagent calls sequentially in model order;
   // pass 2b: >= 2 subagent calls as ONE SubagentRunner::runParallel wave.
   std::vector<nexus::ToolCall*> entries;
-  entries.reserve(req.reply.toolCalls.size());
-  for (auto& call : req.reply.toolCalls) entries.push_back(&call);
+  entries.reserve(req.reply.toolCallCount());
+  for (auto& part : req.reply.parts)
+    if (part.kind == nexus::AssistantPartKind::ToolCall)
+      entries.push_back(&part.call);
 
   // Lambda: the per-call execution body shared by sequential + single
   // paths (toolSink gutter events, the callable gate, executeTool).
@@ -4100,7 +4083,7 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
       rapidjson::Value textBlock(rapidjson::kObjectType);
       textBlock.AddMember("type", makeString("text", aalloc), aalloc);
       textBlock.AddMember(
-          "text", makeString(req.reply.content, aalloc),
+          "text", makeString(req.reply.text(), aalloc),
           aalloc);
       blocks.PushBack(textBlock, aalloc);
     }
@@ -4377,10 +4360,9 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
                    "tool I/O for one turn"))
         return false;  // the steer re-arms the turn
       req.phase = InflightPhase::Done;
-      req.finalReply.content = "Error: tool-call loop body-size cap exceeded (" +
+      req.finalReply.setText("Error: tool-call loop body-size cap exceeded (" +
           std::to_string(projected.size()) + " > " +
-          std::to_string(kMessagesBodyCap) + "); too much tool I/O for one turn";
-  req.finalReply.toolCalls.clear();
+          std::to_string(kMessagesBodyCap) + "); too much tool I/O for one turn");
   req.finalOk = false;
       return false;
     }
@@ -4457,10 +4439,9 @@ bool LlamaClient::stepNudgePending(InflightRequest& req) {
             return false;
           }
         }
-        req.finalReply.content = "Error: the model repeatedly wrote tool calls as plain text "
+        req.finalReply.setText("Error: the model repeatedly wrote tool calls as plain text "
             "instead of using the tool-calling mechanism; turn aborted "
-            "after the nudge budget.";
-  req.finalReply.toolCalls.clear();
+            "after the nudge budget.");
   req.finalOk = false;
         req.phase = InflightPhase::Done;
         return false;
@@ -4471,12 +4452,11 @@ bool LlamaClient::stepNudgePending(InflightRequest& req) {
       nexus::AssistantReply salvage;
       std::string salvageErr;
       if (nexus::parseSchemaMessage(rawForEnvelope, salvage, salvageErr)) {
-        rawForEnvelope = salvage.content.empty() ? "(no response)"
-                                                 : salvage.content;
+        rawForEnvelope = salvage.text().empty() ? "(no response)"
+                                                : salvage.text();
       }
     }
-    req.finalReply.content = rawForEnvelope;
-  req.finalReply.toolCalls.clear();
+    req.finalReply.setText(rawForEnvelope);
   req.finalOk = true;
     req.phase = InflightPhase::Done;
     return false;
@@ -4618,14 +4598,14 @@ bool LlamaClient::stepAwaitingRetryBackoff(InflightRequest& req) {
 void LlamaClient::emitReplyAndLog(
     InflightRequest& req,
     std::function<void(const std::string& message)> emit) {
-  if (req.finalReply.content.empty()) {
+  if (req.finalReply.text().empty()) {
     Logger::log("Empty response for session=" + req.sessionIdSnap,
                 Logger::DEBUG, "llama_client");
     return;
   }
 
   // The reply's prose IS the value — nothing to decode.
-  if (emit) emit(req.finalReply.content);
+  if (emit) emit(req.finalReply.text());
 
   // Persist the FINAL assistant row (REAL-TIME history): the user prompt +
   // every completed tool round now write when they happen, so this block
@@ -4634,7 +4614,7 @@ void LlamaClient::emitReplyAndLog(
     // THE TURN'S LAST EVENTS: the assistant's final message (the surface's
     // assistant/message) and the turn/end. The log is the record. The content
     // is the readable text, not the raw envelope JSON.
-    const std::string& finalText = req.finalReply.content;
+    const std::string finalText = req.finalReply.text();
     {
       rapidjson::Document a;
       a.SetObject();
@@ -4756,8 +4736,7 @@ LlamaClient::TurnResult LlamaClient::takeTurnResult() {
 void LlamaClient::captureExternalResult(const InflightRequest& req) {
   // The child's only result is the final prose — a terminal reply carries
   // no tool calls by construction, so the content string IS the result.
-  externalResult_.reply.content = req.finalReply.content;
-  externalResult_.reply.toolCalls.clear();
+  externalResult_.reply.setText(req.finalReply.text());
   externalResult_.ok = req.finalOk;
 }
 

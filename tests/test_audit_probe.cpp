@@ -155,7 +155,7 @@ void test_d1b_writers_agree() {
 /// prose ✓.
 void test_d3_schema_tool_round_content() {
   nexus::AssistantReply reply;
-  reply.content = "I will list the files.";
+  reply.setText("I will list the files.");
   nexus::ToolCall call;
   call.id = "call_1";
   call.name = "shell";
@@ -163,7 +163,7 @@ void test_d3_schema_tool_round_content() {
   call.args.AddMember("command",
                       nexus::makeString("ls -la", call.args.GetAllocator()),
                       call.args.GetAllocator());
-  reply.toolCalls.push_back(std::move(call));
+  reply.parts.push_back(nexus::makeToolCallPart(std::move(call)));
 
   // The history writer's assistant turn (the one writer ✓).
   rapidjson::Document messages;
