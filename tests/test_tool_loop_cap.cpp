@@ -130,6 +130,13 @@ class FakeServer {
   /// the final step's reply then carries a tool call the engine must drop ✓.
   void setSchemaMode(bool on) { schemaMode_.store(on); }
 
+  /// Task 3 (the reasoning mirror): the fake model's thinking channel —
+  /// every native reply carries `reasoning_content` with this text ✓.
+  void setReasoningText(std::string t) {
+    std::lock_guard<std::mutex> lk(m_);
+    reasoningText_ = std::move(t);
+  }
+
   /// Park the tool-free request (the steer pin: the steer is queued while
   /// the final step is in flight ✓).
   void parkToolFree(bool on) { parkToolFree_.store(on); }
@@ -224,6 +231,11 @@ class FakeServer {
       // (1-based ✓): with cap N the trip-wire is "step-<N+1>" ✓.
       const std::string roundProse = "step-" + std::to_string(reqNo);
       const bool schema = schemaMode_.load();
+      std::string reasoningText;
+      {
+        std::lock_guard<std::mutex> lk(m_);
+        reasoningText = reasoningText_;
+      }
       rapidjson::Document replyDoc;
       replyDoc.SetObject();
       {
@@ -266,6 +278,11 @@ class FakeServer {
               "content",
               nexus::makeString(toolFree ? prose : roundProse, a), a);
           if (!toolFree) message.AddMember("tool_calls", calls, a);
+          // THE REASONING CHANNEL ✓ (Task 3) — the native reply carries the
+          // model's thinking; the engine must persist it in the typed log.
+          if (!reasoningText.empty())
+            message.AddMember("reasoning_content",
+                              nexus::makeString(reasoningText, a), a);
         }
         choice.AddMember("message", message, a);
         choice.AddMember("finish_reason",
@@ -302,6 +319,7 @@ class FakeServer {
   std::atomic<int> parseFailures_{0};
   std::atomic<bool> schemaMode_{false};
   std::atomic<bool> parkToolFree_{false};
+  std::string reasoningText_;  // guarded by m_ (setReasoningText)
   bool toolFreeSeen_ = false;
   bool toolFreeReleased_ = false;
   std::atomic<bool> stop_{false};
@@ -674,10 +692,44 @@ void test_steer_during_the_final_step_is_not_lost() {
 
 }  // namespace
 
+/// Task 3 (the reasoning mirror, 2026-12-26): the typed log's
+/// assistant/message events CARRY the reply's reasoning — a streamed or
+/// non-streamed round's thinking persists (turn-atomic: one event holds the
+/// turn's reasoning + content + calls). The projection lifts it (pinned in
+/// test_session_projection); THIS pin is the writer side.
+void test_reasoning_persists_in_the_typed_log() {
+  Harness h;
+  if (!h.start(/*maxToolIterations=*/1)) {
+    std::printf("FAIL: the harness did not start\n");
+    ++failures;
+    return;
+  }
+  h.server->setReasoningText("The model's thinking.");
+  const bool got = h.runTurn("work");
+  CHECK(got);
+
+  bool sawReasoning = false;
+  int assistantEvents = 0;
+  for (const auto& ev : h.ctx->getEvents("s-cap")) {
+    if (ev.type != "assistant/message") continue;
+    ++assistantEvents;
+    rapidjson::Document p;
+    if (!nexus::parseJsonObject(ev.data, p)) continue;
+    const auto r = p.FindMember("reasoning");
+    if (r != p.MemberEnd() && r->value.IsString() &&
+        std::string(r->value.GetString(), r->value.GetStringLength()) ==
+            "The model's thinking.")
+      sawReasoning = true;
+  }
+  CHECK(assistantEvents > 0);
+  CHECK(sawReasoning);
+}
+
 int main() {
   test_final_step_is_tool_free_and_summarizes();
   test_schema_carrier_final_step_drops_the_call();
   test_steer_during_the_final_step_is_not_lost();
+  test_reasoning_persists_in_the_typed_log();
   if (failures) {
     std::printf("tool_loop_cap: %d failure(s)\n", failures);
     return 1;

@@ -147,6 +147,13 @@ std::vector<ProjectedMessage> projectSurface(const FoldResult& fold) {
       m.role = "assistant";
       m.content = contentOf(payload);
       toolCallsOf(payload, m.toolCalls);
+      // THE REASONING LIFT (2026-12-26 reasoning mirror, Task 3) — the
+      // event's top-level `reasoning` member (a string); legacy events lack
+      // it → empty (the pre-migration pin). Guarded member access: a
+      // corrupt row never breaks a resume.
+      if (payload.HasMember("reasoning") && payload["reasoning"].IsString())
+        m.reasoning.assign(payload["reasoning"].GetString(),
+                           payload["reasoning"].GetStringLength());
     } else {
       m.role = "user";
       m.content = contentOf(payload);

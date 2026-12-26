@@ -38,6 +38,15 @@ struct ProjectedMessage {
   /// round executes, so the request writer is shared with it.
   std::vector<nexus::ToolCall> toolCalls;
 
+  /// The assistant's REASONING (2026-12-26 reasoning mirror, Task 3): the
+  /// typed log's assistant/message event carries it as a top-level
+  /// `reasoning` member — turn-atomic (one event holds the turn's reasoning
+  /// + content + calls). Legacy events (pre-2026-12-26) lack the member →
+  /// EMPTY (the resumed-pre-migration pin). This field PLUMBS the reasoning
+  /// to the replay writer; the wire carriage is the provider knob's (Task
+  /// 4) — the projection never ships it by itself.
+  std::string reasoning;
+
   /// The SEED HANDOFF's identity (2026-11-19 — the single child path): the
   /// seed event's payload carries the handoff's descriptor ✓ — the format
   /// id ✓, the fact count ✓, whether the parent's checkpoint rode along ✓,

@@ -3671,6 +3671,9 @@ bool LlamaClient::stepParsingReply(InflightRequest& req) {
           msg.AddMember("content", makeString(contentStr, aalloc), aalloc);
           a.AddMember("message", msg, aalloc);
         }
+        // NO reasoning member here (Task 3's ruling): this path writes the
+        // CLIPPED raw text pre-parse — there is no parsed reply (and thus
+        // no Reasoning part) on the length-continue branch.
         appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
         rapidjson::Document u;
         u.SetObject();
@@ -3953,6 +3956,13 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
                       aalloc);
         a.AddMember("message", msg, aalloc);
       }
+      // THE REASONING CHANNEL (2026-12-26 reasoning mirror, Task 3) —
+      // turn-atomic: the event carries the turn's reasoning alongside its
+      // content. Empty reasoning adds NO member (the wire shape of a
+      // reasoning-free round stays byte-identical).
+      if (!req.reply.reasoning().empty())
+        a.AddMember("reasoning", makeString(req.reply.reasoning(), aalloc),
+                    aalloc);
       req.roundAssistantSeq =
           appendEvent(req.sessionIdSnap, "assistant/message",
                       surfacePayload(a));
@@ -4122,6 +4132,10 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
       msg.AddMember("content", blocks, aalloc);
       a.AddMember("message", msg, aalloc);
     }
+    // THE REASONING CHANNEL (Task 3) — turn-atomic, as the prose round's.
+    if (!req.reply.reasoning().empty())
+      a.AddMember("reasoning", makeString(req.reply.reasoning(), aalloc),
+                  aalloc);
     req.roundAssistantSeq =
         appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
     for (const auto* e : entries) {
@@ -4536,6 +4550,9 @@ bool LlamaClient::stepNudgePending(InflightRequest& req) {
       msg.AddMember("content", makeString(req.content, aalloc), aalloc);
       a.AddMember("message", msg, aalloc);
     }
+    // NO reasoning member here (Task 3's ruling): the malformed-reply
+    // path writes CONSTRUCTED text — no parsed reply exists to carry
+    // reasoning.
     appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
     rapidjson::Document u;
     u.SetObject();
@@ -4627,6 +4644,11 @@ void LlamaClient::emitReplyAndLog(
         msg.AddMember("content", makeString(finalText, aalloc), aalloc);
         a.AddMember("message", msg, aalloc);
       }
+      // THE REASONING CHANNEL (Task 3) — the final turn's reasoning rides
+      // its own event (turn-atomic).
+      if (!req.finalReply.reasoning().empty())
+        a.AddMember("reasoning", makeString(req.finalReply.reasoning(), aalloc),
+                    aalloc);
       appendEvent(req.sessionIdSnap, "assistant/message", surfacePayload(a));
     }
     {

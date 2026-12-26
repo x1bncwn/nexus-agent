@@ -276,5 +276,26 @@ int main() {
     }
   }
 
+  // Task 3 (the reasoning mirror, 2026-12-26): an assistant/message event
+  // with a `reasoning` member LIFTS onto ProjectedMessage.reasoning; a
+  // legacy event (no member — the resumed-pre-migration pin) yields empty.
+  {
+    nexus::FoldResult rf;
+    rf.nodes.push_back({0, "assistant/message",
+                        "{\"role\":\"assistant\",\"reasoning\":\"The thinking.\","
+                        "\"message\":{\"content\":\"A\"}}"});
+    rf.nodes.push_back({1, "assistant/message",
+                        "{\"role\":\"assistant\",\"message\":{\"content\":\"B\"}}"});
+    auto m = nexus::projectSurface(rf);
+    CHECK(m.size() == 2);
+    if (m.size() == 2) {
+      CHECK(m[0].reasoning == "The thinking.");
+      CHECK(m[0].content == "A");
+      // THE LEGACY PIN ✓ — no member, no reasoning (the pre-migration log).
+      CHECK(m[1].reasoning.empty());
+      CHECK(m[1].content == "B");
+    }
+  }
+
   if (failures == 0) std::printf("PASS: test_session_projection\n");  return failures == 0 ? 0 : 1;
 }
