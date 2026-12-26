@@ -185,3 +185,68 @@ an LLM-executed condense; caps live on the read side; the distiller gets a
 manifest pre-injection; recall carries age + verify-before-trust; the
 backup-veto + >50%-destructive-cap survive as OUR safety net (our DB is the
 memory's source of truth; their files are regenerable).
+
+## Reasoning persistence — the persist→filter→compact→strip lifecycle (investigated 2026-12-25)
+
+Claude Code persists every thinking block as first-class transcript content,
+re-sends it with SURGICAL filtering, and treats old reasoning as cache fodder.
+The portable lesson is the LIFECYCLE, not the Anthropic signature machinery.
+
+**Persistence.** `AssistantMessage.message` is the full Anthropic `BetaMessage`;
+its `content` array holds `thinking`/`redacted_thinking` blocks
+(`src/types/message.ts:72-76`, `src/utils/messages.ts:95-101`). Streaming
+accumulates thinking (`src/services/api/claude.ts:2030-2037` content_block_start,
+`:2148-2160` thinking_delta, `:2127-2146` signature_delta); each completed block
+is yielded as its own AssistantMessage (`:2192-2210`). The write path does NOT
+filter thinking — `isLoggableMessage` (`src/utils/sessionStorage.ts:4351-4367`)
+filters only progress + non-ant attachments; `insertMessageChain` writes the whole
+message (`:1039-1065`), serialized as JSONL (`:2572-2579`,
+`~/.claude/projects/<project>/<sessionId>.jsonl`).
+
+**Resume/replay — re-sent with surgical filtering.** Resume load does not drop
+thinking (`src/utils/conversationRecovery.ts:552-561`); `normalizeMessagesForAPI`
+filters exactly: ORPHANED thinking-only messages (no same-message.id sibling with
+real content — `src/utils/messages.ts:5037-5044`), TRAILING thinking on the last
+assistant message (`:2307-2322` — order matters: strip trailing first, THEN
+whitespace-only; the code documents the multi-pass fragility `:2313-2320`), and
+whitespace-only assistants. The rules-of-thinking are law in-code
+(`src/query.ts:156-158`: a thinking block must be in a query with
+max_thinking_length > 0; it may not be the last message; it is preserved for the
+assistant trajectory's duration). Intra-turn echo: every assistant message
+(thinking-only included) is pushed and re-sent next round (`src/query.ts:826-827,
+1716`).
+
+**Strip — invalid signatures only (exception handling, not the norm).**
+Signatures are model- and credential-bound: model fallback strips them
+(`src/query.ts:924-928` — replaying protected thinking to an unprotected fallback
+400s), credential change strips them (`src/utils/messages.ts:5060-5064` — invalid
+after /login), streaming-fallback tombstones carry invalid signatures
+(`src/query.ts:713-715`).
+
+**Compaction — the summarizer SEES thinking.** The summarizer input includes
+thinking blocks (`src/services/compact/compact.ts:1292-1305` — only images/
+re-injectable attachments stripped); kept (unsummarized) messages deliberately
+preserve their thinking siblings (`sessionMemoryCompact.ts:288-311`, avoiding
+"thinking block is lost (no message to merge with)" `:227-228`). Post-compaction,
+pre-boundary thinking is NOT re-sent (boundary slice, `src/query.ts:365`) but
+survives on disk (the boundary entry is `parentUuid: null`,
+`sessionStorage.ts:1040`); the summary points the model back at the transcript
+file (`compact/prompt.ts:349-351`).
+
+**API echo + cache fodder.** Thinking blocks are sent back (interleaved-thinking
+beta, `src/constants/betas.ts:4-5`); a server-side `clear_thinking_20251015`
+context edit keeps ALL prior thinking turns by default but a >1h-idle latch
+(confirmed cache miss) keeps only the last (`src/services/compact/apiMicrocompact.ts:53-56,
+77-87`, `src/bootstrap/state.ts:238-242`). The redact-thinking beta returns opaque
+`redacted_thinking` stubs (`betas.ts:20`, `betas.ts:264-276`).
+
+**NOT FOUND:** reasoning persisted into a memory/knowledge store — Session Memory
+(markdown notes) has no thinking handling; `history.jsonl` is user-prompt history
+only.
+
+**Takeaway for nexus-agent:** the durable value of persistence is intra-trajectory
+echo correctness + resume fidelity + display — NOT eternal replay. Our reasoning
+is plain text (no signatures), so the model/credential scoping is moot, but the
+lifecycle contract (persist → filter orphaned/trailing at request time →
+compaction-aware keep → per-provider gate) is the portable lesson — and exactly
+what `plans/2026-12-26-assistant-parts-reasoning-plan.md` implemented.

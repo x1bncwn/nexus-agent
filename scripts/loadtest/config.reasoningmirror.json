@@ -1,0 +1,26 @@
+{
+  "system_prompt_path": "prompts/system.md",
+  "db_path": "/tmp/opencode/reasoningmirror.db",
+  "inference": {
+    "model": "loadtest/fake",
+    "temperature": 0.2,
+    "top_p": 0.9,
+    "max_tokens": 8192,
+    "max_context_tokens": 128000,
+    "compaction_buffer_tokens": 0,
+    "stream": true,
+    "memory_capture": false,
+    "providers": [
+      {
+        "name": "loadtest",
+        "api_url": "http://127.0.0.1:8081/v1/chat/completions",
+        "api_key": "loadtest-no-key-needed",
+        "model": "loadtest/fake",
+        "role": "assistant",
+        "send_stream": true,
+        "tool_call_mode": "native",
+        "sse_adapter": "openai"
+      }
+    ]
+  }
+}

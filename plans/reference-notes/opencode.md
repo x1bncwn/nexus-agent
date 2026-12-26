@@ -201,3 +201,55 @@ The upstream delta we checked (2026-11-16, ~/claude/opencode):
 
 Nothing in the delta changes the RENDERING contract above ✓ — the parity
 work stands as ported ✓.
+
+## Reasoning persistence + the parts model + home-memory (investigated 2026-12-25)
+
+**The parts model.** `AssistantContent = Schema.Union([AssistantText,
+AssistantReasoning, AssistantTool]).pipe(Schema.toTaggedUnion("type"))`
+(`packages/schema/src/session-message.ts:208-211`) — assistant content is exactly
+text | reasoning | tool. `AssistantReasoning` (`:198-206`): `type` tag, `text`,
+optional `native` (provider-owned replay data, "echoed back verbatim", `:42`),
+optional `time`. Storage: SQLite (drizzle) — `session_v2`, `session_message`,
+`session_part` (`packages/core/src/session/sql.ts:31-133`); ONE ROW PER PART
+(`projector.ts:629` "each assistant part is its own session_part row"), parts
+stored as JSON in `data` with a `type` column.
+
+**Threading (the to-llm-message rules).** `to-llm-message.ts:299-317`: reasoning
+replays WITH `native` metadata only when `canReplay` (same model + same credential
+— `:264-265` "Item IDs, encrypted reasoning and signatures belong to the model and
+the account that produced them"); otherwise PLAINTEXT only (`:298` "Let the
+destination adapter handle readable reasoning after a model/provider switch"). CUT
+rule: "reasoning is only replayed once the model moved on to output" (`:276-278`)
+— dangling reasoning from a cut/aborted stream is dropped. Empty reasoning dropped
+(`:334`).
+
+**Compaction.** The compaction request INCLUDES reasoning (it is "the conversation
+as the runner would send it", `compaction.ts:886-887`); token estimates COUNT it
+(`:1318-1322` `estimatePart`: text || reasoning → Token.estimate). But the
+shrink/overflow fallback flattens history to text and DROPS reasoning (`:748-753`
+"leaves out reasoning, media, and instruction updates"; `flattenMessage:1129-1158`
+handles only text/media/tool-call/tool-result). Post-compaction history restarts
+from the summary (`:1053-1056`).
+
+**home-memory — the only fact lifecycle in either codebase.** A file-based personal
+memory workspace (`packages/core/src/plugin/home-memory.ts`, plugin
+`opencode.home-memory`), gated + local-only (`:74-76`), under `<data>/files/memory/`
+(`:79-90`). NOT auto-loaded — "nothing in it is loaded automatically, so look here
+before asking the user something they may have told you before" (`:44`,
+discovery-not-injection). Lifecycle = a DAILY maintenance agent run (`:193`
+`if (now - state.last < DAY) return`): collects recent transcripts (newest 100,
+`:164-186`), prompts a hidden ARCHIVED session ("Memory maintenance", `:155-161`)
+to save new facts / update+delete stale / merge+split files (`:60-63`). Bounded
+inputs (`:17-21`: MESSAGE_LIMIT 4000, SESSION_LIMIT 40K, TOTAL_LIMIT 200K). The
+maintenance transcript EXCLUDES reasoning (`:126-129` — text parts only). Watermark
+state under `state/global` (`:15`).
+
+**Takeaway for nexus-agent:** opencode's parts union + the canReplay/cut threading
+rules are the DIRECT model for our parts mirror (the plan's Task 1/4). Its
+home-memory daily-LLM-maintenance lifecycle converges with claude-code's autoDream
+(both: a scheduled LLM pass over a capped transcript feed, dedupe/evict by
+instruction). Its compaction split (count reasoning in the estimate, EXCLUDE it from
+the shrink flatten) maps to our `messageText`-counts / summarizer-sees decision —
+and its "exclude reasoning from the flattened summary feed" is the one place it
+diverges from claude-code (whose summarizer SEES thinking); we followed claude-code
+(the durable facts live in the thinking).

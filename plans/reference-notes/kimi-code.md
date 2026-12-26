@@ -134,3 +134,49 @@ request boundary), and the turn-close/interrupt drains.
 - Fold-then-group transcript: events are facts; turns are projections.
 - Reminders are re-injected, never trusted to persist in context.
 - Contract-first store packages (same as deepseek-harness).
+
+## Reasoning persistence (ThinkPart / wire journal) — and NO fact store (investigated 2026-12-25)
+
+**Persistence model.** Append-only JSONL "wire journal" per agent, event-sourced
+(`packages/agent-core-v2/src/wire/record.ts:3` `wire.jsonl`; first line is metadata
+`:38-44`). Durable events are the write unit
+(`state/eventDispatcherService.ts:623-627` — `cls.durable` → `wire.appendRecord`);
+context events are durable (`agent/contextMemory/contextEvents.ts:20-21, 37-38`).
+Large parts are offloaded to a blob store (`wire/wireService.ts:86-89`). Journal
+health: corruption/truncation detected + repaired on read
+(`wireService.ts:105-237`, `persistence/interface/appendLogStore.ts:25-29`).
+
+**Reasoning IS persisted + replayed + re-sent.** `ThinkPart {type:'think', think,
+encrypted?, detailsIndex?}` (`human/llm/message.ts:15-20`); assistant messages hold
+`content: ContentPart[]` (`:68-72`), so think parts ride along. At step completion
+EVERY content part (think included) is recorded as a durable loop event
+(`agent/loop/loopService.ts:933-941`). The fold does NOT filter
+(`contextMemory/loopEventFold.ts:164-167`; vacuity `:124-128` drops an assistant
+message only when ENTIRELY vacuous — a think part is vacuous only when
+`encrypted === undefined && think.trim().length === 0`, `vacuousContent.ts:7-8`).
+Resume replay restores parts unfiltered (`replayBuilder/fold.ts:209-217`).
+
+**Re-lowering per provider dialect.** OpenAI chat: think never in `content`
+(`openai/lower.ts:15-16`) but re-emitted as `reasoning_details`/`reasoning_content`
+(`:121-135`; `preserveThinking` defaults false — `openai/requester.ts:80`).
+Anthropic: a `thinking` block + `signature` from `encrypted`
+(`anthropic/lower.ts:125-130`); UNSIGNED thinking is STRIPPED for known Claude
+models at send time (`anthropic/patterns.ts:6-16` `stripUnsignedThinking`, wired
+`anthropic/format.ts:194`, profile `:208-213`). OpenAI Responses: `reasoning` items
+with `encrypted_content` (`openai-responses/lower.ts:196-200`). Inbound capture:
+thinking/redacted_thinking → ThinkPart (`anthropic/format.ts:307-312`), reasoning
+items → ThinkPart (`openai-responses/format.ts:556-557`).
+
+**NO fact store / NO lifecycle.** NOT FOUND: kimi-code has no cross-session memory
+or fact store — `features/` has no memory module; `minidb` is a query/read model,
+not agent memory (`persistence/backends/minidb/miniDbQueryStore.ts:250`). The only
+persistent cross-session knowledge is AGENTS.md instruction files (discovery +
+change-diff reminders, `agent/profile/context.ts:79`,
+`agentsMdReminderService.ts:355-363`) — human/agent-edited, no prune/condense/evict.
+
+**Takeaway for nexus-agent:** kimi-code confirms the pattern — reasoning persists as
+a first-class part, replayed unfiltered, re-lowered per dialect, with dangling/
+unsigned reasoning pruned at the boundary. Its encrypted-blob + signature handling
+is the Anthropic-adapter FUTURE (we have none — plain text on NIM/qwen4). It has
+NOTHING to teach about memory lifecycle (no store at all) — claude-code's autoDream
++ opencode's home-memory are the lifecycle references (see their notes).
