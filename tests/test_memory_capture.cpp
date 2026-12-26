@@ -349,6 +349,32 @@ int main() {
     CHECK(prompt.find(std::string("\x01", 1)) == std::string::npos);
   }
 
+  // Task 5 (the reasoning mirror, 2026-12-26): the distiller's work log
+  // RENDERS the assistant/message event's top-level `reasoning` member —
+  // durable decisions/gotchas live in the thinking, so the distiller must
+  // see it. The reasoning precedes the content.
+  {
+    std::vector<SessionEvent> events;
+    events.push_back(ev(1, "assistant/message",
+        "{\"role\":\"assistant\",\"reasoning\":\"The key insight: the shell "
+        "tool needs argv-only.\",\"message\":{\"content\":\"Done.\"}}"));
+    const std::string prompt = buildDistillPrompt(events, /*watermark=*/0);
+    CHECK(prompt.find("The key insight: the shell tool needs argv-only.") !=
+          std::string::npos);
+    CHECK(prompt.find("Done.") != std::string::npos);
+  }
+  // THE CAP bounds it: a reasoning over the per-event cap is truncated (the
+  // combined text never bypasses kCaptureEventCharCap).
+  {
+    std::vector<SessionEvent> events;
+    const std::string huge(2000, 'x');
+    events.push_back(ev(1, "assistant/message",
+        "{\"role\":\"assistant\",\"reasoning\":\"" + huge +
+        "\",\"message\":{\"content\":\"end\"}}"));
+    const std::string prompt = buildDistillPrompt(events, /*watermark=*/0);
+    CHECK(prompt.find(huge) == std::string::npos);
+  }
+
   if (failures == 0) std::printf("memory_capture: all passed\n");
   return failures == 0 ? 0 : 1;
 }

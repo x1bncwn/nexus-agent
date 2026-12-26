@@ -120,28 +120,40 @@ inline std::string captureEventText(const SessionEvent& ev) {
         nexus::truncateToolResult(getString(msg, "content"));
     return name.empty() ? content : name + ": " + content;
   }
-  if (!msg.IsObject() || !msg.HasMember("content")) return std::string();
-  const rapidjson::Value& content = msg["content"];
-  if (content.IsString())
-    return std::string(content.GetString(), content.GetStringLength());
-  if (content.IsArray()) {
-    std::string out;
-    for (const auto& block : content.GetArray()) {
-      if (!block.IsObject()) continue;
-      if (block.HasMember("text") && block["text"].IsString()) {
-        out += std::string(block["text"].GetString(),
-                           block["text"].GetStringLength());
-      } else if (block.HasMember("toolCall")) {
-        const rapidjson::Value& call = block["toolCall"];
-        const rapidjson::Value& fn =
-            (call.IsObject() && call.HasMember("function")) ? call["function"]
-                                                            : call;
-        out += "[tool " + getString(fn, "name") + "]";
+  std::string text;
+  if (msg.IsObject() && msg.HasMember("content")) {
+    const rapidjson::Value& content = msg["content"];
+    if (content.IsString()) {
+      text.assign(content.GetString(), content.GetStringLength());
+    } else if (content.IsArray()) {
+      for (const auto& block : content.GetArray()) {
+        if (!block.IsObject()) continue;
+        if (block.HasMember("text") && block["text"].IsString()) {
+          text += std::string(block["text"].GetString(),
+                              block["text"].GetStringLength());
+        } else if (block.HasMember("toolCall")) {
+          const rapidjson::Value& call = block["toolCall"];
+          const rapidjson::Value& fn =
+              (call.IsObject() && call.HasMember("function")) ? call["function"]
+                                                              : call;
+          text += "[tool " + getString(fn, "name") + "]";
+        }
       }
     }
-    return out;
   }
-  return std::string();
+  // THE REASONING (2026-12-26 reasoning mirror, Task 5): the assistant/
+  // message event's TOP-LEVEL `reasoning` member renders BEFORE the content
+  // — the distiller sees the thinking + the reply (durable decisions and
+  // gotchas live in the thinking; the live session's own reasoning carries
+  // audit findings). The per-event cap (kCaptureEventCharCap) bounds the
+  // combined text in buildDistillPrompt.
+  if (ev.type == "assistant/message" && root.HasMember("reasoning") &&
+      root["reasoning"].IsString()) {
+    const std::string r(root["reasoning"].GetString(),
+                        root["reasoning"].GetStringLength());
+    if (!r.empty()) text = "[thinking] " + r + "\n" + text;
+  }
+  return text;
 }
 
 /// The growth since the watermark ✓ — the watermark is EXCLUSIVE ✓ (the

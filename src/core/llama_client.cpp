@@ -2300,13 +2300,9 @@ long long LlamaClient::appendEvent(const std::string& sessionId,
   return ctxManager_->appendEvent(sessionId, type, dataJson);
 }
 
-// The message's text for the estimator AND the summarizer: the content plus
-// the tool calls — the assistant's calls ARE part of what the model said.
-static std::string messageText(const nexus::ProjectedMessage& m) {
-  std::string text = m.content;
-  if (!m.toolCalls.empty()) text += "\n" + nexus::toolCallsJson(m.toolCalls);
-  return text;
-}
+// messageText moved to history_message.h (2026-12-26 reasoning mirror,
+// Task 5) so the estimator/summarizer seam is testable; it now includes the
+// projected message's reasoning.
 
 bool LlamaClient::compactSurface(const std::string& sessionId,
                                  long long window, int& attempts,
@@ -2339,7 +2335,7 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     indexBySeq[fold.nodes[i].seq] = i;
   for (const auto& m : projected) {
     if (m.role == "system") continue;
-    const std::string text = messageText(m);
+    const std::string text = nexus::messageText(m);
     view.push_back(nexus::CompactionMsg{m.seq, m.role, text});
     // Align the selector's per-node data by SEQ, never by array position:
     // the projection skips a node whose payload is not an object, so a
@@ -2388,7 +2384,7 @@ bool LlamaClient::compactSurface(const std::string& sessionId,
     for (const auto& pm : projected) {
       if (pm.seq == node.seq) {
         cm.role = pm.role;
-        cm.content = messageText(pm);  // the text + the tool calls ✓
+        cm.content = nexus::messageText(pm);  // text + reasoning + calls ✓
         break;
       }
     }

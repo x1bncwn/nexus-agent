@@ -66,6 +66,21 @@ inline std::string toolCallsJson(const std::vector<ToolCall>& calls) {
   return serializeJson(arr);
 }
 
+/// The projected message's TEXT for the compaction estimator AND the
+/// summarizer (2026-12-26 reasoning mirror, Task 5): the content plus the
+/// REASONING plus the tool calls — the assistant's calls and thinking ARE
+/// part of what the model said. The summarizer sees the thinking (claude-
+/// code parity: durable decisions live there); the estimator counts it
+/// (conservative-safe: the wire knob is per-attempt and INVISIBLE at
+/// compaction time, so reasoning is ALWAYS counted — over-counting only
+/// makes compaction fire a touch earlier, the safe direction).
+inline std::string messageText(const ProjectedMessage& m) {
+  std::string text = m.content;
+  if (!m.reasoning.empty()) text += "\n" + m.reasoning;
+  if (!m.toolCalls.empty()) text += "\n" + toolCallsJson(m.toolCalls);
+  return text;
+}
+
 /// Append the assistant turn: role + content + the native tool_calls array
 /// (always present, empty for a prose-only turn). The caller's array and
 /// allocator own the result; `calls` is only read.

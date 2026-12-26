@@ -296,6 +296,26 @@ void test_orphan_and_trajectory_rules() {
   }
 }
 
+/// Task 5 (the reasoning mirror): messageText — the compaction estimator +
+/// the summarizer's view of a projected message — INCLUDES the reasoning
+/// (the summarizer sees the thinking; the estimator counts it, conservative-
+/// safe). Unchanged when the message carries no reasoning.
+void test_message_text_includes_reasoning() {
+  nexus::ProjectedMessage m;
+  m.role = "assistant";
+  m.content = "the answer";
+  m.reasoning = "the thinking";
+  const std::string withR = nexus::messageText(m);
+  CHECK(withR.find("the thinking") != std::string::npos);
+  CHECK(withR.find("the answer") != std::string::npos);
+
+  nexus::ProjectedMessage m2;
+  m2.role = "assistant";
+  m2.content = "the answer";
+  const std::string withoutR = nexus::messageText(m2);
+  CHECK(withoutR == "the answer");  // unchanged when no reasoning
+}
+
 int main() {
   // THE SHIPPED REQUEST (what the wire carries) + the projection (the
   // fold's structured seed descriptor).
@@ -374,6 +394,7 @@ int main() {
   test_projection_parity_with_live_writers();
   test_no_argument_tool_call_ships_an_object();
   test_orphan_and_trajectory_rules();
+  test_message_text_includes_reasoning();
 
   if (failures == 0) std::printf("PASS: test_request_shape\n");
   return failures == 0 ? 0 : 1;
