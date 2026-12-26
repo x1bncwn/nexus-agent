@@ -92,7 +92,11 @@ size_t SseWriteCallback(char* ptr, size_t size, size_t nmemb, void* userdata) {
 /// Catalog provider id for this configuration: the first provider block's
 /// explicit `catalog_provider`, else its `name`. Empty = global-only lookup.
 static std::string catalogProviderFor(const nexus::LlamaConfig& cfg) {
-  for (const auto& p : cfg.providers) {
+  // The GENERAL pool only — a role-reserved provider (e.g. distill) sitting
+  // first in the config must not scope the CHAT catalog resolution (the
+  // 2026-12-22 D3; the rotation is generalProviderPool, so the catalog that
+  // resolves the chat model's window must be too).
+  for (const auto& p : nexus::generalProviderPool(cfg.providers)) {
     if (!p.catalogProvider.empty()) return p.catalogProvider;
     if (!p.name.empty()) return p.name;
   }
@@ -444,7 +448,7 @@ bool LlamaClient::init(const LlamaConfig& config) {
                               " model=" + config_.model;
     const long long cat = resolveCatalogForModel(config_.model, catalogProvider);
     const nexus::ContextWindow win = nexus::resolveContextWindow(
-        config_.providers,
+        nexus::generalProviderPool(config_.providers),
         config_.maxContextTokensSet ? config_.maxContextTokens : 0, cat);
     config_.maxContextTokens = win.tokens;
     config_.maxContextTokensSet = win.tokens > 0;
@@ -611,7 +615,7 @@ void LlamaClient::setModel(const std::string& model) {
                                    : catalogProvider) +
                               " model=" + model;
     const nexus::ContextWindow win = nexus::resolveContextWindow(
-        config_.providers,
+        nexus::generalProviderPool(config_.providers),
         config_.maxContextTokensSet ? config_.maxContextTokens : 0, cat);
     config_.maxContextTokens = win.tokens;
     config_.maxContextTokensSet = win.tokens > 0;
@@ -1181,10 +1185,17 @@ std::vector<std::string> LlamaClient::listModels() {
       modelsUrl = config_.apiUrl;
       apiKey = config_.apiKey;
     } else {
-      // Use the first provider in the pool — the same rotation target a chat
-      // call starts from.
-      modelsUrl = config_.providers[0].apiUrl;
-      apiKey = config_.providers[0].apiKey;
+      // The first GENERAL provider — the rotation target a chat call starts
+      // from (rebuildKeyPool seats generalProviderPool). A role-reserved
+      // provider at the config head must not dial the picker at the DISTILL
+      // endpoint (the 2026-12-22 D4). A degenerate all-reserved config falls
+      // back to the head (no worse than the old providers[0]).
+      const std::vector<nexus::Provider> general =
+          nexus::generalProviderPool(config_.providers);
+      const nexus::Provider& target =
+          general.empty() ? config_.providers.front() : general.front();
+      modelsUrl = target.apiUrl;
+      apiKey = target.apiKey;
     }
   }
   auto pos = modelsUrl.find("/v1/chat/completions");
