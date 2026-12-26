@@ -182,6 +182,12 @@ void applyProviderBlock(const rapidjson::Value& p, nexus::Provider& prov,
     prov.sendSeed = nexus::getBool(p, "send_seed");
   if (p.IsObject() && p.HasMember("send_response_format"))
     prov.sendResponseFormat = nexus::getBool(p, "send_response_format");
+  // THE REASONING CARRIAGE KNOB (2026-12-26 reasoning mirror, Task 4):
+  // per-provider, default false — a capability flag (no top-level
+  // inheritance): the operator flips it per-provider after live-verifying
+  // the endpoint accepts `reasoning_content` in history.
+  if (p.IsObject() && p.HasMember("send_reasoning_history"))
+    prov.sendReasoningHistory = nexus::getBool(p, "send_reasoning_history");
   // THE L3 HONESTY WARN (the audit's finding, config-interface pass Task
   // 2): a provider block that resolves to NO api_url (no block url AND no
   // top-level default) used to vanish SILENTLY from the rotation (the

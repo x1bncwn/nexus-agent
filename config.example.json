@@ -31,6 +31,8 @@
         "disable_thinking": false,
         "reasoning_effort": "medium",
         "reasoning_budget_tokens": 4096,
+        "comment_reasoning_history": "Send reasoning_content in the assistant's HISTORY messages (the reasoning mirror, Task 4). Default false — flip per-provider after live-verifying the endpoint accepts the field in history; the wire carriage is stripped per-attempt when off.",
+        "send_reasoning_history": false,
         "comment_starved": "NIM streaming: send_stream (true) + SSE adapter; native tools only if the model supports them:",
         "send_stream": true,
         "tool_call_mode": "schema",

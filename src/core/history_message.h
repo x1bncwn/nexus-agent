@@ -71,10 +71,16 @@ inline std::string toolCallsJson(const std::vector<ToolCall>& calls) {
 /// allocator own the result; `calls` is only read.
 inline void appendAssistantHistoryMessage(
     rapidjson::Value& messages, rapidjson::Value::AllocatorType& alloc,
-    const std::string& content, const std::vector<ToolCall>& calls) {
+    const std::string& content, const std::vector<ToolCall>& calls,
+    const std::string& reasoning = "") {
   rapidjson::Value msg(rapidjson::kObjectType);
   msg.AddMember("role", makeString("assistant", alloc), alloc);
   msg.AddMember("content", makeString(content, alloc), alloc);
+  // THE REASONING CHANNEL (2026-12-26 reasoning mirror, Task 4) — rides
+  // BETWEEN content and tool_calls (the writers' order is pinned by the
+  // parity test; the provider knob gates the wire carriage downstream).
+  if (!reasoning.empty())
+    msg.AddMember("reasoning_content", makeString(reasoning, alloc), alloc);
   rapidjson::Value arr(rapidjson::kArrayType);
   for (const auto& call : calls) appendNativeToolCall(arr, alloc, call);
   msg.AddMember("tool_calls", arr, alloc);
@@ -86,12 +92,25 @@ inline void appendAssistantHistoryMessage(
     rapidjson::Value& messages, rapidjson::Value::AllocatorType& alloc,
     const AssistantReply& reply) {
   // THE PARTS UNION on the wire ✓ (2026-12-26): content = the joined Text
-  // parts, tool_calls = the ToolCall parts in order. The Reasoning part does
-  // NOT ride the wire (the provider knob governs carriage — the mirror plan's
-  // Task 4); the projection path keeps its own (content, toolCalls) shape.
+  // parts, tool_calls = the ToolCall parts in order, reasoning_content =
+  // the Reasoning parts (Task 4 — the provider knob gates the wire carriage
+  // downstream in buildRequestBody).
+  //
+  // THE ORPHAN RULE (Task 4): a reasoning-only turn — no Text, no ToolCall —
+  // carries NO wire message (the Esc-cut case; claude-code's
+  // filterOrphanedThinkingOnly parity). The LOG keeps the turn; the wire
+  // drops it.
+  if (!reply.hasToolCalls() && reply.text().empty() &&
+      !reply.reasoning().empty())
+    return;
   rapidjson::Value msg(rapidjson::kObjectType);
   msg.AddMember("role", makeString("assistant", alloc), alloc);
   msg.AddMember("content", makeString(reply.text(), alloc), alloc);
+  // THE REASONING CHANNEL — rides BETWEEN content and tool_calls (the order
+  // is pinned by the parity test).
+  if (!reply.reasoning().empty())
+    msg.AddMember("reasoning_content", makeString(reply.reasoning(), alloc),
+                  alloc);
   rapidjson::Value arr(rapidjson::kArrayType);
   for (const auto& part : reply.parts) {
     if (part.kind != AssistantPartKind::ToolCall) continue;
@@ -128,16 +147,25 @@ inline void appendProjectedHistoryMessage(
     rapidjson::Value& messages, rapidjson::Value::AllocatorType& alloc,
     const ProjectedMessage& m) {
   if (m.role == "assistant" && !m.toolCalls.empty()) {
-    appendAssistantHistoryMessage(messages, alloc, m.content, m.toolCalls);
+    appendAssistantHistoryMessage(messages, alloc, m.content, m.toolCalls,
+                                  m.reasoning);
     return;
   }
   if (m.role == "tool") {
     appendToolResultMessage(messages, alloc, m.toolCallId, m.content);
     return;
   }
+  // THE ORPHAN RULE (Task 4): a reasoning-only assistant turn carries NO wire
+  // message — the live writer's mirror (the log keeps it; the wire drops it).
+  if (m.role == "assistant" && m.content.empty() && !m.reasoning.empty())
+    return;
   rapidjson::Value msg(rapidjson::kObjectType);
   msg.AddMember("role", makeString(m.role, alloc), alloc);
   msg.AddMember("content", makeString(m.content, alloc), alloc);
+  // THE REASONING CHANNEL (Task 4) — the prose-only assistant turn's
+  // reasoning (the live round's prose-only writer mirrors this order).
+  if (m.role == "assistant" && !m.reasoning.empty())
+    msg.AddMember("reasoning_content", makeString(m.reasoning, alloc), alloc);
   messages.PushBack(msg, alloc);
 }
 

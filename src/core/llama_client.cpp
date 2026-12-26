@@ -3967,13 +3967,19 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
           appendEvent(req.sessionIdSnap, "assistant/message",
                       surfacePayload(a));
       // THE LIVE REQUEST carries the SAME message the projection emits ✓:
-      // a PLAIN {role,content} ✓ — history_message.h's text-only branch ✓.
-      // NEVER an empty tool_calls array ✓ (the replay would differ ✓).
+      // a PLAIN {role,content[,reasoning_content]} ✓ — the projection's
+      // prose branch ✓. NEVER an empty tool_calls array ✓ (the replay would
+      // differ ✓).
       {
         auto& alloc = req.messages.GetAllocator();
         rapidjson::Value m(rapidjson::kObjectType);
         m.AddMember("role", makeString("assistant", alloc), alloc);
         m.AddMember("content", makeString(req.reply.text(), alloc), alloc);
+        // THE REASONING CHANNEL (Task 4) — the prose-only round's reasoning
+        // rides here (the projection's prose branch mirrors the order).
+        if (!req.reply.reasoning().empty())
+          m.AddMember("reasoning_content",
+                      makeString(req.reply.reasoning(), alloc), alloc);
         req.messages.PushBack(m, alloc);
         req.msgRowIds.push_back(req.roundAssistantSeq);
         if (req.roundAssistantSeq > 0)

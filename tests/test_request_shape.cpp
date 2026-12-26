@@ -226,6 +226,76 @@ void test_no_argument_tool_call_ships_an_object() {
 
 }  // namespace
 
+/// Task 4 (the reasoning mirror): the ORPHAN rule — a reasoning-only turn
+/// (no Text, no ToolCall — the Esc-cut case) carries NO wire message (the
+/// log keeps it; the wire drops it — claude-code's filterOrphanedThinkingOnly
+/// parity); the TRAJECTORY rule — the reasoning rides its OWN turn's message.
+/// Both writers (live + replay) mirror both rules.
+void test_orphan_and_trajectory_rules() {
+  // THE ORPHAN (live writer): reasoning present, no prose, no calls → no
+  // assistant message on the wire.
+  {
+    nexus::AssistantReply orphan;
+    orphan.parts.push_back(nexus::makeReasoningPart("thinking only"));
+    rapidjson::Document messages;
+    messages.SetArray();
+    auto& alloc = messages.GetAllocator();
+    nexus::appendAssistantHistoryMessage(messages, alloc, orphan);
+    CHECK(messages.Size() == 0);
+  }
+  // THE TRAJECTORY (live writer): reasoning + prose + calls →
+  // reasoning_content rides THIS turn's message.
+  {
+    nexus::AssistantReply reply;
+    reply.parts.push_back(nexus::makeReasoningPart("the thinking"));
+    reply.parts.push_back(nexus::makeTextPart("the answer"));
+    nexus::ToolCall call;
+    call.id = "call_1";
+    call.name = "shell";
+    call.args.SetObject();
+    call.args.AddMember("cmd", nexus::makeString("ls", call.args.GetAllocator()),
+                      call.args.GetAllocator());
+    reply.parts.push_back(nexus::makeToolCallPart(std::move(call)));
+    rapidjson::Document messages;
+    messages.SetArray();
+    auto& alloc = messages.GetAllocator();
+    nexus::appendAssistantHistoryMessage(messages, alloc, reply);
+    CHECK(messages.Size() == 1);
+    const auto& msg = messages[0];
+    CHECK(nexus::getString(msg, "role") == "assistant");
+    CHECK(nexus::getString(msg, "content") == "the answer");
+    CHECK(nexus::getString(msg, "reasoning_content") == "the thinking");
+    CHECK(msg.HasMember("tool_calls"));
+  }
+  // THE ORPHAN (replay writer): the same drop.
+  {
+    nexus::ProjectedMessage orphanProj;
+    orphanProj.role = "assistant";
+    orphanProj.reasoning = "thinking only";
+    rapidjson::Document messages;
+    messages.SetArray();
+    auto& alloc = messages.GetAllocator();
+    nexus::appendProjectedHistoryMessage(messages, alloc, orphanProj);
+    CHECK(messages.Size() == 0);
+  }
+  // THE TRAJECTORY (replay writer): reasoning_content rides the message.
+  {
+    nexus::ProjectedMessage proj;
+    proj.role = "assistant";
+    proj.content = "the answer";
+    proj.reasoning = "the thinking";
+    rapidjson::Document messages;
+    messages.SetArray();
+    auto& alloc = messages.GetAllocator();
+    nexus::appendProjectedHistoryMessage(messages, alloc, proj);
+    CHECK(messages.Size() == 1);
+    CHECK(nexus::getString(messages[0], "role") == "assistant");
+    CHECK(nexus::getString(messages[0], "content") == "the answer");
+    CHECK(nexus::getString(messages[0], "reasoning_content") ==
+          "the thinking");
+  }
+}
+
 int main() {
   // THE SHIPPED REQUEST (what the wire carries) + the projection (the
   // fold's structured seed descriptor).
@@ -303,6 +373,7 @@ int main() {
   test_history_writers_shape();
   test_projection_parity_with_live_writers();
   test_no_argument_tool_call_ships_an_object();
+  test_orphan_and_trajectory_rules();
 
   if (failures == 0) std::printf("PASS: test_request_shape\n");
   return failures == 0 ? 0 : 1;

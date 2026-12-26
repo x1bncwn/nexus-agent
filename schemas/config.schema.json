@@ -278,6 +278,9 @@
               "send_response_format": {
                 "type": "boolean"
               },
+              "send_reasoning_history": {
+                "type": "boolean"
+              },
               "disable_thinking": {
                 "type": "boolean"
               },

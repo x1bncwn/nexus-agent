@@ -546,6 +546,48 @@ static void test_disable_thinking_ships_chat_template_kwargs() {
 // send (a wrong field name is an instant 400 "Unsupported parameter",
 // verified live against NIM glm-5.3); bare = flat top-level; dotted =
 // nested (vLLM chat_template_kwargs pass-through).
+/// Task 4 (the reasoning mirror): the sendReasoningHistory knob — ON: an
+/// assistant message's `reasoning_content` rides the wire; OFF (the default):
+/// it is STRIPPED at build time (the wire is byte-identical to the pre-knob
+/// shape). The strip happens on the request's COPY — the caller's messages
+/// keep the member for a rotated attempt whose provider has a different
+/// capability.
+static void test_send_reasoning_history_knob() {
+  auto msgs = sampleMessages();
+  auto& a = msgs.GetAllocator();
+  rapidjson::Value am(rapidjson::kObjectType);
+  am.AddMember("role", nexus::makeString("assistant", a), a);
+  am.AddMember("content", nexus::makeString("the answer", a), a);
+  am.AddMember("reasoning_content", nexus::makeString("the thinking", a), a);
+  msgs.PushBack(am, a);
+
+  // THE KNOB ON: reasoning_content rides.
+  auto pOn = defaultProvider();
+  pOn.sendReasoningHistory = true;
+  rapidjson::Document reqOn = nexus::buildRequestBody(
+      pOn, msgs, rapidjson::Value{}, rapidjson::Value{}, /*sendToolChoice=*/false);
+  bool rodeOn = false;
+  for (const auto& m : reqOn["messages"].GetArray())
+    if (m.IsObject() && nexus::getString(m, "role") == "assistant" &&
+        nexus::getString(m, "reasoning_content") == "the thinking")
+      rodeOn = true;
+  CHECK(rodeOn);
+
+  // THE KNOB OFF (the default): stripped — the rest of the message survives.
+  auto pOff = defaultProvider();
+  rapidjson::Document reqOff = nexus::buildRequestBody(
+      pOff, msgs, rapidjson::Value{}, rapidjson::Value{}, false);
+  bool rodeOff = false;
+  bool contentSurvives = false;
+  for (const auto& m : reqOff["messages"].GetArray())
+    if (m.IsObject() && nexus::getString(m, "role") == "assistant") {
+      if (m.HasMember("reasoning_content")) rodeOff = true;
+      if (nexus::getString(m, "content") == "the answer") contentSurvives = true;
+    }
+  CHECK(!rodeOff);
+  CHECK(contentSurvives);
+}
+
 static void test_reasoning_knobs() {
   auto p = defaultProvider();
   pid_t orig = 0; (void)orig;
@@ -806,6 +848,7 @@ int main() {
   test_knob_serialization_has_no_float_artifacts();
   test_disable_thinking_ships_chat_template_kwargs();
   test_reasoning_knobs();
+  test_send_reasoning_history_knob();
   test_clear_thinking();
   test_output_budget_clamp();
   test_wire_prompt_estimate();

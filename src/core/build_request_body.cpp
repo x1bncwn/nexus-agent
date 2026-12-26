@@ -21,6 +21,23 @@ rapidjson::Document buildRequestBody(const Provider& p,
   {
     rapidjson::Value msgs;
     msgs.CopyFrom(messages, alloc);
+    // STRIP THE REASONING (2026-12-26 reasoning mirror, Task 4): when the
+    // provider does not accept `reasoning_content` in history, it is removed
+    // from the request's COPY — the caller's messages keep the member for a
+    // rotated attempt whose provider may have the capability. The
+    // wire-occupancy estimator runs on THIS serialized body, so the clamp
+    // counts what actually ships (the 2026-12-11 contract).
+    if (!p.sendReasoningHistory) {
+      for (auto& m : msgs.GetArray()) {
+        if (!m.IsObject()) continue;
+        const auto role = m.FindMember("role");
+        if (role == m.MemberEnd() || !role->value.IsString()) continue;
+        if (std::string(role->value.GetString(),
+                        role->value.GetStringLength()) != "assistant")
+          continue;
+        m.EraseMember("reasoning_content");
+      }
+    }
     req.AddMember("messages", msgs, alloc);
   }
 
