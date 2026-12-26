@@ -118,3 +118,70 @@ without destroying the durable transcript.
   compose.
 - Prompt-history file with session-first ordering + remove-last-on-
   interrupt (our Up-arrow story is weaker than theirs).
+
+## Memory system — memdir / autoDream / extraction (investigated 2026-12-25)
+
+claude-code runs TWO memory systems: the human-curated CLAUDE.md hierarchy
+(`src/utils/claudemd.ts:1-10` — Managed > User > Project > Local, reverse
+priority load) and **auto-memory "memdir"** — an LLM-written, file-based
+store at `~/.claude/projects/<sanitized-git-root>/memory/`
+(`src/memdir/paths.ts:207-235`; worktrees SHARE one dir via the canonical
+git root, `paths.ts:198-205`). The memdir findings are the portable ones:
+
+**Structure — index/content separation is the scaling trick.** `MEMORY.md`
+is an INDEX, not a memory (`src/memdir/memdir.ts:227`): hard-capped at 200
+lines / 25,000 bytes (`memdir.ts:34-38`), truncate-on-read appends a warning
+that INSTRUCTS THE MODEL to reorganize (`memdir.ts:94-97`). Topic files are
+unbounded but recalled at most 5/turn, 4KB each, 60KB/session cumulative
+(`src/utils/attachments.ts:269,277,288`) — caps bound INJECTION, never
+storage. Frontmatter per file: name/description/type
+(`src/memdir/memoryTypes.ts:261-271`); a closed 4-type taxonomy
+(user/feedback/project/reference, `memoryTypes.ts:14-19`) with an explicit
+"do NOT save what is derivable from the project state" rule
+(`memoryTypes.ts:4-7`).
+
+**Lifecycle — the LLM executes it; code only schedules it.** NO
+deterministic code deletes or rewrites memory content (verified negative:
+no TTL/expiry/eviction anywhere in `src/memdir/`, `src/services/autoDream/`,
+`src/services/extractMemories/`). `autoDream` fires a forked consolidation
+agent behind cheap deterministic gates — time (>= 24h) + activity
+(>= 5 sessions) + a lock whose MTIME IS the lastConsolidatedAt timestamp
+(`src/services/autoDream/autoDream.ts:63-66`,
+`consolidationLock.ts:1,18-19` — PID body, 1h PID-reuse guard, rollback on
+fork failure so the trigger retries). The 4-phase prompt
+(`consolidationPrompt.ts:15-64`): gather signal → merge drifted facts /
+convert relative dates to absolute / DELETE contradicted facts → prune +
+re-index the MEMORY.md under its caps. "Forget" is also model-executed on
+demand: "If they ask you to forget something, find and remove the relevant
+entry" (`memdir.ts:243`).
+
+**Extraction — the write path's actor discipline.** `extractMemories` runs
+a forked agent at turn end (`src/query/stopHooks.ts:141-153`): incremental
+UUID cursor advancing ONLY on success (`extractMemories.ts:429-435`);
+MUTUAL EXCLUSION with the main agent (if the agent wrote memories this turn,
+the fork skips the range — `extractMemories.ts:112-148`); coalescing (an
+in-progress run stashes the newest context, one trailing run after —
+`:556-563`); hard `maxTurns: 5` (`:426`); a sandbox allowing Read/Grep/Glob
+anywhere, Bash only if read-only, Write/Edit ONLY inside the memdir
+(`:171-222`); and a PRE-INJECTED MANIFEST of existing memory headers —
+"Check this list before writing — update an existing file rather than
+creating a duplicate" (`prompts.ts:30-33`). Dedup is a WRITE-time contract,
+not a post-hoc merge. Writes surface to the user as a `memory_saved`
+transcript row (`src/utils/messages.ts:4460-4471`) — automated memory work
+stays observable.
+
+**Recall — staleness is handled at READ time.** Every recalled record is
+stamped with its age ("Memory (saved N days ago)" or a staleness caveat —
+`attachments.ts:2327-2332`, `memoryAge.ts:33-42`); the prompt demands
+verify-before-recommend ("'The memory says X exists' is not the same as 'X
+exists now'" — `memoryTypes.ts:245-255`). Relevance selection is an LLM
+side-query over headers (up to 5 files, 256 max_tokens —
+`src/memdir/findRelevantMemories.ts:18-24,98-122`), non-blocking, started
+once per user turn.
+
+**Takeaways for nexus-agent's record-store lifecycle** (folded into
+`plans/2026-12-25-memory-system-gaps-plan.md`): deterministic gates schedule
+an LLM-executed condense; caps live on the read side; the distiller gets a
+manifest pre-injection; recall carries age + verify-before-trust; the
+backup-veto + >50%-destructive-cap survive as OUR safety net (our DB is the
+memory's source of truth; their files are regenerable).
