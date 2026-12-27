@@ -40,6 +40,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -488,6 +489,23 @@ class MemoryCapture {
     wakeCv_.notify_all();
   }
 
+  /// THE INFO SINK ✓ (G6 — observability ✓): every capture outcome reports
+  /// ✓ — distilled N / schema-gate refused / transport-failed / role-
+  /// REFUSED (episode-limited ✓) / condensed N / rejected / veto ✓. The
+  /// LlamaClient::setInfoSink shape ✓; the Agent wires it to the UI Info
+  /// rows ✓ (the compaction Info's precedent ✓). THREAD CONTRACT ✓: set
+  /// BEFORE start() ✓ (the same posture as the trigger/policy ✓); the sink
+  /// fires on the CAPTURE thread ✓ (the Agent's wiring marshals ✓ —
+  /// App::post ✓).
+  using InfoSink = std::function<void(const std::string&)>;
+  void setInfoSink(InfoSink sink) { infoSink_ = std::move(sink); }
+
+  /// THE ROLE-FALLBACK KNOB ✓ (G6): the distill-role reservation is
+  /// deliberate by default ✓ — a missing role is LOUD + honest ✓ (the span
+  /// stays undistilled, retried ✓). The operator's opt-in escape hatch ✓:
+  /// ON = the refused call retries on the GENERAL pool ✓.
+  void setRoleFallback(bool on) { roleFallback_ = on; }
+
   /// Set the condense policy ✓ (the config seam ✓ — Task 7 wires the
   /// LlamaConfig knobs through it ✓; mutex-guarded like the trigger ✓).
   void setCondensePolicy(const CondensePolicy& policy);
@@ -523,6 +541,22 @@ class MemoryCapture {
   /// pair ✓; the internal-key filter keeps them out of the injection ✓).
   void stampCondenseState();
 
+  /// Fires the Info row ✓ (when a sink is wired ✓ — G6).
+  void reportInfo(const std::string& msg) {
+    if (infoSink_) infoSink_(msg);
+  }
+
+  /// THE EPISODE-LIMITED failure row ✓ (G6): the FIRST failure-family
+  /// report (role refusal, transport) fires ✓; repeats are suppressed
+  /// until a successful pass clears the flag ✓ (the 60s retry must not
+  /// spam ✓). The gate-refusal rows are NOT episode-limited ✓ (the span
+  /// is dropped + the watermark moves ✓ — no retry loop ✓).
+  void reportFailureInfo(const std::string& msg) {
+    if (failureNotified_) return;
+    failureNotified_ = true;
+    reportInfo(msg);
+  }
+
   /// Write the watermark event ✓ (the log IS the watermark ✓) and cache
   /// the value ✓.
   void appendWatermark(const std::string& sessionId, long long coversSeq,
@@ -547,6 +581,14 @@ class MemoryCapture {
   /// The /distill force flag ✓ (G5 Task 7): set by requestDistill() ✓,
   /// CONSUMED by the next pass ✓ (a forced pass never loops ✓).
   std::atomic<bool> forceDistill_{false};
+  /// The Info sink ✓ (G6 — set-before-start ✓; fires on the capture thread ✓).
+  InfoSink infoSink_;
+  /// The role-fallback knob ✓ (G6 — the config seam carries it ✓).
+  bool roleFallback_ = false;
+  /// THE EPISODE FLAG ✓ (G6): set on the first failure-family report ✓,
+  /// cleared on any successful pass ✓. Capture-thread only ✓ (pass() is
+  /// the sole writer/reader ✓).
+  bool failureNotified_ = false;
   std::mutex wakeMutex_;
   std::condition_variable wakeCv_;
   std::thread thread_;

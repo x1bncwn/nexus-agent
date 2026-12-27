@@ -383,8 +383,20 @@ deliverable is the PIN + the audit correction, not a fix.
   escape hatch; without it, a missing distill role is LOUD (Info) + honest
   (the span stays undistilled, retried).
 
-- [ ] **Step 1: Write the failing tests.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(memory): the capture's Info sink + the loud refusal policy — observability, no silent memory loss (G6/G9, Task 8)`.
+- [x] **Step 1: Write the failing tests.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
+  (RED: the config-field + setInfoSink/setRoleFallback compile errors.
+  Test homes — reality wins again: the plan named the PURE capture suite,
+  but the sink/fallback behavior needs a CLASS instance (a real store + a
+  real client + the fake endpoint), so the pins live in
+  test_memory_condense_apply as cases (i)/(j) + the knob parsing extended
+  test_config_role_models. (i): no distill provider → refusal, the Info
+  fires ONCE per episode (the SECOND forced attempt re-fires the CALL but
+  not the row ✓), pass returns false ✓. (j): the fallback knob ON → the
+  refused call retries on the CHAT pool, the record lands, no refusal row
+  surfaces ✓. The success paths clear the episode flag ✓; the gate-refusal
+  rows are NOT episode-limited (the span is dropped, the watermark moves —
+  no retry loop) ✓.)
+- [x] **Step 5: Gate + commit** — `feat(memory): the capture's Info sink + the loud refusal policy — observability, no silent memory loss (G6/G9, Task 8)`.
 
 ### Task 9: The cancel pin (G2 — the audit was WRONG; pin the guarantee + correct the doc)
 

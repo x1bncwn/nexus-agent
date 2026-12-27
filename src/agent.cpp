@@ -205,6 +205,14 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
     condensePolicy.enabled = cfg_.llama.memoryCondense;
     condensePolicy.minNewRecords = cfg_.llama.memoryCondenseMinNewRecords;
     capture_->setCondensePolicy(condensePolicy);
+    // THE INFO SINK ✓ (G6 — observability ✓): every capture outcome reports
+    // to a UI Info row ✓ — the compaction Info's precedent ✓ (the Agent's
+    // sink marshals ✓ — App::post ✓; the capture thread fires, main posts ✓).
+    capture_->setInfoSink([this](const std::string& s) {
+      if (sink_) sink_({AgentEvent::Info, s});
+    });
+    // THE ROLE-FALLBACK KNOB ✓ (G6): the config seam carries it ✓.
+    capture_->setRoleFallback(cfg_.llama.memoryCaptureRoleFallback);
   }
   /// Background children (the 2026-10-26 plan, Task 2): the wake triple
   /// (pump at the loop top, fds + deadline in the single wait) — the

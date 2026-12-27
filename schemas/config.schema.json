@@ -159,6 +159,10 @@
           "minimum": 0,
           "description": "The condense accumulation gate: records created since the last pass required before it fires. Default 16."
         },
+        "memory_capture_role_fallback": {
+          "type": "boolean",
+          "description": "The capture's role-fallback escape hatch: the distill-role reservation is deliberate by default (a missing role is LOUD + honest — the span stays, retried). true = a refused distiller/condenser call retries on the general chat pool. Default false."
+        },
         "reserved_context_tokens": {
           "type": "integer",
           "minimum": 0,

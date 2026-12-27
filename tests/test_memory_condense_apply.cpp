@@ -237,9 +237,11 @@ std::vector<std::string> seed(Fixture& f, const std::string& name,
 }
 
 /// Phase 2 ✓ — the fake endpoint, the client (the distill-role provider
-/// rides it ✓) and the capture ✓.
+/// rides it ✓) and the capture ✓. `withDistill=false` drops the reserved
+/// provider ✓ (case (i)/(j) — the MISSING role pool ✓).
 void startEngine(Fixture& f, const std::string& body,
-                 const nexus::CondensePolicy& policy) {
+                 const nexus::CondensePolicy& policy,
+                 bool withDistill = true) {
   f.port = freePort();
   setenv("CONDENSE_BODY", body.c_str(), 1);
   f.srv = spawnCondenseServer(f.port);
@@ -276,7 +278,9 @@ void startEngine(Fixture& f, const std::string& body,
   distill.apiUrl = url;
   distill.apiKey = "test";
   distill.model = "distill-fake-model";
-  cfg.providers = {chat, distill};
+  cfg.providers = withDistill
+                      ? std::vector<nexus::Provider>{chat, distill}
+                      : std::vector<nexus::Provider>{chat};
   f.llama.init(cfg);
   f.cap = std::make_unique<nexus::MemoryCapture>(f.ctx.get(), &f.llama,
                                                  "s-condense");
@@ -568,6 +572,59 @@ void case_forced_distill() {
   teardown(f, "h");
 }
 
+// (i) THE ROLE REFUSAL IS LOUD ✓ (G6): no distill provider ✓ — the call
+// is refused ✓, the refusal Info fires ONCE per episode ✓ (the forced
+// SECOND attempt re-fires the call ✓ but NOT the row ✓ — the 60s-retry
+// spam is dead ✓), and the pass returns false ✓ (the span stays ✓).
+void case_role_refusal_loud() {
+  g_logs.clear();
+  Fixture f;
+  seed(f, "i", {"the role refusal fact for case i"});
+  CHECK(f.ctx->listRecordHeads("main").size() == 1);
+  std::vector<std::string> infos;
+  startEngine(f, "[]", nexus::CondensePolicy(), /*withDistill=*/false);
+  f.cap->setInfoSink([&infos](const std::string& s) { infos.push_back(s); });
+  f.cap->requestDistill();
+  CHECK(!f.cap->passForTest());  // refused ✓ — the transport-family false ✓.
+  CHECK(infos.size() == 1);
+  CHECK(infos[0].find("refused") != std::string::npos);
+  // THE RATE LIMIT ✓ — the episode flag holds: a SECOND forced attempt
+  // re-fires the CALL ✓ but not the INFO ✓.
+  f.cap->requestDistill();
+  CHECK(!f.cap->passForTest());
+  CHECK(infos.size() == 1);
+  teardown(f, "i");
+}
+
+// (j) THE FALLBACK KNOB ✓ (G6 — the operator's opt-in): ON + the role
+// pool missing ✓ — the refused call retries on the CHAT pool ✓, the
+// record lands ✓, and the refusal NEVER surfaces ✓ (the fallback
+// swallowed it ✓ — the success Info is the only row ✓).
+void case_role_fallback_on() {
+  g_logs.clear();
+  Fixture f;
+  seed(f, "j", {"the role fallback fact for case j"});
+  CHECK(f.ctx->listRecordHeads("main").size() == 1);
+  std::vector<std::string> infos;
+  const std::string body =
+      "[{\"fact\":\"the fallback pin fact\",\"confidence\":0.65,"
+      "\"status\":\"open\"}]";
+  startEngine(f, body, nexus::CondensePolicy(), /*withDistill=*/false);
+  f.cap->setRoleFallback(true);
+  f.cap->setInfoSink([&infos](const std::string& s) { infos.push_back(s); });
+  f.cap->requestDistill();
+  CHECK(f.cap->passForTest());  // the fallback retried on the chat pool ✓.
+  bool landed = false;
+  for (const auto& r : f.ctx->listRecords("main"))
+    if (r.fact == "the fallback pin fact") landed = true;
+  CHECK(landed);
+  bool sawRefusal = false;
+  for (const auto& s : infos)
+    if (s.find("refused") != std::string::npos) sawRefusal = true;
+  CHECK(!sawRefusal);  // the refusal never surfaced ✓.
+  teardown(f, "j");
+}
+
 }  // namespace
 
 int main() {
@@ -584,6 +641,8 @@ int main() {
   case_gate_closed();
   case_distill_sees_manifest();
   case_forced_distill();
+  case_role_refusal_loud();
+  case_role_fallback_on();
 
   if (failures == 0) std::printf("memory_condense_apply: all passed\n");
   else std::printf("memory_condense_apply: %d failure(s)\n", failures);

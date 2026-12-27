@@ -156,20 +156,36 @@ bool MemoryCapture::condensePass(const std::vector<SessionEvent>& events) {
   // neutral prose one and the system prompt OUTRANKS the user message ✓ —
   // the JSON contract must be authoritative ✓).
   const std::string prompt = buildCondensePrompt(manifest, digest);
-  const std::string raw = llama_->generateRaw(
+  std::string raw = llama_->generateRaw(
       prompt, std::string(condenseContract()), std::string(kDistillRole));
+  if (raw.rfind("Error:", 0) == 0 && roleFallback_) {
+    // THE FALLBACK ✓ (G6 — the operator's opt-in ✓): the same policy the
+    // distiller rides ✓.
+    Logger::log("[memory-capture] the role pool is missing and the fallback "
+                "is ON — retrying the condenser on the general pool",
+                Logger::WARN, "memory-capture");
+    raw = llama_->generateRaw(prompt, std::string(condenseContract()),
+                              std::string());
+  }
   if (raw.rfind("Error:", 0) == 0) {
     // THE ROLE POOL IS MISSING ✓ — refused ✓; NO stamp ✓ (the gate re-fires
     // after the backoff ✓ — the same shape the distiller's refusal rides ✓).
+    // LOUD + honest ✓ (G6): episode-limited ✓.
     Logger::log("[memory-capture] the condenser's call was refused: " + raw +
                     " (add a provider block with \"role\": \"distill\")",
                 Logger::WARN, "memory-capture");
+    reportFailureInfo("memory: the condenser's call was refused — no "
+                      "provider carries role=\"distill\"; the pass retries "
+                      "after the backoff. Add such a provider block, or set "
+                      "inference.memory_capture_role_fallback: true");
     return false;
   }
   if (raw.empty()) {
     Logger::log("[memory-capture] the condenser's call returned nothing (the "
                 "pass retries after the backoff)",
                 Logger::WARN, "memory-capture");
+    reportFailureInfo("memory: the condenser's call returned nothing — the "
+                      "pass retries after the backoff");
     return false;  // the transport failed ✓ — NO stamp ✓.
   }
   std::vector<CondenseAction> actions;
@@ -179,6 +195,8 @@ bool MemoryCapture::condensePass(const std::vector<SessionEvent>& events) {
     Logger::log("[memory-capture] the condenser's output failed the action "
                 "gate (the pass is dropped)",
                 Logger::WARN, "memory-capture");
+    reportInfo("memory: the condenser's output failed the action gate — the "
+               "pass is dropped");
     stampCondenseState();
     return true;
   }
@@ -220,6 +238,10 @@ bool MemoryCapture::condensePass(const std::vector<SessionEvent>& events) {
                     std::to_string(heads.size()) +
                     " record(s) (> 50%) — REJECTED whole, zero rows touched",
                 Logger::WARN, "memory-capture");
+    reportInfo("memory: the condense pass would delete " +
+               std::to_string(deletes.size()) + " of " +
+               std::to_string(heads.size()) +
+               " record(s) (> 50%) — REJECTED whole, zero rows touched");
     stampCondenseState();
     return true;
   }
@@ -235,6 +257,10 @@ bool MemoryCapture::condensePass(const std::vector<SessionEvent>& events) {
                       " could not be written) — zero rows touched, the pass "
                       "retries",
                   Logger::WARN, "memory-capture");
+      // Episode-limited ✓ — the infrastructure failure retries ✓ (the
+      // operator fixes the disk/path ✓; the 60s retry does not spam ✓).
+      reportFailureInfo("memory: the backup veto fired — zero rows touched, "
+                        "the pass retries");
       return false;
     }
   }
@@ -269,13 +295,17 @@ bool MemoryCapture::condensePass(const std::vector<SessionEvent>& events) {
                 Logger::WARN, "memory-capture");
   }
   stampCondenseState();
-  Logger::log("[memory-capture] condensed: " + std::to_string(deleted) +
-                  " deleted, " + std::to_string(added) + " added" +
-                  (dropped > 0 ? ", " + std::to_string(dropped) +
-                                     " unknown dropped"
-                               : std::string()) +
-                  " (manifest " + std::to_string(heads.size()) + ")",
-              Logger::INFO, "memory-capture");
+  const std::string outcome =
+      "condensed: " + std::to_string(deleted) + " deleted, " +
+      std::to_string(added) + " added" +
+      (dropped > 0 ? ", " + std::to_string(dropped) + " unknown dropped"
+                   : std::string()) +
+      " (manifest " + std::to_string(heads.size()) + ")";
+  Logger::log("[memory-capture] " + outcome, Logger::INFO, "memory-capture");
+  // THE OBSERVABILITY ✓ (G6): success CLEARS the failure episode ✓ and
+  // reports ✓.
+  failureNotified_ = false;
+  reportInfo("memory: " + outcome);
   return true;
 }
 
@@ -387,21 +417,40 @@ bool MemoryCapture::pass() {
   // distiller rode the general pool ✓, inherited `reasoning_effort: "max"` ✓
   // and timed out before its first token ✓).
   const auto spec = distillRawCallSpec();
-  const std::string raw = llama_->generateRaw(prompt, spec.systemPrompt, spec.role);
+  std::string raw = llama_->generateRaw(prompt, spec.systemPrompt, spec.role);
+  if (raw.rfind("Error:", 0) == 0 && roleFallback_) {
+    // THE FALLBACK ✓ (G6 — the operator's opt-in ✓): the role pool is
+    // missing ✓ — the call retries on the GENERAL pool ✓ (the reservation
+    // is deliberate by default ✓; the knob is the escape hatch ✓). The
+    // intermediate refusal is SWALLOWED by the retry ✓ (no Info ✓ — case
+    // (j) pins it ✓).
+    Logger::log("[memory-capture] the role pool is missing and the fallback "
+                "is ON — retrying on the general pool",
+                Logger::WARN, "memory-capture");
+    raw = llama_->generateRaw(prompt, spec.systemPrompt, std::string());
+  }
   if (raw.rfind("Error:", 0) == 0) {
     // THE ROLE POOL IS MISSING ✓ (2026-11-18 ✓): the call was REFUSED ✓
     // (no provider carries the role ✓) — the span stays undistilled ✓ (the
     // watermark holds ✓) so the next pass retries it ✓ once the operator
-    // configures the provider ✓.
+    // configures the provider ✓. LOUD + honest ✓ (G6 — no silent memory
+    // loss ✓): the episode-limited Info row makes it VISIBLE ✓ (the 60s
+    // retry does not spam ✓).
     Logger::log("[memory-capture] the distiller's call was refused: " + raw +
                     " (add a provider block with \"role\": \"distill\")",
                 Logger::WARN, "memory-capture");
+    reportFailureInfo("memory: the distiller's call was refused — no "
+                      "provider carries role=\"distill\"; the span stays "
+                      "undistilled and retries. Add such a provider block, "
+                      "or set inference.memory_capture_role_fallback: true");
     return false;
   }
   if (raw.empty()) {
     Logger::log("[memory-capture] the distiller's call returned nothing "
                 "(the span is not distilled; the next pass retries it)",
                 Logger::WARN, "memory-capture");
+    reportFailureInfo("memory: the distiller's call returned nothing — the "
+                      "span stays and retries after the backoff");
     return false;  // the transport failed ✓ — the watermark stays ✓
   }
 
@@ -413,6 +462,10 @@ bool MemoryCapture::pass() {
     Logger::log("[memory-capture] the distiller's output failed the schema "
                 "gate (the span is dropped)",
                 Logger::WARN, "memory-capture");
+    // NOT episode-limited ✓ — the span is dropped + the watermark moves ✓
+    // (no retry loop ✓; each occurrence reports ✓).
+    reportInfo("memory: the distiller's output failed the schema gate — the "
+               "span is dropped");
     appendWatermark(sessionId, growth.lastSeq, 0);
     return true;
   }
@@ -459,6 +512,12 @@ bool MemoryCapture::pass() {
                   " record(s) from the log up to seq " +
                   std::to_string(growth.lastSeq),
               Logger::INFO, "memory-capture");
+  // THE OBSERVABILITY ✓ (G6): success CLEARS the failure episode ✓ and
+  // reports ✓ (the operator sees the capture ALIVE without grepping ✓).
+  failureNotified_ = false;
+  reportInfo("memory: distilled " + std::to_string(written) +
+             " record(s) from the log up to seq " +
+             std::to_string(growth.lastSeq));
   return true;
 }
 

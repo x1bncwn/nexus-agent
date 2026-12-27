@@ -98,6 +98,11 @@ struct LlamaConfig {
   // not a config knob per the plan ✓).
   bool memoryCondense = true;
   int memoryCondenseMinNewRecords = 16;
+  // The capture's ROLE-FALLBACK escape hatch ✓ (G6): the distill-role
+  // reservation is deliberate by default ✓ — a missing role is LOUD +
+  // honest ✓ (the span stays, retried ✓). true = the refused call retries
+  // on the general chat pool ✓.
+  bool memoryCaptureRoleFallback = false;
   // Stream the main tool-loop requests over SSE (deltas → the UI's live
   // thinking/reply blocks). Requests carry stream:true ONLY when this is
   // set (`inference.stream`); the per-provider `sendStream` knob is a
