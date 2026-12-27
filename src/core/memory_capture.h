@@ -180,6 +180,33 @@ inline bool shouldDistill(const CaptureGrowth& growth,
          growth.toolCalls >= trigger.minToolCalls;
 }
 
+/// The CONDENSE POLICY ✓ — the deterministic scheduling gate (claude-code's
+/// autoDream shape ✓: time + accumulation gates, the consolidation itself
+/// LLM-executed — Task 3b ✓). The config seam carries the knobs (Task 7 ✓);
+/// the defaults ARE the reference's ✓ (minHours 24 ✓).
+struct CondensePolicy {
+  bool enabled = true;      ///< the kill switch (memory_condense ✓).
+  int minHours = 24;        ///< the time gate ✓.
+  int minNewRecords = 16;   ///< the accumulation gate ✓.
+};
+
+/// THE PURE GATE ✓ — OPEN when ALL THREE hold: the kill switch is on ✓,
+/// the hours since lastRunAt are >= minHours ✓, and the records created
+/// since lastRunAt are >= minNewRecords ✓. A NEVER-RAN store (lastRunAt
+/// == 0) treats the WHOLE store as "since" ✓ — the first condense waits
+/// for real accumulation (a fresh store below minNewRecords NEVER fires ✓;
+/// the "never ran → open at once" reading would consolidate an empty
+/// store ✗ — the plan's ruling ✓).
+inline bool condenseGateOpen(long long nowMs, long long lastRunAtMs,
+                             long long recordsCreatedSince,
+                             const CondensePolicy& policy) {
+  if (!policy.enabled) return false;
+  const long long since = lastRunAtMs > 0 ? lastRunAtMs : 0;
+  const long long ageHours = (nowMs - since) / (1000LL * 60LL * 60LL);
+  return ageHours >= policy.minHours &&
+         recordsCreatedSince >= policy.minNewRecords;
+}
+
 /// The per-event cap ✓ (the work log stays bounded ✓ — one huge tool result
 /// must not eat the prompt ✓).
 inline constexpr std::size_t kCaptureEventCharCap = 1200;
@@ -400,6 +427,18 @@ class MemoryCapture {
   /// The trigger's knobs ✓ (the config's seam ✓).
   void setTrigger(const CaptureTrigger& trigger);
 
+  /// Set the condense policy ✓ (the config seam ✓ — Task 7 wires the
+  /// LlamaConfig knobs through it ✓; mutex-guarded like the trigger ✓).
+  void setCondensePolicy(const CondensePolicy& policy);
+
+  /// The condense scheduling gate ✓ — reads the state KV (condense.last_run_at
+  /// ✓ scope "main" ✓ — the state is the STORE's, not the session's ✓) and
+  /// counts the records created since through the shared store ✓; returns
+  /// OPEN and (optionally) the since-count (Task 3b's manifest bound ✓).
+  /// Thread safety: ctx_ serializes ✓ (the capture-thread contract ✓);
+  /// the policy is mutex-guarded ✓.
+  bool condenseGateOpen(long long* recordsCreatedSince = nullptr);
+
  private:
   /// The thread's body ✓.
   void run();
@@ -426,6 +465,8 @@ class MemoryCapture {
   bool haveWatermark_ = false;
   std::mutex triggerMutex_;
   CaptureTrigger trigger_;
+  std::mutex policyMutex_;
+  CondensePolicy policy_;
   std::atomic<bool> stopRequested_{false};
   std::atomic<bool> started_{false};
   std::mutex wakeMutex_;

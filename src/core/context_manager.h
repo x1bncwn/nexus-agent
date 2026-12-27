@@ -164,6 +164,12 @@ public:
   /// Thread safety: the store API's contract ✓ (dbMutex_ guarded ✓).
   bool deleteRecord(const std::string& id);
 
+  /// The records created since `sinceMs` ✓ (epoch ms ✓ — the condense
+  /// gate's accumulation condition ✓, G1 Task 2). Store-GLOBAL ✓ (no scope
+  /// filter — the gate counts the whole store ✓; the manifest itself is
+  /// Task 3b's ✓).
+  long long countRecordsCreatedSince(long long sinceMs);
+
   /// The injection selection ✓ — by SIMILARITY ✓ (not recency ✓) under a
   /// TOKEN budget ✓ (the bytes/4 estimate ✓ — the same one the planner
   /// uses ✓). The records come from the BANDED lookup ✓ (never a scan ✓).

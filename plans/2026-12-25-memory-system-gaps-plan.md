@@ -151,17 +151,17 @@ deliverable is the PIN + the audit correction, not a fix.
   exist then; it does now). The gate returns the records-created-since count
   for Task 3b's manifest bound.
 
-- [ ] **Step 1: Write the failing test** — a fresh store: the gate is CLOSED
+- [x] **Step 1: Write the failing test** — a fresh store: the gate is CLOSED
   (no last_run → treat as "never run" → OPEN? — NO: the first condense must
   wait for real accumulation; a fresh store with < 16 records never fires).
   Seed 16+ records with `created_at` spread, `last_run_at` 25h old → OPEN;
   `last_run_at` 1h old → CLOSED; kill switch off → CLOSED; the gate never
   fires below the record threshold regardless of age.
-- [ ] **Step 2: FAIL.** **Step 3: Implement** (the count:
+- [x] **Step 2: FAIL.** **Step 3: Implement** (the count:
   `SELECT COUNT(*) FROM memory_record WHERE created_at > ?`; the age from the
   KV key; the knob from LlamaConfig — Task 7's config seam carries it, the
   gate reads it through the capture's config snapshot). **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(memory): the condense scheduling gate — time + accumulation + kill switch (G1, Task 2)`.
+- [x] **Step 5: Gate + commit** — `feat(memory): the condense scheduling gate — time + accumulation + kill switch (G1, Task 2)`.
 
 ### Task 3a: The condense prompt + action parse (pure seam)
 

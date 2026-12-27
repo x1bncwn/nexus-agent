@@ -22,6 +22,7 @@
 #include "core/memory_capture.h"
 
 #include <chrono>
+#include <cstdlib>
 
 #include "core/context_manager.h"
 #include "core/llama_client.h"
@@ -72,6 +73,37 @@ void MemoryCapture::setSession(const std::string& sessionId) {
 void MemoryCapture::setTrigger(const CaptureTrigger& trigger) {
   std::lock_guard<std::mutex> lk(triggerMutex_);
   trigger_ = trigger;
+}
+
+void MemoryCapture::setCondensePolicy(const CondensePolicy& policy) {
+  std::lock_guard<std::mutex> lock(policyMutex_);
+  policy_ = policy;
+}
+
+bool MemoryCapture::condenseGateOpen(long long* recordsCreatedSince) {
+  CondensePolicy policy;
+  {
+    std::lock_guard<std::mutex> lock(policyMutex_);
+    policy = policy_;
+  }
+  // The state KV ✓ — scope "main" (the learned channel's scope ✓ — the
+  // condense state is the STORE's, not the session's ✓). A missing key =
+  // never ran ✓ (the pure gate treats 0 as "the whole store is since" ✓).
+  long long lastRunAt = 0;
+  ContextManager::MemoryEntry entry;
+  if (ctx_ && ctx_->getMemory("main", "condense.last_run_at", &entry))
+    lastRunAt = strtoll(entry.value.c_str(), nullptr, 10);
+  const long long created =
+      ctx_ ? ctx_->countRecordsCreatedSince(lastRunAt) : 0;
+  if (recordsCreatedSince != nullptr) *recordsCreatedSince = created;
+  const long long nowMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  // QUALIFIED ✓ — the unqualified name resolves to the MEMBER first (class
+  // scope hides the namespace scope ✓): the free gate needs its namespace
+  // (the main build caught it ✓ — the gate is the oracle ✓).
+  return nexus::condenseGateOpen(nowMs, lastRunAt, created, policy);
 }
 
 void MemoryCapture::run() {

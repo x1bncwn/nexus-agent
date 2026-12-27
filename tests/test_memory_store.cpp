@@ -378,6 +378,35 @@ int main() {
     if (raw) sqlite3_close(raw);
   }
 
+  // 14. THE CONDENSE STATE ✓ (G1 Task 2): countRecordsCreatedSince counts
+  //     the store ✓ (global ✓ — the gate's accumulation condition), and the
+  //     condense.* KV keys NEVER ride the injection ✓ (the internal-key
+  //     filter ✓ — the usage.*-as-facts wart must not recur ✓).
+  {
+    const long long n0 = cm.countRecordsCreatedSince(0);
+    CHECK(n0 > 0);  // the earlier blocks left records ✓
+    // A FUTURE watermark counts nothing ✓ (year 2100 ✓).
+    CHECK(cm.countRecordsCreatedSince(4102444800000LL) == 0);
+    // ONE new record → +1 ✓.
+    const std::string idN = cm.rememberRecord(
+        scope, "a fresh record for the condense count pin", "operator", "{}",
+        0.5, "open");
+    CHECK(!idN.empty());
+    CHECK(cm.countRecordsCreatedSince(0) == n0 + 1);
+    // The state keys are INTERNAL ✓ — they never ride the injection ✓.
+    // (The budget is the FULL one ✓ so the rows fit ✓ — an under-budget
+    // truncation could hide a leak and fake the green ✓.)
+    cm.setMemory("main", "condense.last_run_at", "1798000000000");
+    cm.setMemory("main", "condense.last_run_count", "16");
+    const std::string block = cm.buildMemoryBlock(
+        scope, "the fresh record for the condense count pin",
+        nexus::kMemoryInjectionTokenBudget);
+    CHECK(block.find("condense.last_run_at") == std::string::npos);
+    CHECK(block.find("condense.last_run_count") == std::string::npos);
+    CHECK(block.find("1798000000000") == std::string::npos);
+    cm.deleteRecord(idN);  // the pin cleans up after itself ✓
+  }
+
   std::filesystem::remove(db);
   if (failures == 0) std::printf("memory_store: all passed\n");
   return failures == 0 ? 0 : 1;

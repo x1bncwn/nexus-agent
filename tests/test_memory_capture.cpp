@@ -375,6 +375,39 @@ int main() {
     CHECK(prompt.find(huge) == std::string::npos);
   }
 
+  // --- CONDENSE GATE (G1 Task 2 — the pure seam ✓) ------------------------
+  // The deterministic scheduling gate (claude-code's autoDream shape ✓):
+  // time + accumulation + kill switch. The LLM-executed consolidation is
+  // Task 3b's ✓; this pins the SCHEDULING arithmetic ✓.
+  {
+    const long long kHour = 1000LL * 60LL * 60LL;
+    const long long now = 1798000000000LL;  // a fixed point ✓
+    nexus::CondensePolicy p;  // the defaults ✓: on, 24h, 16 records ✓
+    // A FRESH store never fires ✓ (0 records < 16 — the first condense
+    // waits for real accumulation ✓).
+    CHECK(!nexus::condenseGateOpen(now, 0, 0, p));
+    // A fresh store WITH real accumulation opens ✓ (never-run treats the
+    // WHOLE store as "since" ✓).
+    CHECK(nexus::condenseGateOpen(now, 0, 16, p));
+    // 25h + 16 records → OPEN ✓.
+    CHECK(nexus::condenseGateOpen(now, now - 25 * kHour, 16, p));
+    // 1h → CLOSED regardless of the count ✓ (the time gate).
+    CHECK(!nexus::condenseGateOpen(now, now - 1 * kHour, 100, p));
+    // The KILL SWITCH off → CLOSED with everything else satisfied ✓.
+    nexus::CondensePolicy off = p;
+    off.enabled = false;
+    CHECK(!nexus::condenseGateOpen(now, now - 25 * kHour, 100, off));
+    // The thresholds' boundaries ✓: 15 CLOSED / 16 OPEN ✓; exactly 24h
+    // OPEN / 23h CLOSED ✓ (the >= semantics ✓).
+    CHECK(!nexus::condenseGateOpen(now, now - 25 * kHour, 15, p));
+    CHECK(nexus::condenseGateOpen(now, now - 25 * kHour, 16, p));
+    CHECK(nexus::condenseGateOpen(now, now - 24 * kHour, 16, p));
+    CHECK(!nexus::condenseGateOpen(now, now - 23 * kHour, 16, p));
+    // The accumulation is measured SINCE the last run ✓ — zero new
+    // records never fires however old the watermark is ✓.
+    CHECK(!nexus::condenseGateOpen(now, now - 25 * kHour, 0, p));
+  }
+
   if (failures == 0) std::printf("memory_capture: all passed\n");
   return failures == 0 ? 0 : 1;
 }

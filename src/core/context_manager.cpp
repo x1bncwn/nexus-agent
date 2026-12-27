@@ -423,13 +423,14 @@ constexpr double kMemoryMergeThreshold = 0.75;
 constexpr double kMemorySelectThreshold = 0.15;
 
 /// Is this KV key the agent's INTERNAL bookkeeping ✓ (not an operator fact
-/// ✓)? The usage counters ✓, the subagent's state ✓ and the seed's ledger
-/// ✓ are the agent's own state ✓ — they are NOT facts ✓ and they must
+/// ✓)? The usage counters ✓, the subagent's state ✓, the seed's ledger ✓
+/// and the condense state ✓ (G1 Task 2 — the scheduling watermarks ✓) are
+/// the agent's own state ✓ — they are NOT facts ✓ and they must
 /// never ride the injection ✓ (the live test's wart ✓: the usage counters
 /// shipped to the model as "the operator's explicit facts" ✓ ✗).
 bool isInternalMemoryKey(const std::string& key) {
   return key.rfind("usage.", 0) == 0 || key.rfind("subagent.", 0) == 0 ||
-         key.rfind("seed.", 0) == 0;
+         key.rfind("seed.", 0) == 0 || key.rfind("condense.", 0) == 0;
 }
 
 }  // namespace
@@ -576,6 +577,22 @@ bool ContextManager::deleteRecord(const std::string& id) {
     return true;
   sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
   return false;
+}
+
+long long ContextManager::countRecordsCreatedSince(long long sinceMs) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_) return 0;
+  sqlite3_stmt* st = nullptr;
+  long long n = 0;
+  if (sqlite3_prepare_v2(db_,
+                         "SELECT COUNT(*) FROM memory_record"
+                         " WHERE created_at > ?;",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_int64(st, 1, sinceMs);
+    if (sqlite3_step(st) == SQLITE_ROW) n = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+  }
+  return n;
 }
 
 std::vector<ContextManager::MemoryRecord> ContextManager::listRecords(
