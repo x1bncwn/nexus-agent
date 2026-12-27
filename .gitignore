@@ -44,3 +44,10 @@ config.json.backup
 # — a leftover .bak carries the live API keys verbatim
 config.json.bak
 config.json.new
+
+# live-key config overlays at the repo root (config.<name>.json — e.g.
+# config.openrouter.json); the committed template is the negation (F1, the
+# 2026-12-23 audit). ANCHORED at the root: the loadtest harness configs
+# (scripts/loadtest/config.*.json) are tracked and must NOT match.
+/config.*.json
+!/config.example.json
