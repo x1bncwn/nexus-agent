@@ -342,8 +342,12 @@ bool MemoryCapture::pass() {
   long long createdSince = 0;
   if (condenseGateOpen(&createdSince) && !condensePass(events)) return false;
 
+  // THE FORCED PASS ✓ (G5 Task 7 — /distill): the flag rides the wake ✓;
+  // the pass CONSUMES it ✓ (a forced pass never loops ✓). Below-trigger
+  // growth + the flag = the distiller runs anyway ✓.
+  const bool forced = forceDistill_.exchange(false);
   const auto growth = captureGrowth(events, watermark);
-  if (!shouldDistill(growth, trigger)) return true;
+  if (!shouldDistill(growth, trigger) && !forced) return true;
 
   // THE FORK ✓ — the same nested facility the compaction summarizer uses ✓
   // (the compaction agent's shape ✓): one raw call ✓, no tools shipped ✓

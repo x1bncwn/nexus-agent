@@ -88,6 +88,16 @@ struct LlamaConfig {
   // durable memory records. ON by default; the operator turns it OFF with
   // `inference.memory_capture: false` when the extra LLM call is unwanted.
   bool memoryCapture = true;
+  // The capture's TRIGGER knobs ✓ (G5 Task 7 — claude-code's shape ✓): the
+  // distiller fires on ≥N tokens of growth AND ≥M tool calls since the
+  // watermark ✓. Defaults = the audit's measured values ✓.
+  long long memoryCaptureMinTokens = 5000;
+  int memoryCaptureMinToolCalls = 3;
+  // The CONDENSE lifecycle ✓ (G1 Task 2's gate): the kill switch + the
+  // accumulation knob ✓ (the time gate is the policy's 24h default ✓ —
+  // not a config knob per the plan ✓).
+  bool memoryCondense = true;
+  int memoryCondenseMinNewRecords = 16;
   // Stream the main tool-loop requests over SSE (deltas → the UI's live
   // thinking/reply blocks). Requests carry stream:true ONLY when this is
   // set (`inference.stream`); the per-provider `sendStream` knob is a

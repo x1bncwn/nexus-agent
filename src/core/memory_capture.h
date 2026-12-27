@@ -479,6 +479,15 @@ class MemoryCapture {
   /// (false = transport failure ✓). Never starts the thread ✓.
   bool passForTest() { return pass(); }
 
+  /// THE MANUAL DISTILL VERB ✓ (G5 Task 7 — /distill): forces ONE pass
+  /// over the current session NOW ✓ — the flag rides the wake ✓ (the poll
+  /// loop's cv ✓); the pass CONSUMES it ✓ (a forced pass never loops ✓).
+  /// Thread safety: UI → capture ✓ (atomic + cv ✓).
+  void requestDistill() {
+    forceDistill_.store(true);
+    wakeCv_.notify_all();
+  }
+
   /// Set the condense policy ✓ (the config seam ✓ — Task 7 wires the
   /// LlamaConfig knobs through it ✓; mutex-guarded like the trigger ✓).
   void setCondensePolicy(const CondensePolicy& policy);
@@ -535,6 +544,9 @@ class MemoryCapture {
   CondensePolicy policy_;
   std::atomic<bool> stopRequested_{false};
   std::atomic<bool> started_{false};
+  /// The /distill force flag ✓ (G5 Task 7): set by requestDistill() ✓,
+  /// CONSUMED by the next pass ✓ (a forced pass never loops ✓).
+  std::atomic<bool> forceDistill_{false};
   std::mutex wakeMutex_;
   std::condition_variable wakeCv_;
   std::thread thread_;

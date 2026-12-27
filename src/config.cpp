@@ -291,6 +291,19 @@ void applyInference(const rapidjson::Value& inf, nexus::LlamaConfig& cfg) {
   // turns it off when the extra LLM call is not wanted ✓.
   if (inf.HasMember("memory_capture"))
     cfg.memoryCapture = nexus::getBool(inf, "memory_capture");
+  // THE CAPTURE'S KNOBS ✓ (G5 Task 7): the trigger ✓ + the condense
+  // lifecycle ✓ (the kill switch + the accumulation knob ✓).
+  if (inf.HasMember("memory_capture_min_tokens"))
+    cfg.memoryCaptureMinTokens =
+        nexus::getInt64(inf, "memory_capture_min_tokens");
+  if (inf.HasMember("memory_capture_min_tool_calls"))
+    cfg.memoryCaptureMinToolCalls =
+        (int)nexus::getInt64(inf, "memory_capture_min_tool_calls");
+  if (inf.HasMember("memory_condense"))
+    cfg.memoryCondense = nexus::getBool(inf, "memory_condense");
+  if (inf.HasMember("memory_condense_min_new_records"))
+    cfg.memoryCondenseMinNewRecords =
+        (int)nexus::getInt64(inf, "memory_condense_min_new_records");
   // Requests ship stream:true ONLY when streaming is explicitly enabled.
   if (inf.HasMember("stream")) cfg.stream = nexus::getBool(inf, "stream");
   // Carrier for provider-block inheritance (see applyProviderBlock): the

@@ -20,7 +20,7 @@ namespace tui {
 
 /// The palette's command line (the slash commands).
 inline const char* helpCommandsLine() {
-  return "/init | /compact | /models | /model <name> | /session <name> "
+  return "/init | /compact | /distill | /models | /model <name> | /session <name> "
          "| /sessions | /theme | /config | /quit";
 }
 

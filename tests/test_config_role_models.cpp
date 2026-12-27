@@ -286,6 +286,52 @@ void test_backfill_reads_general_pool_head() {
   CHECK(cfg.llama.model == "chat-model");
 }
 
+// --- the memory-capture knobs (G5 Task 7): parse + defaults -----------------
+void test_memory_capture_knobs() {
+  const std::string path = g_dir + "/memory-knobs.json";
+  CHECK(writeFile(path, R"CFG({
+  "inference": {
+    "api_url": "https://integrate.api.nvidia.com/v1/chat/completions",
+    "model": "chat-model",
+    "memory_capture": true,
+    "memory_capture_min_tokens": 8000,
+    "memory_capture_min_tool_calls": 5,
+    "memory_condense": false,
+    "memory_condense_min_new_records": 32,
+    "providers": [
+      { "name": "nim", "api_key": "nvapi-A" }
+    ]
+  }
+}
+)CFG"));
+  agent::Config cfg;
+  CHECK(agent::loadConfig(path, "", cfg));
+  CHECK(cfg.llama.memoryCapture);
+  CHECK(cfg.llama.memoryCaptureMinTokens == 8000);
+  CHECK(cfg.llama.memoryCaptureMinToolCalls == 5);
+  CHECK(!cfg.llama.memoryCondense);
+  CHECK(cfg.llama.memoryCondenseMinNewRecords == 32);
+  // The DEFAULTS when absent ✓ (the audit's measured values ✓).
+  const std::string path2 = g_dir + "/memory-knobs-defaults.json";
+  CHECK(writeFile(path2, R"CFG({
+  "inference": {
+    "api_url": "https://integrate.api.nvidia.com/v1/chat/completions",
+    "model": "chat-model",
+    "providers": [
+      { "name": "nim", "api_key": "nvapi-A" }
+    ]
+  }
+}
+)CFG"));
+  agent::Config cfg2;
+  CHECK(agent::loadConfig(path2, "", cfg2));
+  CHECK(cfg2.llama.memoryCapture);
+  CHECK(cfg2.llama.memoryCaptureMinTokens == 5000);
+  CHECK(cfg2.llama.memoryCaptureMinToolCalls == 3);
+  CHECK(cfg2.llama.memoryCondense);
+  CHECK(cfg2.llama.memoryCondenseMinNewRecords == 16);
+}
+
 }  // namespace
 
 int main() {
@@ -337,6 +383,7 @@ int main() {
   test_overlay_shadow_warns();
   test_comment_keys_validate();
   test_backfill_reads_general_pool_head();
+  test_memory_capture_knobs();
 
   ::unlink((g_dir + "/role-models.json").c_str());
   ::unlink((g_dir + "/explicit-wins.json").c_str());
@@ -346,6 +393,8 @@ int main() {
   ::unlink((g_dir + "/overlay.local.json").c_str());
   ::unlink((g_dir + "/comment-keys.json").c_str());
   ::unlink((g_dir + "/backfill-general.json").c_str());
+  ::unlink((g_dir + "/memory-knobs.json").c_str());
+  ::unlink((g_dir + "/memory-knobs-defaults.json").c_str());
   ::rmdir(g_dir.c_str());
 
   if (failures > 0) {

@@ -163,6 +163,11 @@ class Agent {
   // Squeezes the session into a single cached summary prefix so subsequent
   // turns can drop old context and keep only the compressed prefix.
   void compactNow();
+  /// The /distill verb ✓ (G5 Task 7): forces ONE capture pass over the
+  /// current session NOW ✓ — the request rides the CONTROL channel ✓ (the
+  /// worker forwards it to the capture thread ✓); the pass reports through
+  /// the capture's own log ✓ (Task 8 surfaces it as an Info row ✓).
+  void requestDistill();
 
   // Queue a user prompt. Returns false if shutting down.
   bool submit(const std::string& text);

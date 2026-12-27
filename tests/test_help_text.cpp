@@ -49,7 +49,7 @@ static void test_the_palette_lists_the_commands_and_the_tools() {
   const std::string commands = nexus::tui::helpCommandsLine();
   const std::string tools = nexus::tui::helpToolsLine();
   CHECK(commands ==
-        "/init | /compact | /models | /model <name> | /session <name> "
+        "/init | /compact | /distill | /models | /model <name> | /session <name> "
         "| /sessions | /theme | /config | /quit");
   CHECK(tools ==
         "tools: shell read_file write_file edit_file glob grep "

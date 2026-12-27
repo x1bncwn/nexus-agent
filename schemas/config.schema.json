@@ -140,6 +140,25 @@
           "type": "boolean",
           "description": "The memory capture: the distiller thread that turns the finished turns into durable memory records. true (default) = on; false = no distiller calls."
         },
+        "memory_capture_min_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The capture trigger's growth gate: the distiller fires on >= this many estimated tokens of growth since the watermark (AND >= memory_capture_min_tool_calls tool calls). Default 5000."
+        },
+        "memory_capture_min_tool_calls": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The capture trigger's tool-call gate. Default 3."
+        },
+        "memory_condense": {
+          "type": "boolean",
+          "description": "The condense lifecycle's kill switch: the scheduled consolidation pass (the 24h + memory_condense_min_new_records gate) that merges/deletes superseded records. true (default) = on; false = off wholesale."
+        },
+        "memory_condense_min_new_records": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The condense accumulation gate: records created since the last pass required before it fires. Default 16."
+        },
         "reserved_context_tokens": {
           "type": "integer",
           "minimum": 0,

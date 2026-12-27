@@ -341,11 +341,24 @@ deliverable is the PIN + the audit correction, not a fix.
   safe, UI→capture); the `/distill` slash command (forces one pass over the
   current session NOW; the Info row from Task 8 reports the outcome).
 
-- [ ] **Step 1: Write the failing tests** — config parsing (defaults +
+- [x] **Step 1: Write the failing tests** — config parsing (defaults +
   overrides); the trigger reaches `shouldDistill`; `requestDistill` forces a
   pass even below the trigger (the fake client sees the call).
-- [ ] **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(memory): the capture's config knobs + /distill — setTrigger gets its callers (G5, Task 7)`.
+- [x] **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
+  (RED: 8 config-field errors + the requestDistill compile error. Test
+  homes: the knob parsing + defaults extended test_config_role_models (the
+  schema-validated harness ✓); the force-pinned as apply-suite case (h) —
+  below the trigger, the forced pass lands the record, and a SECOND pass
+  does not re-fire (the flag is consumed ✓). The trigger-reaches-shouldDistill
+  leg is already pinned by case (g)'s growth trigger ✓; the config→trigger
+  wiring is the Agent construction (3 lines, exercised by the LIVE test ✓).
+  LIVE TEST (the AGENTS.md rule): tmux + MODE=compact + the throwaway
+  config with a distill-role provider — the pane shows the [cmd] line + the
+  ✻ Info row; the per-run log shows [raw-call] role=distill → generateRaw ok
+  → the schema-gate WARN (the prose answer failing the JSON contract = the
+  forced pass ran end-to-end). Bonus observation for Task 11: the
+  generateRaw SUCCESS line still carries the stale [memory-seed] tag.)
+- [x] **Step 5: Gate + commit** — `feat(memory): the capture's config knobs + /distill — setTrigger gets its callers (G5, Task 7)`.
 
 ### Task 8: Capture observability — the Info sink + the fallback policy (G6)
 

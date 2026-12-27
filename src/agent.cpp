@@ -192,8 +192,19 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   // joins it before either dies ✓). Off when the operator turned it off ✓
   // (`inference.memory_capture: false` ✓).
   if (cfg_.llama.memoryCapture) {
-    capture_ = std::make_unique<nexus::MemoryCapture>(ctx_.get(), llama_.get(),
-                                                      sessionId_);
+    // THE TRIGGER'S KNOBS ✓ (G5 Task 7): the config seam carries them ✓ —
+    // setTrigger's zero-caller era is over ✓ (the audit's G5 ✓).
+    capture_ = std::make_unique<nexus::MemoryCapture>(
+        ctx_.get(), llama_.get(), sessionId_,
+        nexus::CaptureTrigger{cfg_.llama.memoryCaptureMinTokens,
+                              cfg_.llama.memoryCaptureMinToolCalls});
+    // THE CONDENSE POLICY ✓ (G5 Task 7): the kill switch + the
+    // accumulation knob ✓ (the time gate is the policy's 24h default ✓ —
+    // not a config knob per the plan ✓).
+    nexus::CondensePolicy condensePolicy;
+    condensePolicy.enabled = cfg_.llama.memoryCondense;
+    condensePolicy.minNewRecords = cfg_.llama.memoryCondenseMinNewRecords;
+    capture_->setCondensePolicy(condensePolicy);
   }
   /// Background children (the 2026-10-26 plan, Task 2): the wake triple
   /// (pump at the loop top, fds + deadline in the single wait) — the
@@ -890,6 +901,13 @@ void Agent::compactNow() {
                                          "compact"});
 }
 
+void Agent::requestDistill() {
+  if (!running_.load()) return;
+  concurrency::send(inferenceTid_,
+                    nexus::PromptRequest{nexus::PromptRequest::Kind::Control,
+                                         "distill"});
+}
+
 // Control-plane verbs (Control-kind PromptRequests): run synchronously on
 // the dispatch thread, in mailbox order, never as inflight turns. Busy
 // changes come EXCLUSIVELY from turn admission/drain (turnSink) — /compact
@@ -934,6 +952,24 @@ void Agent::onControlPayload(const std::string& verb) {
     concurrency::send(inferenceTid_,
                       nexus::PromptRequest{nexus::PromptRequest::Kind::Prompt,
                                            std::move(initPrompt)});
+    return;
+  }
+
+  if (verb == "distill") {
+    // THE MANUAL DISTILL VERB ✓ (G5 Task 7): the capture thread is a
+    // SEPARATE actor ✓ — the request is a flag + a wake ✓ (no turn, no
+    // busy pairing ✓; the pass reports through its own log ✓ — Task 8
+    // surfaces the outcome as an Info row ✓).
+    if (!capture_) {
+      if (sink_)
+        sink_({AgentEvent::Info,
+               "distill: the memory capture is OFF (inference.memory_capture)"});
+      return;
+    }
+    if (sink_)
+      sink_({AgentEvent::Info,
+             "distill: requested — the capture pass runs within seconds"});
+    capture_->requestDistill();
     return;
   }
 

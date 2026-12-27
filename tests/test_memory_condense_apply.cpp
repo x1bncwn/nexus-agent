@@ -538,6 +538,36 @@ void case_distill_sees_manifest() {
   teardown(f, "g");
 }
 
+// (h) THE /distill VERB'S ENGINE SIDE ✓ (G5 Task 7): requestDistill()
+// forces ONE pass EVEN BELOW the trigger ✓ (the flag rides the wake ✓, the
+// pass CONSUMES it ✓). The session carries NO growth events ✓ (the seed's
+// two ✓ — far below 5K tokens ✓), so the force is the ONLY way in ✓.
+void case_forced_distill() {
+  g_logs.clear();
+  Fixture f;
+  seed(f, "h", {"the forced distill fact for the verb pin"});
+  CHECK(f.ctx->listRecordHeads("main").size() == 1);
+  const std::string body =
+      "[{\"fact\":\"the forced distill pin fact\",\"confidence\":0.6,"
+      "\"status\":\"open\"}]";
+  nexus::CondensePolicy off;
+  off.enabled = false;  // isolate the DISTILL branch ✓
+  startEngine(f, body, off);
+  // THE FORCED PASS ✓ — below the trigger ✓, the record lands anyway ✓.
+  f.cap->requestDistill();
+  CHECK(f.cap->passForTest());
+  bool landed = false;
+  for (const auto& r : f.ctx->listRecords("main"))
+    if (r.fact == "the forced distill pin fact") landed = true;
+  CHECK(landed);
+  // THE FLAG IS CONSUMED ✓ — a second pass (no force, no growth) does NOT
+  // re-fire the distiller ✓ (the no-re-loop shape ✓).
+  g_logs.clear();
+  CHECK(f.cap->passForTest());
+  CHECK(!sawLogContaining("distilled"));
+  teardown(f, "h");
+}
+
 }  // namespace
 
 int main() {
@@ -553,6 +583,7 @@ int main() {
   case_empty_array_stamps();
   case_gate_closed();
   case_distill_sees_manifest();
+  case_forced_distill();
 
   if (failures == 0) std::printf("memory_condense_apply: all passed\n");
   else std::printf("memory_condense_apply: %d failure(s)\n", failures);

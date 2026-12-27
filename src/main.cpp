@@ -5016,6 +5016,12 @@ int main(int argc, char** argv) {
           agent.compactNow();
           appendLine("·cmd", "compacting conversation context…");
         }},
+      {"/distill", "", "/distill",
+       [&](const std::string&) {
+          agent.requestDistill();
+          appendLine("·cmd",
+                     "distill requested — the capture pass runs within seconds…");
+        }},
 
       {"/thinking", "", "/thinking",
        [&](const std::string&) {
