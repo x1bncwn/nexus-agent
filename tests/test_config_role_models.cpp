@@ -263,6 +263,29 @@ void test_comment_keys_validate() {
   CHECK(cfg.llama.providers[0].name == "nim");
 }
 
+// --- the flat-model backfill reads the GENERAL pool's head (the D-class) -----
+void test_backfill_reads_general_pool_head() {
+  const std::string path = g_dir + "/backfill-general.json";
+  CHECK(writeFile(path, R"CFG({
+  "inference": {
+    "api_url": "https://integrate.api.nvidia.com/v1/chat/completions",
+    "providers": [
+      { "name": "nim-distill", "role": "distill", "api_key": "nvapi-B",
+        "model": "distill-model" },
+      { "name": "nim", "api_key": "nvapi-A", "model": "chat-model" }
+    ]
+  }
+}
+)CFG"));
+  agent::Config cfg;
+  CHECK(agent::loadConfig(path, "", cfg));
+  if (!providersReady(cfg, 2)) return;
+  // No inference.model: the flat field backfills from the GENERAL pool's
+  // head (nim / chat-model) — the reserved head (nim-distill) must NOT seed
+  // the chat model (the 2026-12-22 D-class at the load-time backfill).
+  CHECK(cfg.llama.model == "chat-model");
+}
+
 }  // namespace
 
 int main() {
@@ -313,6 +336,7 @@ int main() {
   test_missing_api_url_warns();
   test_overlay_shadow_warns();
   test_comment_keys_validate();
+  test_backfill_reads_general_pool_head();
 
   ::unlink((g_dir + "/role-models.json").c_str());
   ::unlink((g_dir + "/explicit-wins.json").c_str());
@@ -321,6 +345,7 @@ int main() {
   ::unlink((g_dir + "/base.json").c_str());
   ::unlink((g_dir + "/overlay.local.json").c_str());
   ::unlink((g_dir + "/comment-keys.json").c_str());
+  ::unlink((g_dir + "/backfill-general.json").c_str());
   ::rmdir(g_dir.c_str());
 
   if (failures > 0) {

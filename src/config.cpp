@@ -334,9 +334,16 @@ void applyInference(const rapidjson::Value& inf, nexus::LlamaConfig& cfg) {
       applyProviderBlock(p, prov, cfg);
       cfg.providers.push_back(prov);
     }
-    if (cfg.model.empty() && !cfg.providers.empty() &&
-        !cfg.providers.front().model.empty()) {
-      cfg.model = cfg.providers.front().model;
+    // The flat CHAT model backfills from the GENERAL pool's head — a
+    // role-reserved provider first in config must NOT seed the chat model
+    // (the 2026-12-22 D-class at the load-time backfill; the degenerate
+    // all-reserved fallback lives in chatPoolHead — no worse than the old
+    // providers.front() pick). LlamaClient::init mirrors this.
+    if (cfg.model.empty()) {
+      if (const nexus::Provider* head = nexus::chatPoolHead(cfg.providers);
+          head != nullptr && !head->model.empty()) {
+        cfg.model = head->model;
+      }
     }
   }
 }

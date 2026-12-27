@@ -123,6 +123,32 @@ static void test_distill_role_constant() {
   CHECK(nexus::isGeneralPoolRole(nexus::kGeneralRole));
 }
 
+// 7. The CHAT-POOL head (the D-class completion, 2026-12-26): the head is the
+//    GENERAL pool's — a reserved provider first in config never seeds a
+//    chat-side fact (the flat-model backfill, the model-list endpoint); the
+//    degenerate ALL-RESERVED set falls back to the vector's head; ONLY an
+//    empty vector yields nullptr.
+static void test_chat_pool_head() {
+  // Reserved FIRST — the head skips it.
+  std::vector<nexus::Provider> all = {prov("nim-distill", "distill"),
+                                      prov("pool-1", "assistant")};
+  const nexus::Provider* head = nexus::chatPoolHead(all);
+  CHECK(head != nullptr);
+  if (head) CHECK_EQ(head->name, std::string("pool-1"));
+  // An untagged provider is general too — same answer.
+  all = {prov("plain", ""), prov("d", "distill")};
+  head = nexus::chatPoolHead(all);
+  CHECK(head != nullptr);
+  if (head) CHECK_EQ(head->name, std::string("plain"));
+  // Degenerate all-reserved — the fallback keeps the old shape.
+  all = {prov("d1", "distill"), prov("s1", "subagent")};
+  head = nexus::chatPoolHead(all);
+  CHECK(head != nullptr);
+  if (head) CHECK_EQ(head->name, std::string("d1"));
+  // Empty — nullptr (the caller's honest path).
+  CHECK(nexus::chatPoolHead(std::vector<nexus::Provider>{}) == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -132,6 +158,7 @@ int main() {
   test_untagged_provider_is_general_only();
   test_pool_order_is_preserved();
   test_distill_role_constant();
+  test_chat_pool_head();
   if (g_failures == 0) {
     std::printf("provider_pool: all passed\n");
     return 0;

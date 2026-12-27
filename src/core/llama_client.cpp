@@ -429,11 +429,17 @@ bool LlamaClient::init(const LlamaConfig& config) {
                 Logger::WARN, "llama_client");
   }
 
-  // Backfill config_.model from providers when it's still empty — the flat
-  // field arrives empty unless the config set `inference.model` alongside
-  // provider entries.
-  if (config_.model.empty() && !config_.providers.empty()) {
-    config_.model = config_.providers.front().model;
+  // Backfill config_.model from the GENERAL pool's head when it's still
+  // empty — the flat field arrives empty unless the config set
+  // `inference.model` alongside provider entries. A role-reserved provider
+  // first in config must NOT seed the chat model (the 2026-12-22 D-class at
+  // the flat-model seam; config.cpp's load-time backfill mirrors this —
+  // both read chatPoolHead).
+  if (config_.model.empty()) {
+    if (const nexus::Provider* head = nexus::chatPoolHead(config_.providers);
+        head != nullptr && !head->model.empty()) {
+      config_.model = head->model;
+    }
   }
 
   // Resolve the context window at startup. PRECEDENCE (no silent guessing):
@@ -1188,14 +1194,15 @@ std::vector<std::string> LlamaClient::listModels() {
       // The first GENERAL provider — the rotation target a chat call starts
       // from (rebuildKeyPool seats generalProviderPool). A role-reserved
       // provider at the config head must not dial the picker at the DISTILL
-      // endpoint (the 2026-12-22 D4). A degenerate all-reserved config falls
-      // back to the head (no worse than the old providers[0]).
-      const std::vector<nexus::Provider> general =
-          nexus::generalProviderPool(config_.providers);
-      const nexus::Provider& target =
-          general.empty() ? config_.providers.front() : general.front();
-      modelsUrl = target.apiUrl;
-      apiKey = target.apiKey;
+      // endpoint (the 2026-12-22 D4). The degenerate all-reserved fallback
+      // lives in chatPoolHead (no worse than the old providers[0] pick) —
+      // the same pinned seam the flat-model backfills read.
+      if (const nexus::Provider* target =
+              nexus::chatPoolHead(config_.providers);
+          target != nullptr) {
+        modelsUrl = target->apiUrl;
+        apiKey = target->apiKey;
+      }
     }
   }
   auto pos = modelsUrl.find("/v1/chat/completions");

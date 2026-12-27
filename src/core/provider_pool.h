@@ -81,6 +81,27 @@ inline std::vector<Provider> roleProviderPool(
   return out;
 }
 
+/// The CHAT-facing head of the provider set: the GENERAL pool's first
+/// provider — the rotation a chat call starts from — with the degenerate
+/// ALL-RESERVED set falling back to the full vector's head (no worse than
+/// the old providers.front()/providers[0] pick). nullptr ONLY when the set
+/// is EMPTY.
+///
+/// WHY (the 2026-12-22 D-class, completed 2026-12-26): every chat-side
+/// resolution that picked by ARRAY POSITION — the catalog scope, the
+/// context-window floor, the model list, the flat-model backfill — was
+/// hijacked by a role-RESERVED provider sitting first in config (the
+/// distiller's endpoint/model/window scoped the CHAT). Position must never
+/// decide chat semantics; the pool does. The pure seam is pinned in
+/// tests/test_provider_pool.cpp; the consumers: catalogProviderFor, both
+/// resolveContextWindow call sites, listModels, and the two flat-model
+/// backfills (config.cpp's load + LlamaClient::init).
+inline const Provider* chatPoolHead(const std::vector<Provider>& all) {
+  for (const auto& p : all)
+    if (isGeneralPoolRole(p.role)) return &p;
+  return all.empty() ? nullptr : &all.front();
+}
+
 }  // namespace nexus
 
 #endif  // NEXUS_PROVIDER_POOL_H

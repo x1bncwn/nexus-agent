@@ -19,6 +19,7 @@
 
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/llama_client.h"
@@ -84,10 +85,65 @@ void test_picker_does_not_clobber_reserved_roles() {
         "the reserved distill provider KEEPS its own model (no clobber)");
 }
 
+/// THE D2 pin (the 2026-12-22 audit): the context-window floor reads the
+/// GENERAL pool — a reserved provider's small declared window must NOT
+/// shrink the chat ceiling. Distill sits FIRST in the config (the masking
+/// shape: order must never decide).
+void test_window_floor_reads_the_general_pool() {
+  nexus::LlamaConfig cfg = poolConfig();
+  std::swap(cfg.providers[0], cfg.providers[1]);  // distill FIRST
+  cfg.providers[0].maxContextTokens = 8192;    // the reserved block's window
+  cfg.providers[1].maxContextTokens = 262144;  // the chat block's window
+  nexus::LlamaClient client;
+  client.init(cfg);
+  CHECK(client.getMaxContextTokens() == 262144LL &&
+        "the floor is the general pool's — the reserved 8192 never shrinks it");
+  // setModel's phase-3 re-resolution is pool-scoped too.
+  client.setCatalogResolver(
+      [](const std::string&, const std::string&) { return 0LL; });
+  client.setModel("chat-new");
+  CHECK(client.getMaxContextTokens() == 262144LL);
+}
+
+/// THE D3 pin: the catalog provider id handed to the resolver is the GENERAL
+/// pool's head — a reserved provider first in config never scopes the chat
+/// catalog lookup. (Observable through the same fake-resolver seam.)
+void test_catalog_scope_is_pool_scoped() {
+  nexus::LlamaConfig cfg = poolConfig();
+  std::swap(cfg.providers[0], cfg.providers[1]);  // distill FIRST
+  nexus::LlamaClient client;
+  client.init(cfg);
+  std::string seenProvider;
+  client.setCatalogResolver(
+      [&seenProvider](const std::string&, const std::string& providerId) {
+        seenProvider = providerId;
+        return 128000LL;
+      });
+  client.setModel("chat-new");
+  CHECK(seenProvider == "chat-1" &&
+        "the catalog id is the general pool's head — never the reserved one");
+}
+
+/// THE BACKFILL pin (the D-class's last two sites, 2026-12-26): the flat chat
+/// model seeds from the GENERAL pool's head — a reserved provider first in
+/// config must NOT seed the chat model with ITS model.
+void test_flat_model_backfill_reads_the_general_pool() {
+  nexus::LlamaConfig cfg = poolConfig();
+  cfg.model = "";  // the flat field arrives empty unless inference.model was set
+  std::swap(cfg.providers[0], cfg.providers[1]);  // distill FIRST
+  nexus::LlamaClient client;
+  client.init(cfg);
+  CHECK(client.getModel() == "chat-old" &&
+        "the backfill reads the general pool's head — never the reserved one");
+}
+
 }  // namespace
 
 int main() {
   test_picker_does_not_clobber_reserved_roles();
+  test_window_floor_reads_the_general_pool();
+  test_catalog_scope_is_pool_scoped();
+  test_flat_model_backfill_reads_the_general_pool();
   if (failures == 0) {
     std::printf("PASS: test_set_model_scope\n");
     return 0;
