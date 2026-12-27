@@ -4369,38 +4369,19 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
   // HTTP attempt is built.
   drainSteers(req, req.messages, &req.msgRowIds, &req.promptAnchorRowId);
 
-  // Estimate serialized size cheaply via serializeJson on the messages
-  // document — O(body-size) per iteration, but ToolCallPending only fires
-  // once per tool round.
-  //
-  // The 2 MB ceiling admits a single ~500 KB DB dump plus several secondary
-  // tool iterations while bounding pathological runaway loops at
-  // 4 × 2 MB = 8 MB heap pressure under kMaxInflight=4. The tool-loop cap
-  // (`cfgSnap.maxToolIterations`, default 128, 0 = unbounded) is the
-  // primary runaway defense; the body-size cap is the secondary bad_alloc
-  // guard — and with a cap of 0 it is the ONLY bound.
-  static constexpr size_t kMessagesBodyCap = 2 * 1024 * 1024;  // 2 MB
-  {
-    const std::string projected = serializeJson(req.messages);
-    if (projected.size() > kMessagesBodyCap) {
-      Logger::log("[stepInflight] ToolCallPending body-size cap exceeded: "
-                  "messages serialized=" + std::to_string(projected.size()) +
-                  " cap=" + std::to_string(kMessagesBodyCap) +
-                  " iter=" + std::to_string(req.iteration) +
-                  " session=" + req.sessionIdSnap,
-                  Logger::WARN, "llama_client");
-      if (keepOpenForSteers(
-              req, "Error: tool-call loop body-size cap exceeded; too much "
-                   "tool I/O for one turn"))
-        return false;  // the steer re-arms the turn
-      req.phase = InflightPhase::Done;
-      req.finalReply.setText("Error: tool-call loop body-size cap exceeded (" +
-          std::to_string(projected.size()) + " > " +
-          std::to_string(kMessagesBodyCap) + "); too much tool I/O for one turn");
-  req.finalOk = false;
-      return false;
-    }
-  }
+  // NO REQUEST-BODY BYTE CAP (2026-12-27 — the operator's ruling: "if
+  // references have no cap, neither should we"). The references bound the
+  // request body by CONTEXT WINDOW + COMPACTION, not a byte ceiling —
+  // opencode, claude-code and kimi-code ALL ship without one (verified
+  // 2026-12-27). The old fixed 2 MB cap fired at ~53% of a 1M-token window,
+  // BEFORE compaction's 85% gate, rejecting legitimate long sessions (the
+  // live agent's G* session: 494 messages, a 2.1 MB body — 903 KB of it
+  // persisted reasoning — at 53% context). The body is bounded by what bounds
+  // it in the references: compaction (the 85% gate, compactIfNeeded just
+  // above) + the per-tool output caps + the tool-loop cap (maxToolIterations).
+  // The bad_alloc backstop the old cap claimed is redundant — compaction
+  // holds the body near 85% of the window, and the tool-output caps bound a
+  // single round's growth.
 
   // Re-arm via BuildingBody (which skips setup since perRequestRotator +
   // messages are already populated). Fire a fresh HTTP attempt — the tool
