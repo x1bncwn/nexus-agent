@@ -175,6 +175,61 @@ int main(int argc, char** argv) {
     CHECK(tm.executeTool("remember", g) == "scripts/loadtest/deploy.sh");
   }
 
+  // --- clear reconciles the dual-write (G7 — Task 10) -----------------------
+  // clear removes BOTH channels ✓: the KV row (the explicit channel ✓) AND
+  // the record `set` wrote (the learned channel ✓ — with its bands ✓, the
+  // deleteRecord transaction ✓; the band deletion itself is pinned in
+  // test_memory_store block 13 ✓). FAIL-OPEN ✓: a missing record never
+  // fails the clear ✓ — the KV delete still reports ✓.
+  {
+    rapidjson::Document a(rapidjson::kObjectType);
+    setStr(a, "action", "set");
+    setStr(a, "key", "clear.reconcile");
+    setStr(a, "value", "the clear reconciliation value");
+    setStr(a, "scope", "main");
+    CHECK(tm.executeTool("remember", a).find("remembered clear.reconcile") !=
+          std::string::npos);
+    // The record exists ✓ — with the EXACT fact the set computed ✓.
+    const auto recs = ctx->listRecords("main");
+    std::string rid;
+    for (const auto& r : recs)
+      if (r.fact == "clear.reconcile: the clear reconciliation value")
+        rid = r.id;
+    CHECK(!rid.empty());
+    // CLEAR ✓ — both channels go ✓.
+    rapidjson::Document c(rapidjson::kObjectType);
+    setStr(c, "action", "clear");
+    setStr(c, "key", "clear.reconcile");
+    setStr(c, "scope", "main");
+    CHECK(tm.executeTool("remember", c) == "cleared clear.reconcile");
+    nexus::ContextManager::MemoryEntry e;
+    CHECK(!ctx->getMemory("main", "clear.reconcile", &e));
+    bool gone = true;
+    for (const auto& r : ctx->listRecords("main"))
+      if (r.id == rid) gone = false;
+    CHECK(gone);  // the record is gone ✓ — THE G7 RECONCILIATION ✓.
+    // FAIL-OPEN ✓ — the record missing, the KV row present: the clear
+    // STILL deletes the KV row ✓ (the report is the KV's ✓).
+    rapidjson::Document s2(rapidjson::kObjectType);
+    setStr(s2, "action", "set");
+    setStr(s2, "key", "clear.orphan");
+    setStr(s2, "value", "the orphan record case");
+    setStr(s2, "scope", "main");
+    CHECK(tm.executeTool("remember", s2).find("remembered clear.orphan") !=
+          std::string::npos);
+    for (const auto& r : ctx->listRecords("main"))
+      if (r.fact == "clear.orphan: the orphan record case")
+        ctx->deleteRecord(r.id);  // the record goes; the KV row stays ✓.
+    rapidjson::Document c2(rapidjson::kObjectType);
+    setStr(c2, "action", "clear");
+    setStr(c2, "key", "clear.orphan");
+    setStr(c2, "scope", "main");
+    CHECK(tm.executeTool("remember", c2) == "cleared clear.orphan");
+    CHECK(!ctx->getMemory("main", "clear.orphan", &e));
+    // And a clear of NOTHING ✓ — the honest report ✓.
+    CHECK(tm.executeTool("remember", c2) == "(no memory 'clear.orphan')");
+  }
+
   // shell: bin+args is the single-command shape.
   {
     rapidjson::Document a(rapidjson::kObjectType);

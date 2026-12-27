@@ -446,8 +446,15 @@ record whose scope is the FIRST writer's — is DOCUMENTED in the tool
 description, not fought: the KV row stays per-scope, the record is the learned
 channel.)
 
-- [ ] **Step 1: Write the failing tests.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `fix(remember): clear deletes the record + bands too — the dual-write divergence closed (G7, Task 10)`.
+- [x] **Step 1: Write the failing tests.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
+  (RED was EXACTLY ONE failure — `gone`: the record survived the clear ✓
+  (the divergence, precisely). GREEN: the value is read BEFORE the KV
+  delete ✓, the fact computed exactly as set wrote it ✓, the record
+  deleted via Task 1's transaction (bands ride ✓ — the band deletion
+  itself stays pinned in test_memory_store block 13 ✓); fail-open + the
+  honest no-memory report + the cross-scope caveat all pinned (the caveat
+  also documented in the tool description ✓ — the plan's ruling ✓).)
+- [x] **Step 5: Gate + commit** — `fix(remember): clear deletes the record + bands too — the dual-write divergence closed (G7, Task 10)`.
 
 ### Task 11: The log tag + the system-prompt memory contract + the G3 comment (G9/G10/G3)
 

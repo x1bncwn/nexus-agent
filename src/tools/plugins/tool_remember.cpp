@@ -49,8 +49,31 @@ std::string executeRemember(const rapidjson::Value& args) {
   }
   if (action == "clear") {
     if (key.empty()) return "Error: clear needs key";
-    return ctx->deleteMemory(scope, key) ? "cleared " + key
-                                          : "(no memory '" + key + "')";
+    // THE DUAL-WRITE RECONCILIATION ✓ (G7 — Task 10): clear removes BOTH
+    // channels ✓ — the KV row (the explicit channel ✓) AND the record the
+    // set wrote (the learned channel ✓ — with its bands ✓, deleteRecord's
+    // transaction ✓). The VALUE is read FIRST ✓ (clear carries the key
+    // only ✓; the KV row is deleted below ✓). The fact text is computed
+    // EXACTLY as the set wrote it ✓ (key + ": " + value ✓). FAIL-OPEN ✓:
+    // a missing record (or a missing KV row) never fails the clear ✓ — the
+    // KV result is the report ✓. THE CROSS-SCOPE CAVEAT (documented, not
+    // fought ✓ — the plan's ruling ✓): a fact written from TWO scopes
+    // collapses to ONE record whose scope is the FIRST writer's ✓ — a
+    // clear in the other scope finds no record (fail-open ✓); the KV rows
+    // stay per-scope ✓, the record is the learned channel ✓.
+    nexus::ContextManager::MemoryEntry e;
+    const bool hadRow = ctx->getMemory(scope, key, &e);
+    const bool kvGone = ctx->deleteMemory(scope, key);
+    const std::string factValue = hadRow ? e.value : value;
+    if (!factValue.empty()) {
+      const std::string fact = key + ": " + factValue;
+      for (const auto& r : ctx->listRecords(scope))
+        if (r.fact == fact) {
+          ctx->deleteRecord(r.id);
+          break;
+        }
+    }
+    return kvGone ? "cleared " + key : "(no memory '" + key + "')";
   }
   if (action == "list") {
     auto rows = ctx->listMemories(scope, 64);
