@@ -230,6 +230,64 @@ int main(int argc, char** argv) {
     CHECK(tm.executeTool("remember", c2) == "(no memory 'clear.orphan')");
   }
 
+  // --- records + forget (the operator review surface — G1 Task 12) ----------
+  // `records` lists the scope's chain heads ✓ (id prefix, age, status,
+  // provenance, fact ✓ bounded ✓); `forget` deletes by id prefix ✓ (the
+  // exact record via deleteRecord ✓ — bands ride the transaction ✓, the
+  // band deletion itself pinned in test_memory_store block 13 ✓). Ambiguous
+  // and absent prefixes are honest ✓.
+  {
+    // THE FACTS ARE DISJOINT ON PURPOSE ✓ — near-duplicates MERGE into one
+    // revision chain (the store's contract ✓) and `records` lists the HEADS
+    // ✓: alpha/beta-style one-word-difference facts collapse and the
+    // superseded id vanishes from the listing ✓ (the Task 3b case-(c)
+    // lesson ✓, re-learned here ✓).
+    const std::string idA = ctx->rememberRecord(
+        "main", "the alpha listing fact names the northern pipeline",
+        "operator", "{}", 0.9, "open");
+    const std::string idB = ctx->rememberRecord(
+        "main", "the beta listing fact names the southern cache",
+        "operator", "{}", 0.8, "open");
+    CHECK(!idA.empty() && !idB.empty());
+    // RECORDS ✓ — both heads are listed ✓ with their fields ✓.
+    rapidjson::Document r(rapidjson::kObjectType);
+    setStr(r, "action", "records");
+    setStr(r, "scope", "main");
+    const std::string listing = tm.executeTool("remember", r);
+    CHECK(listing.find(idA.substr(0, 12)) != std::string::npos);
+    CHECK(listing.find(idB.substr(0, 12)) != std::string::npos);
+    CHECK(listing.find("the alpha listing fact names the northern pipeline") !=
+          std::string::npos);
+    CHECK(listing.find("operator") != std::string::npos);
+    CHECK(listing.find("age 0d") != std::string::npos);
+    // FORGET ✓ — by prefix ✓, the exact record goes ✓.
+    rapidjson::Document f(rapidjson::kObjectType);
+    setStr(f, "action", "forget");
+    setStr(f, "key", idA.substr(0, 12));
+    setStr(f, "scope", "main");
+    const std::string fr = tm.executeTool("remember", f);
+    CHECK(fr.find("forgot") != std::string::npos);
+    bool gone = true;
+    for (const auto& rec : ctx->listRecords("main"))
+      if (rec.id == idA) gone = false;
+    CHECK(gone);
+    // ABSENT prefix ✓ — honest ✓.
+    rapidjson::Document f2(rapidjson::kObjectType);
+    setStr(f2, "action", "forget");
+    setStr(f2, "key", "ev_absent");
+    setStr(f2, "scope", "main");
+    CHECK(tm.executeTool("remember", f2).find("no record") !=
+          std::string::npos);
+    // AMBIGUOUS prefix ✓ — "ev_" matches the remaining records ✓ honest ✓.
+    rapidjson::Document f3(rapidjson::kObjectType);
+    setStr(f3, "action", "forget");
+    setStr(f3, "key", "ev_");
+    setStr(f3, "scope", "main");
+    CHECK(tm.executeTool("remember", f3).find("ambiguous") !=
+          std::string::npos);
+    ctx->deleteRecord(idB);  // clean up ✓
+  }
+
   // shell: bin+args is the single-command shape.
   {
     rapidjson::Document a(rapidjson::kObjectType);

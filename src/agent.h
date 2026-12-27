@@ -169,6 +169,12 @@ class Agent {
   /// the capture's own log ✓ (Task 8 surfaces it as an Info row ✓).
   void requestDistill();
 
+  /// The STORE ACCESSOR ✓ (Task 12 — the operator surface): the /memory
+  /// command lists/deletes records directly ✓ (the store is thread-safe ✓
+  /// — dbMutex_ serializes ✓). Non-null after start ✓; the handler guards
+  /// anyway ✓.
+  nexus::ContextManager* memoryStore() { return ctx_.get(); }
+
   // Queue a user prompt. Returns false if shutting down.
   bool submit(const std::string& text);
 

@@ -5,6 +5,8 @@
 #include "schema_helpers.h"
 #include "core/context_manager.h"
 
+#include <chrono>
+#include <cstddef>
 #include <cstring>
 
 #include "core/json_util.h"
@@ -17,6 +19,18 @@ using namespace nexus;
 // NO operator->, so a call straight through the injected owner does not
 // compile (the trap is a compile error, not a runtime race).
 nexus::PluginOwner<nexus::ContextManager> g_ctx;
+
+/// The records listing's bounds ✓ — the row cap + the per-fact cap ✓ (the
+/// manifest caps' mirror ✓: the tool output stays bounded ✓ — Task 12's
+/// "bounded" ✓).
+constexpr std::size_t kRecordsListCap = 64;
+constexpr std::size_t kRecordsFactCap = 200;
+
+long long rememberNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
 
 std::string executeRemember(const rapidjson::Value& args) {
   // THE COPY HOLDS THE REFERENCE ✓ — the object cannot be freed while
@@ -74,6 +88,54 @@ std::string executeRemember(const rapidjson::Value& args) {
         }
     }
     return kvGone ? "cleared " + key : "(no memory '" + key + "')";
+  }
+  if (action == "records") {
+    // THE OPERATOR REVIEW SURFACE ✓ (Task 12): the scope's chain heads ✓
+    // — id prefix (forget takes it ✓), age, status, provenance, fact ✓
+    // bounded ✓ (the caps above ✓).
+    const auto heads = ctx->listRecordHeads(scope);
+    if (heads.empty()) return "(no records)";
+    const long long now = rememberNowMs();
+    std::string out;
+    std::size_t shown = 0;
+    for (const auto& r : heads) {
+      if (shown >= kRecordsListCap) break;
+      long long ageDays = 0;
+      if (r.updatedAt > 0) {
+        const long long d = (now - r.updatedAt) / (1000LL * 60 * 60 * 24);
+        ageDays = d > 0 ? d : 0;
+      }
+      std::string fact = r.fact;
+      if (fact.size() > kRecordsFactCap)
+        fact = fact.substr(0, kRecordsFactCap) + "...";
+      out += "[" + r.id.substr(0, 12) + "] (age " +
+             std::to_string(ageDays) + "d, " + r.status + ", " +
+             r.provenance + ") " + fact + "\n";
+      ++shown;
+    }
+    if (heads.size() > shown)
+      out += "... " + std::to_string(heads.size() - shown) +
+             " more record(s) omitted\n";
+    return out;
+  }
+  if (action == "forget") {
+    // THE OPERATOR REVIEW SURFACE ✓ (Task 12): delete by id prefix ✓ —
+    // the exact record resolves and goes through deleteRecord ✓ (bands
+    // ride ✓, the transaction ✓). Absent/ambiguous prefixes are honest ✓
+    // (no silent deletes ✓).
+    if (key.empty())
+      return "Error: forget needs the record id prefix (key)";
+    std::vector<std::string> matches;
+    for (const auto& r : ctx->listRecords(scope))
+      if (r.id.rfind(key, 0) == 0) matches.push_back(r.id);
+    if (matches.empty()) return "no record matches '" + key + "'";
+    if (matches.size() > 1)
+      return "ambiguous prefix '" + key + "' — " +
+             std::to_string(matches.size()) +
+             " records match (extend the prefix)";
+    return ctx->deleteRecord(matches[0])
+               ? "forgot " + matches[0].substr(0, 12)
+               : "Error: the delete failed";
   }
   if (action == "list") {
     auto rows = ctx->listMemories(scope, 64);

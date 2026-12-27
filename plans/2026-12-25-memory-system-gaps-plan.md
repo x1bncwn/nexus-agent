@@ -491,8 +491,20 @@ channel.)
 surface — the operator can SEE and FORGET records (the audit's "no
 operator-facing review surface" closed).
 
-- [ ] **Step 1: Write the failing tests.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(memory): the operator review surface — remember records/forget + /memory (G1, Task 12)`.
+- [x] **Step 1: Write the failing tests.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
+  (RED: 9 failures — both actions unknown. The fixture merge lesson
+  re-learned: the first GREEN attempt still failed 2 assertions because
+  the seed facts differed by ONE word (alpha/beta) — the store's
+  near-duplicate merge collapsed them into one chain and `records` lists
+  the HEADS ✓ (the superseded id vanished from the listing ✓). Disjoint
+  facts fixed it — the lesson is now a comment IN the test ✓. GREEN:
+  records lists the heads (id prefix, age, status, provenance, fact ✓
+  bounded ✓); forget resolves the exact record by prefix and deletes it
+  (bands ride ✓); absent/ambiguous prefixes are honest ✓. LIVE TEST (the
+  AGENTS.md rule): two records seeded directly into the store's schema,
+  /memory listed both ✓, /memory forget ev_a1 → "forgot" ✓, /memory
+  listed beta only ✓ (the pane eyeballed).)
+- [x] **Step 5: Gate + commit** — `feat(memory): the operator review surface — remember records/forget + /memory (G1, Task 12)`.
 
 ---
 

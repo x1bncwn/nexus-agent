@@ -5022,6 +5022,82 @@ int main(int argc, char** argv) {
           appendLine("·cmd",
                      "distill requested — the capture pass runs within seconds…");
         }},
+      {"/memory", "", "/memory | /memory forget <id-prefix>",
+       [&](const std::string& arg) {
+          // THE OPERATOR REVIEW SURFACE ✓ (G1 Task 12 — claude-code's
+          // /memory adapted to a STORE instead of files ✓): bare /memory
+          // lists the "main" scope's record heads ✓ (bounded ✓);
+          // "/memory forget <prefix>" deletes the exact record ✓
+          // (deleteRecord ✓ — bands ride ✓). The store is thread-safe ✓
+          // (dbMutex_ ✓).
+          nexus::ContextManager* store = agent.memoryStore();
+          if (!store) {
+            appendLine("·cmd", "memory: no store");
+            return;
+          }
+          if (arg.rfind("forget", 0) == 0) {
+            std::string prefix = arg.size() > 6 ? arg.substr(6) : std::string();
+            std::size_t b = 0;
+            while (b < prefix.size() && prefix[b] == ' ') ++b;
+            const std::string p = prefix.substr(b);
+            if (p.empty()) {
+              appendLine("·cmd", "usage: /memory forget <id-prefix>");
+              return;
+            }
+            std::vector<std::string> matches;
+            for (const auto& r : store->listRecords("main"))
+              if (r.id.rfind(p, 0) == 0) matches.push_back(r.id);
+            if (matches.empty()) {
+              appendLine("·cmd", "memory: no record matches '" + p + "'");
+              return;
+            }
+            if (matches.size() > 1) {
+              appendLine("·cmd",
+                         "memory: ambiguous prefix — " +
+                             std::to_string(matches.size()) +
+                             " records match (extend the prefix)");
+              return;
+            }
+            appendLine("·cmd",
+                       store->deleteRecord(matches[0])
+                           ? std::string("memory: forgot ") +
+                                 matches[0].substr(0, 12)
+                           : std::string("memory: the delete failed"));
+            return;
+          }
+          // THE LIST ✓ — bounded ✓, the tool's records shape ✓ (the
+          // operator's view ✓).
+          const auto heads = store->listRecords("main");
+          if (heads.empty()) {
+            appendLine("·cmd", "memory: (no records)");
+            return;
+          }
+          const auto now =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count();
+          std::size_t shown = 0;
+          for (const auto& r : heads) {
+            if (shown >= 64) break;
+            long long ageDays = 0;
+            if (r.updatedAt > 0) {
+              const long long d =
+                  (now - r.updatedAt) / (1000LL * 60 * 60 * 24);
+              ageDays = d > 0 ? d : 0;
+            }
+            std::string fact = r.fact;
+            if (fact.size() > 200) fact = fact.substr(0, 200) + "...";
+            appendLine("·cmd",
+                       "[memory] " + r.id.substr(0, 12) + " (age " +
+                           std::to_string(ageDays) + "d, " + r.status +
+                           ", " + r.provenance + ") " + fact);
+            ++shown;
+          }
+          if (heads.size() > shown)
+            appendLine("·cmd", "... " +
+                                   std::to_string(heads.size() - shown) +
+                                   " more record(s) omitted");
+        }},
 
       {"/thinking", "", "/thinking",
        [&](const std::string&) {
