@@ -81,7 +81,16 @@ class MbPart {
     dirty_ = true;
   }
   void appendSpans(const nexustui::StyledText& st) {
-    for (const auto& s : st.spans()) spans.colored(s.text, s.color);
+    // THE FLAGS SURVIVE (the 2026-12-26 full-rendering fix — the twin of
+    // nexus::appendSpans in src/tui/mini_highlight.h; both seams carry the
+    // same rule, kept independent so this header stays nexus_tui-only):
+    // bold propagates; the renderers emit no italic/underline today.
+    for (const auto& s : st.spans()) {
+      if (s.bold && !s.color.is_default) spans.colored_bold(s.text, s.color);
+      else if (s.bold) spans.bold(s.text);
+      else if (s.color.is_default) spans.add(s.text);
+      else spans.colored(s.text, s.color);
+    }
     dirty_ = true;
   }
 

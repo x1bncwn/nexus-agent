@@ -505,10 +505,24 @@ inline StyledText highlightCode(const std::string& text, const std::string& lang
 }
 
 // Append one StyledText's spans into another (StyledText lacks an append).
+// THE FLAGS SURVIVE (the 2026-12-26 full-rendering fix — the 2026-12-13
+// ledger's deferred observation, closed): the old copy took text+color and
+// DROPPED bold — every markdown row in the app (agent replies INCLUDED)
+// rendered the heading/strong roles by color only. The renderers' whole
+// flag surface is BOLD (nothing emits italic/underline, and StyledText has
+// no colored_italic builder) — a future emitter of those flags extends this
+// seam and the vendored builder set together. The twin in MbPart
+// (src/tui/mb_part.h) carries the same rule.
 inline void appendSpans(StyledText& dst, const StyledText& src) {
   for (const auto& sp : src.spans()) {
-    if (sp.color.is_default) dst.add(sp.text);
-    else dst.colored(sp.text, sp.color);
+    if (sp.bold && !sp.color.is_default)
+      dst.colored_bold(sp.text, sp.color);
+    else if (sp.bold)
+      dst.bold(sp.text);
+    else if (sp.color.is_default)
+      dst.add(sp.text);
+    else
+      dst.colored(sp.text, sp.color);
   }
 }
 
@@ -570,7 +584,13 @@ inline StyledText renderMarkdown(const std::string& md,
     if (!line.empty() && line[0] == '#') {
       size_t h = line.find_first_not_of('#');
       if (h != std::string::npos && (h >= line.size() || line[h] == ' ')) {
-        out.colored_bold(line, tinted(th.mdHeading));
+        // THE MARKER IS STRIPPED (the 2026-12-26 full-rendering fix — the
+        // operator's report: "## tags not being parsed"): the heading TEXT
+        // renders bold+tinted, the hashes do not. One space after the
+        // hashes is consumed (the commonmark boundary above); a hash-only
+        // line has no text and paints nothing.
+        size_t start = (h < line.size()) ? h + 1 : h;
+        out.colored_bold(line.substr(start), tinted(th.mdHeading));
         continue;
       }
     }

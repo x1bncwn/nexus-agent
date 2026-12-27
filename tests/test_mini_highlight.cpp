@@ -56,9 +56,48 @@ int main() {
   // --- markdown: heading + fenced json routes to the json role ------------
   {
     StyledText st = renderMarkdown("# Title\n\n```json\n{\"a\": 1}\n```\n");
-    CHECK(hasSpan(st, th.mdHeading, "# Title"));
+    CHECK(hasSpan(st, th.mdHeading, "Title"));  // the marker is STRIPPED
     CHECK(hasSpan(st, th.variable, "\"a\""));   // json key inside the fence
     CHECK(hasSpan(st, th.number, "1"));
+  }
+
+  // --- markdown heading: the marker is stripped, the TEXT renders ----------
+  // (the 2026-12-26 full-rendering fix — the operator's report: "## tags not
+  // being parsed". The old shape painted the LITERAL "# Title" bold+tinted;
+  // the heading TEXT now renders bold+tinted and the hashes do not.)
+  {
+    StyledText st = renderMarkdown("## Objective\n\nbody\n");
+    bool heading = false;
+    for (const auto& sp : st.spans())
+      if (sp.color.r == th.mdHeading.r && sp.color.g == th.mdHeading.g &&
+          sp.color.b == th.mdHeading.b && sp.bold && sp.text == "Objective")
+        heading = true;
+    CHECK(heading);
+    CHECK(st.plain_text().find("##") == std::string::npos);
+    // A hash with NO space is not a heading (the commonmark boundary — the
+    // existing guard): it stays prose, verbatim.
+    CHECK(renderMarkdown("#hashtag\n").plain_text() == "#hashtag");
+    // Bare hashes are prose too (no crash, verbatim).
+    CHECK(renderMarkdown("#\n##").plain_text() == "#\n##");
+  }
+
+  // --- appendSpans: the FLAGS survive the append ---------------------------
+  // (the 2026-12-13 ledger's deferred observation, closed 2026-12-26: the
+  // old copy took text+color and DROPPED bold — every markdown row in the
+  // app rendered the heading/strong roles by color only.)
+  {
+    StyledText src = renderMarkdown("**strong** and plain");
+    StyledText dst;
+    appendSpans(dst, src);
+    bool sawBold = false;
+    for (const auto& sp : dst.spans())
+      if (sp.bold && sp.text == "strong") sawBold = true;
+    CHECK(sawBold);
+    bool sawPlain = false;
+    for (const auto& sp : dst.spans())
+      if (!sp.bold && sp.text.find("and plain") != std::string::npos)
+        sawPlain = true;
+    CHECK(sawPlain);
   }
 
   // --- markdown inline: code + strong + link ------------------------------

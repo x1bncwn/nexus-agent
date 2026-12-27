@@ -364,12 +364,15 @@ void test_the_summary_renders_as_markdown() {
   const nexus::StyledText st = nexus::renderMarkdown(
       kSummary, th, nexus::Color(), nullptr, 1.0);
 
-  // The heading: its own color + bold ✓.
+  // The heading: its own color + bold, the MARKER STRIPPED ✓ (the
+  // 2026-12-26 full-rendering fix — the old pin asserted the literal
+  // "## Earlier work"; the operator's report: "## tags not being parsed").
   bool heading = false;
   bool strong = false;
   for (const auto& sp : st.spans()) {
     if (sp.color.r == th.mdHeading.r && sp.color.g == th.mdHeading.g &&
-        sp.color.b == th.mdHeading.b && sp.bold && sp.text == "## Earlier work")
+        sp.color.b == th.mdHeading.b && sp.bold &&
+        sp.text == "Earlier work")
       heading = true;
     if (sp.color.r == th.mdStrong.r && sp.color.g == th.mdStrong.g &&
         sp.color.b == th.mdStrong.b && sp.bold && sp.text == "X")
@@ -378,10 +381,9 @@ void test_the_summary_renders_as_markdown() {
   CHECK(heading);
   CHECK(strong);
 
-  // The renderer keeps the content ✓ — the text EXACTLY as it went in
-  // (the markers stripped, the words kept ✓).
+  // The renderer keeps the CONTENT ✓ — the markers STRIPPED, the words kept ✓.
   CHECK(st.plain_text() ==
-        "## Earlier work\n\n- did X\n- did Y\n- and Z too");
+        "Earlier work\n\n- did X\n- did Y\n- and Z too");
 }
 
 }  // namespace

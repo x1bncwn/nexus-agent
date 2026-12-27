@@ -348,6 +348,22 @@ int main() {
     CHECK(lastRow.find("expand") != std::string::npos);
   }
 
+  /// N. appendSpans PRESERVES the bold flag (the 2026-12-26 full-rendering
+  /// fix — the twin of nexus::appendSpans; the old copy took text+color and
+  /// DROPPED bold, so the span-only tail path rendered every heading/strong
+  /// run by color only).
+  {
+    MbPart p;
+    nexustui::StyledText src;
+    src.colored_bold("strong", nexustui::Color(1, 2, 3));
+    src.add(" plain");
+    p.appendSpans(src);
+    CHECK(p.spans.spans().size() == 2);
+    CHECK(p.spans.spans()[0].bold);
+    CHECK(p.spans.spans()[0].color.r == 1);
+    CHECK(!p.spans.spans()[1].bold);
+  }
+
   if (failures == 0) std::printf("mb_part: ALL PASS\n");
   return failures == 0 ? 0 : 1;
 }
