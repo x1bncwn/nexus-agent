@@ -698,6 +698,93 @@ int main(int argc, char** argv) {
   }
 
   {
+    // REA recovery (Task 2): a TRUNCATED run carries the executable paging
+    // call ✓ — `delivery.next` is a ready-made read_file page of the FULL
+    // record ✓ (the truncation names its spill path; this names the CALL
+    // that reads it ✓ — the model never invents the paging arguments).
+    // stdout's spill takes the field ✓ (the in-band notice already names
+    // both); stderr-only overflow points at the stderr spill ✓; an
+    // UNDER-CAP run carries NO delivery field ✓ (absence is meaningful ✓).
+    //
+    // THE ASSERTIONS ARE FIELD-BASED ✓ (the operator's rule: no string
+    // matching ✓): the delivery's path is CROSS-CHECKED against the
+    // envelope's own spill field ✓ — no filesystem probing, no prose ✓.
+
+    // (a) stdout overflow: `seq 1 100000` emits ~500 KiB — past the
+    //     256 KiB stdout cap ✓ (argv-only ✓; coreutils seq, local ✓).
+    {
+      rapidjson::Document a(rapidjson::kObjectType);
+      setStr(a, "bin", "seq");
+      setArray(a, "args", {"1", "100000"});
+      std::string raw = tm.executeTool("shell", a);
+      rapidjson::Document out;
+      CHECK(nexus::parseJson(raw, out));
+      CHECK(nexus::getBool(out, "stdout_truncated"));
+      CHECK(out.HasMember("stdout_spill"));
+      const std::string spillPath = out.HasMember("stdout_spill")
+                                        ? std::string(out["stdout_spill"].GetString())
+                                        : std::string();
+      CHECK(!spillPath.empty());
+      CHECK(out.HasMember("delivery"));
+      if (out.HasMember("delivery") && out["delivery"].HasMember("next")) {
+        const rapidjson::Value& next = out["delivery"]["next"];
+        CHECK(next.HasMember("tool"));
+        CHECK(std::string(next["tool"].GetString()) == "read_file");
+        CHECK(next.HasMember("args"));
+        if (next.HasMember("args")) {
+          const rapidjson::Value& args = next["args"];
+          // The executable page: the SAME path as stdout_spill ✓ +
+          // read_file's canonical defaults ✓ (a copied call works ✓).
+          CHECK(args.HasMember("path"));
+          CHECK(std::string(args["path"].GetString()) == spillPath);
+          CHECK(nexus::getInt(args, "offset_line") == 1);
+          CHECK(nexus::getInt(args, "limit") == 1000);
+        }
+      } else {
+        CHECK(false && "a truncated stdout must carry the delivery seam");
+      }
+    }
+
+    // (b) under cap: a small run carries NO delivery field ✓.
+    {
+      rapidjson::Document a(rapidjson::kObjectType);
+      setStr(a, "bin", "echo");
+      setArray(a, "args", {"small"});
+      std::string raw = tm.executeTool("shell", a);
+      rapidjson::Document out;
+      CHECK(nexus::parseJson(raw, out));
+      CHECK(!out.HasMember("delivery"));
+    }
+
+    // (c) stderr-only overflow: delivery points at the STDERR spill ✓.
+    //     dd writes 300 KiB of zeros to stderr (binary — the guard replaces
+    //     the MEMBER ✓ but the spill + delivery survive ✓).
+    {
+      rapidjson::Document a(rapidjson::kObjectType);
+      setStr(a, "bin", "dd");
+      setArray(a, "args",
+              {"if=/dev/zero", "of=/dev/stderr", "bs=1024", "count=300"});
+      std::string raw = tm.executeTool("shell", a);
+      rapidjson::Document out;
+      CHECK(nexus::parseJson(raw, out));
+      CHECK(nexus::getBool(out, "stderr_truncated"));
+      const std::string errSpill = out.HasMember("stderr_spill")
+                                       ? std::string(out["stderr_spill"].GetString())
+                                       : std::string();
+      CHECK(!errSpill.empty());
+      CHECK(out.HasMember("delivery"));
+      if (out.HasMember("delivery") && out["delivery"].HasMember("next")) {
+        const rapidjson::Value& next = out["delivery"]["next"];
+        CHECK(next.HasMember("args") && next["args"].HasMember("path"));
+        if (next.HasMember("args") && next["args"].HasMember("path"))
+          CHECK(std::string(next["args"]["path"].GetString()) == errSpill);
+      } else {
+        CHECK(false && "a stderr overflow must carry the delivery seam");
+      }
+    }
+  }
+
+  {
     // THE PER-CHILD LAUNCH NOTICE (the 2026-11-22 bundle, Task 4): each
     // subagent call owns ITS OWN result body. Two same-round background
     // calls used to share ONE combined body (both rows showed the same

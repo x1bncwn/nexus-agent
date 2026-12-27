@@ -105,17 +105,24 @@ notice lines stay).
 - Consumes: Task 1's `deliveryNextForSpill`.
 - Produces: the `delivery` envelope field on truncated shell results.
 
-- [ ] **Step 1: Write the failing test** — a shell run whose stdout exceeds
+- [x] **Step 1: Write the failing test** — a shell run whose stdout exceeds
   the 256KiB cap (one argv binary emitting >256KiB, e.g. `seq 1 60000`;
   argv-only, no shell strings): the result envelope carries `delivery.next`
   with `args.path` == the stdout spill path; an UNDER-CAP run carries NO
   `delivery` field; a stderr-only overflow points at the stderr spill.
-- [ ] **Step 2: Run it, verify FAIL.**
-- [ ] **Step 3: Wire it** — attach when `outSpill` non-empty (else `errSpill`
+- [x] **Step 2: Run it, verify FAIL.**
+- [x] **Step 3: Wire it** — attach when `outSpill` non-empty (else `errSpill`
   when that is the one present); both spilled → stdout takes the field (the
   in-band notice already names BOTH paths). Fail-open: no spill → no field.
-- [ ] **Step 4: Run it, verify PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(shell): truncated results carry the executable paging call (REA recovery, Task 2)`.
+- [x] **Step 4: Run it, verify PASS.**
+  (BOTH envelope shapes ✓: the single run attaches stdout's spill, else
+  stderr's ✓; the sequence shape takes the FIRST stdout spill, else the
+  first stderr spill ✓ — the joined lists stay in-band ✓. The test's
+  assertions are field-based ✓ — the delivery's path is cross-checked
+  against the envelope's own spill field ✓, no filesystem probing ✓. The
+  RED run confirmed the overflow harness itself: seq/dd overflows + the
+  under-cap no-field case all passed pre-wiring ✓.)
+- [x] **Step 5: Gate + commit** — `feat(shell): truncated results carry the executable paging call (REA recovery, Task 2)`.
 
 ### Task 3: job_output result — attach `delivery.next` when lossy
 

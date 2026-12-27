@@ -34,6 +34,7 @@
 
 #include "core/json_util.h"
 #include "core/logger.hpp"
+#include "core/tool_output.h"
 
 namespace fs = std::filesystem;
 
@@ -652,6 +653,18 @@ public:
           for (const auto& sp : errSpills) joined += (joined.empty() ? "" : ", ") + sp;
           out.AddMember("stderr_spill", makeString(joined, alloc), alloc);
         }
+        // REA recovery (Task 2), sequence shape: the FIRST stdout spill
+        // takes the delivery field ✓ (the joined list stays in-band ✓);
+        // the stderr-only overflow → the first stderr spill ✓; no spill →
+        // NO field ✓ (fail-open ✓).
+        if (!outSpills.empty())
+          out.AddMember("delivery",
+                        deliveryNextForSpill(alloc, outSpills.front()),
+                        alloc);
+        else if (!errSpills.empty())
+          out.AddMember("delivery",
+                        deliveryNextForSpill(alloc, errSpills.front()),
+                        alloc);
         out.AddMember(
             "shape",
             makeString("sequence (&&-like: stages stop at first failure)",
@@ -692,6 +705,18 @@ public:
       out.AddMember("stdout_spill", makeString(res.outSpill, alloc), alloc);
     if (!res.errSpill.empty())
       out.AddMember("stderr_spill", makeString(res.errSpill, alloc), alloc);
+    // REA recovery (Task 2): the executable paging call ✓ — stdout's spill
+    // takes the field (the in-band notice already names BOTH ✓); the
+    // stderr-only overflow points at the stderr spill ✓; no spill → NO
+    // field ✓ (fail-open: a best-effort spill that could not open adds
+    // nothing ✓). deliveryNextForSpill builds the ready-made read_file
+    // page ✓ — the model never invents the paging arguments ✓.
+    if (!res.outSpill.empty())
+      out.AddMember("delivery",
+                    deliveryNextForSpill(alloc, res.outSpill), alloc);
+    else if (!res.errSpill.empty())
+      out.AddMember("delivery",
+                    deliveryNextForSpill(alloc, res.errSpill), alloc);
     // streamText parity: append the in-band truncation notice so the
     // model sees the recovery path without parsing envelope fields.
     out.AddMember(
