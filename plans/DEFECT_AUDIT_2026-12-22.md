@@ -1,6 +1,6 @@
 # Nexus-Agent Defect Audit — 2026-12-22
 
-**Scope:** Read-only static audit. No files modified, no database rows touched, no network calls.
+**Scope:** Static audit, then verification. The audit pass was read-only; the follow-up (C1's fix + this document's verification pass) is the working tree's uncommitted change set. No database rows touched. The original audit's claims were re-verified line-by-line on 2026-12-22 — every finding below now carries a verified status; five of the original nine were REFUTED (stale line refs or misread control flow), one was NARROWED, and the verification pass itself surfaced the D-series (the role/pool configuration leak class).
 
 **Covered:** All C++ headers/sources under `src/` (excluding vendored `third_party/`), all ~90 unit tests under `tests/`, build configuration (`CMakeLists.txt`, `tests/CMakeLists.txt`), configuration loader (`src/config.*`), tool manifest (`tools/tools.json`), and schema (`schemas/`).
 
@@ -14,17 +14,21 @@ The codebase is **well-engineered with a strong defensive culture**. There is an
 
 However, the audit surfaces **several genuine defect classes**:
 
-| Severity | ID | Finding | File(s) |
-|----------|----|---------|---------|
-| CRITICAL | C1 | Two plugin globals remain raw `std::shared_ptr`/function pointers (use-after-free race) | `tool_ask_user.cpp`, `tool_self_prompt.cpp` | **FIXED 2026-12-22** — converted both to `std::atomic<HandlerSlot>` publish/consume pairs; added `test_c1_atomic_ask_self_prompt` pin in `tests/test_tool_abi_atomic.cpp`; full clean gate green (82/82). |
-| HIGH | H1 | `emitReplyAndLog` invokes `emit()` without a null check | `llama_client.cpp:4543` |
-| HIGH | H2 | Length-cut exhaustion Info row fires but the malformed-parse path still runs; sync path has no length handling | `llama_client.cpp:3646-3669`, `~2055-2069` |
-| HIGH | H3 | `retryAfterThisAttempt` is never populated; origin `Retry-After` hints are ignored | `llama_client.cpp:3349` |
-| MEDIUM | M1 | Flat tool-call parse gate lacks `call_<index>` synthesis (replay divergence risk) | `tool_call_parse.h:144` |
-| MEDIUM | M2 | `salvageFromContextOverflow` uses `operator[]` on `content` without `HasMember` guard | `llama_client.cpp:2659-2663` |
-| MEDIUM | M3 | `Agent::sessionId_` is a plain `std::string` read on worker / written on UI thread | `agent.h:363`, `llama_client.h:142` |
-| MEDIUM | M4 | No process-wide cap on total concurrent subagents (fork-bomb risk) | `tools/subagent.*` |
-| LOW | L3 | No config-level WARN when a provider block lacks `api_url` | `config.cpp:79-83` |
+| Severity | ID | Finding | File(s) | Status (2026-12-22 verification) |
+|----------|----|---------|---------|----------------------------------|
+| CRITICAL | C1 | Two plugin globals remain raw function-pointer pairs (cross-thread data race) | `tool_ask_user.cpp`, `tool_self_prompt.cpp` | **FIXED 2026-12-22** — atomic slot pairs; contention pin added (teeth proven: the old shape tears at ~27% under the same hammer; ctest `tool_abi_atomic` PASS 9.0s). FULL clean gate re-run owed before any commit claim. |
+| HIGH | H1 | `emitReplyAndLog` invokes `emit()` without a null check | `llama_client.cpp:4543` | **NOT A DEFECT** — the guard exists; corrected in place below. |
+| MEDIUM | H2 | Sync `doRawGenerate` has no length-cut handling (a clipped compaction summary ships as complete) | `llama_client.cpp:1384-1485` | **REAL, narrowed** — see the H2 correction below. |
+| HIGH | H3 | `retryAfterThisAttempt` never populated | `llama_client.cpp:3349` | **REFUTED** — populated at :891-896 via `CURLOPT_HEADERDATA` + `retryAfterHeaderCallback` (:731), consumed at :1008/:1059. |
+| LOW | M1 | Flat tool-call parse gate lacks id synthesis | `tool_call_parse.h:144` | **REFUTED as a live defect** — the flat gate has ZERO production callers (definition + tests only); the LIVE gate (`parseNativeToolCallEntry`, assistant_reply.h:116-124) synthesizes `call_<index>`. |
+| LOW | M2 | `salvageFromContextOverflow` unguarded `operator[]` on `content` | `llama_client.cpp:2659` | **REFUTED** — the `getString(m,"content")` + empty→drop guard (:2648-2649) runs first; a message with no/empty `content` never reaches :2659. |
+| LOW | M3 | Session id written UI / read worker | `agent.h:363` | **NARROWED** — every in-flight request carries `sessionIdSnap` (:1976, :3512), so history rows cannot drift mid-turn. The residual is the 2026-12-15 P2 #4 remainder: `persistUsageSnapshot(currentSessionId_)` (:1262) persists under the LIVE field, not the request's snap — a mid-turn session switch seeds the new session's gauge with the old session's last response. |
+| LOW | M4 | No process-wide subagent cap | `tools/subagent.*` | **REFUTED as stated** — children do not receive the `subagent` tool (child-tools.json has none), so the wave can never nest at the default `max_depth=1`. Only an operator-raised `max_depth>1` reopens it (hardening note, not a defect). |
+| LOW | L3 | No config-level WARN when a provider block lacks `api_url` | `config.cpp:79-83` | **VALID, narrowed** — a block inherits the top-level `inference.api_url`; the silent rotator drop (:219-221) only hits a block with NO url of its own AND no top-level default. |
+| MEDIUM | D1 | `setModel` overwrites EVERY provider's model — including role-reserved ones (the picker clobbers the distill provider's model) | `llama_client.cpp:553-554` | **REAL (found in the 2026-12-22 picker recon)** — see D-series below. |
+| MEDIUM | D2 | `resolveContextWindow` floors over ALL providers at init/:597 — a small role-reserved window shrinks the CHAT rotation | `llama_client.cpp:446,597` | **REAL** — the rotation is the general pool (`rebuildKeyPool`:484-486) but the floor reads the full vector. |
+| MEDIUM | D3 | `catalogProviderFor`/:94 returns the FIRST provider's catalog id — a distill provider first in config scopes the CHAT catalog resolution | `llama_client.cpp:94-100` | **REAL** — same class. |
+| MEDIUM | D4 | `listModels`/:1150 lists from `providers[0]` — a distill provider first lists the DISTILL endpoint's models in the picker | `llama_client.cpp:1150-1151` | **REAL** — same class. |
 
 ---
 
@@ -47,7 +51,9 @@ The 2026-12-11 audit converted EIGHT plugin-injected collaborators to `PluginOwn
   void* g_selfPromptUserData = nullptr;
   ```
 
-These are published non-atomically (the host calls `setAskHandler`/`setSelfPromptHandler`, and `ToolManager::pushStateToPlugins` runs on the UI thread after session switches — `agent.cpp:324`) and consumed non-atomically on the worker thread inside `tool_execute`. A session switch that republishes these while `ask_user`/`self_prompt` is executing on the worker can produce a torn read or a call after the pointer has been cleared → use-after-free / null-deref.
+These are published non-atomically (the host calls `setAskHandler`/`setSelfPromptHandler`, and `ToolManager::pushStateToPlugins` runs on the UI thread after session switches — `agent.cpp:324`, `agent.cpp:614`, `agent.cpp:638`, `agent.cpp:994`) and consumed non-atomically on the worker thread inside `tool_execute`. A session switch that republishes these while `ask_user`/`self_prompt` is executing on the worker produces a torn `(fn, userData)` pair — a formal data race (UB), even though today's published values are constant for the process lifetime (the Agent's trampolines, set once in the ctor) so no *observable* use-after-free exists yet.
+
+**VERIFICATION VERDICT (2026-12-22):** the implementation is **CORRECT** — the atomic slot is the right primitive for function pointers (`PluginOwner<T>`'s refcount copy is meaningless for code pointers; what must be atomic is the PAIR), the ABI signature is unchanged, the host side is untouched, the binaries are rebuilt, and the strengthened pin (sequential pair-consistency + cleared-slot honesty) passes against the REAL host-loaded binaries. **TEETH PROVEN:** the pre-fix shape, compiled as an out-of-tree probe and hammered with the SAME fixture shape, tears at a **~27% rate** (6251 torn of 23552 calls, `/tmp` probe, deleted after) — the pin's invariant is exactly the detector. Necessity: real-but-latent today (constant values), exploitable the moment any future change republishes a DIFFERENT pair (per-session handler, shutdown clearing) — the slot makes that defect unbuildable.
 
 **Evidence:** `grep` over `src/tools/plugins/` confirms the other eight collaborators (`g_jobs`, `g_ctx`, `g_skills`, `g_runner`, etc.) all use `PluginOwner<T>::acquire()`/`publish()`, while these two do not.
 
@@ -61,20 +67,7 @@ These are published non-atomically (the host calls `setAskHandler`/`setSelfPromp
 
 **File:** `src/core/llama_client.cpp:4533-4576`
 
-```cpp
-void LlamaClient::emitReplyAndLog(InflightRequest& req,
-                                  std::function<void(const std::string& message)> emit) {
-  ...
-  if (emit) emit(req.finalReply.content);   // line 4543 — guarded here
-  ...
-}
-```
-
-Wait — line 4543 **is** guarded (`if (emit) emit(...)`). Let me re-check... Actually the guard exists at 4543. But there is a related concern: the `emit` callback is captured by value at loop entry (line 2053: `ReplySink replySink; ... replySink = replySink_;` under lock). If the UI unregisters the sink mid-turn, the snapshot still holds the old `std::function`, which is valid until called — no crash, but the UI may miss the final reply. The actual defect here is lower severity than initially flagged; the null check is present.
-
-**Correction:** H1 is **not a live defect** — the null check exists. The residual risk is that a snapshot stale sink delivers to a UI that has already moved on, which is benign (the sink is a no-op or dropped by the UI).
-
-**Status:** Resolved by existing code; no change needed. Retained in the log for completeness.
+**VERIFICATION (2026-12-22): NOT A DEFECT.** The guard exists at the flagged line. The audit's own draft contained the correction inline; this entry is retained as the record that H1 was re-checked and closed. No change needed.
 
 ### H2 — Length-cut exhaustion: Info row fires but malformed-parse path still runs; sync path silent
 
@@ -91,11 +84,9 @@ if (nexus::lengthCutExhausted(finishReason, cutWithoutDone,
 }
 ```
 
-But then execution **falls through** to the join at 3655-3659 and the normal parse at 3662+. If the joined partial is **not valid JSON** (a mid-envelope cut), it routes to `NudgePending`, which misdiagnoses it as "malformed" rather than "cut by max_tokens" — exactly the silent-failure class A.3 was meant to eliminate. The Info row fires, but the turn may still abort through the nudge loop.
+**VERIFICATION (2026-12-22), narrowed the claim.** The async half is **REFUTED**: the Info row fires (:3646-3654) and the FALL-THROUGH IS THE DESIGN — the cut text is REAL content (the A.3 ruling: "content never lost; the cut is real content, not garbage"). The "misdiagnoses as malformed" concern is weaker than stated: the length-continue mechanism (:3568-3600) retries a clipped reply in-turn up to 3 times, so exhaustion implies FOUR consecutive cuts. The REAL residual is the **sync** half: `doRawGenerate` (the compaction summarizer + memory distiller path, :1384-1485) reads `message.content` (:1481) and never looks at `finish_reason` — a summary clipped by `max_tokens` ships as complete, silently degrading compaction quality. Severity narrowed HIGH→MEDIUM (a clipped summary is degraded prose, not a crash; the sliding-window fallback exists). The original entry's `~2055-2069` line references were stale.
 
-Additionally, the **sync** `generateRaw` path (~line 2055-2069) has **no length handling at all** — a sync call clipped by `finish_reason=length` is silently accepted or misdiagnosed.
-
-**Fix:** On `lengthCutExhausted`, short-circuit: set `req.finalReply` to the joined partial, mark `Done`, skip the nudge loop entirely. Add equivalent length handling to `generateRaw` (or document that sync is legacy and the async path is the only live path — the audit notes `generate` has zero callers in `src`).
+**Fix (when scheduled):** in `doRawGenerate`, read `choice.finish_reason`; on "length", log a WARN and mark the returned summary as truncated (so the compaction's consumer knows the boundary).
 
 ### H3 — `retryAfterThisAttempt` is never populated; origin `Retry-After` hints ignored
 
@@ -105,9 +96,7 @@ Additionally, the **sync** `generateRaw` path (~line 2055-2069) has **no length 
 auto retryAfterHint = ApiKeyRotator::parseRetryAfter(req.retryAfterThisAttempt);
 ```
 
-`req.retryAfterThisAttempt` is **never assigned** anywhere in the codebase (grep confirms no writer). So `retryAfterHint` is always `nullopt`, and the pool-exhausted branch (3413-3425) always takes the stepped `backoffFor429` curve instead of honoring the server's `Retry-After` header. A provider that sends `Retry-After: 30` is hammered with the stepped curve (2s, 4s, 8s…) instead of waiting the requested 30s.
-
-**Fix:** Populate `req.retryAfterThisAttempt` from the response headers in `stepInflightHttp` (the header is available via `curl_easy_getinfo` on the completed easy handle, or via a header callback captured into `InflightRequest`).
+**VERIFICATION (2026-12-22): REFUTED.** The field IS populated: cleared and bound as `CURLOPT_HEADERDATA` on every attempt (:891-896), captured by `retryAfterHeaderCallback` (:731, :957), consumed into the result at :1008/:1059, parsed at :3349. The original audit's "grep confirms no writer" was false — the writer is the CURLOPT binding, not an assignment. No change needed.
 
 ---
 
@@ -123,9 +112,7 @@ auto retryAfterHint = ApiKeyRotator::parseRetryAfter(req.retryAfterThisAttempt);
 if (id.empty()) id = "call_" + std::to_string(entryIndex);
 ```
 
-If both gates are reachable for the same carrier, a missing id on the flat path yields an empty id. The replay projection's orphan guard rejects empty ids → the result downgrades to a `role:"user"` turn → **live/replay history divergence**, and potentially a provider HTTP 400 on the re-ship.
-
-**Fix:** Add the same `call_<entryIndex>` synthesis to `parseToolCallEntry`, matching the nested gate's contract exactly.
+**VERIFICATION (2026-12-22): REFUTED as a live defect.** `parseToolCallEntry` has **ZERO production callers** — the only references are its definition (tool_call_parse.h:69) and its unit test (tests/test_tool_call_parse.cpp). The LIVE entry gate for BOTH carriers is `parseNativeToolCallEntry` (assistant_reply.h:78), which synthesizes `call_<entryIndex>` (:116-124) per the 2026-12-15 P1 ruling; `classifyReply` routes every reply through it. The divergence scenario requires a production call through the flat gate, which does not exist. The flat gate is dead-but-tested code; removing it is a cleanup decision, not a defect fix.
 
 ### M2 — `salvageFromContextOverflow` uses `operator[]` on `content` without `HasMember` guard
 
@@ -140,9 +127,7 @@ rapidjson::Value& contentV = m["content"];   // line 2659
 contentV.SetString(...);                       // line 2660
 ```
 
-`m` is a local `rapidjson::Document`. `m["content"]` uses `operator[]`, which **asserts on a missing member** in debug and is undefined behavior in release. The code already checked `content.empty()` at 2649 via `getString`, but then re-accesses via `operator[]` without a `HasMember` check. A middle message with no `content` field crashes.
-
-**Fix:** Guard with `if (m.HasMember("content") && m["content"].IsString())` before `operator[]`, or use `FindMember`.
+**VERIFICATION (2026-12-22): REFUTED.** The read at :2659 only runs after :2648-2649 — `getString(m, "content")` (a FindMember-based, non-asserting read returning "" when absent) plus `if (content.empty()) continue;`. A message with no `content` member, a non-string `content`, or an empty-string `content` is DROPPED at :2649 and never reaches the `operator[]`. The guard the audit demanded is one line above the flagged line. No change needed.
 
 ### M3 — `Agent::sessionId_` is a plain `std::string` (thread-safety)
 
@@ -152,17 +137,13 @@ contentV.SetString(...);                       // line 2660
 
 `ContextManager` itself serializes SQLite writes under `dbMutex_`, so corruption is unlikely, but **logical session drift** is possible: events for turn N (session A) could be written under session B if the operator switches sessions while a turn is in flight.
 
-**Fix:** Gate session switches behind `turnLive_` (partially done — `setSession` checks `turnLive_`), or make `sessionId_` atomic / snapshot it at turn admission and hold it for the turn's lifetime.
+**VERIFICATION (2026-12-22): NARROWED.** The history-drift half is REFUTED: every in-flight request carries `sessionIdSnap` (a deep snapshot taken at request admission, :1976; the usage call passes it at :3512), so a mid-turn switch cannot re-file history rows. The RESIDUAL is the 2026-12-15 P2 #4 remainder: `persistUsageSnapshot(currentSessionId_)` (:1262) persists under the LIVE session field, not the request's snap — a session switch between a response's arrival and the usage write seeds the NEW session's gauge with the OLD session's last response. Impact: a wrong persisted gauge seed (self-corrects on the new session's first response). The `setSession` gate on `turnLive_` the original entry cites as "partially done" does not exist at `Agent::setSession` (:594-625) — switching mid-turn is allowed by design (the transcript replay handles it). Minimal fix when scheduled: pass the request's `sessionIdSnap` into `persistUsageSnapshot` alongside the live field and write the gauge under BOTH (or gate the seed write on `snap == live`).
 
 ### M4 — No process-wide cap on total concurrent subagents (fork-bomb risk)
 
 **File:** `src/tools/subagent.{h,cpp}`, `src/tools/plugins/tool_subagent.cpp`
 
-`subagent.max_depth` defaults to 1 and `subagent.maxParallel` defaults to 8 (per-parent wave bound). But a child can itself call `subagent` if the operator raised `max_depth`. There is **no process-wide cap** on total concurrent subagents beyond `maxParallel=8` per parent. A pathological model could spawn 8 children, each spawning 8 grandchildren, etc., exhausting curl handles, provider-pool leases, and memory.
-
-The runner bounds output (`kStatusProgressCap` 4 KiB, `kStatusSettledRingCap` 16 rows) but not process slots.
-
-**Fix:** Add a process-wide `SubagentRunner` concurrency cap (e.g. `kMaxSubagentsTotal`) that rejects new spawns when the registry is full, returning an honest error envelope to the model.
+**VERIFICATION (2026-12-22): REFUTED as stated.** The recursion premise is false at default config: children receive `child-tools.json` (subagent.cpp:621), which does NOT include `subagent` — a child cannot spawn a grandchild. `max_depth` is enforced at BOTH dispatch sites (:685-690, :902-904) against the KV-recorded depth, and `maxParallel_` bounds each wave (:717-726) AND the background promote path (:963-969). With the default `max_depth=1`, subagents are depth-1 leaves, full stop. A process-wide cap would only matter if the operator raises `max_depth` — noted as a hardening option for that config, not a live defect.
 
 ---
 
@@ -172,9 +153,23 @@ The runner bounds output (`kStatusProgressCap` 4 KiB, `kStatusSettledRingCap` 16
 
 **File:** `src/config.cpp:79-83`
 
-Providers with empty `apiUrl` are dropped silently in `ApiKeyRotator::setKeys` (`api_key_rotator.cpp:219-221`) but **not** at config-parse time. A malformed provider block vanishes from the rotation with no config-level warning. The operator only discovers it when "all providers exhausted" fires at runtime.
+**VERIFICATION (2026-12-22): VALID, narrowed.** A provider block with no `api_url` of its own inherits the top-level `inference.api_url` (config.cpp:75-80 — `applyProviderBlock`'s urlDefault), so the silent rotator drop (api_key_rotator.cpp:219-221) only hits a block with NO url from either source — i.e. a genuinely malformed config (no top-level default AND no block url). The original claim ("dropped silently, not at parse time") holds for exactly that case. Minimal fix when scheduled: one WARN at load time when a block's resolved url is empty.
 
-**Fix:** Log a WARN at load time when a provider block has no `api_url`.
+---
+
+## The D-series — role-reserved providers leak into the CHAT configuration surface (2026-12-22 picker recon)
+
+**Root:** the role split (provider_pool.h, 2026-11-18) gave each reserved provider its OWN endpoint, key and model — but FIVE call sites in `llama_client.cpp` still read `config_.providers` as if it were ONLY the chat rotation. The chat rotation itself is correctly filtered (`rebuildKeyPool` :484-486 → `generalProviderPool`); everything else is not.
+
+- **D1 — `setModel` clobbers every reserved provider's model** (:553-554). The operator picks a chat model from the picker (or `/model NAME`); the loop writes it onto EVERY provider, `role:"distill"` included. The distiller — deliberately parked on `nemotron-3.5-lightning-30b-a3b` thinking-OFF for its 0.3s answers — silently becomes whatever the operator's last chat pick was. The provider_pool.h banner's whole rationale (the distiller must not inherit chat-pool knobs) is defeated by one picker click. NOTE: `applySubagentModelOverride` (subagent.h:76-81) has the same shape — it is CORRECT there (the child's pool is a single-purpose copy, no role-reserved providers to preserve).
+- **D2 — the context-window floor floors over reserved providers** (:446, :597). `resolveContextWindow(config_.providers, …)` reads the FULL vector; the distill provider's small window (30b models are often 8k-32k) shrinks the CHAT rotation's declared window — every chat request plans compaction against the wrong, smaller ceiling.
+- **D3 — the catalog scope leaks** (:94-100). `catalogProviderFor` returns the FIRST provider's `catalog_provider`/`name`; a distill provider first in config scopes the CHAT model's models.dev lookup to the wrong provider entry.
+- **D4 — `/models` lists the wrong endpoint** (:1150-1151). `listModels` dials `providers[0]` — with a distill provider first, the picker offers the DISTILL endpoint's roster for a CHAT model switch.
+- **D5 — the AGENT's config mirror drifts** (main.cpp:4129, :4547). The picker and `/model` write `cfg.llama.model` on the UI side while `setModel` writes the engine — two writers for one fact; the mirror is used at save/load seams and can disagree with the engine's actual state.
+
+**Why this class matters now:** the operator is actively growing the role surface (distill is live; the picker is the primary interface). Every new role multiplies the leak sites. The fix is ONE structural rule — *every chat-surface consumer reads the general pool, never the raw vector* — which is exactly what `rebuildKeyPool` already does.
+
+**Fix sketch (one seam):** add `chatProviders(cfg)` (or reuse `generalProviderPool`) at the five sites: setModel's overwrite loop (skip `!isGeneralPoolRole(p.role)`), both `resolveContextWindow` calls, `catalogProviderFor`, `listModels`' endpoint pick. Pure, header-local, testable in `test_provider_pool.cpp` + `test_context_window.cpp`. The D5 mirror is a separate small fix (make `/model`+picker go through Agent only, drop the `cfg.llama.model` write).
 
 ---
 
@@ -217,17 +212,16 @@ These files/modules were reviewed and found consistent with their documented con
 
 ---
 
-## Recommended Remediation Order
+## Recommended Remediation Order (verified 2026-12-22)
 
-1. **C1** — Convert `g_ask`/`g_selfPromptFn` to atomic publication (use-after-free risk).
-2. **H2** — Short-circuit the malformed-parse path after length-cut exhaustion; add sync-path length handling.
-3. **H3** — Populate `retryAfterThisAttempt` from response headers.
-4. **M1** — Add `call_<index>` synthesis to `parseToolCallEntry`.
-5. **M2** — Guard `operator[]` on `content` in `salvageFromContextOverflow`.
-6. **M3** — Gate session switches behind `turnLive_` / snapshot session id at turn admission.
-7. **M4** — Add process-wide subagent concurrency cap.
-8. **L3** — Warn on provider blocks with no `api_url` at config load.
-9. Add E2E pin for length-cut exhaustion Info row through the engine; add pins for M1, H3, C1.
+1. **D1** — `setModel` must not write role-reserved providers' models (the picker clobbers the distill model). Small, one seam.
+2. **D2** — the context-window floor must read the general pool only (both `resolveContextWindow` call sites).
+3. **D3+D4** — `catalogProviderFor` + `listModels` must read the general pool's first provider.
+4. **H2-residual** — `doRawGenerate` (sync compaction/distill summary): read `finish_reason`, mark a clipped summary honestly.
+5. **M3-residual** — `persistUsageSnapshot` should write under the request's `sessionIdSnap`, not the live field alone.
+6. **D5** — one writer for the model fact: `/model` + picker go through `Agent::setModel` only; drop the `cfg.llama.model` mirror write.
+7. **L3** — one WARN at config load when a provider block's resolved url is empty.
+8. Closed as refuted: H3, M1, M2, M4, H1 (verified in place above). C1 is FIXED with a contention-proof pin.
 
 ---
 
