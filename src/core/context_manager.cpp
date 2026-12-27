@@ -701,9 +701,16 @@ std::string ContextManager::buildMemoryBlock(const std::string& sessionScope,
       "# Memory (the operator's explicit facts — always live).\n";
   const std::string kvFooter =
       "They persist restart/compaction. Use `remember` to update.\n";
+  // THE HEADER TEACHES THE RULE ✓ (G1 Task 5 — recall-time staleness ✓,
+  // claude-code's memoryTypes.ts:245-255 shape ✓): memories are
+  // POINT-IN-TIME observations ✓ — the model verifies a file:line claim
+  // against the CURRENT code before asserting it ✓. The header is part of
+  // the injection ✓ (budget-reserved above ✓).
   const std::string recHeader =
       "# Distilled project facts (learned from the session's work — the "
-      "durable conventions, commands and decisions).\n";
+      "durable conventions, commands and decisions). Memories are "
+      "POINT-IN-TIME observations: verify a file:line claim against the "
+      "CURRENT code before asserting it.\n";
   long long used = nexus::estimateTokens(kvHeader) +
                    nexus::estimateTokens(kvFooter) +
                    nexus::estimateTokens(recHeader);
@@ -750,7 +757,17 @@ std::string ContextManager::buildMemoryBlock(const std::string& sessionScope,
       // (the distilled facts ✓), so the operator's fact is never injected
       // TWICE ✓ (the `remember` tool writes both ✓).
       if (r.provenance == "operator") continue;
-      const std::string line = "- " + r.fact + "\n";
+      // THE AGE ✓ (G1 Task 5 — recall-time staleness ✓): every injected
+      // line carries how old the record is ✓ — the point-in-time nature is
+      // visible AT THE LINE ✓ (the header teaches the verify rule ✓).
+      long long ageDays = 0;
+      if (r.updatedAt > 0) {
+        const long long d =
+            (nowMs() - r.updatedAt) / (1000LL * 60LL * 60LL * 24LL);
+        ageDays = d > 0 ? d : 0;  // clock skew ✓
+      }
+      const std::string line = "- " + r.fact + " (saved " +
+                               std::to_string(ageDays) + " days ago)\n";
       const long long tokens = nexus::estimateTokens(line);
       if (used + tokens > tokenBudget) continue;
       used += tokens;

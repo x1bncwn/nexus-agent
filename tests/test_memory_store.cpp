@@ -19,6 +19,7 @@
 
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -405,6 +406,52 @@ int main() {
     CHECK(block.find("condense.last_run_count") == std::string::npos);
     CHECK(block.find("1798000000000") == std::string::npos);
     cm.deleteRecord(idN);  // the pin cleans up after itself ✓
+  }
+
+  // 15. THE RECALL-TIME STALENESS ✓ (G1 Task 5): the injected record line
+  //     carries its age ✓ ("(saved N days ago)" — a fresh record reads
+  //     "saved 0 days ago" ✓), and the section header teaches
+  //     verify-before-trust ✓ (claude-code's memoryTypes.ts:245-255 shape ✓
+  //     — memories are point-in-time observations; the model sees the age
+  //     AT THE LINE ✓ and the rule AT THE HEADER ✓).
+  {
+    const std::string idS = cm.rememberRecord(
+        scope, "the staleness pin fact rides the age suffix", "distill", "{}",
+        0.9, "open");
+    CHECK(!idS.empty());
+    // THE FRESH RECORD ✓ — age 0 ✓ + the header rule ✓.
+    const std::string fresh =
+        cm.buildMemoryBlock(scope, "the staleness pin fact", 4096);
+    CHECK(fresh.find("the staleness pin fact rides the age suffix "
+                     "(saved 0 days ago)") != std::string::npos);
+    CHECK(fresh.find("POINT-IN-TIME") != std::string::npos);
+    CHECK(fresh.find("verify") != std::string::npos);
+    // BACKDATE the record 5 days ✓ (the raw SQL ✓ — updatedAt is the
+    // store's column ✓).
+    const long long now =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(cm.dbPath().c_str(), &raw) == SQLITE_OK);
+    if (raw) {
+      sqlite3_stmt* st = nullptr;
+      if (sqlite3_prepare_v2(raw, "UPDATE memory_record SET updated_at = ? "
+                                  "WHERE id = ?;",
+                             -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, now - 5LL * 24 * 60 * 60 * 1000);
+        sqlite3_bind_text(st, 2, idS.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+      }
+      sqlite3_close(raw);
+    }
+    // THE AGED RECORD ✓ — "(saved 5 days ago)" ✓.
+    const std::string aged =
+        cm.buildMemoryBlock(scope, "the staleness pin fact", 4096);
+    CHECK(aged.find("the staleness pin fact rides the age suffix "
+                    "(saved 5 days ago)") != std::string::npos);
+    cm.deleteRecord(idS);  // clean up ✓
   }
 
   std::filesystem::remove(db);

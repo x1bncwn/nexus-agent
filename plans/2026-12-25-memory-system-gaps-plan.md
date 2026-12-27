@@ -281,8 +281,12 @@ deliverable is the PIN + the audit correction, not a fix.
   current code before asserting them" (the claude-code `memoryTypes.ts:245-255`
   shape, our wording).
 
-- [ ] **Step 1: Write the failing test.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(memory): recall carries age + verify-before-trust — staleness at the read side (G1, Task 5)`.
+- [x] **Step 1: Write the failing test.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
+  (RED: the 4 new assertions — the age suffix ×2 + the header rule ×2.
+  One test-side lesson mid-flight: the first GREEN run still failed the
+  suffix pins because the SEARCH string omitted the fact's middle words —
+  the feature was right, the pin was wrong; fixed, GREEN.)
+- [x] **Step 5: Gate + commit** — `feat(memory): recall carries age + verify-before-trust — staleness at the read side (G1, Task 5)`.
 
 ### Task 6: Injection ranking + filter + budget (G4)
 
