@@ -473,6 +473,39 @@ int main() {
           "the answer");
   }
 
+  // 22. THE DELIVERY SEAM (REA executable recovery — Task 1): the
+  //     truncated result's executable follow-up — deliveryNextForSpill
+  //     builds the EXACT read_file call that pages the full record from
+  //     its spill ✓. Structural reads ✓ (no string matching ✓). The page
+  //     constants match read_file's real defaults ✓ (a copied call must
+  //     WORK ✓).
+  {
+    rapidjson::Document probe;  // the allocator's owner ✓ (outlives the Value ✓).
+    const rapidjson::Value delivery =
+        nexus::deliveryNextForSpill(probe.GetAllocator(), "/tmp/x.spill");
+    CHECK(delivery.IsObject());
+    CHECK(delivery.HasMember("next"));
+    const rapidjson::Value& next = delivery["next"];
+    CHECK(next.IsObject());
+    CHECK(next.HasMember("tool"));
+    const std::string tool(next["tool"].GetString(),
+                           next["tool"].GetStringLength());
+    CHECK(tool == "read_file");
+    CHECK(next.HasMember("args"));
+    const rapidjson::Value& args = next["args"];
+    CHECK(args.IsObject());
+    CHECK(args.HasMember("path"));
+    const std::string path(args["path"].GetString(),
+                           args["path"].GetStringLength());
+    CHECK(path == "/tmp/x.spill");
+    CHECK(args.HasMember("offset_line"));
+    CHECK(args["offset_line"].IsInt());
+    CHECK(args["offset_line"].GetInt() == 1);
+    CHECK(args.HasMember("limit"));
+    CHECK(args["limit"].IsInt());
+    CHECK(args["limit"].GetInt() == 1000);
+  }
+
   if (failures == 0) std::printf("PASS: test_tool_output\n");
   return failures == 0 ? 0 : 1;
 }

@@ -414,6 +414,41 @@ inline std::string modelVisibleToolResult(const std::string& toolName,
   return result;
 }
 
+/// THE DELIVERY SEAM ✓ (REA executable recovery —
+/// plans/2026-12-25-rea-executable-recovery-plan.md ✓): the truncated
+/// result's EXECUTABLE follow-up — the exact read_file call that pages the
+/// full record from its spill file ✓ ("executable, not 'a file you can go
+/// read' ✓). The page constants match read_file's REAL defaults ✓
+/// (offset_line 1 / limit 1000 ✓ — tool_read_file.cpp ✓) and the keys are
+/// its canonical names ✓ — a copied call WORKS ✓. ADDITIVE + fail-open ✓:
+/// the SITES attach the result under the envelope's `delivery` key ONLY
+/// when a spill path is non-empty ✓ (no spill → no field ✓ — absence is
+/// meaningful ✓; a delivery failure never truncates, errors, or downgrades
+/// the result ✓). The human-readable in-band notices STAY ✓ (the field is
+/// additive ✓); our caps + spill files STAY ✓ (the field points AT them ✓).
+inline constexpr int kDeliveryPageOffsetLine = 1;
+inline constexpr int kDeliveryPageLimit = 1000;
+
+/// Builds the `delivery` object ✓ — {"next": {"tool": "read_file", "args":
+/// {"path": <spillPath>, "offset_line": 1, "limit": 1000}}} ✓. The caller
+/// owns the allocator ✓ (the repo's convention ✓ — the SAME
+/// Document::AllocatorType& makeString/makeInt take ✓; the returned Value's
+/// strings reference it ✓ — keep the Document alive ✓). The caller GATES on
+/// the spill path's presence ✓ (an empty path never reaches the envelope ✓).
+inline rapidjson::Value deliveryNextForSpill(
+    rapidjson::Document::AllocatorType& alloc, const std::string& spillPath) {
+  rapidjson::Value args(rapidjson::kObjectType);
+  args.AddMember("path", rapidjson::Value(spillPath.c_str(), alloc), alloc);
+  args.AddMember("offset_line", kDeliveryPageOffsetLine, alloc);
+  args.AddMember("limit", kDeliveryPageLimit, alloc);
+  rapidjson::Value next(rapidjson::kObjectType);
+  next.AddMember("tool", rapidjson::Value("read_file", alloc), alloc);
+  next.AddMember("args", args, alloc);
+  rapidjson::Value delivery(rapidjson::kObjectType);
+  delivery.AddMember("next", next, alloc);
+  return delivery;
+}
+
 }  // namespace nexus
 
 #endif  // NEXUS_TOOL_OUTPUT_H

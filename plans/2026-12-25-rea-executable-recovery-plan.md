@@ -78,16 +78,21 @@ notice lines stay).
   page (tool_read_file.cpp:65). Sites attach the result under the envelope's
   `delivery` key ONLY when their spill path is non-empty.
 
-- [ ] **Step 1: Write the failing test** — in `tests/test_tool_output.cpp`:
+- [x] **Step 1: Write the failing test** — in `tests/test_tool_output.cpp`:
   build a delivery for path `/tmp/x.spill`; assert STRUCTURALLY (rapidjson
   reads, no string matching): `next.tool == "read_file"`,
   `args.path == "/tmp/x.spill"`, `args.offset_line == 1`, `args.limit == 1000`.
-- [ ] **Step 2: Run it, verify FAIL** — `cmake --build build --target test_tool_output && ./build/tests/test_tool_output` (undefined symbol).
-- [ ] **Step 3: Implement** the builder in `src/core/tool_output.h` (pure;
+- [x] **Step 2: Run it, verify FAIL** — `cmake --build build --target test_tool_output && ./build/tests/test_tool_output` (undefined symbol).
+- [x] **Step 3: Implement** the builder in `src/core/tool_output.h` (pure;
   RapidJSON against the caller's allocator; a named constant for the page
   size, not a magic number).
-- [ ] **Step 4: Run it, verify PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(tools): the delivery seam — deliveryNextForSpill builds the executable paging call (REA recovery, Task 1)`.
+- [x] **Step 4: Run it, verify PASS.**
+  (The allocator type: the repo's convention ✓ — `Document::AllocatorType&`,
+  the same type makeString/makeInt take ✓; the bare base-class signature the
+  plan sketched did not resolve in this TU ✓. The page constants were
+  verified against read_file's REAL defaults ✓ — offset_line 1 / limit 1000,
+  canonical keys ✓ — a copied call works ✓.)
+- [x] **Step 5: Gate + commit** — `feat(tools): the delivery seam — deliveryNextForSpill builds the executable paging call (REA recovery, Task 1)`.
 
 ### Task 2: shell result — attach `delivery.next` at truncation
 
