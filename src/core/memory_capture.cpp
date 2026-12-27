@@ -521,6 +521,14 @@ bool MemoryCapture::pass() {
   return true;
 }
 
+// THE INTERLEAVING IS BY DESIGN ✓ (G3 — the audit's finding ✓): the
+// capture's appendEvent writes INTERLEAVE with the WORKER's typed-log
+// writes ✓ — both writers go through the SAME ContextManager ✓ (its
+// dbMutex_ serializes rows ✓) and the seq conflict-retry backstop holds ✓
+// (a seq race retries ✓). Any future assumption that "the capture never
+// interleaves with the worker's writes" would be FALSE ✓. The watermark
+// only moves FORWARD over whole-event seqs ✓, so a span can split across
+// two distill windows harmlessly ✓ (the log IS the watermark ✓).
 void MemoryCapture::appendWatermark(const std::string& sessionId,
                                     long long coversSeq, int records) {
   rapidjson::Document payload;

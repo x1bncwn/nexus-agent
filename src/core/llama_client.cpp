@@ -1499,7 +1499,7 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
     Logger::log("generateRaw: non-200 (http=" +
                 std::to_string(result.httpCode) + ") body=" +
                 bodyPreview(result.body),
-                Logger::INFO, "memory-seed");
+                Logger::INFO, "llama_client");
     return std::string();
   }
   rapidjson::Document root;
@@ -1507,21 +1507,21 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
   if (!parseJson(result.body, root, &errs)) {
     Logger::log("generateRaw: body JSON parse failed: " + errs +
                 " | body preview: " + bodyPreview(result.body),
-                Logger::INFO, "memory-seed");
+                Logger::INFO, "llama_client");
     return std::string();
   }
   if (!root.IsObject() || !root.HasMember("choices") ||
       !root["choices"].IsArray() || root["choices"].Empty()) {
     Logger::log("generateRaw: choices missing/empty | body preview: " +
                 bodyPreview(result.body),
-                Logger::INFO, "memory-seed");
+                Logger::INFO, "llama_client");
     return std::string();
   }
   const rapidjson::Value& choice = root["choices"][0];
   if (!choice.IsObject() || !choice.HasMember("message")) {
     Logger::log("generateRaw: message missing | choice preview: " +
                 bodyPreview(serializeJson(choice)),
-                Logger::INFO, "memory-seed");
+                Logger::INFO, "llama_client");
     return std::string();
   }
   const rapidjson::Value& message = choice["message"];
@@ -1529,12 +1529,12 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
       !message["content"].IsString()) {
     Logger::log("generateRaw: message.content missing | message preview: " +
                 bodyPreview(serializeJsonPretty(message)),
-                Logger::INFO, "memory-seed");
+                Logger::INFO, "llama_client");
     return std::string();
   }
   const std::string content = getString(message, "content");
   Logger::log("generateRaw: ok, content=" + bodyPreview(content),
-              Logger::INFO, "memory-seed");
+              Logger::INFO, "llama_client");
   return content;
 }
 

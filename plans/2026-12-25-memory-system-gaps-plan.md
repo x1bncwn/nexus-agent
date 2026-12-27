@@ -473,7 +473,7 @@ channel.)
 - Test: none beyond the existing suites (comments/docs; the tag rename is
   log-only).
 
-- [ ] **Step 1: Make the edits.** **Step 2: Gate (the suites still green).** **Step 3: Commit** — `docs(memory): the log tag, the system-prompt memory contract, the relay expectation, the G3 comment (G9/G10/G3, Task 11)`.
+- [x] **Step 1: Make the edits.** **Step 2: Gate (the suites still green).** **Step 3: Commit** — `docs(memory): the log tag, the system-prompt memory contract, the relay expectation, the G3 comment (G9/G10/G3, Task 11)`.
 
 ### Task 12: The operator review surface (G1's missing surface)
 

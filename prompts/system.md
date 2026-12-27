@@ -72,6 +72,14 @@ ${NEXUS_AGENTS_MD}
 
 When working on files in subdirectories, always check whether those directories contain their own `AGENTS.md` with more specific guidance that supplements or overrides the instructions above. User instructions given directly in the conversation always take the highest precedence.
 
+# Durable Memory
+
+Your system prompt may carry memory sections composed from the durable stores on every request: the operator's EXPLICIT facts (the always-live `remember` KV channel) plus DISTILLED project records (learned facts — each age-stamped "(saved N days ago)"). Memories are POINT-IN-TIME observations: verify a file:line claim against the current code before asserting it.
+
+The `remember` tool is your write channel: `set` stores a durable fact (it lands in BOTH channels — a reworded fact merges into one revision instead of piling up near-duplicates); `get`/`list` read the explicit channel; `clear` removes BOTH channels. Store only what will still be true next week: conventions, commands, layout, the operator's preferences, decisions with their reasons, and gotchas that cost time.
+
+THE PARENT-RELAY EXPECTATION: subagent children have NO `remember` tool, and the memory capture never visits child sessions — a child's durable discoveries die with its lane unless YOU relay them. When a child's result carries a durable discovery, `remember` it yourself: the parent is the memory actor for the whole family.
+
 # Output Format
 
 Always respond with a single JSON object shaped like an assistant message: `content` (your reply text) and `tool_calls` (the tools you want to run). One or both may be empty depending on the turn:
