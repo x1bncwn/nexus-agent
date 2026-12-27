@@ -16,6 +16,7 @@
 // Pure logic + a temporary SQLite file ✓ (never the production DB ✓).
 #include "../src/core/context_manager.h"
 #include "../src/core/memory_capture.h"
+#include "../src/core/memory_sketch.h"
 
 #include <unistd.h>
 
@@ -452,6 +453,87 @@ int main() {
     CHECK(aged.find("the staleness pin fact rides the age suffix "
                     "(saved 5 days ago)") != std::string::npos);
     cm.deleteRecord(idS);  // clean up ✓
+  }
+
+  // 16. THE INJECTION RANKING/FILTER/BUDGET ✓ (G4 — Task 6):
+  //     (a) 40 bookkeeping rows in the scope can no longer push real facts
+  //     past the 32-row cap ✓ (the SQL-side internal filter runs BEFORE the
+  //     LIMIT ✓ — the usage.*-crowding shape ✓); (b) the budget charges the
+  //     SHIPPED LINE once ✓ — the payload never ships, never charges ✓;
+  //     (c) the ranking is the combined score ✓ (sim * (0.6 + 0.4 *
+  //     confidence) ✓ — similarity survives, confidence modulates, recency
+  //     tie-breaks ✓ — the confidence-only re-sort is gone ✓).
+  {
+    // (a) THE FILTER ✓ — 5 real KV facts ✓ THEN 40 usage.* rows crowd the
+    //     scope ✓ (the newer bookkeeping rows occupy the LIMIT's slots in
+    //     the old shape ✓ — the facts are pushed out unseen ✓).
+    const std::vector<std::string> kvFacts = {
+        "fact-alpha rides the injection filter pin",
+        "fact-beta rides the injection filter pin",
+        "fact-gamma rides the injection filter pin",
+        "fact-delta rides the injection filter pin",
+        "fact-epsilon rides the injection filter pin"};
+    for (const auto& fact : kvFacts)
+      cm.setMemory(scope, "kv-" + fact.substr(5, 5), fact);
+    for (int i = 0; i < 40; ++i)
+      cm.setMemory(scope, "usage.counter-" + std::to_string(i), "x");
+    const std::string blockA =
+        cm.buildMemoryBlock(scope, "the injection filter", 16384);
+    for (const auto& fact : kvFacts)
+      CHECK(blockA.find(fact) != std::string::npos);
+    // The bookkeeping rows never ride ✓ (the internal filter ✓).
+    CHECK(blockA.find("usage.counter") == std::string::npos);
+
+    // (b) THE ONE ESTIMATOR ✓ — a record whose payload is huge ✓ (the
+    //     payload NEVER ships ✓) still fits a tight budget ✓ (the old
+    //     fact+payload charge ≈ 1000 tokens evicted it ✓).
+    const std::string bigPayload(4000, 'p');
+    const std::string idB = cm.rememberRecord(
+        scope, "the tight budget record for the estimator pin", "distill",
+        bigPayload, 0.9, "open");
+    CHECK(!idB.empty());
+    const auto pickedB = cm.selectRecords(
+        scope, "the tight budget record for the estimator pin", 200);
+    bool bPicked = false;
+    for (const auto& r : pickedB)
+      if (r.id == idB) bPicked = true;
+    CHECK(bPicked);  // the shipped line ≈ 17 tokens ✓ fits 200 ✓.
+
+    // (c) THE RANKING ✓ — the combined formula with pinned numbers ✓.
+    //     H: verbatim to the query, LOW confidence ✓. L: loosely related,
+    //     HIGH confidence ✓. The old confidence-only sort put L first ✓;
+    //     the formula puts H first ✓.
+    const std::string query =
+        "the deployment pipeline runs on the northern cluster";
+    const std::string factH = query;
+    const std::string factL =
+        "the build cache is warmed on the southern cluster nightly";
+    const std::string idH =
+        cm.rememberRecord("main", factH, "distill", "{}", 0.1, "open");
+    const std::string idL =
+        cm.rememberRecord("main", factL, "distill", "{}", 1.0, "open");
+    CHECK(!idH.empty() && !idL.empty());
+    // The formula's precondition, computed with the SAME sketch seam ✓.
+    const auto qs = nexus::sketchVector(query, 64);
+    double simH = 0.0;
+    double simL = 0.0;
+    for (const auto& r : cm.listRecords("main")) {
+      if (r.id == idH) simH = nexus::sketchSimilarity(qs, r.sketch);
+      if (r.id == idL) simL = nexus::sketchSimilarity(qs, r.sketch);
+    }
+    const double scoreH = simH * (0.6 + 0.4 * 0.1);
+    const double scoreL = simL * (0.6 + 0.4 * 1.0);
+    CHECK(scoreH > scoreL);  // the fixture's premise ✓ (else the facts
+                             // need widening ✓ — the CHECK says so loudly ✓)
+    const std::string blockC = cm.buildMemoryBlock("main", query, 16384);
+    const auto pH = blockC.find(factH);
+    const auto pL = blockC.find(factL);
+    CHECK(pH != std::string::npos);
+    CHECK(pL != std::string::npos);
+    CHECK(pH < pL);  // H rides BEFORE L ✓ — the formula's order ✓.
+    cm.deleteRecord(idB);
+    cm.deleteRecord(idH);
+    cm.deleteRecord(idL);
   }
 
   std::filesystem::remove(db);

@@ -648,6 +648,20 @@ std::vector<ContextManager::MemoryRecord> ContextManager::listRecordHeads(
   return heads;
 }
 
+/// The SHIPPED record line ✓ (G4 — ONE estimator source ✓): the selection
+/// charge (selectRecords) and the block assembly (buildMemoryBlock) both
+/// estimate THIS string ✓ — the payload never ships and never charges ✓,
+/// and the age suffix is charged honestly ✓ (Task 5's line shape ✓).
+static std::string memoryRecordLine(const ContextManager::MemoryRecord& r,
+                                    long long nowMs) {
+  long long ageDays = 0;
+  if (r.updatedAt > 0) {
+    const long long d = (nowMs - r.updatedAt) / (1000LL * 60LL * 60LL * 24LL);
+    ageDays = d > 0 ? d : 0;  // clock skew ✓
+  }
+  return "- " + r.fact + " (saved " + std::to_string(ageDays) + " days ago)\n";
+}
+
 std::vector<ContextManager::MemoryRecord> ContextManager::selectRecords(
     const std::string& sessionScope, const std::string& query,
     long long tokenBudget) {
@@ -676,11 +690,16 @@ std::vector<ContextManager::MemoryRecord> ContextManager::selectRecords(
               if (a.first != b.first) return a.first > b.first;
               return a.second.id < b.second.id;
             });
-  // THE TOKEN BUDGET (the spec §4 — the injection stays bounded).
+  // THE TOKEN BUDGET (the spec §4 — the injection stays bounded). THE
+  // CHARGE IS THE SHIPPED LINE ✓ (G4 — ONE estimator ✓ — the same string
+  // the block assembles ✓): the payload never ships and never charges ✓
+  // (the old fact+payload double-charge could evict a record the block
+  // would have shipped ✓).
   long long used = 0;
+  const long long now = nowMs();
   for (const auto& sc : scored) {
     const long long tokens =
-        (long long)((sc.second.fact.size() + sc.second.payload.size()) / 4);
+        nexus::estimateTokens(memoryRecordLine(sc.second, now));
     if (used + tokens > tokenBudget) continue;  // a smaller one may fit
     used += tokens;
     out.push_back(sc.second);
@@ -692,6 +711,7 @@ std::string ContextManager::buildMemoryBlock(const std::string& sessionScope,
                                              const std::string& query,
                                              long long tokenBudget) {
   if (tokenBudget <= 0) return std::string();
+  const long long now = nowMs();  // the age baseline ✓ (ONE clock read ✓).
   std::string kvBlock;      // the operator's explicit facts ✓
   std::string recordBlock;  // the distilled project facts ✓
   // THE SECTION HEADERS ARE PART OF THE INJECTION ✓ — they are shipped to
@@ -745,10 +765,29 @@ std::string ContextManager::buildMemoryBlock(const std::string& sessionScope,
     auto records = selectRecords("main", query, left);
     const auto sessRecords = selectRecords(sessionScope, query, left);
     records.insert(records.end(), sessRecords.begin(), sessRecords.end());
+    // THE RANKING ✓ (G4 — the combined score): sim * (0.6 + 0.4 *
+    // confidence) — the similarity order SURVIVES ✓ (the primary factor),
+    // confidence MODULATES ✓, recency tie-breaks ✓ (updatedAt DESC, then
+    // id ASC). The old confidence-only re-sort threw the similarity order
+    // away ✓ (the audit's G4 ✓). The sim is recomputed here ✓ (the records
+    // carry their frozen sketches ✓; the set is budget-bounded ✓).
+    const auto querySketch =
+        query.empty() ? std::vector<nexus::SketchEntry>()
+                      : nexus::sketchVector(query, kMemorySketchEntries);
     std::sort(records.begin(), records.end(),
-              [](const MemoryRecord& a, const MemoryRecord& b) {
-                if (a.confidence != b.confidence)
-                  return a.confidence > b.confidence;
+              [&querySketch](const MemoryRecord& a, const MemoryRecord& b) {
+                const double sa = querySketch.empty()
+                                      ? 0.0
+                                      : nexus::sketchSimilarity(querySketch,
+                                                                a.sketch);
+                const double sb = querySketch.empty()
+                                      ? 0.0
+                                      : nexus::sketchSimilarity(querySketch,
+                                                                b.sketch);
+                const double scoreA = sa * (0.6 + 0.4 * a.confidence);
+                const double scoreB = sb * (0.6 + 0.4 * b.confidence);
+                if (scoreA != scoreB) return scoreA > scoreB;
+                if (a.updatedAt != b.updatedAt) return a.updatedAt > b.updatedAt;
                 return a.id < b.id;
               });
     for (const auto& r : records) {
@@ -757,17 +796,10 @@ std::string ContextManager::buildMemoryBlock(const std::string& sessionScope,
       // (the distilled facts ✓), so the operator's fact is never injected
       // TWICE ✓ (the `remember` tool writes both ✓).
       if (r.provenance == "operator") continue;
-      // THE AGE ✓ (G1 Task 5 — recall-time staleness ✓): every injected
-      // line carries how old the record is ✓ — the point-in-time nature is
-      // visible AT THE LINE ✓ (the header teaches the verify rule ✓).
-      long long ageDays = 0;
-      if (r.updatedAt > 0) {
-        const long long d =
-            (nowMs() - r.updatedAt) / (1000LL * 60LL * 60LL * 24LL);
-        ageDays = d > 0 ? d : 0;  // clock skew ✓
-      }
-      const std::string line = "- " + r.fact + " (saved " +
-                               std::to_string(ageDays) + " days ago)\n";
+      // THE SHIPPED LINE ✓ (G4 — ONE estimator ✓): the SAME string the
+      // selection charged ✓ (the age suffix rides Task 5's shape ✓ —
+      // staleness is visible AT THE LINE ✓, the header teaches the rule ✓).
+      const std::string line = memoryRecordLine(r, now);
       const long long tokens = nexus::estimateTokens(line);
       if (used + tokens > tokenBudget) continue;
       used += tokens;
@@ -941,9 +973,18 @@ std::vector<ContextManager::MemoryEntry> ContextManager::listMemories(
   std::lock_guard<std::mutex> lock(dbMutex_);
   std::vector<MemoryEntry> out;
   if (!db_) return out;
+  // THE SQL-SIDE INTERNAL FILTER ✓ (G4 — the audit's finding ✓): the
+  // bookkeeping rows (usage./subagent./seed./condense.) are excluded IN
+  // THE QUERY ✓, so the LIMIT counts REAL facts only ✓ — the old shape let
+  // a scope crowded with usage rows push the real facts past the cap
+  // UNSEEN ✓ (the C++-side filter ran AFTER the LIMIT ✓ — it cannot
+  // restore rows the query never fetched ✓).
   const char* sql =
       "SELECT key, value, updated_at FROM agent_memory"
-      " WHERE session_scope = ? ORDER BY updated_at DESC LIMIT ?;";
+      " WHERE session_scope = ?"
+      " AND key NOT LIKE 'usage.%' AND key NOT LIKE 'subagent.%'"
+      " AND key NOT LIKE 'seed.%' AND key NOT LIKE 'condense.%'"
+      " ORDER BY updated_at DESC LIMIT ?;";
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
   sqlite3_bind_text(stmt, 1, sessionScope.c_str(), -1, SQLITE_TRANSIENT);

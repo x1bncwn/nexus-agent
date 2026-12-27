@@ -310,8 +310,15 @@ deliverable is the PIN + the audit correction, not a fix.
 **Interfaces:** consumes nothing new; produces the fixed `selectRecords`/
 `buildMemoryBlock` contract (the score formula is THE pin).
 
-- [ ] **Step 1: Write the failing tests.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `fix(memory): injection ranking/filter/budget — the filter before the cap, one estimator, sim×confidence×recency (G4, Task 6)`.
+- [x] **Step 1: Write the failing tests.** **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
+  (RED: 7 failures — the 5 facts pushed past the SQL LIMIT by 40 usage
+  rows (:483 ×5), the big-payload record evicted by the fact+payload
+  double-charge (:500), and the confidence-only order putting L before H
+  (:533) — while the formula's own precondition (scoreH > scoreL, computed
+  with the real sketch seam) PASSED, proving the fixture. GREEN: all three
+  fixes; the block's record lines and the selection charge now share ONE
+  estimator (memoryRecordLine) ✓.)
+- [x] **Step 5: Gate + commit** — `fix(memory): injection ranking/filter/budget — the filter before the cap, one estimator, sim×confidence×recency (G4, Task 6)`.
 
 ### Task 7: Capture config knobs + the `/distill` verb (G5)
 
