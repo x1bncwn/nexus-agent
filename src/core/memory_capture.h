@@ -427,6 +427,11 @@ class MemoryCapture {
   /// The trigger's knobs ✓ (the config's seam ✓).
   void setTrigger(const CaptureTrigger& trigger);
 
+  /// THE TEST SEAM ✓ — drives ONE pass() synchronously ✓ (the end-to-end
+  /// pins call it ✓; production rides the thread ✓). Same contract ✓
+  /// (false = transport failure ✓). Never starts the thread ✓.
+  bool passForTest() { return pass(); }
+
   /// Set the condense policy ✓ (the config seam ✓ — Task 7 wires the
   /// LlamaConfig knobs through it ✓; mutex-guarded like the trigger ✓).
   void setCondensePolicy(const CondensePolicy& policy);
@@ -447,6 +452,20 @@ class MemoryCapture {
   /// records ✓ → the watermark ✓. Returns false on a TRANSPORT failure ✓
   /// (the caller backs off ✓ and the span stays undistilled ✓).
   bool pass();
+
+  /// One condense pass ✓ (G1 Task 3b) — manifest → prompt → the distill-role
+  /// raw call → the action gate → the guards (unknown-id drop ✓, the >50%
+  /// whole-pass reject ✓, the backup veto ✓) → apply → stamp. Returns false
+  /// on TRANSPORT/role failure or a fired veto ✓ (the caller backs off ✓,
+  /// NO stamp ✓ — the gate re-fires ✓); true on every COMPLETED pass ✓
+  /// (no-op ✓, malformed ✓, rejected ✓ — all stamp ✓: the no-re-loop rule ✓
+  /// — a rogue body must not re-fire the LLM forever ✓).
+  bool condensePass(const std::vector<SessionEvent>& events);
+
+  /// Stamp the condense state ✓ (condense.last_run_at = now ✓,
+  /// condense.last_run_count = the store's total ✓ — the observability
+  /// pair ✓; the internal-key filter keeps them out of the injection ✓).
+  void stampCondenseState();
 
   /// Write the watermark event ✓ (the log IS the watermark ✓) and cache
   /// the value ✓.

@@ -857,6 +857,35 @@ target_include_directories(test_memory_condense PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_memory_condense PRIVATE rapidjson)
 add_test(NAME memory_condense COMMAND test_memory_condense)
 
+# The condense APPLY (G1 Task 3b): the end-to-end pin against a real store +
+# a real LlamaClient riding the test-local fake endpoint (the
+# test_subagent's shape ✓ — engine-linked; NO plugin deps ✓ — nothing dlopens).
+add_executable(test_memory_condense_apply EXCLUDE_FROM_ALL
+  test_memory_condense_apply.cpp
+  ../src/core/memory_capture.cpp
+  ../src/core/context_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_memory_condense_apply PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_memory_condense_apply PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_memory_condense_apply PRIVATE rapidjson
+                            SQLite::SQLite3 CURL::libcurl OpenSSL::Crypto)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_memory_condense_apply PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME memory_condense_apply COMMAND test_memory_condense_apply)
+
 # The SEED SNAPSHOT (2026-11-16, phase 4, task 4): the canonical,
 # hash-committed fact set the subagent handoff carries (the spec §6 — REA's
 # shape ✓). Pure logic (header-only) — no DB, no network.
@@ -964,6 +993,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_compaction_summary
   test_compaction_banner
   test_memory_sketch test_memory_store test_memory_capture test_memory_condense
+  test_memory_condense_apply
   test_seed_snapshot test_provider_pool test_assistant_reply test_provider_knobs test_reply_parse
   test_session_projection test_live_reply_text test_tool_abi_atomic
   # The four extracted-core tests (the envelope/response-schema/SSE-state/

@@ -27,6 +27,7 @@
 #include "core/context_manager.h"
 #include "core/llama_client.h"
 #include "core/logger.hpp"
+#include "core/memory_condense.h"
 
 namespace nexus {
 namespace {
@@ -106,6 +107,178 @@ bool MemoryCapture::condenseGateOpen(long long* recordsCreatedSince) {
   return nexus::condenseGateOpen(nowMs, lastRunAt, created, policy);
 }
 
+void MemoryCapture::stampCondenseState() {
+  const long long now =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  const long long total = ctx_ ? ctx_->countRecordsCreatedSince(0) : 0;
+  ctx_->setMemory("main", "condense.last_run_at", std::to_string(now));
+  ctx_->setMemory("main", "condense.last_run_count", std::to_string(total));
+}
+
+bool MemoryCapture::condensePass(const std::vector<SessionEvent>& events) {
+  if (!ctx_ || !llama_) return true;  // the pass()'s guard ✓ (defense ✓).
+  // THE MANIFEST ✓ — the "main" scope's heads ✓ (the learned channel ✓),
+  // with the age in days ✓ (staleness visible at the decision point ✓ —
+  // the recall-time age's twin ✓).
+  const auto heads = ctx_->listRecordHeads("main");
+  const long long nowMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  std::vector<CondenseManifestRow> manifest;
+  manifest.reserve(heads.size());
+  for (const auto& h : heads) {
+    CondenseManifestRow row;
+    row.idPrefix = h.id;
+    row.fact = h.fact;
+    row.ageDays = h.updatedAt > 0
+                      ? (int)((nowMs - h.updatedAt) /
+                              (1000LL * 60LL * 60LL * 24LL))
+                      : 0;
+    row.status = h.status;
+    manifest.push_back(std::move(row));
+  }
+  // THE DIGEST ✓ — the recent activity ✓: the SAME slice the distiller
+  // reads ✓, rendered through the capture's event rendering ✓ (the
+  // buildDistillPrompt's work-log lines ✓), bounded ✓.
+  std::string digest;
+  for (const auto& ev : events) {
+    const std::string line = captureEventText(ev);
+    if (line.empty()) continue;
+    digest += line + "\n";
+    if (digest.size() > kCondenseDigestCharCap) break;
+  }
+  // THE CALL ✓ — the DISTILL ROLE ✓ (the same dedicated pool the distiller
+  // rides ✓) + the contract as the SYSTEM prompt ✓ (the 2026-11-18 live
+  // lesson ✓: the raw fork's default system prompt is the compaction's
+  // neutral prose one and the system prompt OUTRANKS the user message ✓ —
+  // the JSON contract must be authoritative ✓).
+  const std::string prompt = buildCondensePrompt(manifest, digest);
+  const std::string raw = llama_->generateRaw(
+      prompt, std::string(condenseContract()), std::string(kDistillRole));
+  if (raw.rfind("Error:", 0) == 0) {
+    // THE ROLE POOL IS MISSING ✓ — refused ✓; NO stamp ✓ (the gate re-fires
+    // after the backoff ✓ — the same shape the distiller's refusal rides ✓).
+    Logger::log("[memory-capture] the condenser's call was refused: " + raw +
+                    " (add a provider block with \"role\": \"distill\")",
+                Logger::WARN, "memory-capture");
+    return false;
+  }
+  if (raw.empty()) {
+    Logger::log("[memory-capture] the condenser's call returned nothing (the "
+                "pass retries after the backoff)",
+                Logger::WARN, "memory-capture");
+    return false;  // the transport failed ✓ — NO stamp ✓.
+  }
+  std::vector<CondenseAction> actions;
+  if (!parseCondenseActions(raw, actions)) {
+    // THE GATE REFUSED ✓ — stamp anyway ✓ (the no-re-loop rule ✓ — the
+    // distill branch's rule ✓: a rogue endpoint must not re-fire forever ✓).
+    Logger::log("[memory-capture] the condenser's output failed the action "
+                "gate (the pass is dropped)",
+                Logger::WARN, "memory-capture");
+    stampCondenseState();
+    return true;
+  }
+  // GUARD 1 ✓ — UNKNOWN ids are DROPPED ✓ (a hallucinated id is not a
+  // crash ✓; the rest of the pass applies ✓). The resolve: the EXACT id
+  // wins ✓; else a UNIQUE prefix ✓ (ambiguous → dropped ✓ — the manifest
+  // shows full ids today ✓; the prefix path is the future-proofing ✓).
+  std::vector<std::string> deletes;
+  int dropped = 0;
+  for (const auto& a : actions) {
+    if (a.kind != "delete") continue;
+    std::string resolved;
+    for (const auto& h : heads) {
+      if (h.id == a.id) {
+        resolved = h.id;
+        break;
+      }
+      if (!a.id.empty() && h.id.rfind(a.id, 0) == 0) {
+        if (!resolved.empty()) {
+          resolved.clear();  // ambiguous ✓
+          break;
+        }
+        resolved = h.id;
+      }
+    }
+    if (resolved.empty()) {
+      ++dropped;
+      continue;
+    }
+    deletes.push_back(resolved);
+  }
+  // GUARD 2 ✓ — >50% DESTRUCTIVE → the WHOLE pass rejects ✓ (never partial
+  // ✓ — the Review Focus's rule ✓; exactly 50% is allowed ✓). The stamp
+  // DOES happen ✓ (the pass is consumed ✓ — the no-re-loop rule ✓: an
+  // un-stamped rejection would re-fire the LLM every backoff cycle ✓).
+  if (!heads.empty() && deletes.size() * 2 > heads.size()) {
+    Logger::log("[memory-capture] the condense pass would delete " +
+                    std::to_string(deletes.size()) + " of " +
+                    std::to_string(heads.size()) +
+                    " record(s) (> 50%) — REJECTED whole, zero rows touched",
+                Logger::WARN, "memory-capture");
+    stampCondenseState();
+    return true;
+  }
+  // GUARD 3 ✓ — THE BACKUP VETO: any delete present → backupDatabase MUST
+  // succeed first ✓ (the AGENTS.md data-integrity rule ✓ — its first
+  // production caller ✓). An infrastructure failure does NOT stamp ✓ (the
+  // pass did not complete ✓ — it retries after the backoff ✓, once the
+  // operator fixes the disk/path ✓).
+  if (!deletes.empty()) {
+    const std::string backupPath = ctx_->dbPath() + ".pre-condense";
+    if (!ctx_->backupDatabase(backupPath)) {
+      Logger::log("[memory-capture] the backup veto fired (" + backupPath +
+                      " could not be written) — zero rows touched, the pass "
+                      "retries",
+                  Logger::WARN, "memory-capture");
+      return false;
+    }
+  }
+  // APPLY ✓ — deletes via the primitive ✓ (the bands go with the record ✓
+  // — Task 1 ✓); adds via the store ✓ (scope "main" ✓, provenance
+  // "condense" ✓, the frozen payload carries the provenance ✓ — the same
+  // shape the distiller's records ride ✓). THE COUNT IS THE TRUTH ✓ (the
+  // 2026-11-18 rule ✓: a refused write is not counted ✓).
+  int deleted = 0;
+  int added = 0;
+  int refused = 0;
+  for (const auto& id : deletes)
+    if (ctx_->deleteRecord(id)) ++deleted;
+  for (const auto& a : actions) {
+    if (a.kind != "add") continue;
+    rapidjson::Document payload;
+    payload.SetObject();
+    payload.AddMember("source", makeString("condense", payload.GetAllocator()),
+                      payload.GetAllocator());
+    const std::string id = ctx_->rememberRecord(
+        "main", a.fact, "condense", serializeJson(payload), a.confidence,
+        a.status);
+    if (id.empty()) {
+      ++refused;
+      continue;
+    }
+    ++added;
+  }
+  if (refused > 0) {
+    Logger::log("[memory-capture] " + std::to_string(refused) +
+                    " condense add(s) could NOT be written to the store",
+                Logger::WARN, "memory-capture");
+  }
+  stampCondenseState();
+  Logger::log("[memory-capture] condensed: " + std::to_string(deleted) +
+                  " deleted, " + std::to_string(added) + " added" +
+                  (dropped > 0 ? ", " + std::to_string(dropped) +
+                                     " unknown dropped"
+                               : std::string()) +
+                  " (manifest " + std::to_string(heads.size()) + ")",
+              Logger::INFO, "memory-capture");
+  return true;
+}
+
 void MemoryCapture::run() {
   auto backoffUntil = std::chrono::steady_clock::now();
   while (!stopRequested_.load()) {
@@ -158,6 +331,17 @@ bool MemoryCapture::pass() {
   // THE SLICE ✓ — only the events after the watermark ✓ (a bounded read ✓
   // — the capture never re-reads the whole session ✓).
   const auto events = ctx_->getEvents(sessionId, watermark + 1);
+
+  // THE CONDENSE BRANCH ✓ (G1 Task 3b) — schedule-driven ✓ (Task 2's gate:
+  // time + accumulation + kill switch ✓), independent of the distill
+  // trigger ✓: it rides the SAME poll ✓ (the gate is two cheap reads ✓) and
+  // the pass itself is rare ✓ (24h + 16 records ✓). A transport/role
+  // failure or a fired veto backs the poll off ✓ (return false ✓ — the same
+  // backoff the distiller rides ✓); every COMPLETED pass stamps ✓ (the
+  // no-re-loop rule ✓ — no-op ✓, malformed ✓, rejected ✓).
+  long long createdSince = 0;
+  if (condenseGateOpen(&createdSince) && !condensePass(events)) return false;
+
   const auto growth = captureGrowth(events, watermark);
   if (!shouldDistill(growth, trigger)) return true;
 

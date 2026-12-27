@@ -217,14 +217,22 @@ deliverable is the PIN + the audit correction, not a fix.
   `condense.last_run_at`/`last_run_count` (no-op passes stamp too — the
   no-re-loop rule) → Info with counts.
 
-- [ ] **Step 1: Write the failing tests** — (a) a canned delete+add body
+- [x] **Step 1: Write the failing tests** — (a) a canned delete+add body
   applies (the deleted record AND its bands are gone; the added record rides
   with provenance "condense"); (b) an unknown id is dropped, the rest apply;
   (c) a 51%-destructive body → zero rows touched + the Info row; (d) backup
   failure → zero rows touched (stub the veto); (e) an empty-array body stamps
   the watermark (no re-loop); (f) the gate closed → the branch never runs.
-- [ ] **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(memory): the condense apply — LLM-executed lifecycle under deterministic guards + the backup veto (G1, Task 3b)`.
+- [x] **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
+  (The plan's test home — test_memory_capture.cpp — is contractually PURE
+  (no DB/network/thread); the end-to-end pin landed in the NEW suite
+  test_memory_condense_apply.cpp instead: a test-local fork server on an
+  ephemeral loopback port + a real store + a real LlamaClient — the
+  test_subagent shape. First-run lesson: the fixture's near-duplicate seed
+  facts MERGED into one chain (the store's revision ✓), so the heads-manifest
+  lost records and the ratio guard never fired — the fixture now asserts the
+  heads-count invariant in every case and uses disjoint facts.)
+- [x] **Step 5: Gate + commit** — `feat(memory): the condense apply — LLM-executed lifecycle under deterministic guards + the backup veto (G1, Task 3b)`.
 
 ### Task 4: Write-time dedup — the distiller's manifest pre-injection (G1, claude-code takeaway 3)
 
