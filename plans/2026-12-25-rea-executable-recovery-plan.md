@@ -164,12 +164,19 @@ notice lines stay).
 - Consumes: Task 1's builder.
 - Produces: the `delivery` field on truncated subagent results.
 
-- [ ] **Step 1: Write the failing test** — a child reply over the 64KiB
+- [x] **Step 1: Write the failing test** — a child reply over the 64KiB
   bound → the parent's result carries `delivery.next` pointing at the reply
   spill; an under-bound reply → no field.
-- [ ] **Step 2: FAIL.** **Step 3: Wire it** (fail-open when no spill).
-- [ ] **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(subagent): truncated results carry the executable paging call (REA recovery, Task 4)`.
+- [x] **Step 2: FAIL.** **Step 3: Wire it** (fail-open when no spill).
+  **Step 4: PASS.**
+  (RED = EXACTLY ONE failure ✓ — :1419 the delivery line in the bigreply
+  case ✓; exact64k's no-delivery assertion passed pre-wiring ✓. The wiring
+  is the ONE function `boundedReplyWithSpill` ✓ — both result paths (the
+  parallel wave + the background pump) flow through it ✓. The marker stays
+  byte-identical ✓ (the existing spill-path extraction finds its ']'
+  ✓); the line rides AFTER it ✓; the spill-write-failure path returns
+  early with NO line ✓ (fail-open ✓). GREEN = the suite + 89/89 gate.)
+- [x] **Step 5: Gate + commit** — `feat(subagent): truncated results carry the executable paging call (REA recovery, Task 4)`.
 
 ### Task 5: settle notice — the in-band executable line
 

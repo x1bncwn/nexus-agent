@@ -12,6 +12,7 @@
 #include "core/context_manager.h"
 #include "core/seed_snapshot.h"
 #include "core/logger.hpp"
+#include "core/tool_output.h"
 #include "tools/skill_manager.h"
 #include "tools/tool_manager.h"
 
@@ -462,8 +463,16 @@ std::string boundedReplyWithSpill(const std::string& full,
     f << full;
   }
   if (spillPathOut) *spillPathOut = path;
+  // REA recovery (Task 4): the executable paging line ✓ — a compact JSON
+  // line right after the marker ✓ (the marker stays byte-identical ✓ — the
+  // existing extraction finds its path at the ']' ✓); the SAME builder as
+  // the shell/job_output sites ✓. Fail-open: the spill-write-failure path
+  // above returns early with NO line ✓ (no path → nothing to page ✓).
+  const std::string deliveryLine = lossyDeliveryLine(path);
   return full.substr(0, half) + "\n[subagent reply truncated; full reply: " +
-         path + "]\n" + full.substr(full.size() - half);
+         path + "]\n" +
+         (deliveryLine.empty() ? std::string() : deliveryLine + "\n") +
+         full.substr(full.size() - half);
 }
 
 /// THE CHILD'S TOOL-EVENT WIRING (2026-11-14) — ONE rule, three paths ✓.

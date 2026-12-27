@@ -1381,6 +1381,43 @@ void test_output_surfacing_bounds() {
     CHECK(ss.str().find("HEAD-") != std::string::npos &&
           ss.str().find("-TAIL") != std::string::npos &&
           ss.str().size() > 100000);
+    // REA recovery (Task 4): the executable paging line ✓ — a compact JSON
+    // line right after the marker ✓; its path is the SAME spill path
+    // extracted above ✓ (cross-check ✓); the page args are read_file's
+    // real defaults ✓. Structural reads ✓ (the operator's no-string-matching
+    // rule ✓ — the line is PARSED, never matched).
+    {
+      bool found = false;
+      std::stringstream lines(r.body);
+      std::string line;
+      while (std::getline(lines, line)) {
+        rapidjson::Document d;
+        if (!parseJson(line, d) || !d.IsObject() || !d.HasMember("delivery"))
+          continue;
+        found = true;
+        const rapidjson::Value& dv = d["delivery"];
+        CHECK(dv.IsObject() && dv.HasMember("next"));
+        if (dv.HasMember("next")) {
+          const rapidjson::Value& next = dv["next"];
+          CHECK(next.HasMember("tool") && next.HasMember("args"));
+          if (next.HasMember("tool") && next["tool"].IsString())
+            CHECK(std::string(next["tool"].GetString()) == "read_file");
+          if (next.HasMember("args") && next["args"].IsObject()) {
+            const rapidjson::Value& args = next["args"];
+            CHECK(args.HasMember("path") && args["path"].IsString());
+            if (args.HasMember("path") && args["path"].IsString())
+              CHECK(std::string(args["path"].GetString()) == spill);
+            CHECK(args.HasMember("offset_line") &&
+                  args["offset_line"].IsInt() &&
+                  args["offset_line"].GetInt() == 1);
+            CHECK(args.HasMember("limit") && args["limit"].IsInt() &&
+                  args["limit"].GetInt() == 1000);
+          }
+        }
+        break;
+      }
+      CHECK(found && "the truncated result must carry the delivery line");
+    }
     std::remove(spill.c_str());
   });
 
@@ -1395,6 +1432,20 @@ void test_output_surfacing_bounds() {
     CHECK(r.body.find("EXACT-H-") != std::string::npos);
     CHECK(r.body.find("-EXACT-T") != std::string::npos);
     CHECK(r.body.find("subagent reply truncated") == std::string::npos);
+    // No truncation → NO delivery line ✓ (absence is the contract ✓).
+    {
+      std::stringstream lines(r.body);
+      std::string line;
+      bool any = false;
+      while (std::getline(lines, line)) {
+        rapidjson::Document d;
+        if (!parseJson(line, d) || !d.IsObject() || !d.HasMember("delivery"))
+          continue;
+        any = true;
+        break;
+      }
+      CHECK(!any && "an under-bound reply carries no delivery line");
+    }
   });
 
   std::filesystem::current_path(pre);
