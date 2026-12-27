@@ -244,7 +244,16 @@ inline const char* captureContract() {
       "No prose, no markdown, no extra keys. An empty array [] is the right "
       "answer when nothing is durable.\n"
       "\n"
-      "--- work log ---\n";
+      // THE WRITE-TIME DEDUP (G1 Task 4 ✓ — claude-code's
+      // extractMemories/prompts.ts:30-33 ✓: "Check this list before writing
+      // — update an existing file rather than creating a duplicate"): the
+      // manifest section (buildDistillPrompt ✓) carries the existing
+      // records; the contract teaches check-before-writing ✓.
+      "Check the EXISTING-RECORDS list below BEFORE writing a fact: a changed "
+      "fact is REVISED by writing the corrected fact as a NEW record whose "
+      "text REPLACES it — never restate an existing record verbatim (the "
+      "store merges near-duplicates into a revision chain; the superseded "
+      "record is then deletable by a later condense pass).\n";
 }
 
 /// THE DISTILLER'S SYSTEM PROMPT ✓ (2026-11-18 ✓ — the live run ✓): the
@@ -285,9 +294,29 @@ inline RawCallSpec distillRawCallSpec() {
                       std::string(kDistillRole)};
 }
 
-/// The prompt ✓ — the contract ✓ + the work log ✓.
-inline std::string buildDistillPrompt(const std::vector<SessionEvent>& events,
-                                      long long watermark) {
+/// The manifest row ✓ — one existing record as a prompt shows it ✓. The
+/// DISTILLER's write-time-dedup manifest (Task 4 ✓) and the CONDENSER's
+/// manifest (Task 3a ✓) SHARE the shape ✓ (the condense header aliases it ✓).
+struct ManifestRow {
+  std::string id;      ///< the record's id (or prefix ✓ — the condense side
+                       ///< echoes it ✓; the distiller never needs it ✓).
+  std::string fact;    ///< the fact text ✓ (truncated at the prompt seam ✓).
+  int ageDays = 0;     ///< the age in days ✓ — staleness is visible ✓.
+  std::string status;  ///< the record's status ✓.
+};
+
+/// The manifest's bounds ✓ — the row cap + the per-fact cap ✓ (the
+/// kCaptureLogCharCap pattern ✓: the prompt never grows with the store ✓).
+inline constexpr std::size_t kManifestMaxRows = 64;
+inline constexpr std::size_t kManifestFactCharCap = 200;
+
+/// The prompt ✓ — the contract ✓ + the manifest (when non-empty ✓ —
+/// write-time dedup ✓, Task 4: the existing records between the contract
+/// and the work log ✓) + the work log ✓. An EMPTY manifest adds NO section
+/// ✓ (the pre-Task-4 shape ✓).
+inline std::string buildDistillPrompt(
+    const std::vector<SessionEvent>& events, long long watermark,
+    const std::vector<ManifestRow>& manifest = {}) {
   std::string log;
   for (const auto& ev : events) {
     if (ev.seq <= watermark) continue;
@@ -312,6 +341,24 @@ inline std::string buildDistillPrompt(const std::vector<SessionEvent>& events,
     }
   }
   std::string prompt = captureContract();
+  if (!manifest.empty()) {
+    prompt += "\n--- existing records (" + std::to_string(manifest.size()) +
+              ") ---\n";
+    std::size_t shown = 0;
+    for (const auto& row : manifest) {
+      if (shown >= kManifestMaxRows) break;
+      std::string fact = row.fact;
+      if (fact.size() > kManifestFactCharCap)
+        fact = fact.substr(0, kManifestFactCharCap) + "...";
+      prompt += "[age " + std::to_string(row.ageDays) + "d] " + fact + "\n";
+      ++shown;
+    }
+    if (manifest.size() > shown)
+      prompt += "... " + std::to_string(manifest.size() - shown) +
+                " more record(s) omitted\n";
+    prompt += "--- end of existing records ---\n";
+  }
+  prompt += "\n--- work log ---\n";
   prompt += log;
   prompt += "--- end of work log ---\n";
   return prompt;

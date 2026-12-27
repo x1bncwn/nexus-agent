@@ -46,6 +46,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -135,6 +137,18 @@ pid_t spawnCondenseServer(int port) {
       if (headerEnd != std::string::npos &&
           req.size() >= headerEnd + 4 + contentLength)
         break;
+    }
+    // THE DUMP ✓ (G1 Task 4): CONDENSE_DUMP set -> the request BODY (what
+    // the engine SENT ✓ — the prompt pin reads it ✓) lands in the file ✓.
+    const char* dumpPath = getenv("CONDENSE_DUMP");
+    if (dumpPath && *dumpPath && headerEnd != std::string::npos) {
+      FILE* df = fopen(dumpPath, "wb");
+      if (df) {
+        const std::string bodyPart = req.substr(headerEnd + 4);
+        if (!bodyPart.empty())
+          fwrite(bodyPart.data(), 1, bodyPart.size(), df);
+        fclose(df);
+      }
     }
     // The JSON escape of the canned body ✓ (it carries quotes ✓).
     std::string esc;
@@ -463,6 +477,67 @@ void case_gate_closed() {
   teardown(f, "f");
 }
 
+// (g) THE DISTILLER SEES THE MANIFEST ✓ (G1 Task 4 — write-time dedup):
+// the pass's prompt carries the existing records ✓ + the check-before-
+// writing contract ✓ (the dump proves the PROMPT — the server writes what
+// the engine SENT ✓); the distilled record lands ✓ with provenance
+// "distill" ✓. The condense gate is OFF ✓ — the DISTILL branch is the one
+// under test ✓.
+void case_distill_sees_manifest() {
+  g_logs.clear();
+  const std::string dumpPath =
+      (std::filesystem::temp_directory_path() /
+       ("nexus-condense-dump-" + std::to_string(::getpid()) + ".txt"))
+          .string();
+  std::filesystem::remove(dumpPath);
+  Fixture f;
+  seed(f, "g", {"the northern pipeline fact for the manifest pin",
+                "the southern cache fact for the manifest pin",
+                "the eastern rig fact for the manifest pin"});
+  CHECK(f.ctx->listRecordHeads("main").size() == 3);  // the fixture invariant ✓
+  // The distill response ✓ — one valid record ✓ (the gate's shape ✓).
+  const std::string body =
+      "[{\"fact\":\"the manifest pin fact\",\"confidence\":0.7,"
+      "\"status\":\"open\"}]";
+  setenv("CONDENSE_DUMP", dumpPath.c_str(), 1);
+  nexus::CondensePolicy off;
+  off.enabled = false;  // isolate the DISTILL branch ✓
+  startEngine(f, body, off);
+  // THE TRIGGER ✓ — ≥5K tokens of growth AND 3 tool calls since the
+  // watermark ✓: three tool/call events + one large operator message.
+  for (int i = 0; i < 3; ++i)
+    f.ctx->appendEvent("s-condense", "tool/call",
+                       "{\"name\":\"shell\",\"arguments\":\"{}\"}");
+  f.ctx->appendEvent("s-condense", "user/message",
+                     "{\"message\":{\"role\":\"user\",\"content\":\"" +
+                         std::string(24000, 'x') + "\"}}");
+  CHECK(f.cap->passForTest());
+  // THE DUMP carries the manifest facts ✓ + the contract ✓.
+  std::ifstream in(dumpPath);
+  const std::string dumped((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+  CHECK(!dumped.empty());
+  CHECK(dumped.find("the northern pipeline fact for the manifest pin") !=
+        std::string::npos);
+  CHECK(dumped.find("the southern cache fact for the manifest pin") !=
+        std::string::npos);
+  CHECK(dumped.find("the eastern rig fact for the manifest pin") !=
+        std::string::npos);
+  CHECK(dumped.find("BEFORE writing") != std::string::npos);
+  CHECK(sawLogContaining("distilled 1 record"));
+  // THE RECORD LANDED ✓ — provenance "distill" ✓.
+  bool landed = false;
+  for (const auto& r : f.ctx->listRecords("main"))
+    if (r.fact == "the manifest pin fact") {
+      landed = true;
+      CHECK(r.provenance == "distill");
+    }
+  CHECK(landed);
+  unsetenv("CONDENSE_DUMP");
+  std::filesystem::remove(dumpPath);
+  teardown(f, "g");
+}
+
 }  // namespace
 
 int main() {
@@ -477,6 +552,7 @@ int main() {
   case_backup_veto();
   case_empty_array_stamps();
   case_gate_closed();
+  case_distill_sees_manifest();
 
   if (failures == 0) std::printf("memory_condense_apply: all passed\n");
   else std::printf("memory_condense_apply: %d failure(s)\n", failures);

@@ -252,10 +252,18 @@ deliverable is the PIN + the audit correction, not a fix.
   deletable by condense"), bounding the manifest (newest-N + token cap, the
   `kCaptureLogCharCap` pattern).
 
-- [ ] **Step 1: Write the failing test** — seed 3 records; run a pass; assert
+- [x] **Step 1: Write the failing test** — seed 3 records; run a pass; assert
   the fake client's prompt contains all 3 facts + the contract line.
-- [ ] **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(memory): the distiller sees the manifest — write-time dedup, claude-code shape (G1, Task 4)`.
+- [x] **Step 2: FAIL.** **Step 3: Implement.** **Step 4: PASS.**
+  (Test homes, reality-wins again: the PURE pin (manifest section, contract
+  line, empty-manifest = no section) went into test_memory_capture.cpp's
+  pure suite via the new buildDistillPrompt seam; the END-TO-END pin (the
+  prompt the engine SENT) went into test_memory_condense_apply.cpp as case
+  (g) — the fork server grew a CONDENSE_DUMP env that writes the request
+  body, and the case drives the DISTILL branch (3 tool calls + a ≥5K-token
+  message, condense gate OFF). ManifestRow lives in memory_capture.h now —
+  the condense header aliases it ✓ (one shape, two prompts).)
+- [x] **Step 5: Gate + commit** — `feat(memory): the distiller sees the manifest — write-time dedup, claude-code shape (G1, Task 4)`.
 
 ### Task 5: Recall-time staleness — age surfaced + verify-before-trust (G1, takeaway 4)
 

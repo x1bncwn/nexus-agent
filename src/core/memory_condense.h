@@ -47,15 +47,11 @@ struct CondenseAction {
   std::string reason;       ///< both ✓ (optional ✓): the why ✓.
 };
 
-/// One manifest row ✓ — an existing record as the prompt shows it ✓.
-struct CondenseManifestRow {
-  std::string idPrefix;  ///< the record's id (prefix ✓ — the prompt shows it,
-                         ///< the LLM echoes it, Task 3b resolves it ✓).
-  std::string fact;      ///< the fact text ✓ (truncated at the prompt seam ✓).
-  int ageDays = 0;       ///< the age in days ✓ — staleness is VISIBLE at the
-                         ///< decision point ✓ (the recall-time age's twin ✓).
-  std::string status;    ///< the record's status ✓.
-};
+/// The manifest row ✓ — ALIASED to the capture's ManifestRow ✓ (Task 4
+/// lifted the shared shape into memory_capture.h ✓: the distiller's
+/// write-time-dedup manifest and this condense manifest are the same rows ✓;
+/// the alias keeps the condense seam's vocabulary ✓).
+using CondenseManifestRow = ManifestRow;
 
 /// The caps ✓ — the manifest is bounded by COUNT and per-row fact length ✓;
 /// the digest by CHARACTERS ✓ (the kCaptureLogCharCap mirror ✓ — the prompt
@@ -113,7 +109,7 @@ inline std::string buildCondensePrompt(
     std::string fact = row.fact;
     if (fact.size() > kCondenseFactCharCap)
       fact = fact.substr(0, kCondenseFactCharCap) + "...";
-    prompt += "[" + row.idPrefix + "] (age " + std::to_string(row.ageDays) +
+    prompt += "[" + row.id + "] (age " + std::to_string(row.ageDays) +
               "d, " + row.status + ") " + fact + "\n";
     ++shown;
   }

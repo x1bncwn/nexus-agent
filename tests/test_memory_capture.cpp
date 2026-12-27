@@ -408,6 +408,34 @@ int main() {
     CHECK(!nexus::condenseGateOpen(now, now - 25 * kHour, 0, p));
   }
 
+  // --- THE DISTILLER'S MANIFEST (G1 Task 4 — write-time dedup ✓): the
+  // prompt carries the existing records (facts + ages ✓) and the contract
+  // teaches check-before-writing ✓. An EMPTY manifest adds NO section ✓
+  // (the pre-Task-4 shape ✓).
+  {
+    std::vector<SessionEvent> events;
+    events.push_back(ev(1, "user/message", userMsg("hello")));
+    const std::vector<nexus::ManifestRow> manifest = {
+        {"ev_aaaa", "the deploy script lives in scripts/loadtest", 3, "open"},
+        {"ev_bbbb", "the gate runs on the distill role", 40, "resolved"}};
+    const std::string prompt = buildDistillPrompt(events, 0, manifest);
+    CHECK(prompt.find("the deploy script lives in scripts/loadtest") !=
+          std::string::npos);
+    CHECK(prompt.find("the gate runs on the distill role") !=
+          std::string::npos);
+    CHECK(prompt.find("age 3d") != std::string::npos);
+    CHECK(prompt.find("BEFORE writing") != std::string::npos);
+    CHECK(prompt.find("existing records") != std::string::npos);
+    // The work log is still there ✓ — the manifest ADDS, it does not
+    // replace ✓.
+    CHECK(prompt.find("hello") != std::string::npos);
+    CHECK(prompt.find("--- end of work log ---") != std::string::npos);
+    // An EMPTY manifest -> NO section ✓ (the default argument ✓).
+    const std::string plain = buildDistillPrompt(events, 0);
+    CHECK(plain.find("existing records") == std::string::npos);
+    CHECK(plain.find("--- end of work log ---") != std::string::npos);
+  }
+
   if (failures == 0) std::printf("memory_capture: all passed\n");
   return failures == 0 ? 0 : 1;
 }

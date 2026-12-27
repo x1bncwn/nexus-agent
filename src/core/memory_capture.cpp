@@ -131,7 +131,7 @@ bool MemoryCapture::condensePass(const std::vector<SessionEvent>& events) {
   manifest.reserve(heads.size());
   for (const auto& h : heads) {
     CondenseManifestRow row;
-    row.idPrefix = h.id;
+    row.id = h.id;
     row.fact = h.fact;
     row.ageDays = h.updatedAt > 0
                       ? (int)((nowMs - h.updatedAt) /
@@ -348,7 +348,31 @@ bool MemoryCapture::pass() {
   // THE FORK ✓ — the same nested facility the compaction summarizer uses ✓
   // (the compaction agent's shape ✓): one raw call ✓, no tools shipped ✓
   // (so a tool call is impossible ✓), the output gated by the schema ✓.
-  const std::string prompt = buildDistillPrompt(events, watermark);
+  // THE MANIFEST ✓ (G1 Task 4 — write-time dedup ✓): the existing records
+  // (the "main" heads ✓), NEWEST-first ✓ (listRecordHeads is oldest-first ✓
+  // — reversed here ✓), bounded by the seam ✓. The fetch rides HERE ✓ (the
+  // trigger already fired ✓ — an idle poll pays nothing ✓).
+  std::vector<ManifestRow> manifest;
+  {
+    const auto heads = ctx_->listRecordHeads("main");
+    const long long tNow =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    for (auto it = heads.rbegin();
+         it != heads.rend() && manifest.size() < kManifestMaxRows; ++it) {
+      ManifestRow row;
+      row.id = it->id;
+      row.fact = it->fact;
+      row.ageDays = it->updatedAt > 0
+                        ? (int)((tNow - it->updatedAt) /
+                                (1000LL * 60LL * 60LL * 24LL))
+                        : 0;
+      row.status = it->status;
+      manifest.push_back(std::move(row));
+    }
+  }
+  const std::string prompt = buildDistillPrompt(events, watermark, manifest);
   // THE DISTILLER'S CALL SPEC ✓ (2026-11-18 ✓ — the live run ✓): its own
   // system prompt ✓ (the raw fork's default is the compaction's neutral
   // "plain prose, no JSON" prompt ✓ and the system prompt outranks the user
