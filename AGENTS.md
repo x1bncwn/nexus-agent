@@ -241,9 +241,9 @@ src/
   replay paints into BOTH views ✓ (the main's + the child's lane ✓).
   Plan: `plans/2026-11-14-child-lane-rendering-plan.md` ✓ — ledger:
   `.superpowers/sdd/2026-11-14-child-lane-rendering-plan/progress.md` ✓.
-tests/                        85 unit-test binaries (no TUI, no outbound
+tests/                        86 unit-test binaries (no TUI, no outbound
                               network — the few that need an HTTP peer bind
-                              127.0.0.1 only; 86 CTest entries — the
+                              127.0.0.1 only; 87 CTest entries — the
                               cpu_probe suite runs twice, off and on)
 prompts/                      system.md (system prompt), native-output-format.md
                               (the native contract), init.md (/init), compact.md

@@ -852,6 +852,11 @@ target_include_directories(test_memory_capture PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_memory_capture PRIVATE rapidjson)
 add_test(NAME memory_capture COMMAND test_memory_capture)
 
+add_executable(test_memory_condense EXCLUDE_FROM_ALL test_memory_condense.cpp)
+target_include_directories(test_memory_condense PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_memory_condense PRIVATE rapidjson)
+add_test(NAME memory_condense COMMAND test_memory_condense)
+
 # The SEED SNAPSHOT (2026-11-16, phase 4, task 4): the canonical,
 # hash-committed fact set the subagent handoff carries (the spec §6 — REA's
 # shape ✓). Pure logic (header-only) — no DB, no network.
@@ -958,7 +963,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_steer_coalesce test_steer_rearm test_steer_error_close test_set_model_lock test_set_model_scope test_paint_target test_tool_loop_cap test_transcript_layout test_job_owner
   test_compaction_summary
   test_compaction_banner
-  test_memory_sketch test_memory_store test_memory_capture
+  test_memory_sketch test_memory_store test_memory_capture test_memory_condense
   test_seed_snapshot test_provider_pool test_assistant_reply test_provider_knobs test_reply_parse
   test_session_projection test_live_reply_text test_tool_abi_atomic
   # The four extracted-core tests (the envelope/response-schema/SSE-state/

@@ -183,15 +183,15 @@ deliverable is the PIN + the audit correction, not a fix.
   ARRAY; layer 2: every item exactly {action, id?, fact?, confidence?,
   status?, reason?}; all-or-nothing; an empty array is a PASS).
 
-- [ ] **Step 1: Write the failing test** — canned strings: valid delete+add
+- [x] **Step 1: Write the failing test** — canned strings: valid delete+add
   array; prose body; digit-leading-prose (the typed-parse trap); missing
   field; extra field; unknown action name; empty array passes; the prompt
   contains the manifest facts + the contract.
-- [ ] **Step 2: FAIL.** **Step 3: Implement** (pure; the contract text teaches
+- [x] **Step 2: FAIL.** **Step 3: Implement** (pure; the contract text teaches
   the claude-code consolidation shape: merge drifted facts, convert relative
   dates to absolute, delete contradicted/superseded facts, add what the recent
   activity established — cite the reference in the comment). **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(memory): the condense prompt + action parse — the pure seam (G1, Task 3a)`.
+- [x] **Step 5: Gate + commit** — `feat(memory): the condense prompt + action parse — the pure seam (G1, Task 3a)`.
 
 ### Task 3b: The condense apply — guards, backup veto, watermark (G1 core)
 
