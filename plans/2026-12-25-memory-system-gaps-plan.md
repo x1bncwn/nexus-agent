@@ -382,16 +382,19 @@ deliverable is the PIN + the audit correction, not a fix.
 
 **Interfaces:** consumes `LlamaClient::generateRaw` + `cancelCurrent` (existing).
 
-- [ ] **Step 1: Write the failing-shape test** — a loopback server that
+- [x] **Step 1: Write the failing-shape test** — a loopback server that
   accepts then stalls (zero bytes); start `generateRaw` on a thread; after the
   request is in flight, `cancelCurrent()`; assert the call returns within a
   bounded grace (a few seconds — NOT the 300s timeout) with an error/empty
   result. This PINS the guarantee: if a future refactor removes the XFERINFO
   hook from the sync path, THIS test goes red.
-- [ ] **Step 2: Run it against today's code — it must PASS (the guarantee
+- [x] **Step 2: Run it against today's code — it must PASS (the guarantee
   holds); the "failure" is that nothing pins it today.**
-- [ ] **Step 3: Wire into tests/CMakeLists.txt; add the audit correction note.**
-- [ ] **Step 4: Gate + commit** — `test(memory): pin the raw-call cancel guarantee — the audit's G2 was wrong; the test keeps it that way (G2, Task 9)`.
+  (PASSED with teeth: the abort returned in **661 ms** — the stall server
+  accepts and sends zero bytes, the pipe signals readiness, the bounded wait
+  fails CLEANLY if the guarantee ever breaks ✓.)
+- [x] **Step 3: Wire into tests/CMakeLists.txt; add the audit correction note.**
+- [x] **Step 4: Gate + commit** — `test(memory): pin the raw-call cancel guarantee — the audit's G2 was wrong; the test keeps it that way (G2, Task 9)`.
 
 ### Task 10: `remember clear` deletes the record too (G7)
 

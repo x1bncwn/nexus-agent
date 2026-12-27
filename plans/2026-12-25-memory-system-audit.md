@@ -70,6 +70,23 @@ call is neither aborted BY nor harmful TO the worker's transfers — the
 defect is purely that the documented "the cancel aborts the distiller's
 in-flight request" guarantee does not hold for this call path.
 
+> **CORRECTION (2026-12-26, G1 Task 9 — re-verified against the code, now
+> PINNED):** the claim above is **WRONG** — the sync raw path DOES carry the
+> cancel hook. `doRawGenerate` (:1438) → `performWithRotation` (:978) →
+> `buildAndStartAttempt` (:1037) — and `buildAndStartAttempt` installs
+> `CURLOPT_XFERINFOFUNCTION` **unconditionally** (:778-785: the callback
+> returns 1 on `isCancelRequested()` → curl aborts with
+> `CURLE_ABORTED_BY_CALLBACK`). The audit called `buildAndStartAttempt`
+> "the ASYNC builder" and MISSED its call site on the raw path — it is the
+> SHARED attempt builder. And `isTransientCurlResult` (:138-152) does NOT
+> list `CURLE_ABORTED_BY_CALLBACK` → the abort is FATAL, not retried →
+> `Agent::stop`'s `cancelCurrent()` aborts the distiller's in-flight call
+> promptly → **the join IS prompt**. The guarantee holds; what was missing
+> was the pin — `tests/test_raw_cancel.cpp` now guards it (a loopback
+> accept-and-stall server + `generateRaw` on a thread + `cancelCurrent` + a
+> bounded grace; a regression that removes the hook from the sync path or
+> reclassifies the abort as transient turns the test red).
+
 ### G3 — The capture thread ignores the worker's cancel semantics and races the log's seq cache (MEDIUM)
 
 `MemoryCapture::appendWatermark` writes through `ContextManager::appendEvent`
