@@ -154,6 +154,16 @@ public:
   /// The chain HEADS ✓ (the records nothing supersedes ✓) — the live set ✓.
   std::vector<MemoryRecord> listRecordHeads(const std::string& sessionScope);
 
+  /// Delete one record AND every band row pointing at it (ONE transaction —
+  /// the lifecycle's delete primitive ✓, G1/G8 ✓; consumed by the condense
+  /// apply, `remember clear`, and the operator surface). An ABSENT id or a
+  /// DB failure -> false with ZERO rows touched (the rollback ✓ — the
+  /// orphan-band incident's shape must not recur ✓: a record deleted
+  /// WITHOUT its bands leaves ghost candidates poisoning the banded
+  /// lookup ✓; the `memory_id` index makes the band sweep O(rows) ✓).
+  /// Thread safety: the store API's contract ✓ (dbMutex_ guarded ✓).
+  bool deleteRecord(const std::string& id);
+
   /// The injection selection ✓ — by SIMILARITY ✓ (not recency ✓) under a
   /// TOKEN budget ✓ (the bytes/4 estimate ✓ — the same one the planner
   /// uses ✓). The records come from the BANDED lookup ✓ (never a scan ✓).

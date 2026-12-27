@@ -164,6 +164,11 @@ ContextManager::ContextManager(const std::string& dbPath,
       ");"
       "CREATE INDEX IF NOT EXISTS idx_memory_record_scope"
       " ON memory_record(scope);"
+      // THE BAND INDEX (G8 ✓ — the 2026-12-25 audit): no path existed to
+      // find a record's band rows by id ✓ — the delete primitive (and any
+      // orphan audit) sweeps memory_band(memory_id) ✓.
+      "CREATE INDEX IF NOT EXISTS idx_memory_band_memory_id"
+      " ON memory_band(memory_id);"
       // transcript_events: plan C resume replay (design:
       // plans/2026-10-21-plan-c-resume-replay.md). One row per painted
       // transcript row — what the UI painters consumed, in order.
@@ -530,6 +535,47 @@ std::string ContextManager::rememberRecord(const std::string& sessionScope,
     }
   }
   return id;
+}
+
+bool ContextManager::deleteRecord(const std::string& id) {
+  std::lock_guard<std::mutex> lock(dbMutex_);
+  if (!db_ || id.empty()) return false;
+  // ONE transaction ✓: the bands FIRST, then the record ✓ — an ABSENT id
+  // rolls the whole thing back ✓ (zero rows touched ✓ — a delete that
+  // finds nothing changes nothing ✓); a DB failure rolls back ✓ and
+  // reports false ✓. The band sweep rides the memory_id index ✓ (G8).
+  if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_stmt* st = nullptr;
+  bool failed = false;
+  bool deleted = false;
+  if (sqlite3_prepare_v2(db_, "DELETE FROM memory_band WHERE memory_id = ?;",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    failed = true;
+  } else {
+    sqlite3_bind_text(st, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) != SQLITE_DONE) failed = true;
+    sqlite3_finalize(st);
+    st = nullptr;
+  }
+  if (!failed &&
+      sqlite3_prepare_v2(db_, "DELETE FROM memory_record WHERE id = ?;", -1, &st,
+                         nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(st, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_DONE)
+      deleted = sqlite3_changes(db_) > 0;
+    else
+      failed = true;
+    sqlite3_finalize(st);
+    st = nullptr;
+  } else if (!failed) {
+    failed = true;
+  }
+  if (!failed && deleted &&
+      sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK)
+    return true;
+  sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+  return false;
 }
 
 std::vector<ContextManager::MemoryRecord> ContextManager::listRecords(

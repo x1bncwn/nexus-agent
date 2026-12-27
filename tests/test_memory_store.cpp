@@ -334,6 +334,50 @@ int main() {
     CHECK(nexus::estimateTokens(block) <= nexus::kMemoryInjectionTokenBudget);
   }
 
+  // 13. THE DELETE PRIMITIVE ✓ (G1/G8 — the lifecycle's delete ✓): the
+  //     record + EVERY band row go in ONE transaction ✓ (the orphan-band
+  //     incident's shape must not recur ✓ — a record deleted WITHOUT its
+  //     bands leaves ghost candidates poisoning the banded lookup ✓); an
+  //     ABSENT id -> false with zero rows touched ✓ (the rollback ✓). The
+  //     band count is asserted via the memory_id index path ✓ (the new
+  //     index ✓ — G8: no path existed to find a record's bands before).
+  {
+    const std::string idD = cm.rememberRecord(
+        scope, "the delete primitive test fact rides the band index",
+        "operator", "{}", 0.8, "open");
+    CHECK(!idD.empty());
+    // A raw connection ✓ (the test links SQLite ✓) — the band count via
+    // the memory_id index path ✓.
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(db.c_str(), &raw) == SQLITE_OK);
+    auto bandCount = [&](sqlite3* h, const std::string& id) -> long long {
+      if (!h) return -1;
+      sqlite3_stmt* st = nullptr;
+      long long n = -1;
+      if (sqlite3_prepare_v2(h, "SELECT COUNT(*) FROM memory_band"
+                                " WHERE memory_id = ?;",
+                             -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) n = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+      }
+      return n;
+    };
+    CHECK(bandCount(raw, idD) == 8);  // kMemoryBands rows per record ✓
+    // THE DELETE ✓ — the record AND its bands ✓ (one transaction ✓).
+    CHECK(cm.deleteRecord(idD));
+    CHECK(bandCount(raw, idD) == 0);  // no orphan bands ✓
+    auto recs = cm.listRecords(scope);
+    bool gone = true;
+    for (const auto& r : recs)
+      if (r.id == idD) gone = false;
+    CHECK(gone);
+    // AN ABSENT id -> false ✓ (zero rows touched ✓ — the rollback ✓).
+    CHECK(!cm.deleteRecord(idD));
+    CHECK(!cm.deleteRecord("ev_absent_id"));
+    if (raw) sqlite3_close(raw);
+  }
+
   std::filesystem::remove(db);
   if (failures == 0) std::printf("memory_store: all passed\n");
   return failures == 0 ? 0 : 1;

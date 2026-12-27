@@ -118,15 +118,15 @@ deliverable is the PIN + the audit correction, not a fix.
   Consumed by Task 3b (condense apply), Task 10 (remember clear), Task 12
   (operator surface).
 
-- [ ] **Step 1: Write the failing test** — `rememberRecord` a fact (assert 8
+- [x] **Step 1: Write the failing test** — `rememberRecord` a fact (assert 8
   band rows exist via the new index path), `deleteRecord(id)` → the record is
   gone, `listRecords` no longer returns it, band rows for the id are ZERO, a
   second `deleteRecord` returns false.
-- [ ] **Step 2: Run it, verify FAIL** (method undefined).
-- [ ] **Step 3: Implement** (transaction: DELETE band WHERE memory_id=? THEN
+- [x] **Step 2: Run it, verify FAIL** (method undefined).
+- [x] **Step 3: Implement** (transaction: DELETE band WHERE memory_id=? THEN
   DELETE record WHERE id=?; the index makes the band lookup O(rows)).
-- [ ] **Step 4: Run it, verify PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(memory): deleteRecord + the band index — the lifecycle's delete primitive (G1/G8, Task 1)`.
+- [x] **Step 4: Run it, verify PASS.**
+- [x] **Step 5: Gate + commit** — `feat(memory): deleteRecord + the band index — the lifecycle's delete primitive (G1/G8, Task 1)`.
 
 ### Task 2: The condense scheduling gate (deterministic, claude-code shape)
 
