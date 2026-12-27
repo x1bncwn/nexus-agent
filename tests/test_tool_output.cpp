@@ -555,6 +555,30 @@ int main() {
     CHECK(nexus::lossyDeliveryLine("").empty());
   }
 
+  // 24. THE SETTLE NOTICE'S PAGING LINE (REA executable recovery — Task
+  //     5): the in-band line's JSON part ✓ — a compact args object with
+  //     the SAME page constants/keys as the envelope builder ✓ (ONE
+  //     source ✓). Structural reads ✓ (the operator's no-string-matching
+  //     rule ✓).
+  {
+    const std::string args = nexus::deliveryPageArgsJson("/tmp/x.spill");
+    rapidjson::Document d;
+    CHECK(parseJson(args, d));
+    CHECK(d.IsObject());
+    if (d.IsObject()) {
+      CHECK(d.HasMember("path") && d["path"].IsString());
+      if (d.HasMember("path") && d["path"].IsString()) {
+        const std::string path(d["path"].GetString(),
+                               d["path"].GetStringLength());
+        CHECK(path == "/tmp/x.spill");
+      }
+      CHECK(d.HasMember("offset_line") && d["offset_line"].IsInt() &&
+            d["offset_line"].GetInt() == 1);
+      CHECK(d.HasMember("limit") && d["limit"].IsInt() &&
+            d["limit"].GetInt() == 1000);
+    }
+  }
+
   if (failures == 0) std::printf("PASS: test_tool_output\n");
   return failures == 0 ? 0 : 1;
 }

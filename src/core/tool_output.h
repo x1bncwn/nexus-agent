@@ -466,6 +466,22 @@ inline std::string lossyDeliveryLine(const std::string& firstSpillPath) {
   return serializeJson(d);
 }
 
+/// REA recovery (Task 5): the settle notice's in-band executable line's
+/// JSON part ✓ — a compact args object `{"path": ..., "offset_line": 1,
+/// "limit": 1000}` ✓ (the SAME constants/keys as deliveryNextForSpill ✓ —
+/// ONE source ✓). The notice STAYS registry-formatted prose ✓ (a message
+/// to the model, not an envelope ✓); the site assembles
+/// "→ page the full log: read_file <args>" ✓ — a copied call works ✓.
+inline std::string deliveryPageArgsJson(const std::string& spillPath) {
+  rapidjson::Document d;
+  d.SetObject();
+  d.AddMember("path", rapidjson::Value(spillPath.c_str(), d.GetAllocator()),
+              d.GetAllocator());
+  d.AddMember("offset_line", kDeliveryPageOffsetLine, d.GetAllocator());
+  d.AddMember("limit", kDeliveryPageLimit, d.GetAllocator());
+  return serializeJson(d);
+}
+
 }  // namespace nexus
 
 #endif  // NEXUS_TOOL_OUTPUT_H

@@ -640,8 +640,16 @@ std::string formatJobSettleBody(const JobSettle& settle) {
   std::string body = "status: " + jobStatusName(settle.status);
   if (!settle.detail.empty()) body += ", " + settle.detail;
   body += "\n";
-  if (!settle.spillPath.empty())
+  if (!settle.spillPath.empty()) {
     body += "[output truncated; full output: " + settle.spillPath + "]\n";
+    // REA recovery (Task 5): the executable paging line ✓ — appended
+    // in-band, ONLY when the spill path is in-band ✓ (the notice STAYS
+    // registry-formatted prose ✓ — a message to the model, not a tool
+    // envelope ✓). The JSON part is the SAME builder's args ✓ (the page
+    // constants + keys stay ONE source ✓); a copied call works ✓.
+    body += "\u2192 page the full log: read_file " +
+            deliveryPageArgsJson(settle.spillPath) + "\n";
+  }
   body += settle.outTail;
   if (!settle.errTail.empty()) body += "\nstderr:\n" + settle.errTail;
   return body;

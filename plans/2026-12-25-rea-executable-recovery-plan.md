@@ -191,11 +191,19 @@ envelope; no JSON envelope rides it). The executable line is appended
 in-band, only when a spill path is in-band:
 `→ page the full log: read_file {"path": "<spill>", "offset_line": 1, "limit": 1000}`
 
-- [ ] **Step 1: Write the failing test** — an overflowed settle notice
+- [x] **Step 1: Write the failing test** — an overflowed settle notice
   carries the executable line naming its spill path; an under-cap notice
   does not.
-- [ ] **Step 2: FAIL.** **Step 3: Wire it.** **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(jobs): the settle notice carries the executable paging line (REA recovery, Task 5)`.
+- [x] **Step 2: FAIL.** **Step 3: Wire it.** **Step 4: PASS.**
+  (Test home ADAPTED ✓: the plan named test_job_notice, but the harness
+  that mints JobSettle + formats the body is test_job_registry ✓ (cases
+  3+4 — the under-cap and overflowed scenarios ALREADY EXISTED ✓); they
+  were extended in place ✓. The pure helper's pin rides test_tool_output
+  block 24 ✓. RED = the single missing-line assert ✓. The wiring is
+  formatJobSettleBody ✓ — the notice STAYS registry-formatted prose ✓;
+  the line rides only when the spill path is in-band ✓; the JSON part
+  comes from the SAME builder's args ✓ (ONE source ✓).)
+- [x] **Step 5: Gate + commit** — `feat(jobs): the settle notice carries the executable paging line (REA recovery, Task 5)`.
 
 ### Task 6: the model-facing contract — tools.json + AGENTS.md
 

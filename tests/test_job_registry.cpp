@@ -5,6 +5,7 @@
 
 #include "tools/job_registry.h"
 #include "tools/child_exit_fd.h"
+#include "core/json_util.h"
 
 #include <poll.h>
 #include <sys/wait.h>
@@ -230,6 +231,9 @@ void test_settle_notice_and_wait_suppression() {
     // 2048, and the marker must NOT appear (no spill under the cap).
     assert(bodies[0].find("status: completed") != std::string::npos);
     assert(bodies[0].find("output truncated") == std::string::npos);
+    // No spill under the cap → NO executable paging line ✓ (absence is
+    // the contract ✓ — REA recovery Task 5).
+    assert(bodies[0].find("page the full log") == std::string::npos);
     assert(bodies[0].size() > 2048);  // status line + 2048-byte tail
     // The tail ends with the stream's true end (the last output bytes).
     std::string all;
@@ -265,6 +269,30 @@ void test_settle_notice_and_wait_suppression() {
     std::string spill = bodies[0].substr(p, e - p);
     std::ifstream sf(spill, std::ios::binary);
     assert(sf.good() && "spill file exists");
+    // REA recovery (Task 5): the executable paging line ✓ — it names the
+    // SAME spill path ✓ and carries read_file's real page defaults ✓ (the
+    // JSON part is PARSED, never matched ✓ — the operator's rule ✓).
+    {
+      const std::string linePrefix = "page the full log: read_file ";
+      const std::size_t lp = bodies[0].find(linePrefix);
+      assert(lp != std::string::npos &&
+             "the overflowed notice carries the executable paging line");
+      std::size_t le = bodies[0].find('\n', lp);
+      if (le == std::string::npos) le = bodies[0].size();
+      const std::string jsonPart =
+          bodies[0].substr(lp + linePrefix.size(),
+                           le - lp - linePrefix.size());
+      rapidjson::Document dj;
+      assert(parseJson(jsonPart, dj));
+      assert(dj.IsObject());
+      assert(dj.HasMember("path") && dj["path"].IsString());
+      assert(std::string(dj["path"].GetString(),
+                         dj["path"].GetStringLength()) == spill);
+      assert(dj.HasMember("offset_line") && dj["offset_line"].IsInt() &&
+             dj["offset_line"].GetInt() == 1);
+      assert(dj.HasMember("limit") && dj["limit"].IsInt() &&
+             dj["limit"].GetInt() == 1000);
+    }
   }
 
   // 4b. (review) A stderr-only failure surfaces the stderr tail in the
