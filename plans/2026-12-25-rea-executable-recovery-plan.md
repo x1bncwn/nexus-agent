@@ -218,8 +218,17 @@ in-band, only when a spill path is in-band:
 (docs-only task; the catalog text IS the deliverable — review it against the
 shipped envelopes).
 
-- [ ] **Step 1:** Update the three descriptions + the AGENTS.md bullet.
-- [ ] **Step 2: Gate + commit** — `docs(tools): the delivery.next contract in the catalog + AGENTS.md (REA recovery, Task 6)`.
+- [x] **Step 1:** Update the three descriptions + the AGENTS.md bullet.
+  (The three tools.json descriptions each carry the contract ✓ — shell:
+  the `delivery` FIELD on truncation + the in-band notice cross-reference ✓;
+  job_output: the compact JSON LINE between body and status ✓; subagent:
+  the 64KiB-bound spill + the LINE after the marker ✓. child-tools.json's
+  condensed shell description left as-is ✓ — the field is self-describing
+  JSON in the child's envelope ✓. AGENTS.md: the output-surfacing bullet
+  gains the REA passage ✓ — all four shapes, the ONE source, the page
+  constants = read_file's defaults, the fail-open rule. JSON validity
+  checked ✓ (python3 json.load + the three contract markers).)
+- [x] **Step 2: Gate + commit** — `docs(tools): the delivery.next contract in the catalog + AGENTS.md (REA recovery, Task 6)`.
 
 ---
 
