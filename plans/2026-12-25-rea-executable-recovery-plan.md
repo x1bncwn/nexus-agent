@@ -136,12 +136,20 @@ notice lines stay).
 - Consumes: Task 1's builder.
 - Produces: the `delivery` field on lossy job_output results.
 
-- [ ] **Step 1: Write the failing test** — a lossy read (ring overflowed,
+- [x] **Step 1: Write the failing test** — a lossy read (ring overflowed,
   `spillPaths` non-empty) → `delivery.next.args.path` == the FIRST spill
   path; a complete read → no `delivery` field.
-- [ ] **Step 2: FAIL.** **Step 3: Wire it** (first spill; fail-open when
+- [x] **Step 2: FAIL.** **Step 3: Wire it** (first spill; fail-open when
   `spillPaths` empty). **Step 4: PASS.**
-- [ ] **Step 5: Gate + commit** — `feat(job_output): lossy results carry the executable paging call (REA recovery, Task 3)`.
+  (ADAPTED to the actual surface ✓: the job_output result is TEXT — body +
+  status line, no JSON envelope ✓ — so the executable call rides as a
+  compact JSON LINE between them ✓ (`lossyDeliveryLine`, self-contained
+  Document ✓). The pin is structural in test_tool_output block 23 ✓ (parse
+  the line → delivery.next fields ✓; empty spill → NO line ✓ fail-open).
+  The registry-level lossy read was already pinned in test_job_registry
+  (test_ring_lossy_and_spill ✓); the plugin wiring is the 4-line
+  conditional ✓ — lossy && spillPaths non-empty → the FIRST spill ✓.)
+- [x] **Step 5: Gate + commit** — `feat(job_output): lossy results carry the executable paging call (REA recovery, Task 3)`.
 
 ### Task 4: subagent result — attach `delivery.next` on head+tail truncation
 

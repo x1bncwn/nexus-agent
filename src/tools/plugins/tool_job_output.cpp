@@ -29,6 +29,7 @@
 
 #include "core/json_util.h"
 #include "core/logger.hpp"
+#include "core/tool_output.h"
 
 namespace fs = std::filesystem;
 
@@ -110,7 +111,15 @@ class JobOutputTool {
     }
     if (body.empty()) body = "(no new output)";
     else if (body.back() != '\n') body += "\n";
-    return body + jobStatusLine(rd.job);
+    // REA recovery (Task 3): the executable paging line ✓ — a compact JSON
+    // line between the body and the status line when the read was LOSSY
+    // and a spill exists ✓ (the in-band notice keeps naming ALL spill
+    // paths ✓). Fail-open: lossy with no spill paths → NO line ✓.
+    const std::string deliveryLine =
+        rd.lossy && !rd.job.spillPaths.empty()
+            ? lossyDeliveryLine(rd.job.spillPaths.front()) + "\n"
+            : std::string();
+    return body + deliveryLine + jobStatusLine(rd.job);
   }
 };
 

@@ -506,6 +506,55 @@ int main() {
     CHECK(args["limit"].GetInt() == 1000);
   }
 
+  // 23. THE LOSSY READ'S PAGING LINE (REA executable recovery — Task 3):
+  //     the job_output result surface is TEXT (body + status line), so the
+  //     executable call rides as a compact JSON LINE between them ✓ —
+  //     lossyDeliveryLine builds it self-contained ✓. Fail-open: the EMPTY
+  //     spill path yields NO line ✓ (the in-band notice already names
+  //     "(unavailable)"; absence is the contract ✓). Structural reads ✓
+  //     (the operator's no-string-matching rule ✓).
+  {
+    const std::string line = nexus::lossyDeliveryLine("/tmp/x.spill");
+    rapidjson::Document d;
+    CHECK(parseJson(line, d));
+    if (d.IsObject() && d.HasMember("delivery")) {
+      const rapidjson::Value& dv = d["delivery"];
+      CHECK(dv.IsObject() && dv.HasMember("next"));
+      if (dv.IsObject() && dv.HasMember("next")) {
+        const rapidjson::Value& next = dv["next"];
+        CHECK(next.HasMember("tool"));
+        CHECK(next.HasMember("args"));
+        if (next.HasMember("tool")) {
+          const std::string tool(next["tool"].GetString(),
+                                 next["tool"].GetStringLength());
+          CHECK(tool == "read_file");
+        }
+        if (next.HasMember("args")) {
+          const rapidjson::Value& args = next["args"];
+          CHECK(args.HasMember("path"));
+          if (args.HasMember("path")) {
+            const std::string path(args["path"].GetString(),
+                                   args["path"].GetStringLength());
+            CHECK(path == "/tmp/x.spill");
+          }
+          CHECK(args.HasMember("offset_line"));
+          if (args.HasMember("offset_line"))
+            CHECK(args["offset_line"].IsInt() &&
+                  args["offset_line"].GetInt() == 1);
+          CHECK(args.HasMember("limit"));
+          if (args.HasMember("limit"))
+            CHECK(args["limit"].IsInt() && args["limit"].GetInt() == 1000);
+        }
+      } else {
+        CHECK(false && "delivery.next missing");
+      }
+    } else {
+      CHECK(false && "the lossy line must be a JSON object with delivery");
+    }
+    // The fail-open: no spill → NO line ✓.
+    CHECK(nexus::lossyDeliveryLine("").empty());
+  }
+
   if (failures == 0) std::printf("PASS: test_tool_output\n");
   return failures == 0 ? 0 : 1;
 }

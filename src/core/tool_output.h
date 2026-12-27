@@ -449,6 +449,23 @@ inline rapidjson::Value deliveryNextForSpill(
   return delivery;
 }
 
+/// REA recovery (Task 3): the lossy job_output read's executable paging
+/// LINE ✓ — a compact JSON object `{"delivery": {"next": {...}}}` ✓. The
+/// job_output result surface is TEXT (body + status line), so the call
+/// rides as a self-contained line BETWEEN them ✓ (the plugin appends it
+/// only when the read was lossy AND a spill exists ✓). The EMPTY spill
+/// path is fail-open ✓ → returns EMPTY (no line: the in-band notice
+/// already names "(unavailable)"; absence is the contract ✓).
+inline std::string lossyDeliveryLine(const std::string& firstSpillPath) {
+  if (firstSpillPath.empty()) return std::string();
+  rapidjson::Document d;
+  d.SetObject();
+  d.AddMember("delivery",
+              deliveryNextForSpill(d.GetAllocator(), firstSpillPath),
+              d.GetAllocator());
+  return serializeJson(d);
+}
+
 }  // namespace nexus
 
 #endif  // NEXUS_TOOL_OUTPUT_H
