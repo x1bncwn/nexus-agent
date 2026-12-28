@@ -205,9 +205,50 @@ test_lane_input 2 · test_config_browser 2 · and 6 files with 1 each.
   arguments) so the tool-call line NEVER rode — the original find("shell")
   matched the tool RESULT line ✓; the fixture now escapes ✓ and the
   claim is true ✓.)
-- [ ] **Group 7 — the output/render family**: test_tool_output (31), test_length_cut
+- [x] **Group 7 — the output/render family**: test_tool_output (31), test_length_cut
   (6), test_compaction_banner (6), test_mini_highlight (4), test_mb_part (4),
   test_transcript_layout (5), test_wrap_spans (1), test_compaction_summary (3).
+  (DONE 2026-12-27 — all assertion-side occurrences eliminated; all seven
+  changed suites green; the violation grep clean (remaining hits = helper
+  delimiter scans ✓). test_compaction_summary: ALL 3 hits are the fake
+  server's HTTP framing ✓ (Category B — untouched ✓). Conversions:
+  TOOL_OUTPUT — the truncation/binary marker WORDING degrades (the size
+  caps carry the cut ✓); the binary path becomes the PREDICATE pin
+  (looksBinary ✓) + the EXACT binaryMarker(size) wiring ✓ (runtime-vs-
+  runtime — subsumes the marker wording, the byte absences, the "before"
+  leak and the escaped-form absence ✓); the spill line is the fixture's
+  OWN literal as an EXACT line of the PARSED stdout member ✓; the
+  whole-envelope raw-byte absences → controlByteCount == 0 + isValidUtf8
+  ✓ (the product's own gates ✓); the UTF-8 boundary gates stay ✓.
+  LENGTH_CUT — the message wording degrades (detail string ✓) → non-empty
+  + runtime-vs-runtime parameter reflection (different counts produce
+  different messages ✓). BANNER — the contains/spanColorIs helpers are
+  retired → SPAN ORDER + SPAN COLOR checks (rule on both sides = span
+  order ✓; the label is located by its OWN color ✓); the label/hint
+  wording degrades; usage reflection = runtime-vs-runtime part-label
+  difference (usage vs bare build ✓); narrow/bare = CELL comparisons ✓;
+  the rule glyph = a byte-level format discriminator (every 3-byte group
+  == U+2500 ✓); the formatter golden == pins STAY (exact equality on
+  returned values — the fixture inputs through the product formatter ✓).
+  MINI_HIGHLIGHT — hasSpan becomes EXACT span-text equality (the span
+  shapes were PROBE-verified first ✓ — the tokens are the fixture's own
+  source text ✓); the "##"-absence becomes the full render's EXACT
+  plain_text (the file's own established precedent ✓); " and plain" is
+  the exact span (the probe shows the leading space ✓); the unknown
+  language passes the fixture's text through EXACT ✓. MB_PART — the
+  clobber readback becomes row 0 == the LIVE fixture's plain_text
+  (EXACT ✓; the row COUNT is NOT pinned — the widget may reserve the
+  stale height ✓ — learned live ✓); the append tail = row 1 == the
+  fixture's own tail (computed ✓); the trailer = the last row == the
+  fixture's trailer line (computed from the widget's text ✓, gutter-pad
+  stripped ✓). TRANSCRIPT_LAYOUT — the collapsed/expanded bodies carry
+  the fixture's OWN stdout lines as exact elements ✓ (hasLine); the
+  hints' wording degrades; a size-relation attempt FAILED live (the hint
+  is longer than the two lines it omits ✓ — documented in place ✓); the
+  laneLiveBody marker absence is subsumed by the existing exact
+  equality ✓. WRAP_SPANS — line 1 ENDS with the fixture's own words
+  (exact suffix after the pad strip ✓) and line 2 STARTS with the
+  fixture's word (exact prefix ✓).)
 - [ ] **Group 8 — the rest**: test_mcp_client (16), test_skill_manager (11),
   test_model_catalog (10 — Category B server fixture vs assertion finds),
   test_session_export (8), test_tool_call_parse (7), test_steer_error_close (6),

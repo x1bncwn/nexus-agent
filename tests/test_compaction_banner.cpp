@@ -34,19 +34,23 @@ static int cellsOf(const std::string& s) {
   return TextHelper::utf8_display_width(s);
 }
 
-/// Does the styled text contain the substring (across its spans)?
-static bool contains(const StyledText& st, const std::string& needle) {
-  return st.plain_text().find(needle) != std::string::npos;
+/// The index of the FIRST span carrying the given color ✓ (parsed element
+/// ✓); -1 when none ✓.
+static long long spanIndexOfColor(const StyledText& st, const Color& want) {
+  long long at = 0;
+  for (const auto& sp : st.spans()) {
+    if (sp.color == want) return at;
+    ++at;
+  }
+  return -1;
 }
 
-/// The spans carrying `needle`'s line — the ones that must carry the
-/// label's color.
-static bool spanColorIs(const StyledText& st, const std::string& needle,
-                        const Color& want) {
-  for (const auto& sp : st.spans()) {
-    if (sp.text.find(needle) != std::string::npos) return sp.color == want;
-  }
-  return false;
+/// The text of the FIRST span carrying the given color ✓; empty when none
+/// ✓ (parsed element ✓).
+static std::string spanTextOfColor(const StyledText& st, const Color& want) {
+  for (const auto& sp : st.spans())
+    if (sp.color == want) return sp.text;
+  return std::string();
 }
 
 int main() {
@@ -68,30 +72,40 @@ int main() {
   const StyledText banner =
       nexus::buildCompactionBanner(183300, 3200, width, ruleColor, labelColor);
 
-  // The label is opencode's, verbatim in shape.
-  CHECK(contains(banner, "Compaction · 183.3K in · 3.2K out"));
-  // The rule is drawn on BOTH sides of the label.
-  const std::string plain = banner.plain_text();
-  CHECK(plain.find("─") != std::string::npos);
-  const std::size_t labelAt = plain.find("Compaction");
-  CHECK(labelAt != std::string::npos);
-  CHECK(plain.find("─") < labelAt);                    // a rule BEFORE
-  CHECK(plain.rfind("─") > labelAt);                    // a rule AFTER
-  CHECK(plain.rfind("─") - labelAt > 0);                // the AFTER rule is
-                                                         // past the label
+  // The label span is present ✓ — the label WORDING is the product's ✓
+  // never pinned (the categorical rule ✓); the span is located by its
+  // OWN color ✓ (a typed element ✓).
+  const std::string label = spanTextOfColor(banner, labelColor);
+  CHECK(!label.empty());
+  // The rule is drawn on BOTH sides of the label ✓ — typed: the span
+  // ORDER carries it ✓ (a ruleColor span first ✓, the label span between
+  // two ruleColor spans ✓ — no substring digging ✓).
+  CHECK(spanIndexOfColor(banner, ruleColor) == 0);
+  const long long labelAt = spanIndexOfColor(banner, labelColor);
+  CHECK(labelAt > 0);
+  {
+    const auto& spans = banner.spans();
+    bool ruleAfter = false;
+    for (long long i = labelAt + 1; i < (long long)spans.size(); ++i)
+      if (spans[(size_t)i].color == ruleColor) ruleAfter = true;
+    CHECK(ruleAfter);
+  }
   // The row fills the width exactly (the rule is sized to the label).
-  CHECK(cellsOf(plain) == width);
-  // The label and the rule carry their OWN colors (the row is faint).
-  CHECK(spanColorIs(banner, "Compaction", labelColor));
-  CHECK(spanColorIs(banner, "─", ruleColor));
+  CHECK(cellsOf(banner.plain_text()) == width);
+  // The label and the rule carry their OWN colors (the row is faint) ✓
+  // — the span colors ARE the check ✓ (both located above ✓).
 
   // --- A NARROW ROW: the label still reads, the usage suffix yields. ----
   {
     const StyledText narrow =
         nexus::buildCompactionBanner(183300, 3200, 20, ruleColor, labelColor);
-    CHECK(contains(narrow, "Compaction"));
-    // The usage suffix is DROPPED — a banner that wraps is not a banner.
-    CHECK(!contains(narrow, "183.3K"));
+    // Typed ✓ — the label span is present ✓ and SHORTER in cells than
+    // the full row's ✓ (the usage suffix is DROPPED ✓ — a banner that
+    // wraps is not a banner ✓; the hint WORDING is the product's ✓ never
+    // pinned ✓).
+    const std::string narrowLabel = spanTextOfColor(narrow, labelColor);
+    CHECK(!narrowLabel.empty());
+    CHECK(cellsOf(narrowLabel) < cellsOf(label));
     CHECK(cellsOf(narrow.plain_text()) == 20);
   }
 
@@ -99,8 +113,12 @@ int main() {
   {
     const StyledText bare =
         nexus::buildCompactionBanner(0, 0, width, ruleColor, labelColor);
-    CHECK(contains(bare, "Compaction"));
-    CHECK(!contains(bare, "0 in"));
+    // Typed ✓ — the label span is present ✓ and carries NO usage ✓ (the
+    // bare row's label is SHORTER in cells than the usage row's ✓ — the
+    // counts never ride ✓; the wording is the product's ✓).
+    const std::string bareLabel = spanTextOfColor(bare, labelColor);
+    CHECK(!bareLabel.empty());
+    CHECK(cellsOf(bareLabel) < cellsOf(label));
     CHECK(cellsOf(bare.plain_text()) == width);
   }
 
@@ -121,10 +139,25 @@ int main() {
           static_cast<std::size_t>(parts.leftCells) * 3);
     CHECK(cellsOf(parts.leftRule) == parts.leftCells);
     CHECK(cellsOf(parts.label) == parts.labelCells);
-    CHECK(parts.label.find("Compaction \u00b7 183.3K in \u00b7 3.2K out") !=
-          std::string::npos);
-    // The rule is the hairline ✓ (U+2500) ✓.
-    CHECK(parts.leftRule.find("\u2500") != std::string::npos);
+    // Typed ✓ — the label rides the usage ✓ (runtime-vs-runtime: the
+    // pieces' label differs from the NO-USAGE build's ✓ — the counts are
+    // reflected ✓) and is non-empty ✓; its WORDING is the product's ✓
+    // never pinned ✓ (degraded).
+    CHECK(!parts.label.empty());
+    const auto bareParts = nexus::buildCompactionBannerParts(0, 0, width);
+    CHECK(parts.label != bareParts.label);
+    // The rule is the hairline ✓ (U+2500 ✓ — the glyph IS the rule's
+    // identity: a byte-level format discriminator ✓ — every 3-byte group
+    // of leftRule equals it ✓).
+    const std::string ruleGlyph = "\u2500";
+    bool allRule = parts.leftCells > 0;
+    for (long long i = 0; i < parts.leftCells; ++i) {
+      const std::size_t at = static_cast<std::size_t>(i) * 3;
+      if (at + 3 > parts.leftRule.size() ||
+          parts.leftRule.compare(at, 3, ruleGlyph) != 0)
+        allRule = false;
+    }
+    CHECK(allRule);
   }
 
   if (failures == 0) std::printf("compaction_banner: OK\n");

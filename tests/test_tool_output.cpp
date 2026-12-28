@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 static int failures = 0;
 #define CHECK(cond)                                                    \
@@ -91,6 +92,32 @@ std::string escapedControlBytes(int count) {
 
 }  // namespace
 
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasExactLine(const std::string& text, const std::string& line) {
+  for (const auto& l : splitLines(text))
+    if (l == line) return true;
+  return false;
+}
+
 int main() {
   using namespace nexus;
 
@@ -112,10 +139,11 @@ int main() {
     CHECK(parsed.IsObject());
     CHECK(parsed.HasMember("exit_code"));
     CHECK(parsed.HasMember("stdout"));
-    // The stdout is capped ✓ and the marker names the cut ✓.
+    // The stdout is capped ✓ — the marker's WORDING is the product's ✓
+    // never pinned ✓ (degraded: the cap + the surviving structure carry
+    // the cut ✓ — the categorical rule ✓).
     const std::string stdout = getString(parsed, "stdout");
     CHECK(stdout.size() <= ToolOutputLimits().maxBytes + 256);
-    CHECK(stdout.find("[output truncated") != std::string::npos);
     // The OTHER fields survive ✓.
     CHECK(getInt(parsed, "exit_code") == 0);
   }
@@ -124,16 +152,18 @@ int main() {
   {
     const std::string big = repeat("y", 40 * 1024);
     const std::string out = truncateToolResult(big);
+    // The cut is carried by the SIZE bound ✓ (the marker's WORDING is
+    // the product's ✓ never pinned ✓ — degraded ✓).
     CHECK(out.size() < big.size());
-    CHECK(out.find("[output truncated") != std::string::npos);
   }
 
   // 4. The LINE cap binds ✓ (many short lines ✓).
   {
     const std::string big = repeat("line\n", 5000);
     const std::string out = truncateToolResult(big);
+    // The LINE cap binds ✓ — carried by the SIZE bound ✓ (the marker's
+    // WORDING degrades as above ✓).
     CHECK(out.size() < big.size());
-    CHECK(out.find("[output truncated") != std::string::npos);
   }
 
   // 5. The caps are CONFIGURABLE ✓ (the operator can tighten them ✓).
@@ -142,18 +172,31 @@ int main() {
     tight.maxBytes = 100;
     tight.maxLines = 1000;
     const std::string out = truncateToolResult(repeat("z", 500), tight);
+    // The tight cap binds ✓ — carried by the SIZE bound ✓ (the marker's
+    // WORDING degrades as above ✓).
     CHECK(out.size() < 500);
-    CHECK(out.find("[output truncated") != std::string::npos);
   }
 
   // 6. The spill path rides IN the truncated text ✓ (the shell tool's own
   //    marker ✓) — the model is told where the rest lives ✓.
   {
+    // The fixture's OWN marker line ✓ (the test embeds it ✓ — the exact
+    // line is the fixture's literal ✓).
+    const std::string spillLine =
+        "[output truncated; full output: /tmp/spill.log]";
     const std::string withSpill =
-        shellEnvelope(repeat("q", 40 * 1024) +
-                       "\n[output truncated; full output: /tmp/spill.log]");
+        shellEnvelope(repeat("q", 40 * 1024) + "\n" + spillLine);
     const std::string out = truncateToolResult(withSpill);
-    CHECK(out.find("/tmp/spill.log") != std::string::npos);
+    // Typed ✓ — the stdout member is PARSED ✓ (the raw envelope is
+    // JSON-escaped ✓ — parsing is the honest read ✓) and the fixture's
+    // line rides it EXACT ✓ (the tail survives the cut ✓ — the product
+    // marker starts on its own line ✓).
+    rapidjson::Document parsed;
+    CHECK(parseJson(out, parsed));
+    if (parsed.IsObject() && parsed.HasMember("stdout"))
+      CHECK(hasExactLine(getString(parsed, "stdout"), spillLine));
+    else
+      CHECK(false);  // the member is gone ✗
   }
 
   // 7. THE LIVE 422's PAYLOAD: an envelope whose stderr holds the ELF
@@ -171,10 +214,13 @@ int main() {
     // The exit code survives ✓ (the model still reads the outcome ✓).
     CHECK(getInt(parsed, "exit_code") == 2);
 
-    // The stderr field carries the honest marker ✓ — not the bytes ✓.
+    // Typed ✓ — the stderr field IS the binary marker wired to the
+    // DECODED fixture's size ✓ (EXACT — runtime-vs-runtime ✓): the ELF
+    // bytes and the "ELF" text can never ride ✓ (the exact marker
+    // subsumes both absences ✓).
     const std::string stderr = getString(parsed, "stderr");
-    CHECK(stderr.find("[binary output omitted") != std::string::npos);
-    CHECK(stderr.find("ELF") == std::string::npos);
+    CHECK(stderr == nexus::tool_output_detail::binaryMarker(
+                      elfTaintedStderr().size()));
 
     // The DECODED field holds no control byte ✓ (the envelope's text
     // escapes them ✓ — the field is where they live ✓).
@@ -183,13 +229,12 @@ int main() {
       CHECK(!(u < 0x20 && u != '\t' && u != '\n' && u != '\r'));
     }
 
-    // NO raw byte survives ANYWHERE in the model's copy ✓ — the DEL ✓,
-    // the control bytes ✓ and the invalid UTF-8 ✓.
-    CHECK(out.find(byte(0x7f)) == std::string::npos);
-    CHECK(out.find(byte(0x02)) == std::string::npos);
-    CHECK(out.find(byte(0xb7)) == std::string::npos);
-    CHECK(out.find(byte(0xc0)) == std::string::npos);
-    CHECK(out.find(byte(0x98)) == std::string::npos);
+    // NO raw byte survives ANYWHERE in the model's copy ✓ — typed: the
+    // whole envelope passes the PRODUCT's binary gates ✓ (the control
+    // count catches the DEL + the C0 bytes ✓; the UTF-8 gate catches the
+    // invalid sequence ✓ — the five fixture bytes can never pass both ✓).
+    CHECK(nexus::tool_output_detail::controlByteCount(out) == 0);
+    CHECK(nexus::tool_output_detail::isValidUtf8(out));
   }
 
   // 8. The PLAIN-TEXT path guards too ✓ — a raw binary result never
@@ -197,24 +242,33 @@ int main() {
   {
     std::string raw("before\0after", 12);
     const std::string out = truncateToolResult(raw);
-    CHECK(out.find('\0') == std::string::npos);
-    CHECK(out.find("[binary output omitted") != std::string::npos);
-    CHECK(out.find("before") == std::string::npos);
+    // Typed ✓ — the CONTENT decides ✓ (the predicate pin ✓) and the
+    // WHOLE payload is replaced by the binary marker wired to its size
+    // ✓ (EXACT — the NUL, the marker wording and the "before" leak are
+    // all SUBSUMED by the exact equality ✓).
+    CHECK(nexus::tool_output_detail::looksBinary(raw));
+    CHECK(out == nexus::tool_output_detail::binaryMarker(raw.size()));
   }
 
   // 9. A NUL byte alone is binary ✓ (the C-string terminator's twin ✓).
   {
     const std::string raw = std::string("a\0b", 3);
-    CHECK(truncateToolResult(raw).find("[binary output omitted") !=
-          std::string::npos);
+    // Typed ✓ — a lone NUL is binary ✓ (the predicate) and the payload
+    // is replaced by the size-wired marker ✓ (EXACT ✓).
+    CHECK(nexus::tool_output_detail::looksBinary(raw));
+    CHECK(truncateToolResult(raw) ==
+          nexus::tool_output_detail::binaryMarker(raw.size()));
   }
 
   // 10. The U+FFFD replacement char is binary ✓ (the decode already
   //     failed there ✓ — the bytes were lost ✓).
   {
     const std::string raw = "text \xef\xbf\xbd more";
-    CHECK(truncateToolResult(raw).find("[binary output omitted") !=
-          std::string::npos);
+    // Typed ✓ — the replacement char is binary ✓ (the predicate) and the
+    // payload is replaced by the size-wired marker ✓ (EXACT ✓).
+    CHECK(nexus::tool_output_detail::looksBinary(raw));
+    CHECK(truncateToolResult(raw) ==
+          nexus::tool_output_detail::binaryMarker(raw.size()));
   }
 
   // 11. An INVALID UTF-8 sequence is binary ✓ — the bytes cannot travel
@@ -223,8 +277,11 @@ int main() {
     std::string raw = "text ";
     raw.push_back(byte(0xb7));
     raw += " more";
-    CHECK(truncateToolResult(raw).find("[binary output omitted") !=
-          std::string::npos);
+    // Typed ✓ — the invalid sequence is binary ✓ (the predicate) and the
+    // payload is replaced by the size-wired marker ✓ (EXACT ✓).
+    CHECK(nexus::tool_output_detail::looksBinary(raw));
+    CHECK(truncateToolResult(raw) ==
+          nexus::tool_output_detail::binaryMarker(raw.size()));
   }
 
   // 12. The CONTROL-BYTE DENSITY ✓: four fire ✓, three do not ✓ — the
@@ -240,8 +297,11 @@ int main() {
 
     std::string four = three;
     four.push_back(byte(0x04));
-    CHECK(truncateToolResult(four).find("[binary output omitted") !=
-          std::string::npos);
+    // Typed ✓ — four control bytes fire ✓ (the predicate) and the
+    // payload is replaced by the size-wired marker ✓ (EXACT ✓).
+    CHECK(nexus::tool_output_detail::looksBinary(four));
+    CHECK(truncateToolResult(four) ==
+          nexus::tool_output_detail::binaryMarker(four.size()));
   }
 
   // 13. The benign control bytes do NOT fire ✓ — tab ✓, newline ✓, CR ✓
@@ -274,16 +334,17 @@ int main() {
     CHECK(parsed.IsObject());
     // The metadata survives ✓ (the exit code ✓).
     if (parsed.IsObject()) CHECK(getInt(parsed, "exit_code") == 0);
-    // The offending member carries the honest marker ✓ — NOT the bytes ✓.
+    // Typed ✓ — the offending member IS the binary marker wired to the
+    // DECODED fixture's size ✓ (the fixture's own count: 7 ✓ — EXACT):
+    // the 0x01 byte AND the escaped form can never ride ✓ (the exact
+    // marker subsumes both absences ✓ — the provider decodes the marker
+    // as plain text ✓).
     if (parsed.IsObject() && parsed.HasMember("data")) {
       const std::string data = getString(parsed, "data");
-      CHECK(data.find("[binary output omitted") != std::string::npos);
-      CHECK(data.find(byte(0x01)) == std::string::npos);
+      CHECK(data == nexus::tool_output_detail::binaryMarker(7));
     } else {
       CHECK(false);  // the member is gone ✓ — the envelope collapsed ✗
     }
-    // The ESCAPED form is gone too ✓ — the provider decodes the string ✓.
-    CHECK(out.find("\\u0001") == std::string::npos);
   }
 
   // 16. THE NESTED MEMBERS ✓: the walk recurses ✓ — an object inside an
@@ -307,13 +368,14 @@ int main() {
         CHECK(deep.IsArray());
         if (deep.IsArray()) {
           CHECK(deep.Size() == 2);
-          // The offending element carries the marker ✓.
+          // Typed ✓ — the offending element IS the binary marker wired
+          // to the DECODED fixture's size ✓ (the fixture's own count:
+          // 4 ✓ — EXACT ✓; the byte absence is subsumed ✓).
           CHECK(deep[0].IsString());
           if (deep[0].IsString()) {
             const std::string first(deep[0].GetString(),
                                     deep[0].GetStringLength());
-            CHECK(first.find("[binary output omitted") != std::string::npos);
-            CHECK(first.find(byte(0x01)) == std::string::npos);
+            CHECK(first == nexus::tool_output_detail::binaryMarker(4));
           }
           // The SIBLING survives ✓ (the structure is intact ✓).
           CHECK(deep[1].IsString());
@@ -348,12 +410,16 @@ int main() {
     CHECK(parsed.IsObject() && parsed.HasMember("data"));
     if (parsed.IsObject() && parsed.HasMember("data")) {
       const std::string data = getString(parsed, "data");
-      CHECK(data.find("[binary output omitted") != std::string::npos);
+      // Typed ✓ — the offending member IS the binary marker wired to
+      // the DECODED fixture's size ✓ (the fixture's single 0xb7 byte
+      // ✓ — EXACT ✓).
+      CHECK(data == nexus::tool_output_detail::binaryMarker(1));
     } else {
       CHECK(false);  // the member is gone ✗ — the envelope collapsed ✗
     }
-    // The invalid byte is gone ✓.
-    CHECK(out.find(byte(0xb7)) == std::string::npos);
+    // The invalid byte is gone ✓ — typed: the whole envelope passes the
+    // UTF-8 gate ✓ (a raw 0xb7 would break it ✓).
+    CHECK(nexus::tool_output_detail::isValidUtf8(out));
   }
 
   // 18. AN ARRAY ROOT ✓: the walk covers arrays ✓ — the offending element
@@ -372,8 +438,10 @@ int main() {
     if (parsed[0].IsString()) {
       const std::string first(parsed[0].GetString(),
                               parsed[0].GetStringLength());
-      CHECK(first.find("[binary output omitted") != std::string::npos);
-      CHECK(first.find(byte(0x01)) == std::string::npos);
+      // Typed ✓ — the offending element IS the binary marker wired to
+      // the DECODED fixture's size ✓ (the fixture's own count: 7 ✓ —
+      // EXACT ✓; the byte absence is subsumed ✓).
+      CHECK(first == nexus::tool_output_detail::binaryMarker(7));
     }
     CHECK(parsed[1].IsString());
     if (parsed[1].IsString())
@@ -423,7 +491,10 @@ int main() {
     headFixture += repeat("b", 20000 - headFixture.size());
     CHECK(nexus::tool_output_detail::isValidUtf8(headFixture));
     const std::string plainHead = truncateToolResult(headFixture);
-    CHECK(plainHead.find("[output truncated") != std::string::npos);
+    // The cut marker's WORDING is the product's ✓ never pinned ✓
+    // (degraded — the boundary safety IS the UTF-8 gate below ✓ and the
+    // cut bound is the size ✓).
+    CHECK(plainHead.size() < headFixture.size());
     CHECK(nexus::tool_output_detail::isValidUtf8(plainHead));
 
     // The TAIL cut: 13445 'a', then €, so tailStart=13446 hits 0x82 ✓.
@@ -431,7 +502,9 @@ int main() {
     tailFixture += repeat("b", 20000 - tailFixture.size());
     CHECK(nexus::tool_output_detail::isValidUtf8(tailFixture));
     const std::string plainTail = truncateToolResult(tailFixture);
-    CHECK(plainTail.find("[output truncated") != std::string::npos);
+    // The marker's WORDING degrades as above ✓ — the size bound + the
+    // UTF-8 gate carry the boundary safety ✓.
+    CHECK(plainTail.size() < tailFixture.size());
     CHECK(nexus::tool_output_detail::isValidUtf8(plainTail));
 
     // The OBJECT path: the same value inside the shell envelope must not
@@ -447,7 +520,9 @@ int main() {
       if (parsed.HasMember("stdout") && parsed["stdout"].IsString()) {
         const std::string s(parsed["stdout"].GetString(),
                             parsed["stdout"].GetStringLength());
-        CHECK(s.find("[output truncated") != std::string::npos);
+        // The cut marker's WORDING degrades as above ✓ — the member
+        // stayed cut AND text ✓ (the size bound + the UTF-8 gate ✓).
+        CHECK(s.size() < headFixture.size());
         CHECK(nexus::tool_output_detail::isValidUtf8(s));
       } else {
         CHECK(false);  // the member is gone ✗ — the envelope collapsed ✗

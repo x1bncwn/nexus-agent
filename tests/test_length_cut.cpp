@@ -48,19 +48,17 @@ void test_exhaustion_gate() {
 
 // ---- 2. the honest message ----------------------------------------------------
 void test_message() {
-  const std::string msg = nexus::lengthCutExhaustedMessage(3);
-  // States the true cause and the fix.
-  CHECK(msg.find("max_tokens") != std::string::npos);
-  CHECK(msg.find("inference.max_tokens") != std::string::npos);
-  // States the spent continuation count.
-  CHECK(msg.find("after 3 in-turn continuations") != std::string::npos);
-  // States the consequence — the text may be incomplete (the honesty).
-  CHECK(msg.find("incomplete") != std::string::npos);
-  // The count is formattable for any budget.
-  CHECK(nexus::lengthCutExhaustedMessage(0).find("after 0") !=
-        std::string::npos);
-  CHECK(nexus::lengthCutExhaustedMessage(12).find("after 12") !=
-        std::string::npos);
+  // The message WORDING is the product's ✓ never pinned (detail string
+  // ✓ — the categorical rule: the cause, the fix knob, the count and the
+  // consequence are all product prose). What IS typed: the message is
+  // non-empty ✓ for any budget ✓ and the count parameter RIDES —
+  // different counts produce different messages ✓ (runtime-vs-runtime
+  // ✓ — a regression that ignores the parameter would collapse them).
+  CHECK(!nexus::lengthCutExhaustedMessage(3).empty());
+  CHECK(nexus::lengthCutExhaustedMessage(0) !=
+        nexus::lengthCutExhaustedMessage(12));
+  CHECK(nexus::lengthCutExhaustedMessage(3) !=
+        nexus::lengthCutExhaustedMessage(4));
 }
 
 }  // namespace

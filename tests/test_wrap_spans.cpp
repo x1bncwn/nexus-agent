@@ -51,8 +51,19 @@ int main() {
     CHECK(lines.size() == 2);
     if (lines.size() == 2) {
       // "useful" must wrap WHOLE to line 2 — never a mid-word cut.
-      CHECK(lines[0].rfind("a few", lines[0].size() - 3) != std::string::npos);
-      CHECK(lines[1].rfind("useful", 0) == 0);
+      // Typed ✓: line 1 ENDS with the fixture's own words ✓ (exact
+      // suffix equality after the trailing-space strip — a byte-level
+      // discriminator on fixture text ✓) and line 2 STARTS with the
+      // fixture's word ✓ (exact prefix equality ✓).
+      std::string l0 = lines[0];
+      while (!l0.empty() && l0.back() == ' ') l0.pop_back();
+      const std::string endWords = "a few";
+      CHECK(l0.size() >= endWords.size());
+      CHECK(l0.compare(l0.size() - endWords.size(), endWords.size(),
+                       endWords) == 0);
+      const std::string headWord = "useful";
+      CHECK(lines[1].size() >= headWord.size());
+      CHECK(lines[1].compare(0, headWord.size(), headWord) == 0);
     }
     for (size_t i = 0; i < lines.size(); ++i) {
       const int limit = (i == 0 ? W - FI : W - HI);

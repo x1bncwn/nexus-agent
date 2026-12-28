@@ -197,12 +197,17 @@ int main() {
     w->set_styled(live);  // the caller's per-change feed
     p.markDirty();
     p.wrapAt(30);
-    std::string painted;
-    for (const auto& row : p.rows())
-      for (const auto& cell : row)
-        if (!cell.content.empty()) painted += cell.content;
-    CHECK(painted.find("Thinking") != std::string::npos);
-    CHECK(painted.find("creation-time") == std::string::npos);
+    // Typed ✓ — the readback is EXACT ✓: row 0 IS the LIVE fixture's own
+    // text ✓ (the clobber bug would paint the STALE text — the exact
+    // equality against the fixture's literal is the discriminator ✓; the
+    // stale absence is subsumed ✓ — a stale row 0 would be different
+    // text ✓). The row COUNT is not pinned ✓ (the widget may reserve the
+    // stale height ✓ — the original scan was row-count-agnostic ✓).
+    std::string row0;
+    for (const auto& cell : p.rows()[0])
+      if (!cell.content.empty()) row0 += cell.content;
+    while (!row0.empty() && row0.back() == ' ') row0.pop_back();
+    CHECK(row0 == live.plain_text());
   }
 
   /// 3. Append pin: append marks dirty; wrapAt re-renders; the rows
@@ -218,15 +223,22 @@ int main() {
     p.wrapAt(30);
     const long long base = p.wrapWork();
     CHECK(base > 0);
-    p.append(" plus the appended tail", nexustui::Color());
+    const std::string tail = " plus the appended tail";
+    p.append(tail, nexustui::Color());
     p.wrapAt(30);
     const long long grew = p.wrapWork() - base;
     CHECK(grew > 0);
-    std::string painted;
-    for (const auto& row : p.rows())
-      for (const auto& cell : row)
-        if (!cell.content.empty()) painted += cell.content;
-    CHECK(painted.find("appended") != std::string::npos);
+    // Typed ✓ — the wrap rows reflect the appended text ✓: the fixture's
+    // full text wraps to TWO rows at 30 cells ✓ and the SECOND row is
+    // the fixture's own tail (its leading space stripped — computed from
+    // the fixture argument ✓, exact equality after the pad strip ✓).
+    CHECK(p.rowCount() == 2);
+    std::string row1;
+    for (const auto& cell : p.rows()[1])
+      if (!cell.content.empty()) row1 += cell.content;
+    while (!row1.empty() && row1.back() == ' ') row1.pop_back();
+    const std::string wantTail = tail.substr(tail.find_first_not_of(' '));
+    CHECK(row1 == wantTail);
   }
 
   /// 4. Compound row pin: an [A|B] Horizontal (the gutter-row shape:
@@ -341,11 +353,21 @@ int main() {
         if (!cell.content.empty() && cell.content != " ") anyContent = true;
       CHECK(anyContent);
     }
-    // The LAST painted row is the trailer — the clip dropped it.
+    // The LAST painted row is the trailer — the clip dropped it. Typed
+    // ✓: the row equals the fixture's OWN trailer line ✓ (the body
+    // fixture's last line, computed from the widget's text ✓ — exact
+    // equality after the gutter-pad strip ✓).
     std::string lastRow;
     for (const auto& cell : p.rows()[(size_t)(p.rowCount() - 1)])
       if (!cell.content.empty()) lastRow += cell.content;
-    CHECK(lastRow.find("expand") != std::string::npos);
+    std::size_t b = 0;
+    std::size_t e = lastRow.size();
+    while (b < e && lastRow[b] == ' ') ++b;
+    while (e > b && lastRow[e - 1] == ' ') --e;
+    const std::size_t lastNl = body->text.rfind('\n');
+    const std::string trailer =
+        lastNl == std::string::npos ? body->text : body->text.substr(lastNl + 1);
+    CHECK(lastRow.substr(b, e - b) == trailer);
   }
 
   /// N. appendSpans PRESERVES the bold flag (the 2026-12-26 full-rendering

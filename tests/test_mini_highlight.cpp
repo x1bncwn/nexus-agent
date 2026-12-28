@@ -17,11 +17,14 @@ static int failures = 0;
 
 using namespace nexus;
 
+/// A span with the given color EXACTLY carrying the given text ✓ (the
+/// parsed-element equality — the tokens are the fixture's OWN source
+/// text ✓; the substring search is retired per the campaign rule ✓).
 static bool hasSpan(const StyledText& st, const Color& c,
                     const std::string& text) {
   for (const auto& sp : st.spans())
     if (sp.color.r == c.r && sp.color.g == c.g && sp.color.b == c.b &&
-        sp.text.find(text) != std::string::npos)
+        sp.text == text)
       return true;
   return false;
 }
@@ -73,7 +76,10 @@ int main() {
           sp.color.b == th.mdHeading.b && sp.bold && sp.text == "Objective")
         heading = true;
     CHECK(heading);
-    CHECK(st.plain_text().find("##") == std::string::npos);
+    // Typed ✓ — the marker is stripped: the full render is EXACT ✓ (the
+    // fixture's own heading text + body, the renderer's trailing-trim
+    // shape — the file's established exact-render precedent ✓).
+    CHECK(st.plain_text() == "Objective\n\nbody");
     // A hash with NO space is not a heading (the commonmark boundary — the
     // existing guard): it stays prose, verbatim.
     CHECK(renderMarkdown("#hashtag\n").plain_text() == "#hashtag");
@@ -95,8 +101,7 @@ int main() {
     CHECK(sawBold);
     bool sawPlain = false;
     for (const auto& sp : dst.spans())
-      if (!sp.bold && sp.text.find("and plain") != std::string::npos)
-        sawPlain = true;
+      if (!sp.bold && sp.text == " and plain") sawPlain = true;
     CHECK(sawPlain);
   }
 
@@ -122,7 +127,9 @@ int main() {
   // --- unknown language: plain, spans intact --------------------------------
   {
     StyledText st = highlightCode("plain text", "definitely-not-a-lang");
-    CHECK(st.plain_text().find("plain text") != std::string::npos);
+    // Typed ✓ — the unknown language passes the fixture's OWN text
+    // through EXACT ✓.
+    CHECK(st.plain_text() == "plain text");
   }
 
   // --- registry: add a language at runtime, use it by fence + extension ----

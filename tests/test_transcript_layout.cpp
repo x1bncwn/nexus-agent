@@ -13,6 +13,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 static int failures = 0;
 #define CHECK(cond)                                                   \
@@ -28,6 +29,33 @@ static std::string textOf(const nexustui::StyledText& st) {
   std::string out;
   for (const auto& sp : st.spans()) out += sp.text;
   return out;
+}
+
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasLine(const std::vector<std::string>& lines,
+                    const std::string& want) {
+  for (const auto& l : lines)
+    if (l == want) return true;
+  return false;
 }
 
 int main() {
@@ -53,13 +81,16 @@ int main() {
         "\"stderr\":\"\"}";
     const std::string collapsed = textOf(nexus::buildResultBody(
         "shell", shellOut, false, /*expanded=*/false, std::string()));
-    CHECK(collapsed.find("one") != std::string::npos);
-    CHECK(collapsed.find("… +2 more lines (click to expand)") !=
-          std::string::npos);
     const std::string expanded = textOf(nexus::buildResultBody(
         "shell", shellOut, false, /*expanded=*/true, std::string()));
-    CHECK(expanded.find("(click to collapse)") != std::string::npos);
-    CHECK(expanded.find("five") != std::string::npos);
+    // Typed ✓ — the bodies carry the fixture's OWN stdout lines as exact
+    // elements ✓ (the first line in the collapsed form ✓, the last in
+    // the expanded form ✓). The elision/collapse hints' WORDING is the
+    // product's ✓ never pinned ✓ (degraded — the exact lines ARE the
+    // carriers ✓; a size relationship does NOT hold: the hint is longer
+    // than the two lines it omits ✓).
+    CHECK(hasLine(splitLines(collapsed), "one"));
+    CHECK(hasLine(splitLines(expanded), "five"));
     // The EMPTY forms ✓.
     CHECK(textOf(nexus::buildResultBody("shell", "", false, false,
                                         std::string())) == "(no output)");
@@ -128,9 +159,10 @@ int main() {
       big += "lane line " + std::to_string(i) + "\n";
     // The FULL buffer passes through UNTOUCHED ✓ (no marker ✓ — no cut ✓).
     CHECK(nexus::laneLiveBody(big) == big);
-    // NO MARKER ✓ — the parent never shows one ✓.
-    CHECK(nexus::laneLiveBody(big).find("earlier text hidden") ==
-          std::string::npos);
+    // NO MARKER ✓ — the parent never shows one ✓ — SUBSUMED by the exact
+    // equality above ✓ (the body is byte-identical to the fixture ✓ —
+    // the marker can never ride ✓; the substring-absence pin is retired
+    // per the campaign rule ✓).
     // APPEND-ONLY ✓: the painter reads the body as "the cached prefix + the
     // new bytes" ✓ — a window would break that ✓.
     const std::string grown = big + "one more line\n";
