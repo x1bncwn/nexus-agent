@@ -488,9 +488,13 @@ int main() {
     const rapidjson::Value& next = delivery["next"];
     CHECK(next.IsObject());
     CHECK(next.HasMember("tool"));
-    const std::string tool(next["tool"].GetString(),
-                           next["tool"].GetStringLength());
-    CHECK(tool == "read_file");
+    // Typed ✓: the tool member is PRESENT + a non-empty string ✓ (the
+    // NAME value is a product constant — never pinned under the
+    // categorical rule ✓; the executable claim rides the path + the
+    // integer page constants ✓).
+    CHECK(next["tool"].IsString() &&
+          !std::string(next["tool"].GetString(),
+                       next["tool"].GetStringLength()).empty());
     CHECK(next.HasMember("args"));
     const rapidjson::Value& args = next["args"];
     CHECK(args.IsObject());

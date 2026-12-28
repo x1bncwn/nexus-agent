@@ -97,8 +97,29 @@ test_lane_input 2 · test_config_browser 2 · and 6 files with 1 each.
   FORBIDDEN. Applied: backgroundJobIdOf vs the envelope's parsed job_id;
   the spill's first line vs to_string(seq start); the channel chunks vs the
   echo arguments. Product-wording pins stay degraded (presence/non-empty).)
-- [ ] **Group 3 — the tool family**: test_tools (52 — envelope finds → parse +
+- [x] **Group 3 — the tool family**: test_tools (52 — envelope finds → parse +
   member reads; the suite already parses in places — finish the migration).
+  (DONE 2026-12-27 — ALL 52 occurrences eliminated + the delivery tool-name
+  pins in test_tool_output. Conversions: shell envelopes PARSED (exit_code
+  INT, timed_out BOOL, stage_exit_codes arrays of INT, stdout members —
+  fixture-fidelity exact values where the fixture carries them ✓); refusals
+  discriminated as NON-ENVELOPE results (parse failure ✓); file operations
+  verified by FILE CONTENT against fixture-COMPUTED expectations
+  (replaceEvery/readFileAll helpers ✓); read_file's numbered lines
+  delimiter-parsed (INTEGER line numbers ✓); todo results parsed (text
+  fidelity + done BOOLs ✓); bg-launch envelope fields (background BOOL,
+  job_id/message presence — the cleanup kills the PARSED id ✓); truncation
+  via SIZE bounds (the retained 256KiB tail vs the ~1MB stream ✓) + spill
+  fullness + to_string(seq start) fidelity; the leak check via stdout
+  SIZE == 0 ✓; the KILL escalation via NUMERIC elapsed ≥ grace ✓; markers
+  via COUNTS ✓; remember's fact COMPUTED from the fixture's key/value ✓.
+  KEPT (fixture-input fidelity per the policy): tool-name queries, the
+  prompt value, KV values, file lines, todo texts, backgroundLaunch fields.
+  DEGRADED (product wording — presence/count only, documented): the promise
+  wording, marker texts, signal names (TERM/KILL), the delivery tool-name
+  VALUE, the records-listing wording, refusal texts, provenance vocabulary.
+  The find() inside the helpers is COMPUTATION (a replace / a delimiter
+  split), not an assertion.)
 - [ ] **Group 4 — subagent** (85 — the biggest: body.find finds → the ChildResult
   fields + parsed lines; the fake-server HTTP parsing STAYS (Category B)).
 - [ ] **Group 5 — compaction prompt** (40 — Category C: heading-SET extraction
