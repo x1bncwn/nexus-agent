@@ -597,7 +597,13 @@ void test_c1_atomic_ask_self_prompt() {
         }
         stopPub.store(true);
       });
-      while (!stopPub.load()) {
+      // DO-WHILE (2026-12-27 — the load-flake fix): the publisher is pure
+      // fast stores and can finish ALL its rounds before the main thread
+      // even reaches the loop — `calls` stays 0 and the CHECK below fails
+      // under load (the observed gate flake). The do-while guarantees ≥1
+      // executor iteration; the slot is PRE-SEDED above, so that first
+      // observation is a legal pair ✓ torn stays 0 ✓.
+      do {
         const std::string r = exec(args);
         ++calls;
         if (r.find("Self-prompt queued") == std::string::npos) {
@@ -607,7 +613,7 @@ void test_c1_atomic_ask_self_prompt() {
         }
         const int obs = g_c1SpObserved.load();
         if (obs != (0xA00 | 0x11) && obs != (0xB00 | 0x22)) ++torn;
-      }
+      } while (!stopPub.load());
       pub.join();
       CHECK(calls.load() > 0);
       CHECK(torn.load() == 0);  // every observed combo was a LEGAL pair
