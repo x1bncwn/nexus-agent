@@ -579,6 +579,26 @@ int main() {
     }
   }
 
+  // 25. THE SETTLE NOTICE'S PAGING-ARGS JSON (REA Task 5's helper) —
+  //      parsed members ✓: the page constants are read_file's defaults ✓
+  //      (INTEGER equality ✓); the path member is PRESENT ✓ (its value
+  //      is a string — never pinned, per the governing rule ✓).
+  {
+    const std::string args = nexus::deliveryPageArgsJson("/tmp/x.spill");
+    rapidjson::Document d;
+    CHECK(parseJson(args, d));
+    CHECK(d.IsObject());
+    if (d.IsObject()) {
+      CHECK(d.HasMember("path") && d["path"].IsString());
+      CHECK(d.HasMember("offset_line") && d["offset_line"].IsInt());
+      if (d.HasMember("offset_line") && d["offset_line"].IsInt())
+        CHECK(d["offset_line"].GetInt() == 1);
+      CHECK(d.HasMember("limit") && d["limit"].IsInt());
+      if (d.HasMember("limit") && d["limit"].IsInt())
+        CHECK(d["limit"].GetInt() == 1000);
+    }
+  }
+
   if (failures == 0) std::printf("PASS: test_tool_output\n");
   return failures == 0 ? 0 : 1;
 }
