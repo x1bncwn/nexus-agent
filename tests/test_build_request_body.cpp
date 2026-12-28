@@ -508,12 +508,23 @@ static void test_knob_serialization_has_no_float_artifacts() {
   p.sendRepetitionPenalty = true;
   rapidjson::Document req = nexus::buildRequestBody(p, sampleMessages(), rapidjson::Value{},
                                           rapidjson::Value{}, /*sendToolChoice=*/false);
-  std::string wire = nexus::serializeRequestBody(req);
-  CHECK(wire.find("\"temperature\":0.95") != std::string::npos);
-  CHECK(wire.find("\"top_p\":0.95") != std::string::npos);
-  CHECK(wire.find("\"repetition_penalty\":0.8") != std::string::npos);
-  CHECK(wire.find("0.94999") == std::string::npos);
-  CHECK(wire.find("9999") == std::string::npos);
+  // STRUCTURAL ✓ (the operator's absolute rule): PARSE the wire, read the
+  // NUMBERS, compare by exact value equality ✓. The float-artifact class
+  // FAILS the equality — a widened float32 (0.949999988079071) is a
+  // DIFFERENT double than 0.95 ✓; a substring search over the wire proves
+  // nothing and is GONE ✓.
+  const std::string wire = nexus::serializeRequestBody(req);
+  rapidjson::Document wd;
+  CHECK(wd.Parse(wire.c_str()).HasParseError() == false);
+  if (!wd.HasParseError()) {
+    CHECK(wd.HasMember("temperature") && wd["temperature"].IsNumber());
+    CHECK_EQ(wd["temperature"].GetDouble(), 0.95);
+    CHECK(wd.HasMember("top_p") && wd["top_p"].IsNumber());
+    CHECK_EQ(wd["top_p"].GetDouble(), 0.95);
+    CHECK(wd.HasMember("repetition_penalty") &&
+          wd["repetition_penalty"].IsNumber());
+    CHECK_EQ(wd["repetition_penalty"].GetDouble(), 0.8);
+  }
 }
 
 // Thinking-mode control (VERIFIED live on NIM 2026-09-08): DeepSeek streams

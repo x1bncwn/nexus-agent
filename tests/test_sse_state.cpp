@@ -228,7 +228,27 @@ void test_finish_flushes_trailing_frame() {
   CHECK(f.adapterAccepts);
   CHECK(!f.hardFail);
   CHECK(s.content == "tail");
-  CHECK(f.body.find("tail") != std::string::npos);
+  // STRUCTURAL ✓ (the operator's absolute rule): the synthesized body is
+  // JSON — PARSE it, read the content MEMBER, compare by exact value ✓.
+  rapidjson::Document bd;
+  CHECK(bd.Parse(f.body.c_str()).HasParseError() == false);
+  if (!bd.HasParseError()) {
+    CHECK(bd.HasMember("choices") && bd["choices"].IsArray() &&
+          bd["choices"].Size() == 1u);
+    if (bd.HasMember("choices") && bd["choices"].IsArray() &&
+        bd["choices"].Size() == 1u) {
+      const rapidjson::Value& choice = bd["choices"][0];
+      CHECK(choice.HasMember("message") && choice["message"].IsObject());
+      if (choice.HasMember("message") && choice["message"].IsObject()) {
+        const rapidjson::Value& msg = choice["message"];
+        CHECK(msg.HasMember("content") && msg["content"].IsString());
+        if (msg.HasMember("content") && msg["content"].IsString())
+          CHECK(std::string(msg["content"].GetString(),
+                            msg["content"].GetStringLength()) ==
+                std::string("tail"));
+      }
+    }
+  }
 }
 
 /// A response the adapter does not recognize as SSE is not usable — the

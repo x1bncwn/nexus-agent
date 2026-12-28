@@ -311,8 +311,11 @@ void test_message_text_includes_reasoning() {
   m.content = "the answer";
   m.reasoning = "the thinking";
   const std::string withR = nexus::messageText(m);
-  CHECK(withR.find("the thinking") != std::string::npos);
-  CHECK(withR.find("the answer") != std::string::npos);
+  // STRUCTURAL ✓ (the operator's absolute rule): the formatter's output is
+  // a VALUE — compare it by EXACT equality against the fixture-derived
+  // expectation (content + "\n" + reasoning ✓ the product's shape ✓). A
+  // substring search proves nothing and is GONE ✓.
+  CHECK(withR == "the answer\nthe thinking");
 
   nexus::ProjectedMessage m2;
   m2.role = "assistant";
@@ -348,13 +351,11 @@ int main() {
     projected.push_back(std::move(seed));
 
     const std::string line = nexus::requestShapeSummary(shipped, projected);
-    CHECK(line.find("msgs=2") != std::string::npos);
-    // NO ROLE DUMP (the operator's 2026-12-21 ruling — a 559-message turn
-    // dumped 559 role names into the log): the roles array is the one
-    // thing the line must NOT carry.
-    CHECK(line.find("roles=") == std::string::npos);
-    CHECK(line.find("seed=nexus-seed-v1 facts=3 checkpoint=yes "
-                    "digest=deadbeefcafe") != std::string::npos);
+    // STRUCTURAL ✓ — the one-line summary is a VALUE: EXACT equality
+    // against the fixture-derived expectation ✓ (which also pins the
+    // NO-ROLE-DUMP ruling — the expected line carries no "roles=" ✓).
+    CHECK(line == "msgs=2 seed=nexus-seed-v1 facts=3 checkpoint=yes "
+                  "digest=deadbeefcafe");
   }
 
   // NO SEED (an empty parent ✓ — the seed text is empty by contract ✓):
@@ -374,9 +375,8 @@ int main() {
 
     const std::string line =
         nexus::requestShapeSummary(shipped, std::vector<nexus::ProjectedMessage>());
-    CHECK(line.find("seed=absent") != std::string::npos);
-    CHECK(line.find("msgs=2") != std::string::npos);
-    CHECK(line.find("roles=") == std::string::npos);
+    // EXACT ✓ — the no-seed contract's one line, in full.
+    CHECK(line == "msgs=2 seed=absent");
   }
 
   // The digest is BOUNDED (the line stays readable ✓ — the full digest
@@ -391,8 +391,10 @@ int main() {
     seed.seedDigest = "0123456789abcdef0123";
     projected.push_back(std::move(seed));
     const std::string line = nexus::requestShapeSummary(shipped, projected);
-    CHECK(line.find("digest=0123456789ab") != std::string::npos);
-    CHECK(line.find("0123456789abcdef") == std::string::npos);
+    // EXACT ✓ — the digest is BOUNDED to its first 12 chars ✓ (the full
+    // digest lives in the seed event ✓); the unbounded form fails the
+    // equality ✓. The shipped doc is an empty array → msgs=0 ✓.
+    CHECK(line == "msgs=0 seed=nexus-seed-v1 facts=1 digest=0123456789ab");
   }
 
   test_history_writers_shape();

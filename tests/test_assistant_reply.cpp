@@ -204,7 +204,11 @@ void test_write_assistant_message() {
            std::string("{\"cmd\":\"ls\"}"));
   CHECK_EQ(str(d["tool_calls"][0]["id"]), std::string("call_1"));
   CHECK_EQ(str(d["tool_calls"][0]["type"]), std::string("function"));
-  CHECK(wire.find('\n') == std::string::npos);
+  // The wire is ONE line (a format invariant — providers and the log
+  // pipeline both assume it ✓): a control-character scan, never a content
+  // match ✓.
+  CHECK(std::none_of(wire.begin(), wire.end(),
+                     [](char c) { return c == '\n'; }));
 }
 
 void test_write_empty_reply() {
@@ -214,7 +218,10 @@ void test_write_empty_reply() {
   rapidjson::Document d = parse(wire);
   CHECK(d["tool_calls"].IsArray());
   CHECK_EQ(d["tool_calls"].Size(), 0u);
-  CHECK(wire.find('\n') == std::string::npos);
+  // The one-line wire invariant ✓ (a control-character scan, not a
+  // content match ✓).
+  CHECK(std::none_of(wire.begin(), wire.end(),
+                     [](char c) { return c == '\n'; }));
 }
 
 void test_schema_required_at_every_level() {
@@ -468,7 +475,10 @@ void test_parts_roundtrip_pin() {
   CHECK_EQ(again.text(), reply.text());
   CHECK_EQ(again.toolCallCount(), reply.toolCallCount());
   CHECK_EQ(again.reasoning(), std::string("thinking..."));  // universal carriage
-  CHECK(wire.find("reasoning_content") != std::string::npos);
+  // STRUCTURAL ✓: the member's PRESENCE is read off the PARSED wire ✓ —
+  // no substring search ✓.
+  auto doc3 = parse(wire);
+  CHECK(doc3.HasMember("reasoning_content"));
 }
 
 void test_settext_writer() {
