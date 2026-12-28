@@ -231,9 +231,23 @@ void test_settle_notice_and_wait_suppression() {
     // 2048, and the marker must NOT appear (no spill under the cap).
     assert(bodies[0].find("status: completed") != std::string::npos);
     assert(bodies[0].find("output truncated") == std::string::npos);
-    // No spill under the cap → NO executable paging line ✓ (absence is
-    // the contract ✓ — REA recovery Task 5).
-    assert(bodies[0].find("page the full log") == std::string::npos);
+    // No spill under the cap → NO delivery line ✓ (absence is the contract
+    // — STRUCTURAL: no line of the body parses as a JSON object carrying
+    // "delivery" ✓; no substring search ✓).
+    {
+      bool anyDelivery = false;
+      std::stringstream bl(bodies[0]);
+      std::string blLine;
+      while (std::getline(bl, blLine)) {
+        rapidjson::Document dj;
+        if (!parseJson(blLine, dj) || !dj.IsObject() ||
+            !dj.HasMember("delivery"))
+          continue;
+        anyDelivery = true;
+        break;
+      }
+      assert(!anyDelivery && "an under-cap notice carries no delivery line");
+    }
     assert(bodies[0].size() > 2048);  // status line + 2048-byte tail
     // The tail ends with the stream's true end (the last output bytes).
     std::string all;
@@ -269,29 +283,39 @@ void test_settle_notice_and_wait_suppression() {
     std::string spill = bodies[0].substr(p, e - p);
     std::ifstream sf(spill, std::ios::binary);
     assert(sf.good() && "spill file exists");
-    // REA recovery (Task 5): the executable paging line ✓ — it names the
-    // SAME spill path ✓ and carries read_file's real page defaults ✓ (the
-    // JSON part is PARSED, never matched ✓ — the operator's rule ✓).
+    // REA recovery (Task 5): the executable paging line ✓ — STRUCTURAL
+    // reads only (the operator's absolute rule ✓): every line is PARSED;
+    // the one carrying "delivery" is read member-by-member, and its path
+    // is compared to the extracted spill path by EXACT equality ✓ — no
+    // substring search anywhere ✓.
     {
-      const std::string linePrefix = "page the full log: read_file ";
-      const std::size_t lp = bodies[0].find(linePrefix);
-      assert(lp != std::string::npos &&
-             "the overflowed notice carries the executable paging line");
-      std::size_t le = bodies[0].find('\n', lp);
-      if (le == std::string::npos) le = bodies[0].size();
-      const std::string jsonPart =
-          bodies[0].substr(lp + linePrefix.size(),
-                           le - lp - linePrefix.size());
-      rapidjson::Document dj;
-      assert(parseJson(jsonPart, dj));
-      assert(dj.IsObject());
-      assert(dj.HasMember("path") && dj["path"].IsString());
-      assert(std::string(dj["path"].GetString(),
-                         dj["path"].GetStringLength()) == spill);
-      assert(dj.HasMember("offset_line") && dj["offset_line"].IsInt() &&
-             dj["offset_line"].GetInt() == 1);
-      assert(dj.HasMember("limit") && dj["limit"].IsInt() &&
-             dj["limit"].GetInt() == 1000);
+      bool found = false;
+      std::stringstream bl(bodies[0]);
+      std::string blLine;
+      while (std::getline(bl, blLine)) {
+        rapidjson::Document dj;
+        if (!parseJson(blLine, dj) || !dj.IsObject() ||
+            !dj.HasMember("delivery"))
+          continue;
+        found = true;
+        const rapidjson::Value& dv = dj["delivery"];
+        assert(dv.IsObject() && dv.HasMember("next"));
+        const rapidjson::Value& next = dv["next"];
+        assert(next.IsObject() && next.HasMember("tool"));
+        assert(std::string(next["tool"].GetString(),
+                           next["tool"].GetStringLength()) == "read_file");
+        assert(next.HasMember("args") && next["args"].IsObject());
+        const rapidjson::Value& args = next["args"];
+        assert(args.HasMember("path") && args["path"].IsString());
+        assert(std::string(args["path"].GetString(),
+                           args["path"].GetStringLength()) == spill);
+        assert(args.HasMember("offset_line") && args["offset_line"].IsInt() &&
+               args["offset_line"].GetInt() == 1);
+        assert(args.HasMember("limit") && args["limit"].IsInt() &&
+               args["limit"].GetInt() == 1000);
+        break;
+      }
+      assert(found && "the overflowed notice carries the delivery line");
     }
   }
 

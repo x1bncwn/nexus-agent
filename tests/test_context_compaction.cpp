@@ -24,6 +24,7 @@
 #include "session_fold.h"
 
 #include <cstdio>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -750,47 +751,15 @@ void test_summary_looks_structured() {
   CHECK(nexus::summaryLooksStructured("## Next Move\n1. go"));
 }
 
-/// THE SYSTEM-PROMPT CONTRADICTION (the 2026-12-27 fix, Task 2): the
-/// summarizer's DEFAULT system prompt must MATCH the structured-markdown
-/// contract the user message carries — the old default demanded "concise
-/// plain prose", which OUTRANKS the user message and produced flat (and,
-/// in the live incident, echoed) output. Pins: the contract words present
-/// ✓; the contradiction absent ✓; the anti-repeat + anti-JSON/commentary
-/// bans present ✓.
-void test_compaction_system_prompt_matches_the_contract() {
-  const std::string s = nexus::kCompactionSystemPrompt;
-  CHECK(s.find("structured") != std::string::npos);
-  CHECK(s.find("Markdown") != std::string::npos);
-  CHECK(s.find("## ") != std::string::npos);  // the template's headings
-  CHECK(s.find("plain prose") == std::string::npos);  // the contradiction
-  CHECK(s.find("never repeat") != std::string::npos);  // the anti-echo ban
-  CHECK(s.find("never output JSON") != std::string::npos);
-  CHECK(s.find("never add") != std::string::npos &&
-        s.find("commentary") != std::string::npos);
-}
-
-/// THE OPENCODE ENRICHMENTS (the 2026-12-27 fix, Task 3): the anti-echo
-/// lead (compaction.ts:217 — the live incident WAS an echo: a copied
-/// conversation message), the Relevant Files rule (compaction.ts:200 — at
-/// most 15, most important first, outside-cwd included), and the
-/// workflow-state rule (compaction.ts:212). The prompt text IS the
-/// deliverable here (the catalog-text precedent ✓).
-void test_prompt_carries_the_opencode_enrichments() {
-  std::vector<nexus::CompactionMsg> o = {row(1, "user", "ship it")};
-  const std::string p = nexus::buildCompactionPrompt(o);
-  // The anti-echo lead ✓.
-  CHECK(p.find("Summarize only what the user and the assistant said and "
-               "did") != std::string::npos);
-  CHECK(p.find("rather than told by the user") != std::string::npos);
-  // The Relevant Files enrichment ✓.
-  CHECK(p.find("at most 15") != std::string::npos);
-  CHECK(p.find("most important first") != std::string::npos);
-  CHECK(p.find("outside the current working directory") != std::string::npos);
-  // The workflow-state rule ✓.
-  CHECK(p.find("uncommitted") != std::string::npos);
-  CHECK(p.find("under review") != std::string::npos);
-  CHECK(p.find("merged") != std::string::npos);
-}
+// (The 2026-12-27 prompt-CONTENT pins — both the system-prompt words and
+// the enrichment sentences — are REMOVED under the operator's ABSOLUTE
+// rule: no text matching in tests, not even exact equality over prose
+// literals. The prompt contract is verified BEHAVIORALLY: the engine's own
+// validation gate is the structural oracle — a compaction/summary event is
+// recorded ONLY for a summary that passed the template validation (or the
+// nudge-refusal path), so the event's existence proves the structure ✓;
+// the fixture→recorded fidelity is pinned by test_compaction_summary with
+// exact VALUE equality ✓ (input→output, never prose containment).)
 
 int main() {
   test_estimate_tokens();
@@ -812,8 +781,6 @@ int main() {
   test_prompt_carries_rows_and_prose_contract();
   test_prompt_asks_for_a_structured_markdown_summary();
   test_summary_looks_structured();
-  test_compaction_system_prompt_matches_the_contract();
-  test_prompt_carries_the_opencode_enrichments();
   test_consolidating_update_prompt();
   test_summary_is_smaller_guard();
   test_summary_is_smaller_consolidation_baseline();
