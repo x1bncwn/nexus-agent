@@ -1462,17 +1462,16 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
   CURL* curl = curl_easy_init();
   if (!curl) return "Error: curl init failed";
 
-  // THE CALLER'S SYSTEM PROMPT. The default is the compaction's neutral
-  // summarization prompt, but a caller with a DIFFERENT contract (the memory
-  // distiller — its JSON array) must pass its own: the system prompt outranks
-  // the user message.
+  // THE CALLER'S SYSTEM PROMPT. The default is the compaction's system
+  // prompt (kCompactionSystemPrompt ✓ — the 2026-12-27 contradiction fix:
+  // it MATCHES the structured-markdown contract the user message carries;
+  // the old "concise plain prose" default outranked that contract and
+  // produced flat/echoed output), but a caller with a DIFFERENT contract
+  // (the memory distiller — its JSON array) must pass its own: the system
+  // prompt outranks the user message.
   const std::string kRawSystem =
-      systemPrompt.empty()
-          ? std::string(
-                "You summarize prior conversation history into concise plain "
-                "prose. Output only the summary. Do not add commentary or "
-                "JSON.")
-          : systemPrompt;
+      systemPrompt.empty() ? std::string(nexus::kCompactionSystemPrompt)
+                           : systemPrompt;
 
   rapidjson::Document messages;
   messages.SetArray();

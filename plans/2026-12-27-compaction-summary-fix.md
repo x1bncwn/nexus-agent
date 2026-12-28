@@ -111,11 +111,14 @@ Also established (context for the tasks):
 **Files:** `src/core/context_compaction.h` (the named constant), `src/core/llama_client.cpp`
 (doRawGenerate's default :1448-1453), `tests/test_context_compaction.cpp`.
 
-- [ ] RED: pin `kCompactionSystemPrompt` — contains "structured" + "Markdown", BANS
+- [x] RED: pin `kCompactionSystemPrompt` — contains "structured" + "Markdown", BANS
   "plain prose", bans repeating the conversation ("never repeat the conversation"),
   bans JSON/commentary. GREEN: the constant; doRawGenerate's default uses it (the only
   default-system caller is compaction ✓; the distiller passes its own ✓).
-- [ ] Gate + commit `fix(compaction): the summarizer's system prompt matches the contract — plain-prose contradiction retired (Task 2)`.
+  (The constant avoids the literal "plain prose" while banning the CLASS
+  ("never substitute prose paragraphs for the template") ✓ — the pin's
+  absence check stays honest ✓. RED = the undefined symbol ✓.)
+- [x] Gate + commit `fix(compaction): the summarizer's system prompt matches the contract — plain-prose contradiction retired (Task 2)`.
 
 ### Task 3: the opencode prompt enrichments (the (B) content)
 
@@ -155,7 +158,20 @@ are not the house style; note it).
 
 ## Out of scope (flagged, not fixed)
 
-- `recordCompaction`/`latestCompaction` zero callers (the `compactions` table is never
-  written) — operator decision: wire it (resume seeding / history) or delete it.
+- ~~`recordCompaction`/`latestCompaction` zero callers~~ → **OPERATOR RULED 2026-12-27:
+  DELETE (option 1 of the two)** — became Task 6 below. The table + its historical rows
+  stay untouched (never a destructive DB operation); the typed log's `compaction/summary`
+  events remain the single source of truth (same DB, same SQL for audit).
 - The compaction-summarize call's model choice / role pool (which model wrote the echo)
   — the validation + nudge retire the CLASS of damage regardless of the model.
+
+### Task 6: delete the orphaned compaction-record API (operator ruling: option 1)
+
+**Files:** `src/core/context_manager.h` (the two declarations), `src/core/context_manager.cpp`
+(recordCompaction :1240-, latestCompaction :1395-), any test references (checked first).
+
+- [ ] Check: zero callers in src ✓ (established) + grep tests/ for both names — any
+  referencing test goes with the functions (they test the deleted API).
+- [ ] Delete both declarations + definitions + the CompactionRow struct IF it has no
+  other user (check). The TABLE stays (historical rows; no destructive DB operation).
+- [ ] Gate + commit `chore(memory): delete the orphaned compaction-record API — the typed log is the single source of truth (operator ruling, Task 6)`.

@@ -750,6 +750,25 @@ void test_summary_looks_structured() {
   CHECK(nexus::summaryLooksStructured("## Next Move\n1. go"));
 }
 
+/// THE SYSTEM-PROMPT CONTRADICTION (the 2026-12-27 fix, Task 2): the
+/// summarizer's DEFAULT system prompt must MATCH the structured-markdown
+/// contract the user message carries — the old default demanded "concise
+/// plain prose", which OUTRANKS the user message and produced flat (and,
+/// in the live incident, echoed) output. Pins: the contract words present
+/// ✓; the contradiction absent ✓; the anti-repeat + anti-JSON/commentary
+/// bans present ✓.
+void test_compaction_system_prompt_matches_the_contract() {
+  const std::string s = nexus::kCompactionSystemPrompt;
+  CHECK(s.find("structured") != std::string::npos);
+  CHECK(s.find("Markdown") != std::string::npos);
+  CHECK(s.find("## ") != std::string::npos);  // the template's headings
+  CHECK(s.find("plain prose") == std::string::npos);  // the contradiction
+  CHECK(s.find("never repeat") != std::string::npos);  // the anti-echo ban
+  CHECK(s.find("never output JSON") != std::string::npos);
+  CHECK(s.find("never add") != std::string::npos &&
+        s.find("commentary") != std::string::npos);
+}
+
 int main() {
   test_estimate_tokens();
   test_trim_covered_projection();
@@ -770,6 +789,7 @@ int main() {
   test_prompt_carries_rows_and_prose_contract();
   test_prompt_asks_for_a_structured_markdown_summary();
   test_summary_looks_structured();
+  test_compaction_system_prompt_matches_the_contract();
   test_consolidating_update_prompt();
   test_summary_is_smaller_guard();
   test_summary_is_smaller_consolidation_baseline();

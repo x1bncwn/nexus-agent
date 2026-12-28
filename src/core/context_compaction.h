@@ -470,6 +470,20 @@ inline const char* const kCompactionNudge =
     "Do not call tools. Return the summary as text using the exact section "
     "headings from the template.";
 
+/// THE SUMMARIZER'S SYSTEM PROMPT (the 2026-12-27 contradiction fix, Task
+/// 2): the user message (buildCompactionPrompt) carries the structured-
+/// markdown contract; the system prompt must MATCH it — the system prompt
+/// OUTRANKS the user message, so the old default ("concise plain prose")
+/// contradicted the contract and produced flat (and, in the live incident,
+/// echoed) output. Compaction is the ONLY default-system caller of
+/// generateRaw ✓ (the memory distiller always passes its own ✓).
+inline const char* const kCompactionSystemPrompt =
+    "You are the compaction summarizer for an agent session. You output ONLY "
+    "the structured Markdown summary the user message specifies — the exact "
+    "## section headings and terse bullets. You never substitute prose "
+    "paragraphs for the template, never repeat or quote the conversation "
+    "back, never add commentary, and never output JSON.";
+
 // Build the summarizer payload: chronological transcript + instructions.
 //
 // THE OUTPUT CONTRACT (opencode parity — the 2026-12-13 live audit): the
