@@ -769,6 +769,29 @@ void test_compaction_system_prompt_matches_the_contract() {
         s.find("commentary") != std::string::npos);
 }
 
+/// THE OPENCODE ENRICHMENTS (the 2026-12-27 fix, Task 3): the anti-echo
+/// lead (compaction.ts:217 — the live incident WAS an echo: a copied
+/// conversation message), the Relevant Files rule (compaction.ts:200 — at
+/// most 15, most important first, outside-cwd included), and the
+/// workflow-state rule (compaction.ts:212). The prompt text IS the
+/// deliverable here (the catalog-text precedent ✓).
+void test_prompt_carries_the_opencode_enrichments() {
+  std::vector<nexus::CompactionMsg> o = {row(1, "user", "ship it")};
+  const std::string p = nexus::buildCompactionPrompt(o);
+  // The anti-echo lead ✓.
+  CHECK(p.find("Summarize only what the user and the assistant said and "
+               "did") != std::string::npos);
+  CHECK(p.find("rather than told by the user") != std::string::npos);
+  // The Relevant Files enrichment ✓.
+  CHECK(p.find("at most 15") != std::string::npos);
+  CHECK(p.find("most important first") != std::string::npos);
+  CHECK(p.find("outside the current working directory") != std::string::npos);
+  // The workflow-state rule ✓.
+  CHECK(p.find("uncommitted") != std::string::npos);
+  CHECK(p.find("under review") != std::string::npos);
+  CHECK(p.find("merged") != std::string::npos);
+}
+
 int main() {
   test_estimate_tokens();
   test_trim_covered_projection();
@@ -790,6 +813,7 @@ int main() {
   test_prompt_asks_for_a_structured_markdown_summary();
   test_summary_looks_structured();
   test_compaction_system_prompt_matches_the_contract();
+  test_prompt_carries_the_opencode_enrichments();
   test_consolidating_update_prompt();
   test_summary_is_smaller_guard();
   test_summary_is_smaller_consolidation_baseline();

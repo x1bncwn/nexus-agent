@@ -124,22 +124,29 @@ Also established (context for the tasks):
 
 **Files:** `src/core/context_compaction.h` (buildCompactionPrompt), `tests/test_context_compaction.cpp`.
 
-- [ ] RED pins: the anti-echo lead ("Summarize only what the user and the assistant said
+- [x] RED pins: the anti-echo lead ("Summarize only what the user and the assistant said
   and did…"), the Relevant Files enrichment (at most 15, most important first, outside
   the cwd included), the workflow-state rule (uncommitted/committed/pushed/under review/
   merged). GREEN: port the three passages (keeping the existing sections/rules — they
   already match opencode).
-- [ ] Gate + commit `fix(compaction): the anti-echo lead + the richer file list + the workflow-state rule (opencode parity, Task 3)`.
+  (RED = exactly the 8 new assertions ✓. Also fixed in the pass: the prompt's
+  "the conversation ABOVE" was an opencode wording carry-over — our transcript rides
+  BELOW the instructions ✓ → "below" ✓. All three passages ported VERBATIM from
+  compaction.ts (:217 / :200 / :212) ✓.)
+- [x] Gate + commit `fix(compaction): the anti-echo lead + the richer file list + the workflow-state rule (opencode parity, Task 3)`.
 
-### Task 4: the misleading log tag (the diagnosis detour)
+### Task 4: the misleading log tag — OBSOLETE (already fixed by 27aa8bf)
 
-**Files:** `src/core/llama_client.cpp` (generateRaw's success/failure log — the hardcoded
-`[memory-seed]` tag), `tests/` only if a pure seam exists (likely none — log-text pins
-are not the house style; note it).
+**Files:** ~~`src/core/llama_client.cpp`~~ — verified 2026-12-27: the tag fix LANDED
+with the memory-gaps plan's Task 11 (`27aa8bf` — `git log -S memory-seed -- src/` shows
+it as the removing commit; today's source logs `generateRaw` under `[llama_client]`,
+llama_client.cpp:1556, and `memory-seed` has ZERO occurrences in src). The live log's
+`[memory-seed]` lines (including :1190, the echo) come from the STALE RUNNING BINARY —
+a process keeps its binary until restart; after the operator restarts, the compaction
+call logs honestly. The role-following refinement (role arg or `[raw-generate]`) is
+nice-to-have, NOT needed for honesty — dropped.
 
-- [ ] The tag follows the caller: the `role` argument when present, else `[raw-generate]`
-  (compaction's call then reads as what it is). No behavior change.
-- [ ] Gate + commit `fix(logging): the raw-generate tag follows the caller — the compaction call stops masquerading as memory-seed (Task 4)`.
+- [x] Verified obsolete (no code change; the grep + git history are the evidence).
 
 ### Task 5: the dead prompt file
 

@@ -506,11 +506,20 @@ inline std::string buildCompactionPrompt(
   std::string body =
       "Summarize the following conversation excerpt for an agent that will "
       "continue working in the same session with no other record of it.\n"
+      // THE ANTI-ECHO LEAD (opencode compaction.ts:217 — the 2026-12-27
+      // live incident WAS an echo: a copied conversation message). The
+      // instructions the assistant was GIVEN are not conversation to
+      // carry; the next agent receives them separately ✓.
+      "Summarize only what the user and the assistant said and did. Leave "
+      "out instructions and setup the assistant was given rather than told "
+      "by the user: repository conventions, instruction files such as "
+      "AGENTS.md, and environment details like this session's ID. The next "
+      "agent receives current versions of all of these separately.\n"
       "Preserve: decisions made, facts stated, who said what, "
       "links/paths/numbers, open questions and unfinished threads.\n"
       "Drop: greetings, small talk, tool mechanics.\n"
       "No JSON, no commentary.\n\n"
-      "You MUST summarize the conversation above into a structured summary "
+      "You MUST summarize the conversation below into a structured summary "
       "that will be given to another agent to resume the work. Use this "
       "Markdown format (you may omit sections that aren't applicable):\n\n"
       "## Objective\n"
@@ -533,6 +542,14 @@ inline std::string buildCompactionPrompt(
       "## Next Move\n"
       "1. [ordered list of next actions, or \"(none)\"]\n\n"
       "## Relevant Files\n"
+      // THE FILE-LIST RULE (opencode compaction.ts:200 — the enrichment:
+      // bounded 15, most important first, outside-cwd included; a bare
+      // bullet invites a list of EVERY file touched ✓).
+      "List the files and directories, other than the current working "
+      "directory, that another agent would need to open to continue this "
+      "work. Include at most 15, most important first. Do not list every "
+      "file that was read or changed. Include paths outside the current "
+      "working directory when relevant. If none, write \"(none)\".\n"
       "- `[file or directory path]`: [brief reason it matters]\n\n"
       "## Important Context\n"
       "- [facts the next agent cannot continue without and cannot easily "
@@ -543,6 +560,10 @@ inline std::string buildCompactionPrompt(
       "- Prefer short references over detailed restatement.\n"
       "- Preserve exact file paths, symbols, commands, error strings, URLs, "
       "and identifiers.\n"
+      // THE WORKFLOW-STATE RULE (opencode compaction.ts:212): the git/ship
+      // state is consequential context the next agent cannot rederive ✓.
+      "- Preserve consequential workflow state, including whether changes "
+      "are uncommitted, committed, pushed, under review, or merged.\n"
       "- Carry forward only user questions or requests that remain "
       "unanswered or require further action.\n"
       "- Do not mention the summary process or that context was compacted.\n"
