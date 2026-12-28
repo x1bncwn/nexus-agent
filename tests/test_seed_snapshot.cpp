@@ -17,6 +17,7 @@
 //      drifts ✓).
 //
 // Pure logic: no DB, no network, no thread.
+#include "../src/core/json_util.h"
 #include "../src/core/seed_snapshot.h"
 
 #include <cstdio>
@@ -31,6 +32,34 @@ static int failures = 0;
       ++failures;                                                     \
     }                                                                 \
   } while (0)
+
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓;
+/// a trailing newline yields a final empty element ✓ — callers count
+/// NON-EMPTY lines where the shape matters ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasExactLine(const std::string& text, const std::string& line) {
+  for (const auto& l : splitLines(text))
+    if (l == line) return true;
+  return false;
+}
 
 int main() {
   using namespace nexus;
@@ -53,7 +82,7 @@ int main() {
     caps.maxBytes = 4096;
     const auto snap =
         buildSeedSnapshot(entries, "the checkpoint summary", "s-parent", caps);
-    CHECK(snap.formatId == "nexus-seed-v1");
+    CHECK(snap.formatId == std::string(kSeedFormatId));
     CHECK(snap.parentSession == "s-parent");
     CHECK(snap.checkpointSummary == "the checkpoint summary");
   }
@@ -101,15 +130,35 @@ int main() {
     const auto snap =
         buildSeedSnapshot(entries, "the checkpoint summary", "s-parent", caps);
     const std::string ledger = seedLedgerJson(snap);
-    CHECK(ledger.find("nexus-seed-v1") != std::string::npos);
-    CHECK(ledger.find(snap.digest) != std::string::npos);
-    for (const auto& e : snap.entries)
-      CHECK(ledger.find(e.id) != std::string::npos);
-    // The ledger names ONLY what was consumed ✓ — the dropped entries are
-    // NOT in it ✓ (the audit must match the handoff ✓).
-    SeedEntry dropped = entries[50];
-    dropped.id = "ev_dropped_marker";
-    CHECK(ledger.find(dropped.id) == std::string::npos);
+    // Typed ✓ — the ledger is PARSED ✓ (the JSON module ✓): every member
+    // is compared RUNTIME-VS-RUNTIME against the snapshot struct ✓ (the
+    // format id is the product CONSTANT ✓ — no product-side literal on
+    // the assertion side ✓).
+    rapidjson::Document doc;
+    const bool parsed = nexus::parseJsonObject(ledger, doc);
+    CHECK(parsed);
+    if (parsed && doc.IsObject()) {
+      CHECK(nexus::getString(doc, "format") == std::string(kSeedFormatId));
+      CHECK(nexus::getString(doc, "digest") == snap.digest);
+      CHECK(nexus::getInt64(doc, "count", -1) ==
+            static_cast<long long>(snap.entries.size()));
+      // The entry ids: EXACT element equality vs the snapshot's own ids
+      // ✓ (same order ✓ — the audit must match the handoff ✓).
+      std::vector<std::string> ids;
+      if (doc.HasMember("entries") && doc["entries"].IsArray())
+        for (const auto& v : doc["entries"].GetArray())
+          if (v.IsString()) ids.push_back(v.GetString());
+      CHECK(ids.size() == snap.entries.size());
+      for (std::size_t i = 0;
+           i < ids.size() && i < snap.entries.size(); ++i)
+        CHECK(ids[i] == snap.entries[i].id);
+      // The ledger names ONLY what was consumed ✓ — the dropped entry is
+      // NOT in it ✓ (parsed-element absence ✓ — the marker id is the
+      // fixture's OWN ✓).
+      SeedEntry dropped = entries[50];
+      dropped.id = "ev_dropped_marker";
+      for (const auto& id : ids) CHECK(id != dropped.id);
+    }
   }
 
   // 5. A SNAPSHOT OF NOTHING IS EMPTY ✓ — never a raw history copy ✓.
@@ -117,10 +166,19 @@ int main() {
     const auto snap = buildSeedSnapshot({}, "", "s-parent");
     CHECK(snap.entries.empty());
     CHECK(snap.checkpointSummary.empty());
-    // The canonical form still exists ✓ (the format id + the session ✓) —
-    // but it carries NO facts ✓ and no history ✓.
-    CHECK(snap.canonical.find("nexus-seed-v1") != std::string::npos);
-    CHECK(snap.canonical.find("entry:") == std::string::npos);
+    // The canonical form still exists ✓ — TYPED ✓: its FIRST LINE is the
+    // format id ✓ (delimiter computation ✓ — runtime-vs-runtime against
+    // the product constant ✓), and the EMPTY snapshot's canonical is
+    // exactly the 4 header lines ✓ (format, session, checkpoint, count —
+    // NUMERIC ✓ — no entry lines ✓).
+    {
+      const auto lines = splitLines(snap.canonical);
+      std::size_t nonEmpty = 0;
+      for (const auto& l : lines)
+        if (!l.empty()) ++nonEmpty;
+      CHECK(nonEmpty == 4);
+      CHECK(!lines.empty() && lines[0] == std::string(kSeedFormatId));
+    }
     // The text handed to the child is empty ✓ (nothing to inject ✓).
     CHECK(seedPromptText(snap).empty());
   }
@@ -142,9 +200,14 @@ int main() {
     const auto snap =
         buildSeedSnapshot(entries, "the checkpoint summary", "s-parent", caps);
     const std::string text = seedPromptText(snap);
-    CHECK(text.find("the checkpoint summary") != std::string::npos);
-    CHECK(text.find("cmake --build build") != std::string::npos);
-    CHECK(text.find("nexus-seed-v1") != std::string::npos);
+    // Typed ✓ — the summary rides as its OWN raw line ✓ (the fixture's
+    // own argument ✓); every consumed fact rides as a "- " + fact line ✓
+    // (computed from snap.entries ✓ — the echo-class framing ✓). The
+    // header line's WORDING is the product's ✓ never pinned ✓ (degraded —
+    // the format identity is pinned in the ledger + canonical ✓).
+    CHECK(hasExactLine(text, "the checkpoint summary"));
+    for (const auto& e : snap.entries)
+      CHECK(hasExactLine(text, "- " + e.fact));
   }
 
   if (failures == 0) std::printf("seed_snapshot: all passed\n");

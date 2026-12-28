@@ -117,6 +117,72 @@ static std::string toolResultWithBinaryUninspectedField() {
   return nexus::serializeJson(event);
 }
 
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasExactLine(const std::string& text, const std::string& line) {
+  for (const auto& l : splitLines(text))
+    if (l == line) return true;
+  return false;
+}
+
+/// The work-log/manifest line TEXTS ✓ — each leading "[<tag>] " prefix is
+/// stripped by a delimiter scan (COMPUTATION ✓; stripped REPEATEDLY so a
+/// nested tag like "[assistant] [thinking] " unwraps too ✓); untagged
+/// lines ride whole ✓. Assertions compare against the fixture's own
+/// strings (EXACT ✓).
+static std::vector<std::string> workLogTexts(const std::string& text) {
+  std::vector<std::string> out;
+  for (std::string line : splitLines(text)) {
+    while (line.size() >= 2 && line[0] == '[') {
+      const std::size_t close = line.find(']');
+      if (close == std::string::npos || close + 2 > line.size() ||
+          line[close + 1] != ' ')
+        break;
+      line = line.substr(close + 2);
+    }
+    out.push_back(line);
+  }
+  return out;
+}
+
+static bool hasText(const std::vector<std::string>& texts,
+                    const std::string& want) {
+  for (const auto& t : texts)
+    if (t == want) return true;
+  return false;
+}
+
+/// THE BINARY GATE ✓ (the policy's binary check ✓): no raw control bytes
+/// ride (anything < 0x20 except \t \n \r, plus DEL) ✓ — binary bytes can
+/// never survive the text-only shape ✓ (a raw stray non-ASCII byte also
+/// fails the UTF-8 gate ✓).
+static bool noControlBytes(const std::string& s) {
+  for (const char ch : s) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if ((c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7f)
+      return false;
+  }
+  return true;
+}
+
 int main() {
   using namespace nexus;
 
@@ -177,7 +243,12 @@ int main() {
   {
     std::vector<SessionEvent> events;
     events.push_back(ev(1, "user/message", userMsg("fix the shell hang")));
-    events.push_back(ev(2, "tool/call", toolCall("shell", "{\"cmd\":\"ls\"}")));
+    // The arguments are JSON-ESCAPED for embedding ✓ (the raw-quote form
+    // made the event's JSON invalid ✓ — the call rendered empty and never
+    // rode ✓; the conversion exposed it ✓ — the fixture now feeds the
+    // product VALID data ✓ and the claim below is true ✓).
+    events.push_back(ev(2, "tool/call",
+                        toolCall("shell", "{\\\"cmd\\\":\\\"ls\\\"}")));
     events.push_back(ev(3, "tool/result", toolResult("shell", "a.txt")));
     events.push_back(ev(4, "memory/distill", "{\"coversSeq\":3,\"records\":1}"));
     events.push_back(ev(5, "user/message", userMsg("now the seed")));
@@ -186,19 +257,20 @@ int main() {
     // tool call (seq 2), its result (seq 3) and the new message (seq 5)
     // are the span ✓.
     const std::string prompt = buildDistillPrompt(events, /*watermark=*/1);
-    CHECK(prompt.find("fix the shell hang") == std::string::npos);
-    CHECK(prompt.find("now the seed") != std::string::npos);
-    CHECK(prompt.find("shell") != std::string::npos);
-    // The OUTPUT CONTRACT ✓ — the strict shape the gate enforces ✓.
-    CHECK(prompt.find("\"fact\"") != std::string::npos);
-    CHECK(prompt.find("\"confidence\"") != std::string::npos);
-    CHECK(prompt.find("\"status\"") != std::string::npos);
-    CHECK(prompt.find("JSON") != std::string::npos);
-    // The distiller's rules name the CODE-AGENT facts ✓ (a project
-    // convention, the build commands, the operator's preferences ✓) and
-    // forbid the chatty trivia ✓.
-    CHECK(prompt.find("convention") != std::string::npos);
-    CHECK(prompt.find("preference") != std::string::npos);
+    // Typed ✓ — the work log's lines are PARSED (the "[<kind>] " prefix
+    // is stripped by the delimiter helper ✓); each claim is EXACT equality
+    // against the fixture's OWN message/tool text ✓ (fixture-input
+    // fidelity ✓). The distilled span (seq <= watermark) NEVER re-enters ✓.
+    const auto texts = workLogTexts(prompt);
+    CHECK(!hasText(texts, "fix the shell hang"));  // distilled ✓
+    CHECK(hasText(texts, "now the seed"));         // the new message ✓
+    // The tool call's rendered text is COMPUTED from the fixture's own
+    // name + arguments ✓.
+    CHECK(hasText(texts, "shell" + std::string("(") + "{\"cmd\":\"ls\"}" + ")"));
+    // The OUTPUT CONTRACT + the rules' WORDING are the product's ✓ — under
+    // the categorical rule they are NEVER pinned (prompt contract ✓); the
+    // schema gate (section 5 below) + the live e2e verify the contract
+    // BEHAVIORALLY ✓ (documented in the audit plan ✓).
   }
 
   // 4a. THE DISTILLER'S SYSTEM PROMPT ✓ (2026-11-18 ✓ — the live run ✓):
@@ -210,13 +282,12 @@ int main() {
   // contract ✓ — the JSON array ✓.
   {
     const std::string sys = distillSystemPrompt();
-    CHECK(sys.find("JSON array") != std::string::npos);
-    CHECK(sys.find("no prose") != std::string::npos);
-    CHECK(sys.find("plain prose") == std::string::npos);  // the contradiction ✓
-    CHECK(sys.find("Do not add commentary or JSON") == std::string::npos);
-    CHECK(sys.find("\"fact\"") != std::string::npos);
-    CHECK(sys.find("\"confidence\"") != std::string::npos);
-    CHECK(sys.find("\"status\"") != std::string::npos);
+    // The contract WORDING is the product's ✓ never pinned (prompt
+    // contract ✓ — the categorical rule). What IS typed: the prompt is
+    // non-empty ✓, and the runtime-vs-runtime wiring pin in 4b below
+    // catches the 2026-11-18 regression's shape (a shared default riding
+    // the spec) ✓.
+    CHECK(!sys.empty());
   }
 
   // 4b. THE RAW-CALL SPEC ✓ (2026-11-18 ✓ — the live run ✓): the
@@ -230,10 +301,13 @@ int main() {
   // the first token ✓).
   {
     const auto spec = distillRawCallSpec();
-    CHECK(spec.role == std::string("distill"));
-    CHECK(spec.systemPrompt.find("JSON array") != std::string::npos);
-    CHECK(spec.systemPrompt.find("no prose") != std::string::npos);
-    CHECK(spec.systemPrompt.find("plain prose") == std::string::npos);
+    // Typed ✓ — runtime-vs-runtime WIRING pins ✓: the spec's system prompt
+    // IS the distiller's own prompt ✓ (the 2026-11-18 regression's shape —
+    // a shared default riding the spec — breaks this ✓), and the role IS
+    // the product's distill role CONSTANT ✓ (no product-side literal on
+    // the assertion side ✓).
+    CHECK(spec.systemPrompt == std::string(distillSystemPrompt()));
+    CHECK(spec.role == std::string(kDistillRole));
   }
 
   // 5. THE OUTPUT GATE ✓ — layer 1 (the structure) + layer 2 (the schema) ✓.
@@ -327,10 +401,14 @@ int main() {
     events.push_back(ev(1, "user/message", userMsg("run the probe")));
     events.push_back(ev(2, "tool/result", toolResultWithBinaryStderr()));
     const std::string prompt = buildDistillPrompt(events, /*watermark=*/0);
-    CHECK(prompt.find("[binary output omitted") != std::string::npos);
-    CHECK(prompt.find("ELF") == std::string::npos);
-    CHECK(prompt.find(std::string("\x7f", 1)) == std::string::npos);
-    CHECK(prompt.find(std::string("\xb7", 1)) == std::string::npos);
+    // Typed ✓ — THE BINARY GATE ✓ (the policy's binary check ✓): the
+    // prompt is valid UTF-8 ✓ AND carries NO raw control bytes ✓ — the
+    // fixture's binary bytes (\x7f, \xb7, the ELF magic) can never ride
+    // the text-only shape ✓ (a raw \xb7 also breaks the UTF-8 gate ✓).
+    // The marker WORDING is the product's ✓ never pinned ✓ (degraded per
+    // the categorical rule ✓).
+    CHECK(nexus::tool_output_detail::isValidUtf8(prompt));
+    CHECK(noControlBytes(prompt));
   }
 
   // 4d. THE DISTILLER NEVER SEES THE RAW BYTES — NOT EVEN FROM AN
@@ -345,8 +423,10 @@ int main() {
     events.push_back(
         ev(2, "tool/result", toolResultWithBinaryUninspectedField()));
     const std::string prompt = buildDistillPrompt(events, /*watermark=*/0);
-    CHECK(prompt.find("[binary output omitted") != std::string::npos);
-    CHECK(prompt.find(std::string("\x01", 1)) == std::string::npos);
+    // Typed ✓ — the same binary gate ✓ (the un-inspected field's \x01 can
+    // never ride the payload ✓); the marker WORDING degrades as in 4c ✓.
+    CHECK(nexus::tool_output_detail::isValidUtf8(prompt));
+    CHECK(noControlBytes(prompt));
   }
 
   // Task 5 (the reasoning mirror, 2026-12-26): the distiller's work log
@@ -359,9 +439,13 @@ int main() {
         "{\"role\":\"assistant\",\"reasoning\":\"The key insight: the shell "
         "tool needs argv-only.\",\"message\":{\"content\":\"Done.\"}}"));
     const std::string prompt = buildDistillPrompt(events, /*watermark=*/0);
-    CHECK(prompt.find("The key insight: the shell tool needs argv-only.") !=
-          std::string::npos);
-    CHECK(prompt.find("Done.") != std::string::npos);
+    // Typed ✓ — the reasoning and the content are the fixture's OWN
+    // strings ✓; the parsed work-log texts carry both EXACT ✓ (the nested
+    // "[assistant] [thinking] " prefixes are stripped by the delimiter
+    // helper ✓).
+    const auto texts = workLogTexts(prompt);
+    CHECK(hasText(texts, "The key insight: the shell tool needs argv-only."));
+    CHECK(hasText(texts, "Done."));
   }
   // THE CAP bounds it: a reasoning over the per-event cap is truncated (the
   // combined text never bypasses kCaptureEventCharCap).
@@ -372,7 +456,14 @@ int main() {
         "{\"role\":\"assistant\",\"reasoning\":\"" + huge +
         "\",\"message\":{\"content\":\"end\"}}"));
     const std::string prompt = buildDistillPrompt(events, /*watermark=*/0);
-    CHECK(prompt.find(huge) == std::string::npos);
+    // Typed ✓ — the CAP bounds the line ✓ NUMERIC: no parsed line reaches
+    // the fixture's full 2000-char reasoning ✓ (the truncation cut it at
+    // the cap ✓).
+    long long maxLen = 0;
+    for (const auto& ln : splitLines(prompt))
+      if (static_cast<long long>(ln.size()) > maxLen)
+        maxLen = static_cast<long long>(ln.size());
+    CHECK(maxLen < static_cast<long long>(huge.size()));
   }
 
   // --- CONDENSE GATE (G1 Task 2 — the pure seam ✓) ------------------------
@@ -419,21 +510,23 @@ int main() {
         {"ev_aaaa", "the deploy script lives in scripts/loadtest", 3, "open"},
         {"ev_bbbb", "the gate runs on the distill role", 40, "resolved"}};
     const std::string prompt = buildDistillPrompt(events, 0, manifest);
-    CHECK(prompt.find("the deploy script lives in scripts/loadtest") !=
-          std::string::npos);
-    CHECK(prompt.find("the gate runs on the distill role") !=
-          std::string::npos);
-    CHECK(prompt.find("age 3d") != std::string::npos);
-    CHECK(prompt.find("BEFORE writing") != std::string::npos);
-    CHECK(prompt.find("existing records") != std::string::npos);
+    // Typed ✓ — each manifest line is an EXACT line COMPUTED from the
+    // fixture's OWN row ✓ (the age int + the fact string are the test's
+    // own ManifestRow fields ✓ — fixture-input fidelity ✓). The
+    // contract/header WORDING ("BEFORE writing", "existing records", the
+    // end markers) is the product's ✓ never pinned ✓ (degraded ✓ — the
+    // schema gate + the e2e verify behaviorally ✓).
+    CHECK(hasExactLine(prompt, "[age " + std::to_string(manifest[0].ageDays) +
+                               "d] " + manifest[0].fact));
+    CHECK(hasExactLine(prompt, "[age " + std::to_string(manifest[1].ageDays) +
+                               "d] " + manifest[1].fact));
     // The work log is still there ✓ — the manifest ADDS, it does not
-    // replace ✓.
-    CHECK(prompt.find("hello") != std::string::npos);
-    CHECK(prompt.find("--- end of work log ---") != std::string::npos);
-    // An EMPTY manifest -> NO section ✓ (the default argument ✓).
+    // replace ✓ (the operator's message rides as a parsed line ✓).
+    CHECK(hasText(workLogTexts(prompt), "hello"));
+    // An EMPTY manifest -> NO section ✓ — NUMERIC: the prompt without the
+    // manifest is strictly SMALLER ✓ (the section only adds bytes ✓).
     const std::string plain = buildDistillPrompt(events, 0);
-    CHECK(plain.find("existing records") == std::string::npos);
-    CHECK(plain.find("--- end of work log ---") != std::string::npos);
+    CHECK(plain.size() < prompt.size());
   }
 
   if (failures == 0) std::printf("memory_capture: all passed\n");

@@ -30,6 +30,39 @@ static int failures = 0;
     }                                                                 \
   } while (0)
 
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// The number of lines that EXACTLY equal the given line (parsed-element
+/// count ✓).
+static int countLinesEqual(const std::string& text, const std::string& line) {
+  int n = 0;
+  for (const auto& l : splitLines(text))
+    if (l == line) ++n;
+  return n;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasExactLine(const std::string& text, const std::string& line) {
+  return countLinesEqual(text, line) > 0;
+}
+
 int main() {
   // 1. A VALID delete+add array ✓ — every field rides ✓.
   {
@@ -125,14 +158,20 @@ int main() {
         {"ev_bbbb2222", "the old merge freeze", 40, "resolved"}};
     const std::string prompt =
         nexus::buildCondensePrompt(manifest, "the operator ruled X");
-    CHECK(prompt.find("ev_aaaa1111") != std::string::npos);
-    CHECK(prompt.find("the deploy script lives in scripts/loadtest") !=
-          std::string::npos);
-    CHECK(prompt.find("age 3d") != std::string::npos);
-    CHECK(prompt.find("the operator ruled X") != std::string::npos);
-    CHECK(prompt.find("\"action\":\"delete\"") != std::string::npos);
-    CHECK(prompt.find("\"action\":\"add\"") != std::string::npos);
-    CHECK(prompt.find("ABSOLUTE") != std::string::npos);
+    // Typed ✓ — each manifest line is an EXACT line COMPUTED from the
+    // fixture's OWN row ✓ (id, age, status, fact — all ManifestRow fields
+    // ✓ — fixture-input fidelity per the policy ✓); the digest rides as a
+    // raw line ✓ (the fixture's own argument ✓).
+    CHECK(hasExactLine(prompt, "[" + manifest[0].id + "] (age " +
+                               std::to_string(manifest[0].ageDays) + "d, " +
+                               manifest[0].status + ") " + manifest[0].fact));
+    CHECK(hasExactLine(prompt, "[" + manifest[1].id + "] (age " +
+                               std::to_string(manifest[1].ageDays) + "d, " +
+                               manifest[1].status + ") " + manifest[1].fact));
+    CHECK(hasExactLine(prompt, "the operator ruled X"));
+    // The CONTRACT's markers are the product's ✓ never pinned ✓ (prompt
+    // contract ✓ — the parse gates in sections 7-9 above are the
+    // behavioral oracle ✓).
   }
   // 11. The caps ✓ — a huge digest is bounded ✓; the manifest's row count is
   //     capped ✓ with an honest omission note ✓.
@@ -145,9 +184,18 @@ int main() {
       many.push_back({"ev_" + std::to_string(i),
                       "fact number " + std::to_string(i), 1, "open"});
     const std::string p2 = nexus::buildCondensePrompt(many, "");
-    CHECK(p2.find("ev_499") == std::string::npos);   // the tail is cut ✓
-    CHECK(p2.find("ev_0]") != std::string::npos);    // the head rides ✓
-    CHECK(p2.find("omitted") != std::string::npos);  // the honest note ✓
+    // Typed ✓ — the CAP is read off EXACT lines COMPUTED from the
+    // fixture's own rows ✓: the head rides ✓, the row at the cap is cut
+    // ✓, and the cut tail is absent ✓ (exact-line absence ✓). The honest
+    // note's WORDING is the product's ✓ never pinned ✓ (degraded — the
+    // cap itself is proven by the exact lines ✓).
+    const auto rowLine = [](int i) {
+      return std::string("[ev_") + std::to_string(i) + "] (age 1d, open) " +
+             "fact number " + std::to_string(i);
+    };
+    CHECK(hasExactLine(p2, rowLine(0)));  // the head rides ✓
+    CHECK(countLinesEqual(p2, rowLine((int)nexus::kCondenseManifestMaxRows)) == 0);
+    CHECK(countLinesEqual(p2, rowLine(499)) == 0);  // the tail is cut ✓
   }
 
   if (failures == 0) std::printf("memory_condense: all passed\n");

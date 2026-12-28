@@ -908,7 +908,7 @@ add_test(NAME raw_cancel COMMAND test_raw_cancel)
 # shape ✓). Pure logic (header-only) — no DB, no network.
 add_executable(test_seed_snapshot EXCLUDE_FROM_ALL test_seed_snapshot.cpp)
 target_include_directories(test_seed_snapshot PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_seed_snapshot PRIVATE OpenSSL::Crypto)
+target_link_libraries(test_seed_snapshot PRIVATE rapidjson OpenSSL::Crypto)
 add_test(NAME seed_snapshot COMMAND test_seed_snapshot)
 
 # The ROLE-SPLIT provider pool (2026-11-18 — the live distiller fix): the

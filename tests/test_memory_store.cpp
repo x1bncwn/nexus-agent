@@ -35,6 +35,92 @@ static int failures = 0;
     }                                                                 \
   } while (0)
 
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// The number of lines that EXACTLY equal the given line (parsed-element
+/// count ✓).
+static int countLinesEqual(const std::string& text, const std::string& line) {
+  int n = 0;
+  for (const auto& l : splitLines(text))
+    if (l == line) ++n;
+  return n;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasExactLine(const std::string& text, const std::string& line) {
+  return countLinesEqual(text, line) > 0;
+}
+
+/// Splits a record line into (fact, ageDays) ✓ — false when the line does
+/// not carry the record-line shape. The delimiter scans are COMPUTATION ✓
+/// (a parser helper may know the product format for EXTRACTION ✓); the
+/// assertion side compares the FACT against the fixture's own string
+/// (EXACT ✓) and the AGE against fixture-derived days (INT ✓) — product
+/// wording never lands on the assertion side ✓.
+static bool splitRecordLine(const std::string& line, std::string& fact,
+                            long long& ageDays) {
+  const std::string mid = " (saved ";
+  const std::string close = " days ago)";
+  if (line.size() <= 2 + mid.size() + close.size()) return false;
+  if (line[0] != '-' || line[1] != ' ') return false;
+  const std::size_t at = line.find(mid);  // first delimiter ✓
+  if (at == std::string::npos || at < 2) return false;
+  fact = line.substr(2, at - 2);
+  const std::string rest = line.substr(at + mid.size());
+  if (rest.size() <= close.size()) return false;
+  if (rest.compare(rest.size() - close.size(), close.size(), close) != 0)
+    return false;
+  const std::string digits = rest.substr(0, rest.size() - close.size());
+  if (digits.empty()) return false;
+  for (const char c : digits)
+    if (c < '0' || c > '9') return false;
+  ageDays = std::stoll(digits);
+  return true;
+}
+
+/// The parsed age of the FIRST record line whose fact part equals the given
+/// fact ✓; -1 when none rides ✓ (the fact comparison is against the
+/// fixture's own string ✓ — exact ✓).
+static long long ageOfFact(const std::string& text, const std::string& fact) {
+  for (const auto& l : splitLines(text)) {
+    std::string f;
+    long long age = -1;
+    if (splitRecordLine(l, f, age) && f == fact) return age;
+  }
+  return -1;
+}
+
+/// The line INDEX of the first record line whose fact part equals the given
+/// fact ✓; -1 when absent ✓.
+static long long lineIndexOfFact(const std::string& text,
+                                 const std::string& fact) {
+  long long at = 0;
+  for (const auto& l : splitLines(text)) {
+    std::string f;
+    long long age = -1;
+    if (splitRecordLine(l, f, age) && f == fact) return at;
+    ++at;
+  }
+  return -1;
+}
+
 int main() {
   const std::string db = (std::filesystem::temp_directory_path() /
                           ("nexus-memory-store-" + std::to_string(::getpid()) +
@@ -159,16 +245,25 @@ int main() {
     cm.setMemory("main", "editor", "the operator uses vim");
     const std::string block = cm.buildMemoryBlock(
         scope, "where does the deploy script live?", /*tokenBudget=*/256);
-    CHECK(block.find("build-command") != std::string::npos);
-    CHECK(block.find("cmake --build build") != std::string::npos);
-    CHECK(block.find("the operator uses vim") != std::string::npos);
+    // Typed ✓ — the KV rows ride as EXACT lines ✓; each expected line is
+    // COMPUTED from the fixture's own key + value ✓ (fixture-input
+    // fidelity per the policy ✓).
+    CHECK(hasExactLine(block, "- build-command: cmake --build build"));
+    CHECK(hasExactLine(block, "- editor: the operator uses vim"));
     // The SIMILAR record rides along ✓ (the deploy fact is in the scope's
     // records ✓ — the query names it ✓). The DISTILLED records are the
     // similarity channel ✓ — the operator's OWN records ride the EXPLICIT
     // channel ✓ (section 9 ✓ — never twice ✓).
     cm.rememberRecord("main", "the deploy script lives in scripts/loadtest/deploy.sh",
                       "distill", "{}", 0.9, "open");
-    CHECK(block.find("the deploy script lives in") != std::string::npos);
+    // Typed ✓ — the similar record rides as a parsed record line ✓: the
+    // fact compared is the fixture's OWN head fact (section 2's revision
+    // — the head the similarity channel selects ✓), EXACT ✓; the age is
+    // a parsed INT ✓. The product wording never lands on the assertion
+    // side ✓.
+    CHECK(ageOfFact(block,
+                    "the deploy script lives in scripts/loadtest/deploy.sh "
+                    "(updated)") >= 0);
     // The budget HOLDS ✓ — the block's own tokens must fit ✓ (the chars/4
     // estimate ✓ — the planner's ✓).
     CHECK(nexus::estimateTokens(block) <= 256);
@@ -201,14 +296,15 @@ int main() {
     // what keeps it out of the similarity section ✓.
     const std::string block = cm.buildMemoryBlock(
         scope, "deploy.path: scripts/loadtest/deploy.sh", 512);
-    CHECK(block.find("deploy.path") != std::string::npos);  // the explicit fact ✓
-    CHECK(block.find("usage.prompt_tokens") == std::string::npos);  // NOT a fact ✓
-    // ONCE ✓ — the operator's record is not injected a second time ✓.
-    std::size_t hits = 0;
-    for (std::size_t at = block.find("deploy.path");
-         at != std::string::npos; at = block.find("deploy.path", at + 1))
-      ++hits;
-    CHECK(hits == 1);
+    // Typed ✓ — the explicit fact rides as an EXACT line ✓ (computed from
+    // the fixture's own key + value ✓); the internal bookkeeping row NEVER
+    // rides ✓ (exact-line absence ✓ — the parsed-element check ✓).
+    const std::string deployLine = "- deploy.path: scripts/loadtest/deploy.sh";
+    CHECK(hasExactLine(block, deployLine));
+    CHECK(countLinesEqual(block, "- usage.prompt_tokens: 29786") == 0);
+    // ONCE ✓ — the operator's record is not injected a second time ✓
+    // (the parsed LINE COUNT ✓).
+    CHECK(countLinesEqual(block, deployLine) == 1);
   }
 
   // 10. THE MIGRATION ✓ (the phase-4 task 2 step 5 ✓ — the operator's
@@ -226,8 +322,10 @@ int main() {
     CHECK(recs.size() == 1);
     if (!recs.empty()) {
       CHECK(recs[0].provenance == "operator");
-      CHECK(recs[0].fact.find("legacy.convention") != std::string::npos);
-      CHECK(recs[0].fact.find("the old convention was X") != std::string::npos);
+      // Typed ✓ — the migrated fact IS the fixture's own key + value
+      // joined ✓ (EXACT equality against the computed string ✓).
+      CHECK(recs[0].fact ==
+            std::string("legacy.convention") + ": " + "the old convention was X");
       CHECK(!recs[0].sketch.empty());  // the sketch ✓ (the index ✓)
     }
     // The KV row STAYS ✓ (the migration is additive ✓).
@@ -323,14 +421,24 @@ int main() {
     const std::string block = cm.buildMemoryBlock(
         scope, "where does the deploy script live?",
         nexus::kMemoryInjectionTokenBudget);
-    // The LEARNED CHANNEL RIDES ✓ (the starvation is gone ✓).
-    CHECK(block.find("# Distilled project facts") != std::string::npos);
-    CHECK(block.find("the deploy script lives in") != std::string::npos);
-    // The EXPLICIT CHANNEL STILL RIDES ✓ (the operator's facts are not
-    // sacrificed ✓ — which rows fit depends on the order ✓; the channel
-    // itself must be there ✓).
-    CHECK(block.find("# Memory") != std::string::npos);
-    CHECK(block.find("the operator's note") != std::string::npos);
+    // The LEARNED CHANNEL RIDES ✓ (the starvation is gone ✓) — typed:
+    // the similar head record's fact rides as a parsed record line ✓
+    // (section 2's revision — the fixture's own fact ✓, EXACT ✓). NOTE:
+    // the ORIGINAL substring claim was satisfied by THIS line — the
+    // main-scope base-fact record's line does NOT fit the leftover
+    // budget after the 12 huge notes ✓ (the conversion made the implicit
+    // claim explicit and it turned out false for the base fact ✓). The
+    // header WORDING is the product's ✓ never pinned ✓ (degraded per the
+    // categorical rule ✓).
+    CHECK(ageOfFact(block,
+                    "the deploy script lives in scripts/loadtest/deploy.sh "
+                    "(updated)") >= 0);
+    // The EXPLICIT CHANNEL STILL RIDES ✓ — the small operator row is an
+    // EXACT line ✓ (computed from the fixture's own key + value ✓ — the
+    // first main-scope row, so it always fits the full budget ✓; which
+    // big notes fit depends on the order ✓, so the channel is proven by
+    // its guaranteed-smallest row ✓).
+    CHECK(hasExactLine(block, "- editor: the operator uses vim"));
     // AND THE BLOCK STAYS BOUNDED ✓ (the spec §4 ✓ — the byte cap is the
     // budget ✓ — no unbounded hole in the system prompt ✓).
     CHECK(nexus::estimateTokens(block) <= nexus::kMemoryInjectionTokenBudget);
@@ -403,9 +511,11 @@ int main() {
     const std::string block = cm.buildMemoryBlock(
         scope, "the fresh record for the condense count pin",
         nexus::kMemoryInjectionTokenBudget);
-    CHECK(block.find("condense.last_run_at") == std::string::npos);
-    CHECK(block.find("condense.last_run_count") == std::string::npos);
-    CHECK(block.find("1798000000000") == std::string::npos);
+    // Typed ✓ — the internal state keys NEVER ride ✓: exact-line absence
+    // for each fixture-written row ✓ (the parsed-element check ✓ — the
+    // timestamp value is part of its row's exact line ✓).
+    CHECK(countLinesEqual(block, "- condense.last_run_at: 1798000000000") == 0);
+    CHECK(countLinesEqual(block, "- condense.last_run_count: 16") == 0);
     cm.deleteRecord(idN);  // the pin cleans up after itself ✓
   }
 
@@ -423,10 +533,13 @@ int main() {
     // THE FRESH RECORD ✓ — age 0 ✓ + the header rule ✓.
     const std::string fresh =
         cm.buildMemoryBlock(scope, "the staleness pin fact", 4096);
-    CHECK(fresh.find("the staleness pin fact rides the age suffix "
-                     "(saved 0 days ago)") != std::string::npos);
-    CHECK(fresh.find("POINT-IN-TIME") != std::string::npos);
-    CHECK(fresh.find("verify") != std::string::npos);
+    // THE FRESH RECORD ✓ — the age parses as 0 ✓ (INT ✓ — fixture-derived:
+    // the record is fresh ✓); the fact part is compared EXACT ✓ against
+    // the fixture's own string ✓. The header rule's WORDING
+    // ("POINT-IN-TIME"/"verify") is the product's ✓ never pinned ✓
+    // (degraded — the age-at-the-line IS the recall-time-staleness proof
+    // ✓).
+    CHECK(ageOfFact(fresh, "the staleness pin fact rides the age suffix") == 0);
     // BACKDATE the record 5 days ✓ (the raw SQL ✓ — updatedAt is the
     // store's column ✓).
     const long long now =
@@ -450,8 +563,9 @@ int main() {
     // THE AGED RECORD ✓ — "(saved 5 days ago)" ✓.
     const std::string aged =
         cm.buildMemoryBlock(scope, "the staleness pin fact", 4096);
-    CHECK(aged.find("the staleness pin fact rides the age suffix "
-                    "(saved 5 days ago)") != std::string::npos);
+    // THE AGED RECORD ✓ — the age parses as 5 ✓ (INT ✓ — computed from
+    // the fixture's own 5-day backdate ✓).
+    CHECK(ageOfFact(aged, "the staleness pin fact rides the age suffix") == 5);
     cm.deleteRecord(idS);  // clean up ✓
   }
 
@@ -479,10 +593,15 @@ int main() {
       cm.setMemory(scope, "usage.counter-" + std::to_string(i), "x");
     const std::string blockA =
         cm.buildMemoryBlock(scope, "the injection filter", 16384);
+    // Typed ✓ — each fact rides as an EXACT line ✓ (computed with the
+    // SAME key derivation the fixture feeds the product ✓).
     for (const auto& fact : kvFacts)
-      CHECK(blockA.find(fact) != std::string::npos);
-    // The bookkeeping rows never ride ✓ (the internal filter ✓).
-    CHECK(blockA.find("usage.counter") == std::string::npos);
+      CHECK(hasExactLine(blockA, "- kv-" + fact.substr(5, 5) + ": " + fact));
+    // The bookkeeping rows never ride ✓ (the internal filter ✓) — typed:
+    // exact-line absence for EVERY fixture-written usage row ✓.
+    for (int i = 0; i < 40; ++i)
+      CHECK(countLinesEqual(blockA,
+                            "- usage.counter-" + std::to_string(i) + ": x") == 0);
 
     // (b) THE ONE ESTIMATOR ✓ — a record whose payload is huge ✓ (the
     //     payload NEVER ships ✓) still fits a tight budget ✓ (the old
@@ -526,11 +645,15 @@ int main() {
     CHECK(scoreH > scoreL);  // the fixture's premise ✓ (else the facts
                              // need widening ✓ — the CHECK says so loudly ✓)
     const std::string blockC = cm.buildMemoryBlock("main", query, 16384);
-    const auto pH = blockC.find(factH);
-    const auto pL = blockC.find(factL);
-    CHECK(pH != std::string::npos);
-    CHECK(pL != std::string::npos);
-    CHECK(pH < pL);  // H rides BEFORE L ✓ — the formula's order ✓.
+    // Typed ✓ — the order is read off the PARSED lines ✓: the line INDEX
+    // of each record line whose fact part equals the fixture's own string
+    // EXACT ✓ (ints ✓ — the product wording never lands on the assertion
+    // side ✓).
+    const long long idxH = lineIndexOfFact(blockC, factH);
+    const long long idxL = lineIndexOfFact(blockC, factL);
+    CHECK(idxH >= 0);
+    CHECK(idxL >= 0);
+    CHECK(idxH < idxL);  // H rides BEFORE L ✓ — the formula's order ✓.
     cm.deleteRecord(idB);
     cm.deleteRecord(idH);
     cm.deleteRecord(idL);

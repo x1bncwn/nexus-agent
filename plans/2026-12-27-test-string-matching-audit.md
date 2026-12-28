@@ -162,9 +162,49 @@ test_lane_input 2 · test_config_browser 2 · and 6 files with 1 each.
   conversion caught live: the pruner's head starts with the envelope's
   '{', not the fill run — the first/last byte of the FIXTURE string is
   the honest discriminant.)
-- [ ] **Group 6 — the memory family**: test_memory_capture (37), test_memory_store
+- [x] **Group 6 — the memory family**: test_memory_capture (37), test_memory_store
   (24), test_memory_condense (10), test_memory_condense_apply (15),
   test_seed_snapshot (9).
+  (DONE 2026-12-27 — ALL assertion-side occurrences eliminated; all five
+  suites green; the violation grep clean (remaining hits = helper delimiter
+  scans + the fake server's HTTP framing ✓). Conversions: the memory block's
+  KV rows → EXACT "- key: value" lines computed from the fixture's own
+  key+value ✓; record lines → the fact part parsed and compared EXACT +
+  the age parsed as an INT (fresh == 0 ✓, backdated == 5 ✓ — computed from
+  the fixture's own backdate ✓); internal-key absence → exact-line COUNT 0
+  ✓; the ONCE claim → parsed line count ✓; the ranking → parsed line
+  INDICES ✓; the migrated fact → key+": "+value computed EXACT ✓. The
+  distill prompt's work-log lines → parsed texts (the "[<kind>] " prefix
+  stripped by a delimiter helper, nested "[thinking] " unwrapped ✓) vs the
+  fixture's own strings ✓; the manifest lines → EXACT lines computed from
+  the fixture's OWN ManifestRow fields ✓; the binary gate → isValidUtf8 +
+  a control-byte scan ✓ (the policy's binary check ✓); the cap → max line
+  length < the fixture's size ✓; the 4a/4b contract wording → DEGRADED,
+  replaced by runtime-vs-runtime wiring pins (spec.systemPrompt ==
+  distillSystemPrompt() ✓ — the 2026-11-18 regression's shape ✓ — and
+  spec.role == kDistillRole ✓). The condense prompt → EXACT lines computed
+  from the fixture's rows ✓ + the cap read off exact head/cap-row/tail
+  lines ✓. The apply file → the payload's source member PARSED ✓; the
+  log-wording checks DEGRADED (the hasRecord/bandCount/landed STATE
+  checks are the true oracle ✓ — one strengthened: the unknown-drop case
+  now also proves the ADD landed ✓); case h's "not re-fired" → the
+  CONDENSE_DUMP file-ABSENCE oracle ✓ (file existence ✓); the dump facts →
+  the request body PARSED as JSON (the prompt's newlines are
+  JSON-ESCAPED in the raw body ✓ — parsing is the honest read ✓). The seed
+  ledger → PARSED (format == kSeedFormatId ✓, digest/count/entries
+  runtime-vs-runtime ✓, dropped-id absence = parsed-element absence ✓);
+  the canonical → first line == kSeedFormatId + the empty snapshot is
+  exactly 4 header lines ✓; the seed text → the summary's raw line +
+  "- "+fact lines computed from snap.entries ✓. CMake: test_seed_snapshot
+  now links rapidjson ✓. TWO LIVE CATCHES the conversions exposed:
+  (1) section 12's original substring claim was satisfied by the SCOPE
+  revision's line — the main-scope base-fact record does NOT fit the
+  leftover budget after the 12 huge notes ✓ (the typed claim, made
+  explicit, is the one that is true ✓ — documented in place ✓);
+  (2) the toolCall fixture fed the product INVALID JSON (unescaped
+  arguments) so the tool-call line NEVER rode — the original find("shell")
+  matched the tool RESULT line ✓; the fixture now escapes ✓ and the
+  claim is true ✓.)
 - [ ] **Group 7 — the output/render family**: test_tool_output (31), test_length_cut
   (6), test_compaction_banner (6), test_mini_highlight (4), test_mb_part (4),
   test_transcript_layout (5), test_wrap_spans (1), test_compaction_summary (3).
