@@ -300,18 +300,40 @@ class Handler(BaseHTTPRequestHandler):
             global _compact_pass
             _compact_pass += 1
             if mode == 'compactmd':
-                # The MARKDOWN summary (2026-12-12, the B1 ruling): the
-                # compaction summary is CONTENT — the UI renders it through
-                # the markdown renderer ✓. This mode answers the summarizer
-                # with a markdown body (a heading + a bold run ✓) so the
-                # live pane shows the rendering ✓. The prose summary above
-                # stays the 'compact' mode's ✓ (the older e2e asserts on
-                # its wording ✓).
-                body = ('## Compaction harness summary %d: a durable '
+                # THE FULL STRUCTURED CONTRACT (2026-12-27 — the operator's
+                # live-check ruling: "does not match opencode — no headings
+                # or sections"): the fixture answers the summarizer with
+                # EVERY section of buildCompactionPrompt's template ✓ — the
+                # live check must demonstrate the opencode-shaped output the
+                # validation + rendering enforce (a one-heading minimum is
+                # not a demonstration ✓). The markdown body renders through
+                # the same renderer the agent replies use (the 2026-12-12
+                # B1 ruling ✓).
+                body = ('## Objective\n'
+                        '- Compaction harness summary %d: a durable '
                         'checkpoint of the session\n\n'
+                        '## Requirements\n'
                         '- the deploy window is **Friday**\n'
-                        '- the merge freeze holds until then\n'
-                        '- every open thread carries forward'
+                        '- the merge freeze holds until then\n\n'
+                        '## Decisions\n'
+                        '- every open thread carries forward\n\n'
+                        '## Work State\n'
+                        '### Completed\n'
+                        '- the harness reached the compaction gate\n\n'
+                        '### Active\n'
+                        '- the structured summary renders in the pane\n\n'
+                        '### Blocked\n'
+                        '- (none)\n\n'
+                        '## Next Move\n'
+                        '1. continue from this checkpoint\n\n'
+                        '## Relevant Files\n'
+                        '- `src/core/context_compaction.h`: the prompt '
+                        'contract\n'
+                        '- `scripts/loadtest/fake_sse_server.py`: this '
+                        'fixture\n\n'
+                        '## Important Context\n'
+                        '- the summary must carry who said what plus every '
+                        'open thread\n'
                         % _compact_pass)
             else:
                 body = ('Compaction harness summary %d: a durable prose '

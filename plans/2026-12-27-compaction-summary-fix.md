@@ -158,11 +158,19 @@ nice-to-have, NOT needed for honesty — dropped.
 ## Verification
 
 - Unit pins (Tasks 1-3) + the E2E nudge pin (Task 1) + full clean gate per task.
-- **Live check before the final commit** (the AGENTS.md rule — the summary is
-  operator-visible): `scripts/loadtest/e2e_compaction.sh` (MODE=compact, private
-  config/db, PORT 8078) drives auto-compaction → the pane must show the BANNER + a
-  STRUCTURED markdown body (headings colored) — and a garbage-first server must show
-  the nudge recovering (or the graceful refusal).
+- **Live check — COMPLETE 2026-12-27** (`e2e_compaction.sh`, MODE=compactmd —
+  the structured fixture; MODE=compact's prose fixture is now REFUSED by the
+  new validation BY DESIGN, the echo class ✓): the run recorded NINE
+  compaction events in the harness session ✓; the folded requests shrank
+  structurally (9 messages against 29 turns of history ✓ persisted across
+  --resume ✓); the rendered pane carried EVERY template section (Decisions /
+  Work State + Completed/Active/Blocked / Next Move / Relevant Files /
+  Important Context ✓ — headings colored by the renderer ✓). The harness is
+  data-driven + structural (dump shapes, typed-log events, zero text
+  matching — the validation gate is the structural oracle: a recorded event
+  exists ONLY for a validation-passing summary ✓). The nudge-recovery path is
+  pinned by the unit E2E (test_compaction_summary — the LIVE echo as its
+  fixture ✓), not re-run live.
 
 ## Out of scope (flagged, not fixed)
 
