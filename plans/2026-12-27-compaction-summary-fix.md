@@ -150,9 +150,10 @@ nice-to-have, NOT needed for honesty — dropped.
 
 ### Task 5: the dead prompt file
 
-- [ ] Delete `prompts/compact.md` (ZERO references — the live prompt is inline; leaving
+- [x] Delete `prompts/compact.md` (ZERO references — the live prompt is inline; leaving
   a contradictory second compaction prompt in the tree is a trap). Note in the commit.
-- [ ] Gate + commit `chore(prompts): delete the dead compact.md — the inline builder is the only compaction prompt (Task 5)`.
+  (git rm'd ✓ — the reference scan was re-verified at deletion time: zero hits in src.)
+- [x] Gate + commit `chore(prompts): delete the dead compact.md — the inline builder is the only compaction prompt (Task 5)`.
 
 ## Verification
 
@@ -177,8 +178,16 @@ nice-to-have, NOT needed for honesty — dropped.
 **Files:** `src/core/context_manager.h` (the two declarations), `src/core/context_manager.cpp`
 (recordCompaction :1240-, latestCompaction :1395-), any test references (checked first).
 
-- [ ] Check: zero callers in src ✓ (established) + grep tests/ for both names — any
+- [x] Check: zero callers in src ✓ (established) + grep tests/ for both names — any
   referencing test goes with the functions (they test the deleted API).
-- [ ] Delete both declarations + definitions + the CompactionRow struct IF it has no
+  (Both greps re-run at deletion time: ZERO hits in src AND tests ✓ — the only test
+  was test_compaction_store.cpp, itself 100% orphan-API ✓ → deleted with its CMake
+  entry (:279-287 block + the aggregate list line); ctest count 89 → 88.)
+- [x] Delete both declarations + definitions + the CompactionRow struct IF it has no
   other user (check). The TABLE stays (historical rows; no destructive DB operation).
-- [ ] Gate + commit `chore(memory): delete the orphaned compaction-record API — the typed log is the single source of truth (operator ruling, Task 6)`.
+  (Done ✓ — struct + both decls (context_manager.h), both defs (context_manager.cpp);
+  CompactionRow had NO other user ✓. The stale llama_client.h comment ("the
+  compactions table is the durable source") corrected to the typed-log truth ✓.
+  CREATE TABLE + the eraseSession cascade STAY (non-destructive ✓). Compile sanity:
+  test_context_manager rebuilt+linked ✓, CMake reconfigured ✓.)
+- [x] Gate + commit `chore(memory): delete the orphaned compaction-record API — the typed log is the single source of truth (operator ruling, Task 6)`.

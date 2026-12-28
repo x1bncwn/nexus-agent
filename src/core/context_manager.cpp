@@ -1237,32 +1237,6 @@ ContextManager::getTranscriptEvents(const std::string& sessionId) {
   return out;
 }
 
-bool ContextManager::recordCompaction(const std::string& sessionId,
-                                      const std::string& summary,
-                                      long long coversId,
-                                      long long tokensBefore,
-                                      long long tokensAfter) {
-  std::lock_guard<std::mutex> lock(dbMutex_);
-  if (!db_ || sessionId.empty()) return false;
-  const char* sql =
-      "INSERT INTO compactions"
-      " (session_id, summary, covers_id, tokens_before, tokens_after,"
-      "  created_at)"
-      " VALUES (?, ?, ?, ?, ?, ?);";
-  sqlite3_stmt* stmt = nullptr;
-  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
-    return false;
-  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_text(stmt, 2, summary.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_int64(stmt, 3, coversId);
-  sqlite3_bind_int64(stmt, 4, tokensBefore);
-  sqlite3_bind_int64(stmt, 5, tokensAfter);
-  sqlite3_bind_int64(stmt, 6, nowMs());
-  const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
-  sqlite3_finalize(stmt);
-  return ok;
-}
-
 // The typed session log's append (Phase 2, 2026-11-12). The seq is the
 // next contiguous number for the session, allocated under the DB lock —
 // two writers on one session (the documented 2-writer posture: this agent
@@ -1390,32 +1364,6 @@ void ContextManager::eraseSessionEvents(const std::string& sessionId) {  std::lo
   sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
-}
-
-bool ContextManager::latestCompaction(const std::string& sessionId,
-                                      CompactionRow& out) {
-  std::lock_guard<std::mutex> lock(dbMutex_);
-  if (!db_) return false;
-  const char* sql =
-      "SELECT covers_id, summary, tokens_before, tokens_after, created_at"
-      " FROM compactions WHERE session_id = ?"
-      " ORDER BY id DESC LIMIT 1;";
-  sqlite3_stmt* stmt = nullptr;
-  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
-    return false;
-  sqlite3_bind_text(stmt, 1, sessionId.c_str(), -1, SQLITE_TRANSIENT);
-  bool found = false;
-  if (sqlite3_step(stmt) == SQLITE_ROW) {
-    found = true;
-    out.coversId = sqlite3_column_int64(stmt, 0);
-    const unsigned char* s = sqlite3_column_text(stmt, 1);
-    out.summary = s ? reinterpret_cast<const char*>(s) : "";
-    out.tokensBefore = sqlite3_column_int64(stmt, 2);
-    out.tokensAfter = sqlite3_column_int64(stmt, 3);
-    out.createdAt = sqlite3_column_int64(stmt, 4);
-  }
-  sqlite3_finalize(stmt);
-  return found;
 }
 
 bool ContextManager::latestCheckpointSummary(const std::string& sessionId,

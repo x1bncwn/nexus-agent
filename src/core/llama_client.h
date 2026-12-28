@@ -518,9 +518,12 @@ private:
                           const TurnSink& turnSink, bool external);
 
 
-  // Cached-or-fresh plain-text summary of `overflow` (oldest-first rows) for
-  // a session. The `compactions` table is the durable source — request-build
-  // reads latestCompaction() and the shape survives restart. Returns "" when
+  // Fresh plain-text summary of `overflow` (oldest-first rows) for
+  // a session. THE TYPED LOG is the durable source ✓ — the compaction writes
+  // its summary as a `compaction/summary` event and the framed checkpoint
+  // rides conversation_history (latestCheckpointSummary reads it back; the
+  // shape survives restart — the legacy `compactions` table API was deleted
+  // 2026-12-27, the operator's ruling). Returns "" when
   // summarization failed or produced nothing — the caller MUST fall back to
   // the plain sliding window on "".
   // `prevSummary` non-empty = the CONSOLIDATING UPDATE: the previous

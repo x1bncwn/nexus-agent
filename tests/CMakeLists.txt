@@ -276,16 +276,6 @@ target_link_libraries(test_transcript_events PRIVATE rapidjson SQLite::SQLite3
                                  OpenSSL::Crypto)
 add_test(NAME transcript_events COMMAND test_transcript_events)
 
-# Compactions store: append-only per-session checkpoints, latest read-back,
-# isolation, erase cascade (the memory-system fixes plan, Task 1).
-add_executable(test_compaction_store EXCLUDE_FROM_ALL test_compaction_store.cpp
-  ../src/core/context_manager.cpp)
-target_include_directories(test_compaction_store PRIVATE ${CMAKE_SOURCE_DIR}/src)
-# rapidjson ✓ — context_manager.cpp parses the typed event payloads ✓.
-target_link_libraries(test_compaction_store PRIVATE rapidjson SQLite::SQLite3
-                                OpenSSL::Crypto)
-add_test(NAME compaction_store COMMAND test_compaction_store)
-
 # Header-only compaction planner.
 add_executable(test_context_compaction EXCLUDE_FROM_ALL test_context_compaction.cpp)
 target_include_directories(test_context_compaction PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/core)
@@ -1003,7 +993,6 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_config_writer test_config_role_models test_config_browser
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
   test_request_shape
-  test_compaction_store
   test_context_compaction test_api_key_rotator test_http_retry
   test_provider_reservation
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
