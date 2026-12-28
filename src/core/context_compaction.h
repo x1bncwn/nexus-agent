@@ -441,6 +441,35 @@ inline std::vector<SurfaceNode> selectCompactionSpan(
   return span;
 }
 
+/// THE TEMPLATE VALIDATION (the 2026-12-27 echo fix): does the summary FILL
+/// the contract's structure? True iff some line starts with "## " (a markdown
+/// section heading — the shape buildCompactionPrompt demands). The LIVE echo
+/// (the summarizer copied a conversation message — 166 tokens replacing
+/// 779K, log :1190) carries none → the caller's nudge retry fires ✓; a
+/// second unstructured reply is refused (the previous shape ships ✓).
+/// LENIENT by design: ANY "## " heading counts (a fixture heading passes
+/// ✓); "###" subsections alone do NOT (the template demands the ##).
+inline bool summaryLooksStructured(const std::string& summary) {
+  std::size_t pos = 0;
+  while (pos <= summary.size()) {
+    const std::size_t nl = summary.find('\n', pos);
+    const std::string line =
+        summary.substr(pos, nl == std::string::npos ? std::string::npos
+                                                    : nl - pos);
+    if (line.rfind("## ", 0) == 0) return true;
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
+  return false;
+}
+
+/// The NUDGE (opencode parity — compaction.ts:248-249): the retry
+/// instruction carried when the first reply did not fill the template.
+inline const char* const kCompactionNudge =
+    "The previous response did not fill in the required summary template. "
+    "Do not call tools. Return the summary as text using the exact section "
+    "headings from the template.";
+
 // Build the summarizer payload: chronological transcript + instructions.
 //
 // THE OUTPUT CONTRACT (opencode parity — the 2026-12-13 live audit): the

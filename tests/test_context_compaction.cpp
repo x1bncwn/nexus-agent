@@ -14,7 +14,12 @@
 //     16000) — 85% of the window, never a reserved-output subtraction.
 //  7. The tail is a TOKEN budget and starts at a user message, so an
 //     assistant's tool calls stay with their results.
-//  8. buildCompactionPrompt carries every row and demands plain prose.
+//  8. buildCompactionPrompt carries every row and demands the structured
+//     markdown contract (the 2026-12-13 opencode-parity audit — the old
+//     "plain prose" demand is what made the summary uncolored).
+//  9. summaryLooksStructured: the template validation of the 2026-12-27
+//     echo fix — a summary fills the template iff a "## " heading line
+//     exists (the echo class fails → the nudge retry fires).
 #include "context_compaction.h"
 #include "session_fold.h"
 
@@ -718,6 +723,33 @@ void test_measured_floor_beats_the_estimate() {
   CHECK(!smallFloor.needed);
 }
 
+/// THE TEMPLATE VALIDATION (the 2026-12-27 echo fix, Task 1): a summary
+/// fills the template iff it carries at least one "## " section heading ✓.
+/// The LIVE echo (nexus-agent-1798375808.log:1190 — the summarizer copied a
+/// conversation message, 166 tokens replacing 779K) has none → false → the
+/// nudge retry fires ✓; a second failure is refused (the previous shape
+/// ships ✓). LENIENT by design: ANY "## " heading counts (the
+/// "## Earlier work" fixture passes ✓); "###" subsections alone do NOT.
+void test_summary_looks_structured() {
+  // The live echo class: prose + tool markup, no headings.
+  CHECK(!nexus::summaryLooksStructured(
+      "The builder hit a rapidjson typing problem — `rapidjson::Allocator` "
+      "isn't the right allocator type. Let me check the codebase's proven "
+      "pattern before fixing:"));
+  // Plain prose: no headings.
+  CHECK(!nexus::summaryLooksStructured(
+      "The session continued with the deploy on Friday."));
+  // Empty.
+  CHECK(!nexus::summaryLooksStructured(""));
+  // The structured contract's shape ✓.
+  CHECK(nexus::summaryLooksStructured("## Earlier work\n\n- did **X**"));
+  CHECK(nexus::summaryLooksStructured("preamble line\n## Objective\n- ship it"));
+  // A "###" subsection alone does NOT count (the template demands the ##).
+  CHECK(!nexus::summaryLooksStructured("### Completed\n- nothing"));
+  // A heading on the last line WITHOUT a trailing newline counts ✓.
+  CHECK(nexus::summaryLooksStructured("## Next Move\n1. go"));
+}
+
 int main() {
   test_estimate_tokens();
   test_trim_covered_projection();
@@ -737,6 +769,7 @@ int main() {
   test_tail_keeps_the_newest_message();
   test_prompt_carries_rows_and_prose_contract();
   test_prompt_asks_for_a_structured_markdown_summary();
+  test_summary_looks_structured();
   test_consolidating_update_prompt();
   test_summary_is_smaller_guard();
   test_summary_is_smaller_consolidation_baseline();

@@ -1394,10 +1394,10 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
     cmsgs.push_back({m.id, m.role, m.content});
 
   std::string summary;
+  const std::string prompt = nexus::buildCompactionPrompt(cmsgs, prevSummary);
   try {
-    // Plain-prose summary via the main provider pool (no response_format, no
-    // role filtering). prevSummary non-empty = the consolidating update: ONE
-    // consolidated checkpoint replaces the stack.
+    // Plain-prose-era comment retired — the 2026-12-13 audit made the
+    // contract STRUCTURED MARKDOWN; the 2026-12-27 echo fix enforces it.
     //
     // THE SYNC PATH DOES NOT TAKE THE POOL'S LEASE (2026-12-17): this call
     // runs on the DISPATCH-LOOP thread — the same thread that must service
@@ -1406,22 +1406,43 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
     // parked in the summary). The summary therefore rides the pool the
     // plain way ✓ (one extra request on an endpoint that may also carry a
     // worker's flight ✓) — the reservation governs the ASYNC workers ✓.
-    summary = generateRaw(nexus::buildCompactionPrompt(cmsgs, prevSummary));
+    //
+    // THE TWO-ATTEMPT LOOP (the 2026-12-27 echo fix): attempt 0 is the
+    // plain summarize call; a reply that passes the sanity gate but does
+    // NOT fill the template (no "## " heading — the ECHO class: the live
+    // incident copied a conversation message, 166 tokens replacing 779K)
+    // earns ONE retry carrying opencode's NUDGE. An empty/invalid reply is
+    // NOT retried (transport/generation failure — the old contract ✓); a
+    // second unstructured reply is refused (the caller keeps its previous
+    // shape ✓).
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      summary = generateRaw(attempt == 0
+                                ? prompt
+                                : prompt + "\n\n" + nexus::kCompactionNudge);
+      // Strip the strict-envelope habit some models carry: a JSON-looking or
+      // empty summary is treated as failure (graceful degradation).
+      if (!summary.empty()) {
+        std::string trimmed;
+        for (char ch : summary) {
+          if (!std::isspace(static_cast<unsigned char>(ch))) trimmed += ch;
+        }
+        if (trimmed.size() < 32 || trimmed.front() == '[' || trimmed.front() == '{')
+          summary.clear();
+      }
+      if (summary.empty() || nexus::summaryLooksStructured(summary)) break;
+      // The echo class: never recorded ✓ — log the retry (attempt 0 only;
+      // a second failure falls through to the empty/invalid refusal below ✓).
+      if (attempt == 0)
+        Logger::log("[compaction] the summary did not fill the template "
+                    "(the echo class) — nudging once",
+                    Logger::WARN, "llama_client");
+      summary.clear();
+    }
   } catch (...) {
     Logger::log("Context compaction: summarizer call threw; the caller "
                 "keeps its previous shape",
                 Logger::WARN, "llama_client");
     return "";
-  }
-  // Strip the strict-envelope habit some models carry: a JSON-looking or
-  // empty summary is treated as failure (graceful degradation).
-  if (!summary.empty()) {
-    std::string trimmed;
-    for (char ch : summary) {
-      if (!std::isspace(static_cast<unsigned char>(ch))) trimmed += ch;
-    }
-    if (trimmed.size() < 32 || trimmed.front() == '[' || trimmed.front() == '{')
-      summary.clear();
   }
   if (summary.empty()) {
     Logger::log("Context compaction: empty/invalid summary; the caller "

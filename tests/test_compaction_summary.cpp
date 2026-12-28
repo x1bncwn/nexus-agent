@@ -54,6 +54,17 @@ namespace {
 const char* const kSummary =
     "## Earlier work\n\n- did **X**\n- did Y\n- and Z too";
 
+/// THE LIVE ECHO (2026-12-27, nexus-agent-1798375808.log:1190): the ACTUAL
+/// reply the summarizer returned when it copied a conversation message —
+/// over 32 chars and bracket-free (it PASSES the old sanity gate ✓) but
+/// carrying NO "## " heading (it fails the template validation ✓ → the
+/// nudge retry fires ✓). A FIXTURE (an input ✓), never an assertion.
+const char* const kEcho =
+    "The builder hit a rapidjson typing problem — `rapidjson::Allocator` "
+    "isn't the right allocator type in this vendored version, and "
+    "`Document::GetAllocator()` returns `CrtAllocator&`. Let me check the "
+    "codebase's proven pattern before fixing:";
+
 /// A tiny OpenAI-shaped HTTP server: answers every request with a
 /// chat-completion envelope whose message content is the markdown summary.
 /// The compaction's summarizer call is the ONLY request this test makes, so
@@ -100,6 +111,9 @@ class FakeServer {
 
   int port() const { return port_; }
   int requests() const { return requests_.load(); }
+  /// THE NUDGE MODE ✓ — call BEFORE start(): the first request gets this
+  /// reply (the echo class ✓), every later request gets kSummary ✓.
+  void setFirstReply(std::string r) { firstReply_ = std::move(r); }
 
  private:
   void serve(int fd) {
@@ -136,7 +150,13 @@ class FakeServer {
         break;
       }
       // THE ANSWER (built with RapidJSON ✓ — no hand-rolled escaping ✓).
-      const std::string body = envelope(kSummary);
+      // THE NUDGE MODE ✓: with a firstReply set, the FIRST request gets it
+      // (the echo class ✓) and every later request gets the structured
+      // summary ✓; without one, every request gets kSummary ✓ (the existing
+      // tests' contract, unchanged ✓).
+      const int n = requests_.load();
+      const std::string body =
+          envelope(!firstReply_.empty() && n == 1 ? firstReply_ : kSummary);
       std::string head = "HTTP/1.1 200 OK\r\n"
                          "Content-Type: application/json\r\n"
                          "Content-Length: " +
@@ -182,6 +202,7 @@ class FakeServer {
 
   int listenFd_ = -1;   ///< owned by the MAIN thread only ✓
   int port_ = 0;
+  std::string firstReply_;  ///< nudge mode: the FIRST request's reply (empty = off ✓; set before start ✓ — no race)
   std::atomic<int> requests_{0};
   std::atomic<bool> stop_{false};
   std::thread th_;
@@ -208,6 +229,9 @@ struct Harness {
   std::shared_ptr<nexus::ContextManager> ctx;
   std::string db;
   const std::string session = "s-compact-test";
+  /// NUDGE MODE ✓ — the first request's reply (empty = off ✓). Set BEFORE
+  /// start() ✓ (the server thread reads it only while answering ✓).
+  std::string firstReply;
 
   /// The Info notes the engine emitted (the header + the pre-call note).
   std::vector<std::string> infoLines;
@@ -221,6 +245,7 @@ struct Harness {
   std::mutex sinkM;
 
   bool start() {
+    server.setFirstReply(firstReply);  // before the thread exists ✓
     if (!server.start()) return false;
     db = "/tmp/opencode/nx-compaction-summary-" + std::to_string(::getpid()) +
          ".db";
@@ -386,10 +411,59 @@ void test_the_summary_renders_as_markdown() {
         "Earlier work\n\n- did X\n- did Y\n- and Z too");
 }
 
+/// THE NUDGE RETRY (the 2026-12-27 echo fix, Task 1): the server answers the
+/// FIRST request with the live echo-shaped reply (no template headings ✓ —
+/// it passes the OLD sanity gate ✓) and the SECOND with the structured
+/// summary ✓. The engine must validate, nudge ONCE, and record the GOOD
+/// summary ✓ — the echo never reaches the sink or the log ✓, and the
+/// request count proves the retry happened ✓.
+void test_the_nudge_retry_retires_the_echo() {
+  Harness h;
+  h.firstReply = kEcho;
+  if (!h.start()) {
+    std::printf("FAIL: the harness did not start\n");
+    ++failures;
+    return;
+  }
+  const bool compacted = h.client->compactNow(h.session);
+  CHECK(compacted);
+
+  // THE SINK carries the GOOD summary ✓ — exactly, never the echo ✓.
+  {
+    std::lock_guard<std::mutex> lk(h.sinkM);
+    CHECK(h.compactionBodies.size() == 1);
+    if (h.compactionBodies.size() == 1)
+      CHECK(h.compactionBodies[0] == std::string(kSummary));
+  }
+
+  // THE RETRY HAPPENED ✓ — two requests: the echo, then the nudge's answer.
+  CHECK(h.server.requests() == 2);
+
+  // THE LOG's compaction event carries the GOOD summary ✓ (parsed member ✓).
+  {
+    bool found = false;
+    for (const auto& ev : h.ctx->getEvents(h.session)) {
+      if (ev.type != "compaction/summary") continue;
+      rapidjson::Document doc;
+      if (!nexus::parseJsonObject(ev.data, doc)) continue;
+      if (doc.HasMember("summary") && doc["summary"].IsString()) {
+        CHECK(std::string(doc["summary"].GetString(),
+                          doc["summary"].GetStringLength()) ==
+              std::string(kSummary));
+        found = true;
+      }
+    }
+    CHECK(found);
+  }
+
+  h.cleanup();
+}
+
 }  // namespace
 
 int main() {
   test_engine_sink_carries_the_summary();
+  test_the_nudge_retry_retires_the_echo();
   test_the_summary_renders_as_markdown();
   if (failures == 0) std::printf("compaction_summary: all passed\n");
   else std::printf("compaction_summary: %d failure(s)\n", failures);
