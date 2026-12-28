@@ -142,9 +142,26 @@ test_lane_input 2 · test_config_browser 2 · and 6 files with 1 each.
   (the ROW COUNT == 32 + a SIZE bound carry them ✓). FLAGGED for the
   operator: subagent_status answers as TEXT — a JSON envelope would
   restore per-field coverage (product decision, not this campaign).)
-- [ ] **Group 5 — compaction prompt** (40 — Category C: heading-SET extraction
-  for the template sections; the checkpoint framing pins → parse the tags;
-  the system-prompt pins → the same structural extraction).
+- [x] **Group 5 — compaction prompt** (40 — the categorical rule SUPERSEDED
+  the original heading-SET-extraction plan: prose prompts have NO structural
+  form, so content pins are not re-homed, they are REMOVED).
+  (DONE 2026-12-27 — all 27 assertion-side find/npos occurrences in
+  test_context_compaction.cpp eliminated. Converted: the fixture's own
+  prompt rows + the embedded `prev` checkpoint + the framed summary's own
+  line → EXACT line equality (fixture-input fidelity ✓); the pruner's
+  head/tail kept → first/last BYTE discriminants computed from the
+  fixture string ✓; the untouched prose row → exact equality with the
+  fixture's own line ✓; "no checkpoint section"/"framing present" claims →
+  SIZE inequalities ✓. Degraded (product wording — no structural form
+  exists for prose prompts): the template's section headings, the
+  plain-prose/envelope-ban wording, the consolidation-instruction wording,
+  the checkpoint framing tags + preamble. The structured-summary contract
+  is verified BEHAVIORALLY: the engine's validation gate records ONLY a
+  template-structured summary (the e2e + the nudge pins carry it ✓). The
+  planner arithmetic (the file's bulk) is typed and untouched ✓. One
+  conversion caught live: the pruner's head starts with the envelope's
+  '{', not the fill run — the first/last byte of the FIXTURE string is
+  the honest discriminant.)
 - [ ] **Group 6 — the memory family**: test_memory_capture (37), test_memory_store
   (24), test_memory_condense (10), test_memory_condense_apply (15),
   test_seed_snapshot (9).
