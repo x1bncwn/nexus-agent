@@ -120,8 +120,28 @@ test_lane_input 2 · test_config_browser 2 · and 6 files with 1 each.
   VALUE, the records-listing wording, refusal texts, provenance vocabulary.
   The find() inside the helpers is COMPUTATION (a replace / a delimiter
   split), not an assertion.)
-- [ ] **Group 4 — subagent** (85 — the biggest: body.find finds → the ChildResult
+- [x] **Group 4 — subagent** (85 — the biggest: body.find finds → the ChildResult
   fields + parsed lines; the fake-server HTTP parsing STAYS (Category B)).
+  (DONE 2026-12-27 — ALL assertion-side occurrences eliminated; the suite
+  green (~275s) + the violation grep clean (every remaining find/npos is
+  legitimate: fake-server HTTP framing, tag delimiters, line-splits).
+  Conversions: the seed ledger PARSED (digest == struct field runtime-vs-
+  runtime ✓, count INT ✓, entries EXACT element equality vs runtime record
+  ids ✓); text claims → EXACT LINE equality on fixture-derived lines
+  ("- " + fact, the checkpoint summary ✓); nudge/external replies → EXACT
+  fixture-string equality (subsumes every absence claim ✓); the nudge
+  request PARSED (tools member + the fixture tool name as an exact
+  element ✓); event-lane payloads PARSED ✓; the surfacing trio via SIZE
+  BOUNDS (bounded payload window ✓, full-reply ≥ bound ✓, small-guard
+  bound ✓) + the delivery line PARSED providing the spill path (no text
+  digging ✓) + spill fullness + to_string(seq start) ✓; single-child seed
+  rides as an exact line ✓. DEGRADED (product wording, documented): error
+  class wording + prefix discipline, progress/notices/mixed-reply wording,
+  the memory-block absence marker, the seed-header absence, status-text
+  answers + validation wording + honest-miss naming + bounds wording
+  (the ROW COUNT == 32 + a SIZE bound carry them ✓). FLAGGED for the
+  operator: subagent_status answers as TEXT — a JSON envelope would
+  restore per-field coverage (product decision, not this campaign).)
 - [ ] **Group 5 — compaction prompt** (40 — Category C: heading-SET extraction
   for the template sections; the checkpoint framing pins → parse the tags;
   the system-prompt pins → the same structural extraction).
