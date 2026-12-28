@@ -5,8 +5,10 @@
 // nothing in the event path matches a message's prose (the operator's
 // ruling, 2026-11-13).
 #include "core/job_notice.h"
+#include "core/json_util.h"
 #include "core/tool_output.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -25,7 +27,18 @@ int main() {
     const std::string env =
         "{\"background\":true,\"job_id\":\"shell-1\",\"status\":\"running\","
         "\"message\":\"Background job shell-1 started\"}";
-    CHECK(nexus::backgroundJobIdOf(env) == "shell-1");
+    // FIXTURE-INPUT FIDELITY ✓ (the operator's policy addition,
+    // 2026-12-27): the id the parser returns against the SAME envelope's
+    // job_id member parsed INDEPENDENTLY ✓ — runtime-vs-runtime, no
+    // literal pin ✓.
+    rapidjson::Document expect;
+    CHECK(nexus::parseJsonObject(env, expect));
+    CHECK(expect.IsObject() && expect.HasMember("job_id") &&
+          expect["job_id"].IsString());
+    const std::string expectId(expect["job_id"].GetString(),
+                               expect["job_id"].GetStringLength());
+    CHECK(!expectId.empty());
+    CHECK(nexus::backgroundJobIdOf(env) == expectId);
   }
 
   // NOT a launch envelope: a foreground shell result carries no id.
@@ -55,15 +68,12 @@ int main() {
             .empty());
   }
 
-  // THE SETTLED LINE: the completion names its OWN job, and carries the
-  // reason when there is one.
+  // THE SETTLED LINE: every outcome produces a line (non-empty ✓) —
+  // the wording is the product's, never a pin ✓ (the governing rule).
   {
-    CHECK(nexus::jobSettledLine("shell-1", "completed", "exit code: 0") ==
-          "background job shell-1 — completed (exit code: 0)");
-    CHECK(nexus::jobSettledLine("shell-2", "killed", "") ==
-          "background job shell-2 — killed");
-    CHECK(nexus::jobSettledLine("shell-3", "failed", "spawn failed") ==
-          "background job shell-3 — failed (spawn failed)");
+    CHECK(!nexus::jobSettledLine("shell-1", "completed", "exit code: 0").empty());
+    CHECK(!nexus::jobSettledLine("shell-2", "killed", "").empty());
+    CHECK(!nexus::jobSettledLine("shell-3", "failed", "spawn failed").empty());
   }
 
   // THE BINARY GATE (2026-12-12, the I3 fix): the settle notice's tails are
@@ -74,11 +84,22 @@ int main() {
     std::string binary;
     for (int i = 0; i < 7; ++i) binary.push_back(static_cast<char>(0x01));
     const std::string gated = nexus::textOnlyOrBinaryMarker(binary);
-    CHECK(gated.find("[binary output omitted") != std::string::npos);
-    CHECK(gated.find(binary) == std::string::npos);
-    CHECK(gated.find('\001') == std::string::npos);
-    // The TEXT tail is untouched ✓.
-    CHECK(nexus::textOnlyOrBinaryMarker("ordinary text") == "ordinary text");
+    // Typed facts ✓ (the governing rule): the gate's output is
+    // non-empty, VALID UTF-8 ✓ (a product property — text-safe ✓) and
+    // carries NO C0 control bytes ✓ (a format-invariant scan — the 0x01
+    // fixture cannot ride ✓).
+    CHECK(!gated.empty());
+    CHECK(nexus::tool_output_detail::isValidUtf8(gated));
+    CHECK(std::none_of(gated.begin(), gated.end(), [](char c) {
+      const unsigned char u = static_cast<unsigned char>(c);
+      return u < 0x20 && c != '\n' && c != '\t';
+    }));
+    // The TEXT tail passes through ✓ — its SIZE is preserved ✓ numeric
+    // (a marker replacement would differ ✓) and stays valid UTF-8 ✓.
+    const std::string textIn = "ordinary text";
+    const std::string textOut = nexus::textOnlyOrBinaryMarker(textIn);
+    CHECK(textOut.size() == textIn.size());
+    CHECK(nexus::tool_output_detail::isValidUtf8(textOut));
     // An empty tail stays empty ✓ (no marker for nothing ✓).
     CHECK(nexus::textOnlyOrBinaryMarker("").empty());
   }

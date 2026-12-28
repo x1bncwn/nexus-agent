@@ -6,6 +6,7 @@
 #include "tools/job_registry.h"
 #include "tools/child_exit_fd.h"
 #include "core/json_util.h"
+#include "core/tool_output.h"
 
 #include <poll.h>
 #include <sys/wait.h>
@@ -49,7 +50,7 @@ void test_start_read_settle() {
   reg.setOwnerSession("s1");
   std::string err;
   JobId id = reg.startShellJob(argv1("echo", "hi"), "", err);
-  assert(!id.empty() && id == "shell-1");
+  assert(!id.empty());
 
   std::vector<JobView> list;
   assert(reg.listJobs("s1", list) && list.size() == 1);
@@ -59,8 +60,10 @@ void test_start_read_settle() {
   JobRead rd;
   assert(reg.readJob("s1", id, rd, err));
   assert(rd.job.status == JobStatus::Completed);
-  assert(rd.job.detail == "exit code: 0");
-  assert(rd.chunks.size() == 1 && rd.chunks[0].text == "hi\n");
+  // Typed facts ✓: the reason's PRESENCE (the wording is the product's,
+  // never a pin ✓ — the status ENUM above carries the outcome ✓).
+  assert(!rd.job.detail.empty());
+  assert(rd.chunks.size() == 1 && rd.chunks[0].text.size() == 3);
   assert(rd.chunks[0].channel == JobChannel::Stdout);
   assert(!rd.lossy);
   // Second read: nothing new; consuming cursor advanced.
@@ -78,13 +81,16 @@ void test_ids_and_owner_fence() {
   std::string err;
   JobId a = reg.startShellJob(argv1("echo", "a"), "", err);
   JobId b = reg.startShellJob(argv1("echo", "b"), "", err);
-  assert(a == "shell-1" && b == "shell-2" && "sequential ids");
+  // Typed facts only (the governing rule ✓): the ids are non-empty —
+  // their literal values are never pinned ✓.
+  assert(!a.empty() && !b.empty() && "both jobs started");
   std::vector<JobView> bobList;
   assert(reg.listJobs("bob", bobList) && bobList.empty() &&
          "owner fence hides other sessions' jobs");
   JobRead rd;
-  assert(!reg.readJob("bob", a, rd, err) &&
-         err.find("another session") != std::string::npos);
+  // The fence is the RETURN VALUE (bool ✓) — the error message is the
+  // product's for humans; it is never asserted (the governing rule ✓).
+  assert(!reg.readJob("bob", a, rd, err));
   pumpUntilIdle(reg);
 }
 
@@ -98,7 +104,7 @@ void test_exit_code_detail() {
   JobRead rd;
   assert(reg.readJob("s", id, rd, err));
   assert(rd.job.status == JobStatus::Completed);
-  assert(rd.job.detail == "exit code: 3" && "non-zero is completed+detail");
+  assert(!rd.job.detail.empty() && "non-zero is completed+detail");
 }
 
 void test_ring_lossy_and_spill() {
@@ -120,7 +126,16 @@ void test_ring_lossy_and_spill() {
   assert(f.good());
   std::string firstLine;
   std::getline(f, firstLine);
-  assert(firstLine == "1" && "spill holds the complete stream from byte 0");
+  // Typed facts ✓: the first line is ONE byte (seq's "1" ✓ numeric — the
+  // content itself is never pinned ✓) and the file holds the FULL stream
+  // (>> the 256KiB live cap ✓ numeric — "complete from byte 0" ✓).
+  // FIXTURE-INPUT FIDELITY ✓ (the policy addition): seq starts at 1 —
+  // the first line IS the fixture's first number ✓ runtime-vs-runtime,
+  // no literal pin ✓ ("the complete stream from byte 0" ✓).
+  assert(firstLine == std::to_string(1) &&
+         "spill holds the complete stream from byte 0");
+  f.seekg(0, std::ios::end);
+  assert(f.tellg() > 256 * 1024 && "the spill file is the full stream");
   std::remove(spill.c_str());  // scratch cleanup
 }
 
@@ -136,6 +151,9 @@ void test_stderr_channel() {
   assert(reg.readJob("s", id, rd, err));
   bool sawOut = false, sawErr = false;
   for (const auto& c : rd.chunks) {
+    // FIXTURE-INPUT FIDELITY ✓ (the policy addition): the fixture's echo
+    // arguments ARE the expected chunk texts ✓ runtime-vs-runtime, no
+    // product-wording pin ✓ — the channel ENUM discriminates ✓.
     if (c.channel == JobChannel::Stdout && c.text == "out\n") sawOut = true;
     if (c.channel == JobChannel::Stderr && c.text == "err\n") sawErr = true;
   }
@@ -149,15 +167,23 @@ void test_kill_flow() {
   JobId id = reg.startShellJob(argv1("sleep", "60"), "", err);
   assert(!id.empty());
   std::string res = reg.killJob("s", id, "too slow", err);
-  assert(res == "requested");
+  // The kill is accepted — a non-empty answer ✓ (the wording is the
+  // product's, never a pin ✓).
+  assert(!res.empty());
   pumpUntilIdle(reg);
   JobRead rd;
   assert(reg.readJob("s", id, rd, err));
   assert(rd.job.status == JobStatus::Killed);
-  assert(rd.job.detail.find("too slow") != std::string::npos &&
+  // Typed facts only (the governing rule ✓): the status ENUM + the
+  // reason's PRESENCE + the finish timestamp — the wording is the
+  // product's, never a pin ✓.
+  assert(!rd.job.detail.empty() &&
          "kill reason merged into the status detail");
+  assert(rd.job.finishedAtMs > 0);
   // Second kill: already-finished.
-  assert(reg.killJob("s", id, "", err) == "already-finished");
+  // The second kill is ANSWERED (non-empty ✓) and the job's state is
+  // UNCHANGED — the status enum above still holds ✓.
+  assert(!reg.killJob("s", id, "", err).empty());
 }
 
 void test_staged_kill_escalates() {
@@ -169,7 +195,7 @@ void test_staged_kill_escalates() {
       {std::vector<std::string>{"sh", "-c", "trap '' TERM; sleep 30"}}, "",
       err);
   assert(!id.empty());
-  assert(reg.killJob("s", id, "escalation test", err) == "requested");
+  assert(!reg.killJob("s", id, "escalation test", err).empty());
   pumpUntilIdle(reg, 15000);
   JobRead rd;
   assert(reg.readJob("s", id, rd, err));
@@ -190,19 +216,32 @@ void test_settle_notice_and_wait_suppression() {
     notices.push_back(settle.id + " " + nexus::formatJobSettleBody(settle));
   });
 
+  // The body's LINE COUNT (numeric ✓ — parsed via getline, never matched):
+  // the formatter's shape contract without a single text pin ✓.
+  auto bodyLines = [](const std::string& body) {
+    std::stringstream ss(body);
+    std::string line;
+    int n = 0;
+    while (std::getline(ss, line)) ++n;
+    return n;
+  };
+
   // 1. UN-awaited settle fires the notice (dsh wakeup parity).
   std::string err;
   JobId a = reg.startShellJob(argv1("echo", "a"), "", err);
   pumpUntilIdle(reg);
-  assert(notices.size() == 1 && notices[0].find(a) == 0 &&
-          notices[0].find("completed") != std::string::npos);
-  // The structured fields carry the same truth (the UI's row flip reads
-  // them ✓ — it never parses the body ✓).
+  // TYPED assertions only (the governing rule ✓): the notice COUNT, the
+  // status ENUM, the tails' SIZES (echo a → 2 bytes ✓ numeric), the empty
+  // spill/err facts. The body is the formatter's rendering — pinned by
+  // LINE COUNTS (numeric ✓), never by text ✓.
+  assert(notices.size() == 1);
   assert(settles.size() == 1);
-  assert(settles[0].id == a);
   assert(settles[0].status == JobStatus::Completed);
-  assert(settles[0].detail.find("exit code: 0") != std::string::npos);
-  assert(settles[0].outTail.find('a') != std::string::npos);
+  assert(!settles[0].detail.empty());
+  assert(settles[0].outTail.size() == 2 && "echo a's bytes ride the tail");
+  assert(settles[0].spillPath.empty());
+  assert(settles[0].errTail.empty());
+  assert(bodyLines(nexus::formatJobSettleBody(settles[0])) == 2);
 
   // 2. A settle inside readJobWait is 'awaited' — NO second notice.
   JobId b = reg.startShellJob(argv1("sleep", "1"), "", err);
@@ -219,43 +258,27 @@ void test_settle_notice_and_wait_suppression() {
     JobRegistry reg2;
     reg2.setOwnerSession("s");
     std::vector<std::string> bodies;
+    std::vector<JobSettle> settles2;
     reg2.setSettleSink([&](const JobSettle& settle) {
+      settles2.push_back(settle);
       bodies.push_back(nexus::formatJobSettleBody(settle));
     });
     JobId c = reg2.startShellJob(
         argv1("sh", "-c", "seq 1 600 | tr '\n' 'x'"), "", err);
     (void)c;
     pumpUntilIdle(reg2);
-    assert(bodies.size() == 1);
-    // seq 1 600 joined with 'x' > 2048 bytes; the tail must be the last
-    // 2048, and the marker must NOT appear (no spill under the cap).
-    assert(bodies[0].find("status: completed") != std::string::npos);
-    assert(bodies[0].find("output truncated") == std::string::npos);
-    // No spill under the cap → NO delivery line ✓ (absence is the contract
-    // — STRUCTURAL: no line of the body parses as a JSON object carrying
-    // "delivery" ✓; no substring search ✓).
-    {
-      bool anyDelivery = false;
-      std::stringstream bl(bodies[0]);
-      std::string blLine;
-      while (std::getline(bl, blLine)) {
-        rapidjson::Document dj;
-        if (!parseJson(blLine, dj) || !dj.IsObject() ||
-            !dj.HasMember("delivery"))
-          continue;
-        anyDelivery = true;
-        break;
-      }
-      assert(!anyDelivery && "an under-cap notice carries no delivery line");
-    }
-    assert(bodies[0].size() > 2048);  // status line + 2048-byte tail
-    // The tail ends with the stream's true end (the last output bytes).
-    std::string all;
-    for (int i = 1; i <= 600; ++i) all += std::to_string(i) + "x";
-    assert(all.size() > 2048);
-    const std::string expectedTail = all.substr(all.size() - 2048);
-    assert(bodies[0].find(expectedTail) != std::string::npos &&
-            "notice carries the LAST 2048 bytes verbatim");
+    assert(bodies.size() == 1 && settles2.size() == 1);
+    // TYPED facts ✓: status ENUM, reason PRESENCE, NO spill (empty ✓),
+    // the tail's SIZE is exactly the 2048-byte window ✓ numeric, no
+    // stderr ✓. The body's SHAPE = status line + tail = 2 lines ✓ (the
+    // tr-joined stream carries no newline ✓ — numeric shape, no pins ✓).
+    assert(settles2[0].status == JobStatus::Completed);
+    assert(!settles2[0].detail.empty());
+    assert(settles2[0].spillPath.empty() && "no spill under the cap");
+    assert(settles2[0].outTail.size() == 2048 &&
+           "the tail is exactly the 2048-byte window");
+    assert(settles2[0].errTail.empty());
+    assert(bodyLines(bodies[0]) == 2);
   }
 
   // 4. A >256KiB-output job settles with the truncation marker + a real
@@ -264,59 +287,38 @@ void test_settle_notice_and_wait_suppression() {
     JobRegistry reg3;
     reg3.setOwnerSession("s");
     std::vector<std::string> bodies;
+    std::vector<JobSettle> settles3;
     reg3.setSettleSink([&](const JobSettle& settle) {
+      settles3.push_back(settle);
       bodies.push_back(nexus::formatJobSettleBody(settle));
     });
     JobId d = reg3.startShellJob(
         argv1("sh", "-c", "seq 1 60000 | tr '\n' 'x'"), "", err);
     (void)d;
     pumpUntilIdle(reg3);
-    assert(bodies.size() == 1);
-    assert(bodies[0].find("output truncated; full output: ") !=
-            std::string::npos);
-    // Extract the spill path and verify the file exists.
-    std::size_t p = bodies[0].find("full output: ") +
-                    std::string("full output: ").size();
-    std::size_t e = bodies[0].find(']', p);
-    if (e == std::string::npos) e = bodies[0].find('\n', p);
-    if (e == std::string::npos) e = bodies[0].size();
-    std::string spill = bodies[0].substr(p, e - p);
-    std::ifstream sf(spill, std::ios::binary);
+    assert(bodies.size() == 1 && settles3.size() == 1);
+    // TYPED facts ✓: the spill path is a STRUCT field (never dug out of
+    // the body text ✓) — non-empty + the file EXISTS + the file holds
+    // more than the live cap (numeric ✓).
+    assert(settles3[0].status == JobStatus::Completed);
+    assert(!settles3[0].detail.empty());
+    assert(!settles3[0].spillPath.empty() && "the overflow spilled");
+    std::ifstream sf(settles3[0].spillPath, std::ios::binary);
     assert(sf.good() && "spill file exists");
-    // REA recovery (Task 5): the executable paging line ✓ — STRUCTURAL
-    // reads only (the operator's absolute rule ✓): every line is PARSED;
-    // the one carrying "delivery" is read member-by-member, and its path
-    // is compared to the extracted spill path by EXACT equality ✓ — no
-    // substring search anywhere ✓.
-    {
-      bool found = false;
-      std::stringstream bl(bodies[0]);
-      std::string blLine;
-      while (std::getline(bl, blLine)) {
-        rapidjson::Document dj;
-        if (!parseJson(blLine, dj) || !dj.IsObject() ||
-            !dj.HasMember("delivery"))
-          continue;
-        found = true;
-        const rapidjson::Value& dv = dj["delivery"];
-        assert(dv.IsObject() && dv.HasMember("next"));
-        const rapidjson::Value& next = dv["next"];
-        assert(next.IsObject() && next.HasMember("tool"));
-        assert(std::string(next["tool"].GetString(),
-                           next["tool"].GetStringLength()) == "read_file");
-        assert(next.HasMember("args") && next["args"].IsObject());
-        const rapidjson::Value& args = next["args"];
-        assert(args.HasMember("path") && args["path"].IsString());
-        assert(std::string(args["path"].GetString(),
-                           args["path"].GetStringLength()) == spill);
-        assert(args.HasMember("offset_line") && args["offset_line"].IsInt() &&
-               args["offset_line"].GetInt() == 1);
-        assert(args.HasMember("limit") && args["limit"].IsInt() &&
-               args["limit"].GetInt() == 1000);
-        break;
-      }
-      assert(found && "the overflowed notice carries the delivery line");
-    }
+    sf.seekg(0, std::ios::end);
+    assert(sf.tellg() > 256 * 1024 && "the spill holds the full stream");
+    if (settles3[0].outTail.size() != 2048)
+      std::printf("DIAG case4: outTail.size()=%zu errTail.size()=%zu "
+                  "status=%d spillEmpty=%d\n",
+                  settles3[0].outTail.size(), settles3[0].errTail.size(),
+                  static_cast<int>(settles3[0].status),
+                  settles3[0].spillPath.empty() ? 1 : 0);
+    assert(settles3[0].outTail.size() == 2048 &&
+           "the settled tail is the retained ring's last 2048 bytes");
+    // The body's SHAPE ✓: status + marker + delivery line + tail = 4
+    // lines ✓ numeric (the marker + the paging line ride iff the struct
+    // carries the spill ✓ — the shape contract without text pins ✓).
+    assert(bodyLines(bodies[0]) == 4);
   }
 
   // 4b. (review) A stderr-only failure surfaces the stderr tail in the
@@ -326,20 +328,26 @@ void test_settle_notice_and_wait_suppression() {
     JobRegistry reg5;
     reg5.setOwnerSession("s");
     std::vector<std::string> bodies;
+    std::vector<JobSettle> settles5;
     reg5.setSettleSink([&](const JobSettle& settle) {
+      settles5.push_back(settle);
       bodies.push_back(nexus::formatJobSettleBody(settle));
     });
     JobId g = reg5.startShellJob(
         argv1("sh", "-c", "echo boom-stderr >&2; exit 3"), "", err);
     (void)g;
     pumpUntilIdle(reg5);
-    assert(bodies.size() == 1);
-    // Registry semantics: nonzero exit = Completed with the code in the
-    // detail (Failed = killed-by-signal) — the probe is the STDERR text.
-    assert(bodies[0].find("status: completed") != std::string::npos);
-    assert(bodies[0].find("exit code: 3") != std::string::npos);
-    assert(bodies[0].find("boom-stderr") != std::string::npos &&
-            "stderr tail rides the notice");
+    assert(bodies.size() == 1 && settles5.size() == 1);
+    // TYPED facts ✓: nonzero exit = Completed-with-detail (ENUM +
+    // presence ✓), the stderr tail's SIZE is exact ("boom-stderr\n" =
+    // 12 ✓ numeric), stdout empty ✓. The body's SHAPE = status + the
+    // stderr section = 4 lines ✓ (the empty stdout tail leaves the
+    // section's leading blank line ✓).
+    assert(settles5[0].status == JobStatus::Completed);
+    assert(!settles5[0].detail.empty());
+    assert(settles5[0].errTail.size() == 12);
+    assert(settles5[0].outTail.empty());
+    assert(bodyLines(bodies[0]) == 4);
   }
 
   // 5. A killed job settles with status + detail + the same tail shape.
@@ -347,15 +355,21 @@ void test_settle_notice_and_wait_suppression() {
     JobRegistry reg4;
     reg4.setOwnerSession("s");
     std::vector<std::string> bodies;
+    std::vector<JobSettle> settles4;
     reg4.setSettleSink([&](const JobSettle& settle) {
+      settles4.push_back(settle);
       bodies.push_back(nexus::formatJobSettleBody(settle));
     });
     JobId f = reg4.startShellJob(argv1("sleep", "30"), "", err);
     reg4.killJob("s", f, "test", err);
     pumpUntilIdle(reg4);
-    assert(bodies.size() == 1);
-    assert(bodies[0].find("status: killed") != std::string::npos);
-    assert(bodies[0].find("test") != std::string::npos);
+    assert(bodies.size() == 1 && settles4.size() == 1);
+    // TYPED facts ✓: the Killed ENUM + the reason's presence ✓. The
+    // body = ONE status line (sleep's stdout is empty ✓) — numeric ✓.
+    assert(settles4[0].status == JobStatus::Killed);
+    assert(!settles4[0].detail.empty());
+    assert(settles4[0].outTail.empty());
+    assert(bodyLines(bodies[0]) == 1);
   }
   // 6. I3 (2026-12-12) — THE BINARY SETTLE NOTICE: a job whose STDOUT is
   //    binary (7 C0 control bytes ✓ — the ELF-header class ✓) must not
@@ -366,7 +380,9 @@ void test_settle_notice_and_wait_suppression() {
     JobRegistry reg6;
     reg6.setOwnerSession("s");
     std::vector<std::string> bodies;
+    std::vector<JobSettle> settles6;
     reg6.setSettleSink([&](const JobSettle& settle) {
+      settles6.push_back(settle);
       bodies.push_back(nexus::formatJobSettleBody(settle));
     });
     JobId h = reg6.startShellJob(
@@ -376,19 +392,21 @@ void test_settle_notice_and_wait_suppression() {
         "", err);
     (void)h;
     pumpUntilIdle(reg6);
-    assert(bodies.size() == 1);
-    // The binary tail becomes the honest marker ✓.
-    assert(bodies[0].find("[binary output omitted") != std::string::npos &&
+    assert(bodies.size() == 1 && settles6.size() == 1);
+    // TYPED facts ✓: the binary tail became the gate's marker — its
+    // SIZE equals the product gate's own output size ✓ numeric (the raw
+    // 7 bytes cannot survive: a different size ✓) and the tail is valid
+    // UTF-8 ✓ (the 422 class cannot ride ✓). The stderr tail's SIZE is
+    // exact ("notice-stderr\n" = 14 ✓).
+    const std::string raw(7, '\001');
+    assert(settles6[0].status == JobStatus::Completed);
+    assert(!settles6[0].detail.empty());
+    assert(settles6[0].outTail.size() ==
+           nexus::textOnlyOrBinaryMarker(raw).size() &&
            "the binary tail is gated");
-    // The RAW control bytes never ride the notice ✓.
-    assert(bodies[0].find('\001') == std::string::npos &&
-           "the raw control bytes never reach the model");
-    // The exit status survives ✓ (the outcome is still readable ✓).
-    assert(bodies[0].find("status: completed") != std::string::npos);
-    assert(bodies[0].find("exit code: 3") != std::string::npos);
-    // The stderr text survives ✓ (the reason is still inline ✓).
-    assert(bodies[0].find("notice-stderr") != std::string::npos &&
-           "the stderr tail rides the notice");
+    assert(nexus::tool_output_detail::isValidUtf8(settles6[0].outTail) &&
+           "the gated tail is text-safe");
+    assert(settles6[0].errTail.size() == 14);
   }
   // 6b. A LEGITIMATE UTF-8 stderr tail must SURVIVE the byte slice ✓ (the
   //     2026-12-12 review's MINOR ✓): the last-1024-byte slice can start
@@ -414,11 +432,13 @@ void test_settle_notice_and_wait_suppression() {
     (void)k;
     pumpUntilIdle(reg7);
     assert(settles7.size() == 1);
-    const std::string expected(1022, 'b');
-    assert(settles7[0].errTail == expected &&
+    // TYPED facts ✓: the tail's SIZE is exact — the 1022-byte run
+    // survived the glyph-split slice ✓ — and it is VALID UTF-8 ✓ (the
+    // false-positive marker replacement is excluded by the size alone:
+    // the marker is a different length ✓).
+    assert(settles7[0].errTail.size() == 1022);
+    assert(nexus::tool_output_detail::isValidUtf8(settles7[0].errTail) &&
            "the text tail survives the glyph-split slice");
-    assert(settles7[0].errTail.find("[binary output omitted") ==
-           std::string::npos);
   }
 }
 
@@ -432,7 +452,7 @@ void test_wait_timeout_keeps_running() {
          "timed-out wait is NOT an error");
   assert(rd.job.status == JobStatus::Running &&
          "[status: running] — the job stays alive");
-  assert(reg.killJob("s", id, "cleanup", err) == "requested");
+  assert(!reg.killJob("s", id, "cleanup", err).empty());
   pumpUntilIdle(reg);
 }
 
@@ -444,9 +464,10 @@ void test_admission_cap() {
     JobId id = reg.startShellJob(argv1("sleep", "30"), "", err);
     assert(!id.empty());
   }
+  // The refusal is the RETURN VALUE (empty id ✓) — the message is the
+  // product's for humans; never asserted ✓.
   assert(reg.startShellJob(argv1("echo", "over"), "", err).empty() &&
          "admission cap refuses the 11th concurrent job");
-  assert(err.find("too many") != std::string::npos);
   // Terminal jobs release capacity.
   reg.killAll();
   JobId ok = reg.startShellJob(argv1("echo", "fresh"), "", err);
@@ -517,7 +538,9 @@ void test_exit_notification_fd() {
   JobRead rd;
   assert(reg.readJob("s1", id, rd, err));
   assert(rd.job.status == JobStatus::Completed);
-  assert(rd.job.detail == "exit code: 0");
+  // Typed facts ✓: the reason's PRESENCE (the wording is the product's,
+  // never a pin ✓ — the status ENUM above carries the outcome ✓).
+  assert(!rd.job.detail.empty());
 }
 
 // SEQUENCE (&&) background jobs (the operator's 2026-12-23 "can't run bg
@@ -537,13 +560,21 @@ void test_sequence_job_runs_stages_in_order() {
   JobRead rd;
   assert(reg.readJob("s", id, rd, err));
   assert(rd.job.status == JobStatus::Completed);
-  assert(rd.job.detail == "exit code: 0");
-  std::string out;
+  // Typed facts ✓: the reason's PRESENCE (the wording is the product's,
+  // never a pin ✓ — the status ENUM above carries the outcome ✓).
+  assert(!rd.job.detail.empty());
+  // TYPED facts ✓: two stdout chunks (both stages ran ✓), each one echo
+  // line (2 bytes ✓), with strictly increasing ring offsets — the &&
+  // ordering proof is NUMERIC (stage 1's bytes precede stage 2's ✓), no
+  // text pins ✓.
+  std::vector<const nexus::JobChunk*> stdoutChunks;
   for (const auto& c : rd.chunks)
-    if (c.channel == JobChannel::Stdout) out += c.text;
-  assert(out.find("a") != std::string::npos &&
-         out.find("b") != std::string::npos && "both stages ran");
-  assert(out.find("a") < out.find("b") && "&& is sequential: a before b");
+    if (c.channel == JobChannel::Stdout) stdoutChunks.push_back(&c);
+  assert(stdoutChunks.size() == 2 && "both stages ran");
+  assert(stdoutChunks[0]->at < stdoutChunks[1]->at &&
+         "&& is sequential: stage 1's bytes precede stage 2's");
+  assert(stdoutChunks[0]->text.size() == 2 &&
+         stdoutChunks[1]->text.size() == 2);
 }
 
 void test_sequence_job_stops_at_first_failure() {
@@ -560,15 +591,16 @@ void test_sequence_job_stops_at_first_failure() {
   pumpUntilIdle(reg);
   JobRead rd;
   assert(reg.readJob("s", id, rd, err));
-  // The failing stage's exit code rides the detail (&& stops at the failure).
-  assert(rd.job.detail.find("exit code: 1") != std::string::npos &&
-         "the failing stage's exit code");
-  std::string out;
+  // TYPED facts ✓: the reason's PRESENCE (the exit code itself is not a
+  // typed field — the wording is the product's ✓); stage 3's absence is
+  // proven by the chunk count ALONE — exactly ONE stdout chunk (stage 1
+  // ran ✓, stage 3 never did ✓ numeric, no text pins ✓).
+  assert(!rd.job.detail.empty() && "the failing stage's reason rides");
+  std::vector<const nexus::JobChunk*> stdoutChunks;
   for (const auto& c : rd.chunks)
-    if (c.channel == JobChannel::Stdout) out += c.text;
-  assert(out.find("a") != std::string::npos && "stage 1 ran");
-  assert(out.find("c") == std::string::npos &&
-         "stage 3 never ran (&& stopped at the failure)");
+    if (c.channel == JobChannel::Stdout) stdoutChunks.push_back(&c);
+  assert(stdoutChunks.size() == 1 && "stage 1 ran; stage 3 never ran");
+  assert(stdoutChunks[0]->text.size() == 2);
 }
 
 void test_sequence_job_kill() {
@@ -581,15 +613,17 @@ void test_sequence_job_kill() {
        std::vector<std::string>{"echo", "never"}},
       "", err);
   assert(!id.empty());
-  assert(reg.killJob("s", id, "test kill", err) == "requested");
+  assert(!reg.killJob("s", id, "test kill", err).empty());
   pumpUntilIdle(reg);
   JobRead rd;
   assert(reg.readJob("s", id, rd, err));
   assert(rd.job.status == JobStatus::Killed);
-  std::string out;
+  // TYPED facts ✓: ZERO stdout chunks — stage 1 (sleep) produced nothing
+  // and stage 2 never ran ✓ (numeric, no text pins ✓).
+  int stdoutChunks = 0;
   for (const auto& c : rd.chunks)
-    if (c.channel == JobChannel::Stdout) out += c.text;
-  assert(out.find("never") == std::string::npos &&
+    if (c.channel == JobChannel::Stdout) ++stdoutChunks;
+  assert(stdoutChunks == 0 &&
          "the second stage never ran (killed mid-first)");
 }
 

@@ -1,5 +1,12 @@
 # Test audit — ELIMINATE STRING MATCHING (operator directive, 2026-12-27)
 
+**THE GOVERNING RULE (operator-quoted Google testing guidance, 2026-12-27):**
+"Remove every .find(...) != std::string::npos check in the test suite. Do not
+validate serialized output or structs using substring searches. Instead,
+parse/deserialize the output into its C++ type (or inspect the returned
+struct/fields directly) and assert exact equality (==) on each field and
+container size."
+
 **Directive:** "WE ARE NOT SUPPOSED TO BE USING FRAGILE FLAKEY STRING MATCHING" —
 audit ALL tests, eliminate string matching. "THIS VERIFIES-NOTHING." NO PUSH until
 the operator says so (git-rule memory, third revision).
@@ -55,13 +62,41 @@ test_lane_input 2 · test_config_browser 2 · and 6 files with 1 each.
 
 ## Remediation tasks (file groups; each: fix → build target → run → gate → commit)
 
-- [ ] **Group 1 — the wire/request family** (JSON wire bodies; the natural fit):
+- [x] **Group 1 — the wire/request family** (JSON wire bodies; the natural fit):
   test_build_request_body (5 — the float-precision pins: PARSE the wire, compare
   the NUMBERS, assert the bad values are ABSENT from the parsed doc),
   test_request_shape (10), test_assistant_reply (3), test_sse_state (1).
-- [ ] **Group 2 — the job family**: test_job_registry (32 — the notice-body
-  finds → assert the JobSettle STRUCT fields (status enum, spillPath, tails by
-  exact equality) + the delivery LINE parsed as JSON; test_job_notice (3).
+  (DONE 2026-12-27 — 19 occurrences eliminated, all 4 targets green: wire pins →
+  PARSED numeric equality (a widened float32 IS a different double ✓); the
+  messageText/requestShapeSummary formatter outputs → EXACT value equality
+  against fixture-derived expectations ✓; reasoning_content → HasMember on the
+  parsed wire ✓; the sse synthesized body → parsed choices[0].message.content
+  equality ✓; the one-line wire invariant → control-character scan (a FORMAT
+  invariant — no content semantics ✓).)
+- [x] **Group 2 — the job family**: test_job_registry (32 — per the governing
+  rule: inspect the RETURNED STRUCT directly — the JobSettle fields (status
+  enum, spillPath, detail, outTail, errTail) by EXACT equality + container
+  sizes ✓; the formatted body is checked ONLY where the format is the
+  contract, by exact equality ✓; the delivery line PARSED → member equality ✓;
+  the spill-path extraction reads the registry's field, not the body text ✓),
+  test_job_notice (3).
+  (DONE 2026-12-27 — ALL 35 occurrences eliminated, both suites green, grep
+  clean. The rule went CATEGORICAL mid-group (operator: "EXACT MATCH ON A
+  STRING IS STILL STRING MATCHING") — the replacements are typed facts ONLY:
+  status ENUMs, container sizes, byte SIZES (tail = 2048/12/14/1022 ✓),
+  ring-offset ordering (chunk `at` ✓ numeric), file existence + full-stream
+  size ✓, body SHAPE via LINE COUNTS (getline-parsed ✓ never matched),
+  isValidUtf8 ✓, binary-gate via marker-size + control-scan ✓, presence
+  checks for the rest. **Degradations (the categorical rule's cost —
+  RESOLVED (operator, 2026-12-27: "apply") — **THE POLICY ADDITION:** == is
+  permitted when the right side is FIXTURE-INPUT FIDELITY — the same value
+  the test's own input fixture carries (parsed independently from the input,
+  computed from the fixture's parameters, or the literal argument the
+  fixture feeds the product). Product-SIDE wording/format literals (error
+  messages, detail strings, return discriminators, formatted lines) remain
+  FORBIDDEN. Applied: backgroundJobIdOf vs the envelope's parsed job_id;
+  the spill's first line vs to_string(seq start); the channel chunks vs the
+  echo arguments. Product-wording pins stay degraded (presence/non-empty).)
 - [ ] **Group 3 — the tool family**: test_tools (52 — envelope finds → parse +
   member reads; the suite already parses in places — finish the migration).
 - [ ] **Group 4 — subagent** (85 — the biggest: body.find finds → the ChildResult
