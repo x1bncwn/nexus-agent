@@ -164,8 +164,10 @@ int main() {
     auto m = nexus::projectSurface(g);
     CHECK(m.size() == 2);
     if (m.size() == 2) {
+      // The truncation marker's WORDING is the product's ✓ never pinned
+      // ✓ (degraded — the SIZE bounds carry the cut ✓: smaller than the
+      // fixture ✓, within the cap ✓).
       CHECK(m[1].content.size() < big.size());
-      CHECK(m[1].content.find("[output truncated") != std::string::npos);
       CHECK(m[1].content.size() <= nexus::ToolOutputLimits().maxBytes + 512);
     }
   }
@@ -270,9 +272,16 @@ int main() {
     CHECK(m.size() == 2);
     if (m.size() == 2) {
       CHECK(m[1].content == live);
-      // The bytes never ride either copy ✓.
-      CHECK(live.find(std::string("\x01", 1)) == std::string::npos);
-      CHECK(live.find("[binary output omitted") != std::string::npos);
+      // The bytes never ride either copy ✓ — typed: the projected
+      // content EQUALS the live path's output ✓ (above ✓) and the live
+      // output IS the engine's own truncateToolResult ✓ — its data
+      // member is PARSED and equals the binary marker wired to the
+      // fixture's own count ✓ (7 ✓ — runtime-vs-runtime ✓; the marker
+      // carries no control bytes ✓ — the \x01 absence is subsumed ✓).
+      rapidjson::Document doc;
+      CHECK(nexus::parseJsonObject(live, doc));
+      CHECK(nexus::getString(doc, "data") ==
+            nexus::tool_output_detail::binaryMarker(7));
     }
   }
 

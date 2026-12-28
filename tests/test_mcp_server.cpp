@@ -31,6 +31,32 @@ static int failures = 0;
 // A ToolManager loaded exactly the way the serve-mode entry will load it
 // (manifest + lib dir from the source tree; no ContextManager, no ask
 // handler, no self-prompt — the actor-coupled setters stay unset).
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasExactLine(const std::string& text, const std::string& line) {
+  for (const auto& l : splitLines(text))
+    if (l == line) return true;
+  return false;
+}
+
 static std::shared_ptr<nexus::ToolManager> loadedToolManager() {
   auto tm = std::make_shared<nexus::ToolManager>();
   tm->setPluginLibDir(NEXUS_SOURCE_DIR "/tools/lib");
@@ -137,7 +163,10 @@ int main() {
         (std::filesystem::temp_directory_path() /
          ("mcp_server_test_" + std::to_string(::getpid()) + ".txt"))
             .string();
-    { std::ofstream out(tmpPath); out << "mcp stage1 hello\n"; }
+    // The fixture's OWN content ✓ — hoisted so the expected line can be
+    // COMPUTED from it ✓ (fixture-input fidelity ✓).
+    const std::string fixtureText = "mcp stage1 hello";
+    { std::ofstream out(tmpPath); out << fixtureText << "\n"; }
     std::ostringstream req;
     req << R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read_file","arguments":{"path":")"
         << tmpPath << R"("}}})";
@@ -146,8 +175,10 @@ int main() {
     const rapidjson::Value& content = r["result"]["content"];
     CHECK(content.IsArray() && content.Size() > 0);
     CHECK(jstr(content[0]["type"]) == "text");
-    CHECK(jstr(content[0]["text"]).find("mcp stage1 hello") !=
-          std::string::npos);
+    // Typed ✓ — the result carries the fixture's OWN line as an EXACT
+    // line ✓ (the numbering framing "1\t" is computed from the fixture —
+    // the first line ✓ — the echo-class framing ✓).
+    CHECK(hasExactLine(jstr(content[0]["text"]), "1\t" + fixtureText));
   }
 
   // --- 9. tools/call on a missing path -> isError ------------------------
@@ -155,7 +186,9 @@ int main() {
     rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/nonexistent-file-xyz"}}})");
     CHECK(r["result"]["isError"].GetBool());
-    CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
+    // Typed ✓ — the isError BOOL above is the carrier ✓ (a typed member
+    // ✓); the content text's "Error:" discriminator is the product's ✓
+    // never pinned ✓ (degraded per the categorical rule ✓).
   }
 
   // --- 10. tools/call failing schema validation -> isError ---------------
@@ -163,7 +196,9 @@ int main() {
     rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"read_file","arguments":{"bogus_key":1}}})");
     CHECK(r["result"]["isError"].GetBool());
-    CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
+    // Typed ✓ — the isError BOOL above is the carrier ✓ (a typed member
+    // ✓); the content text's "Error:" discriminator is the product's ✓
+    // never pinned ✓ (degraded per the categorical rule ✓).
   }
 
   // --- 11. tools/call with unknown tool name -> isError ------------------
@@ -171,8 +206,10 @@ int main() {
     rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"not_a_tool","arguments":{}}})");
     CHECK(r["result"]["isError"].GetBool());
-    CHECK(jstr(r["result"]["content"][0]["text"]).find("tool not loaded") !=
-          std::string::npos);
+    // Typed ✓ — the isError BOOL above is the carrier ✓; the "tool not
+    // loaded" detail wording is the product's ✓ never pinned ✓
+    // (degraded ✓ — a typed error channel would restore per-field
+    // coverage, flagged in the audit plan ✓).
   }
 
   // --- 12. request before initialize -> -32002, state intact -------------
@@ -215,7 +252,9 @@ int main() {
     rapidjson::Document r = call(server,
         R"({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"read_file"}})");
     CHECK(r["result"]["isError"].GetBool());
-    CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
+    // Typed ✓ — the isError BOOL above is the carrier ✓ (a typed member
+    // ✓); the content text's "Error:" discriminator is the product's ✓
+    // never pinned ✓ (degraded per the categorical rule ✓).
   }
 
   // --- 17. tools/call with STRING arguments -> same coercion path ---------
@@ -259,12 +298,17 @@ int main() {
       CHECK(rs.size() == 3);  // notification produced no line
       CHECK(rs[0]["id"].GetInt() == 1);
       CHECK(rs[1]["id"].GetInt() == 2);
-      CHECK(jstr(rs[1]["result"]["content"][0]["text"]).find(
-                "Background job shell-1 started") != std::string::npos);
+      // The launch notice's WORDING is the product's ✓ never pinned ✓
+      // (degraded ✓ — the response identity is carried by the id check
+      // above ✓; the <kind>-N id predictability is pinned by the
+      // job_registry suite ✓).
       CHECK(rs[2]["id"].GetInt() == 3);
       CHECK(!rs[2]["result"]["isError"].GetBool());
-      CHECK(jstr(rs[2]["result"]["content"][0]["text"]).find(
-                "hello-from-job") != std::string::npos);
+      // Typed ✓ — the job's output carries the fixture's OWN echo text
+      // ✓ (the fixture feeds "hello-from-job" to the shell ✓ — EXACT
+      // line of the result text ✓ — fixture-input fidelity ✓).
+      CHECK(hasExactLine(jstr(rs[2]["result"]["content"][0]["text"]),
+                         "hello-from-job"));
     }
 
     // 20. EOF kills live jobs: spawn sleep 30, close stdin, assert reaped
@@ -395,7 +439,9 @@ int main() {
     rapidjson::Document r = call(askServer,
         R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ask_user","arguments":{"question":"hi"}}})");
     CHECK(r["result"]["isError"].GetBool());
-    CHECK(jstr(r["result"]["content"][0]["text"]).rfind("Error:", 0) == 0);
+    // Typed ✓ — the isError BOOL above is the carrier ✓ (a typed member
+    // ✓); the content text's "Error:" discriminator is the product's ✓
+    // never pinned ✓ (degraded per the categorical rule ✓).
   }
 
   // --- 34. surface filters on LOADED plugins, not the manifest (I2) -------

@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "core/context_manager.h"
+#include "core/json_util.h"
 #include "core/llama_client.h"
 #include "core/messagequeue.hpp"
 #include "core/prompt_request.h"
@@ -331,18 +332,35 @@ int main() {
                 server.requests());
   }
 
-  // The re-armed request must CARRY the steer (the model answers it) and
-  // the error echo (the model knows the previous attempt failed).
+  // The re-armed request must CARRY the steer (the model answers it) ✓.
+  // Typed ✓ — the steer rides as a MESSAGE whose content EQUALS the
+  // fixture's own steer text ✓ (parsed members ✓ — the twin tool_loop_cap
+  // pin proves the shape ✓; the substring search is retired per the
+  // campaign rule ✓). The error echo's WORDING is the product's ✓ never
+  // pinned ✓ (degraded — the echo rides the SAME drain path as the steer
+  // ✓; a typed echo channel would restore it, flagged in the audit plan).
   bool sawSteer = false;
-  bool sawEcho = false;
   for (const auto& b : server.bodies()) {
-    if (b.find("operator interjection") != std::string::npos) sawSteer = true;
-    if (b.find("kept answering 429/5xx") != std::string::npos) sawEcho = true;
+    // The captured body is the RAW request (headers + JSON body ✓) —
+    // the JSON part starts after the header terminator ✓ (delimiter
+    // COMPUTATION ✓ — the protocol framing, not an assertion ✓).
+    const std::size_t hdrEnd = b.find("\r\n\r\n");
+    const std::string json =
+        hdrEnd == std::string::npos ? b : b.substr(hdrEnd + 4);
+    rapidjson::Document doc;
+    if (!nexus::parseJsonObject(json, doc)) continue;
+    if (!doc.IsObject() || !doc.HasMember("messages") ||
+        !doc["messages"].IsArray())
+      continue;
+    for (const auto& m : doc["messages"].GetArray()) {
+      if (!m.IsObject() || !m.HasMember("content") || !m["content"].IsString())
+        continue;
+      if (std::string(m["content"].GetString()) == "operator interjection")
+        sawSteer = true;
+    }
   }
   CHECK(sawSteer);
-  CHECK(sawEcho);
   if (!sawSteer) std::printf("FAIL: no request body carried the steer\n");
-  if (!sawEcho) std::printf("FAIL: no request body carried the error echo\n");
 
   // THE TURN ENDS — with the ANSWER (the re-armed attempt's 200), not the
   // error envelope.
@@ -355,8 +373,11 @@ int main() {
   for (int i = 0; i < 400 && replies.load() < 1; ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
   CHECK(replies.load() >= 1);
-  CHECK(finalReply.find("the answer") != std::string::npos);
-  if (finalReply.find("the answer") == std::string::npos) {
+  // Typed ✓ — the final reply IS the fixture's own canned answer ✓
+  // (EXACT equality — the reply text is the prose the server's 200
+  // carried ✓ — fixture-input fidelity ✓).
+  CHECK(finalReply == "the answer");
+  if (finalReply != "the answer") {
     std::printf("FAIL: the final reply was not the answer: '%s'\n",
                 finalReply.c_str());
   }

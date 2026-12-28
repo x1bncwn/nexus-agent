@@ -249,13 +249,81 @@ test_lane_input 2 · test_config_browser 2 · and 6 files with 1 each.
   equality ✓. WRAP_SPANS — line 1 ENDS with the fixture's own words
   (exact suffix after the pad strip ✓) and line 2 STARTS with the
   fixture's word (exact prefix ✓).)
-- [ ] **Group 8 — the rest**: test_mcp_client (16), test_skill_manager (11),
+- [x] **Group 8 — the rest**: test_mcp_client (16), test_skill_manager (11),
   test_model_catalog (10 — Category B server fixture vs assertion finds),
   test_session_export (8), test_tool_call_parse (7), test_steer_error_close (6),
   test_web_policy (4), test_mcp_server (4), test_json_repair (4),
   test_tool_abi_atomic (3), test_session_projection (3), test_config_role_models
   (3), test_tool_loop_cap (2), test_steer_rearm (2), test_provider_reservation (2),
   test_lane_input (2), test_config_browser (2), and the 1-occurrence files.
+  (DONE 2026-12-27 — ALL assertion-side occurrences eliminated; every
+  touched suite green; the FINAL sweep grep (`.find(` / `.rfind(` / `npos`
+  over ALL of tests/) is clean: every remaining hit is Category B ✓ —
+  fake-server HTTP framing (subagent, compaction_summary,
+  provider_reservation, steer_rearm, tool_loop_cap, steer_error_close,
+  condense_apply, model_catalog's server fixture), the delimiter helpers
+  (splitLines/workLogTexts/splitRecordLine/parseNumberedLines/replaceEvery/
+  the grep line-split), path math, the container find (picker_activation),
+  and two documented discriminators: the `ev_` id-format PREFIX equality
+  (memory_store :139 — a boundary check, not containment ✓) and the
+  closed-vocabulary `WEB_*` error-code prefixes (web_policy — enum-adjacent
+  per the policy ✓). THE CATCH the sweep made: test_transcript_buffer's
+  two `find < find` POSITION-ORDERING checks (no `npos` — the earlier
+  inventory grep missed them) → converted to exact painted-line indices
+  ✓. Conversions: MCP_CLIENT — the "Error:" discriminator + detail
+  wording degrade (the dispatch counter / alive / usable-connection /
+  elapsed carriers remain ✓); the verbatim payloads (payload-11/12,
+  RIGHT-M3, payload-M4) → EXACT equality (the client returns the first
+  text block as-is ✓ — the absences are subsumed ✓); the fixture body →
+  the exact numbered line ("1\t" + the fixture's own content ✓);
+  read_file bridge → BRIDGE EQUIVALENCE (virtual == direct manifest call
+  ✓ runtime-vs-runtime, strictly stronger than the old prefix check ✓);
+  expandEnvRefs → "pre-" + the env's own value + "-post" ✓. MCP_SERVER —
+  the isError BOOL carries ✓; the fixture's echo line → EXACT line ✓;
+  the launch notice + "tool not loaded" wording degrade ✓. SKILL_MANAGER
+  — body prefix + lines → exact prefix/line ✓; catalog lines + order →
+  EXACT lines computed from the fixture's name/description/when_to_use +
+  parsed line indices ✓; the envelope tags + error wording degrade ✓.
+  MODEL_CATALOG — the cache is PARSED (members present ✓; the etag member
+  == the fixture's own hoisted wire tag ✓); the 500-status wording
+  degrades (the honest-failure + intact-catalog carriers remain ✓).
+  SESSION_EXPORT — the first line == "# " + the fixture's title/id ✓
+  (echo-class); content lines EXACT ✓; the SYS absence → exact-line
+  count ✓; the Session-ID line + section headings degrade (the JSON
+  shape pins the id ✓). TOOL_CALL_PARSE / REPLY_PARSE / JSON_REPAIR —
+  the error DETAIL wording degrades (the rejection/outcome IS the carrier
+  ✓ — flagged: a typed error code would restore per-field coverage);
+  the wire-legality check → raw-newline byte scan ✓ (the escaped form is
+  carried by the round trip ✓). STEER_ERROR_CLOSE — the steer → the
+  request body PARSED (the header terminator is delimiter computation ✓;
+  the message content == the fixture's own steer text ✓ — the twin
+  tool_loop_cap pattern ✓); the error-echo wording degrades (it rides the
+  same drain ✓); the final reply → EXACT fixture canned answer ✓.
+  WEB_POLICY — pathAndQuery → exact struct field ✓; the NAT64 detail
+  degrades (the block IS the false return ✓); the markdown heading/list
+  → first line + exact lines ✓; the '<' absence → byte scan ✓.
+  TOOL_ABI_ATOMIC — the hammer's clean read → EXACT canary equality ✓
+  (the ordering guarantees k in every published owner ✓ — the not-found
+  allowance retired ✓); the cleared-slot answers → exact INEQUALITY vs
+  the live pair's answer ✓ (the wiring pin without the product wording
+  ✓); the self_prompt hammer → r == the fixture's expect ✓.
+  TOOL_LOOP_CAP — the instruction message → identified STRUCTURALLY (the
+  non-empty assistant content that is not the trip-wire prose ✓).
+  SESSION_PROJECTION — the truncation marker degrades (the size bounds
+  carry ✓); the binary gate → the data member PARSED == binaryMarker(7)
+  ✓ (the fixture's own count ✓). CONFIG_ROLE_MODELS — the warn helper
+  retires → the LOUDNESS count carries ✓. CONFIG_BROWSER — the mask
+  middle-check → the numeric bound ✓ (the mask wiring is pinned exactly
+  above ✓); the comment_* absence → runtime-vs-runtime row identity ✓.
+  RAW_CANCEL — the result shape degrades (the elapsed bound carries ✓).
+  AUDIT_PROBE — the envelope absence → subsumed by the exact prose
+  equality ✓. THINK_DISCLOSURE — the contains() helper retires → span
+  COUNT (collapsed = header alone ✓; expanded = body spans ✓ + the exact
+  body span ✓) + runtime-vs-runtime REFLECTION pins (marker/title/
+  duration differences ✓; unknown ≠ zero ✓). LANE_INPUT — the
+  placeholder wording degrades (distinct + non-empty carry ✓).
+  TRANSCRIPT_BUFFER — the position-ordering → exact painted-line indices
+  ✓. CONTEXT_MANAGER — the event data → the role member PARSED ✓.)
 
 ## Commit policy
 

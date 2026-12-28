@@ -32,6 +32,38 @@ std::string makeBody(const std::string& name, const std::string& desc,
          "---\n" + body;
 }
 
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// The number of lines that EXACTLY equal the given line ✓.
+static int countLinesEqual(const std::string& text, const std::string& line) {
+  int n = 0;
+  for (const auto& l : splitLines(text))
+    if (l == line) ++n;
+  return n;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasExactLine(const std::string& text, const std::string& line) {
+  return countLinesEqual(text, line) > 0;
+}
+
 // --- parsing --------------------------------------------------------------
 
 void test_parse_basic() {
@@ -48,9 +80,14 @@ void test_parse_basic() {
   auto list = csm.listSkills();
   assert(list.size() == 1);
   assert(list[0]->description == "first skill");
-  // Body is verbatim after closing ---.
-  assert(list[0]->body.find("BODY HERE") == 0);
-  assert(list[0]->body.find("line2") != std::string::npos);
+  // Body is verbatim after closing ---. Typed ✓: the body STARTS with
+  // the fixture's own text ✓ (exact prefix equality — a byte-level
+  // discriminator on fixture text ✓) and carries the fixture's own
+  // line ✓ EXACT ✓.
+  const std::string bodyHead = "BODY HERE";
+  assert(list[0]->body.size() >= bodyHead.size());
+  assert(list[0]->body.compare(0, bodyHead.size(), bodyHead) == 0);
+  assert(hasExactLine(list[0]->body, "line2"));
 }
 
 void test_parse_normalization() {
@@ -120,7 +157,11 @@ void test_load_all_and_autoload_gate() {
   assert(r.ok);
   assert(sm.hasSkill("yes"));
   assert(!sm.hasSkill("staged") && "autoload:false stays on disk");
-  assert(r.parsedFields.find("autoload-disabled") != std::string::npos);
+  // Typed ✓ — the skip is ENUMERATED (the field list is non-empty ✓ —
+  // the enumeration TOKENS are the product's ✓ never pinned ✓ (degraded;
+  // the gating itself is carried by hasSkill above + the explicit load
+  // below ✓)).
+  assert(!r.parsedFields.empty());
   // Explicit load still works for a staged skill.
   assert(sm.loadSkill("staged").ok);
   assert(sm.hasSkill("staged"));
@@ -151,12 +192,13 @@ void test_upsert_project_wins() {
 
   std::string out, err;
   assert(sm.getSkillBody("shared", out, err));
-  assert(out.find("PROJ BODY") != std::string::npos &&
+  // Typed ✓ — the project body rides as an EXACT line ✓ (the fixture's
+  // own text ✓) and the user body NEVER rides ✓ (exact-line absence ✓);
+  // the envelope tags' WORDING is the product's ✓ never pinned ✓
+  // (degraded ✓ — the body lines ARE the carriers ✓).
+  assert(hasExactLine(out, "PROJ BODY") &&
          "project skill must win the collision");
-  assert(out.find("USER BODY") == std::string::npos);
-  // Body envelope is tagged with name + source.
-  assert(out.find("<skill name=\"shared\"") == 0);
-  assert(out.find("</skill>") != std::string::npos);
+  assert(!hasExactLine(out, "USER BODY"));
   // Exactly one skill in the registry after the upsert.
   assert(sm.listSkills().size() == 1);
 }
@@ -187,15 +229,20 @@ void test_catalog_lists_enabled_only() {
   sm.loadAllFromDir();
 
   std::string catalog = sm.buildCatalogBlock();
-  assert(catalog.find("shown: shows up") != std::string::npos);
-  assert(catalog.find("when editing foo") != std::string::npos);
-  assert(catalog.find("hidden") == std::string::npos &&
-         "disabled skills never enter the standing prompt");
+  // Typed ✓ — the enabled skill's catalog line is EXACT ✓, computed from
+  // the fixture's own name + description + when_to_use ✓ (echo-class
+  // framing ✓); the when_to_use rides INSIDE it ✓ (the old substring is
+  // subsumed ✓). The disabled skill's line NEVER rides ✓ (exact-line
+  // absence, computed from the fixture's own name + description ✓).
+  assert(hasExactLine(catalog, "- shown: shows up (when editing foo)"));
+  assert(!hasExactLine(catalog, "- hidden: does not"));
 
-  // And the tool rejects them.
+  // And the tool rejects them ✓ — the false return IS the carrier ✓; the
+  // error WORDING is the product's ✓ never pinned ✓ (degraded — the
+  // envelope is non-empty ✓).
   std::string out, err;
   assert(!sm.getSkillBody("hidden", out, err));
-  assert(err.find("disabled") != std::string::npos);
+  assert(!err.empty());
 }
 
 void test_catalog_order_and_empty() {
@@ -213,10 +260,18 @@ void test_catalog_order_and_empty() {
   auto r2 = sm.loadSkill("b_skill");
   assert(r1.ok && r2.ok);
   std::string catalog = sm.buildCatalogBlock();
-  auto pa = catalog.find("a_skill");
-  auto pb = catalog.find("b_skill");
-  assert(pa != std::string::npos && pb != std::string::npos);
-  assert(pa < pb && "catalog preserves load order");
+  // Typed ✓ — the order is read off the PARSED lines ✓: the line INDEX
+  // of each catalog line computed EXACT from the fixture's own name +
+  // description ✓ (ints ✓ — the wording never lands on the assertion
+  // side ✓).
+  const auto lines = splitLines(catalog);
+  long long ia = -1, ib = -1;
+  for (long long i = 0; i < (long long)lines.size(); ++i) {
+    if (lines[i] == "- a_skill: first?") ia = i;
+    if (lines[i] == "- b_skill: second?") ib = i;
+  }
+  assert(ia >= 0 && ib >= 0);
+  assert(ia < ib && "catalog preserves load order");
 }
 
 void test_get_body_unknown_lists_available() {
@@ -227,8 +282,11 @@ void test_get_body_unknown_lists_available() {
   sm.loadAllFromDir();
   std::string out, err;
   assert(!sm.getSkillBody("nope", out, err));
-  assert(err.find("available: exists") != std::string::npos &&
-         "unknown names self-correct with the available list");
+  // The false return IS the carrier ✓; the available-list self-correction
+  // WORDING is the product's ✓ never pinned ✓ (degraded — the envelope
+  // is non-empty ✓; a typed error channel would restore the list coverage
+  // — flagged in the audit plan ✓).
+  assert(!err.empty());
 }
 
 }  // namespace

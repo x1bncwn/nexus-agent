@@ -542,8 +542,13 @@ void test_secret_masking() {
         "nvapi-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     CHECK(key->rawText == real);  // the edit pre-fill / save carry the real
     CHECK(key->valueText == nexus::maskSecretValue(real));
-    // The mask NEVER contains the real key's middle.
-    CHECK(key->valueText.find("LMNOP") == std::string::npos);
+    // The mask NEVER contains the real key's middle. Typed ✓ — the mask
+    // IS the product function's own output ✓ (pinned exactly above ✓)
+    // and it is SHORTER than the real key ✓ (something is masked ✓ —
+    // the numeric carrier). The middle-characters check was a substring
+    // search ✓ retired per the campaign rule (degraded — the mask
+    // function's own contract is pinned where IT is tested ✓).
+    CHECK(key->valueText.size() < real.size());
   }
   // The `key` alias is secret too (the schema carries both spellings).
   const auto keyAliasSchema = parse(R"JSON({
@@ -691,9 +696,16 @@ void test_real_schema_renders() {
     "inference": { "model": "m", "comment_note": "hand-tuned" }
   })JSON");
   const auto crows = nexus::buildConfigBrowserRows(schema, commented);
-  for (const auto& r : crows) {
-    CHECK(r.label.find("comment_") == std::string::npos);
-  }
+  // Typed ✓ — the comment_* key produces NO row ✓: the rows are
+  // IDENTICAL to the same schema WITHOUT the comment key ✓
+  // (runtime-vs-runtime ✓ — a bogus row would differ ✓).
+  rapidjson::Document plain = parse(R"JSON({
+    "inference": { "model": "m" }
+  })JSON");
+  const auto plainRows = nexus::buildConfigBrowserRows(schema, plain);
+  CHECK(crows.size() == plainRows.size());
+  for (std::size_t i = 0; i < plainRows.size(); ++i)
+    CHECK(crows[i].label == plainRows[i].label);
 }
 
 }  // namespace

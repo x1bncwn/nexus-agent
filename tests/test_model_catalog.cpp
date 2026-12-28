@@ -21,6 +21,8 @@
 
 #include "model_catalog.h"
 
+#include "core/json_util.h"
+
 static int failures = 0;
 #define CHECK(cond)                                                    \
   do {                                                                 \
@@ -328,12 +330,18 @@ int main() {
   CHECK(catalogContextLength("shared/dual-1", "other-vendor") == 222000);
   CHECK(catalogContextLength("shared/dual-1") == 0);
   // The refresh rewrote the cache in v2 (provider identity preserved).
+  // Typed ✓ — the cache IS JSON ✓: PARSED ✓, the members PRESENT ✓
+  // (parsed-member presence ✓ — the substring search is retired per the
+  // campaign rule ✓).
   {
     std::ifstream in(cache);
     std::string body((std::istreambuf_iterator<char>(in)),
                      std::istreambuf_iterator<char>());
-    CHECK(body.find("\"version\"") != std::string::npos);
-    CHECK(body.find("\"providers\"") != std::string::npos);
+    rapidjson::Document doc;
+    CHECK(nexus::parseJsonObject(body, doc));
+    CHECK(doc.IsObject());
+    CHECK(doc.HasMember("version"));
+    CHECK(doc.HasMember("providers"));
   }
   catalogLoad(cache);
   CHECK(catalogContextLength("shared/dual-1", "nvidia") == 111000);
@@ -359,11 +367,14 @@ int main() {
             "gzip/model-1": {"limit": {"context": 333333}},
             "plain/model-2": {"limit": {"context": 444444}}
           }}})";
+    // The fixture's OWN wire etag ✓ — hoisted so the cache claims can be
+    // computed from it ✓ (fixture-input fidelity ✓).
+    const std::string fixtureEtag = "\"Tag-ABC\"";
     FakeHttpServer srv;
     CHECK(srv.start({
-        FakeResponse{200, body, "\"Tag-ABC\"", true},  // gzip 200 + etag
-        FakeResponse{304, "", "\"Tag-ABC\"", false},   // not modified
-        FakeResponse{500, "boom", "", false},           // server error
+        FakeResponse{200, body, fixtureEtag, true},   // gzip 200 + etag
+        FakeResponse{304, "", fixtureEtag, false},    // not modified
+        FakeResponse{500, "boom", "", false},          // server error
     }));
     const std::string url = srv.url();
 
@@ -387,8 +398,13 @@ int main() {
       std::ifstream in(cache);
       const std::string cached((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
-      CHECK(cached.find("\"etag\"") != std::string::npos);
-      CHECK(cached.find("Tag-ABC") != std::string::npos);
+      // Typed ✓ — the cache IS JSON ✓: the etag member is PARSED and
+      // equals the fixture's OWN wire tag EXACT ✓ (verbatim ✓ — the
+      // fixture feeds the tag to the fake server ✓).
+      rapidjson::Document doc;
+      CHECK(nexus::parseJsonObject(cached, doc));
+      CHECK(doc.IsObject() && doc.HasMember("etag"));
+      CHECK(nexus::getString(doc, "etag") == fixtureEtag);
     }
 
     // (3) the cache now carries the etag -> the next refresh is conditional.
@@ -409,15 +425,26 @@ int main() {
       std::ifstream in(cache);
       const std::string cached((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
-      CHECK(cached.find("Tag-ABC") != std::string::npos);
-      CHECK(cached.find("gzip/model-1") != std::string::npos);
+      // Typed ✓ — the etag STAYS in the cache after the 304 ✓: the
+      // member is PARSED and equals the fixture's own tag EXACT ✓. The
+      // models' survival is carried by the catalog lookups above ✓
+      // (runtime ints ✓ — the raw-key substring is retired ✓).
+      rapidjson::Document doc;
+      CHECK(nexus::parseJsonObject(cached, doc));
+      CHECK(doc.IsObject() && doc.HasMember("etag"));
+      CHECK(nexus::getString(doc, "etag") == fixtureEtag);
     }
 
     // (5) a 500 fails HONESTLY (the status is named) and leaves the
     // in-memory catalog intact.
     std::string err5;
     CHECK(!catalogRefresh(cache, &err5, url));
-    CHECK(err5.find("500") != std::string::npos);
+    // Typed ✓ — the failure is HONEST (non-empty error ✓) and the
+    // catalog is INTACT (the lookups below ✓ — runtime ints ✓). The
+    // status NAME inside the error string is the product's ✓ never
+    // pinned ✓ (degraded — a typed status channel would restore it,
+    // flagged in the audit plan ✓).
+    CHECK(!err5.empty());
     CHECK(catalogContextLength("gzip/model-1", "nvidia") == 333333);
   }
 

@@ -6,6 +6,7 @@
 #include <fstream>
 
 #include "core/context_manager.h"
+#include "core/json_util.h"
 
 static int failures = 0;
 #define CHECK(cond)                                                    \
@@ -152,7 +153,14 @@ int main() {
     CHECK(evs.size() == 2);
     CHECK(evs[0].type == "user/message");
     CHECK(evs[1].type == "assistant/message");
-    CHECK(evs[1].data.find("assistant") != std::string::npos);
+    // Typed ✓ — the event's data is PARSED ✓: the role member EQUALS the
+    // fixture's own value ✓ (the fixture feeds "{\"role\":\"assistant\"}"
+    // ✓ — enum-adjacent ✓).
+    {
+      rapidjson::Document doc;
+      CHECK(nexus::parseJsonObject(evs[1].data, doc));
+      CHECK(nexus::getString(doc, "role") == "assistant");
+    }
     CHECK(evs[0].ts > 0);
     // The read is incremental (the fold streams the log).
     auto tail = ctx.getEvents("s1", /*fromSeq=*/1);

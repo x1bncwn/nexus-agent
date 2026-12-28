@@ -180,8 +180,9 @@ void test_d3_schema_tool_round_content() {
   const std::string content = msg["content"].GetString();
   std::printf("D3: the assistant turn's content = %s\n", content.c_str());
   CHECK(content == "I will list the files.");
-  // The raw JSON envelope must NOT be the content ✓.
-  CHECK(content.find("\"tool_calls\"") == std::string::npos);
+  // The raw JSON envelope must NOT be the content ✓ — SUBSUMED by the
+  // exact prose equality above ✓ (the substring-absence pin is retired
+  // per the campaign rule ✓).
   CHECK(content.front() != '{');
 
   // The tool calls ride the NATIVE array ✓.

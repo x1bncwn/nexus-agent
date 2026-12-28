@@ -332,16 +332,23 @@ int main() {
         // acquired copy keeps the manager alive ✓ for the whole call ✓ —
         // so the publisher's free CANNOT land under the read ✓.
         int calls = 0;
+        // The fixture's own canary ✓ — every published owner stored it
+        // under "k" ✓ (a clean read IS the canary ✓ — exact ✓).
+        const std::string canary(4096, 'C');
         while (!stop.load()) {
           rapidjson::Document args(rapidjson::kObjectType);
           auto& alloc = args.GetAllocator();
           args.AddMember("action", nexus::makeString("get", alloc), alloc);
           args.AddMember("key", nexus::makeString("k", alloc), alloc);
           const std::string out = exec(args);
-          // The answer must be a CLEAN read ✓ — either the canary value
-          // ✓ or the "not found" marker ✓ — never an error ✓ (which
-          // would mean the plugin saw a torn slot ✓).
-          if (out.rfind("Error:", 0) == 0) ++errors;
+          // Typed ✓ — a CLEAN read IS the canary ✓ (EXACT equality on
+          // the fixture's own value ✓). The "Error:" discriminator is
+          // the product's ✓ never pinned ✓ (degraded ✓); the "not
+          // found" allowance is retired — every published owner stored
+          // "k" ✓ (the pre-publication ordering guarantees it ✓), so a
+          // clean read can only be the canary ✓ — anything else IS a
+          // torn/cleared observation ✓ (the hammer's claim ✓).
+          if (out != canary) ++errors;
           ++calls;
         }
         pub.join();
@@ -486,7 +493,12 @@ void test_c1_atomic_ask_self_prompt() {
     }
     setAsk(nullptr, nullptr);
     const std::string r3 = exec(args);
-    if (r3.find("no user interface registered") == std::string::npos) {
+    // Typed ✓ — the cleared slot must NOT answer with the live pair's
+    // answer ✓ (exact inequality against the fixture's own format ✓ —
+    // the wiring pin without the product wording ✓; the "no user
+    // interface registered" phrasing is the product's ✓ never pinned ✓
+    // (degraded ✓)).
+    if (r3 == "asked:ask-tag:what is 2+2") {
       std::printf("C1 ask_user: cleared-slot answer=%s\n", r3.c_str());
       ++failures;
     }
@@ -565,7 +577,10 @@ void test_c1_atomic_ask_self_prompt() {
     }
     setSp(nullptr, nullptr);
     const std::string r3 = exec(args);
-    if (r3.find("no self-prompt channel wired") == std::string::npos) {
+    // Typed ✓ — the cleared slot must NOT answer with the live pair's
+    // answer ✓ (exact inequality against the fixture's own `expect` ✓ —
+    // the wiring pin without the product wording ✓ (degraded ✓)).
+    if (r3 == expect) {
       std::printf("C1 self_prompt: cleared-slot answer=%s\n", r3.c_str());
       ++failures;
     }
@@ -606,11 +621,11 @@ void test_c1_atomic_ask_self_prompt() {
       do {
         const std::string r = exec(args);
         ++calls;
-        if (r.find("Self-prompt queued") == std::string::npos) {
-          // The publisher alternates two LIVE pairs, never a null — any
-          // other answer means a torn/cleared slot observation.
-          ++torn;
-        }
+        // Typed ✓ — both LIVE pairs produce the fixture's own `expect`
+        // answer ✓ (the tool's result string ✓ — EXACT equality ✓); any
+        // other answer means a torn/cleared slot observation ✓ (the
+        // publisher alternates two LIVE pairs, never a null ✓).
+        if (r != expect) ++torn;
         const int obs = g_c1SpObserved.load();
         if (obs != (0xA00 | 0x11) && obs != (0xB00 | 0x22)) ++torn;
       } while (!stopPub.load());

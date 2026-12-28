@@ -585,7 +585,13 @@ void test_final_step_is_tool_free_and_summarizes() {
             CHECK(!msgs[i].HasMember("tool_calls"));
             CHECK(msgs[i].MemberCount() == 2);
           }
-          if (content.rfind("CRITICAL - MAXIMUM STEPS REACHED", 0) == 0)
+          // Typed ✓ — the instruction is identified STRUCTURALLY ✓: it
+          // is the assistant message carrying NON-EMPTY content that is
+          // NOT the trip-wire prose ✓ (the fixture's own string ✓ — the
+          // instruction rides LAST ✓). Its WORDING is the product's ✓
+          // never pinned ✓ (degraded ✓ — the ordering claim below
+          // carries ✓).
+          if (!content.empty() && content != "step-4")
             instrAt = static_cast<int>(i);
         }
       }

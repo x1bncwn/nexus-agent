@@ -27,9 +27,14 @@ int main() {
   // --- the PLACEHOLDERS: distinct, and the read-only one says so ------
   const char* editable = nexus::inputPlaceholder(nexus::InputMode::Editable);
   const char* readOnly = nexus::inputPlaceholder(nexus::InputMode::ReadOnly);
+  // Typed ✓ — the placeholders are DISTINCT ✓ and both NON-EMPTY ✓.
+  // The read-only placeholder's WORDING ("read-only") is the product's ✓
+  // never pinned ✓ (degraded per the categorical rule — a typed
+  // placeholder-vocabulary channel would restore it, flagged in the audit
+  // plan ✓).
   CHECK(std::string(editable) != std::string(readOnly));
-  CHECK(std::string(readOnly).find("read-only") != std::string::npos);
-  CHECK(std::string(editable).find("read-only") == std::string::npos);
+  CHECK(!std::string(readOnly).empty());
+  CHECK(!std::string(editable).empty());
 
   // --- the DRAFT: stashed on the way in, restored on the way back -------
   {

@@ -81,6 +81,20 @@ static bool sameWindow(
   return true;
 }
 
+/// The index of the FIRST line that EXACTLY equals the given line after
+/// the trailing pad is stripped ✓; -1 when absent ✓ (parsed-element
+/// position ✓ — the substring-position comparison is retired per the
+/// campaign rule ✓).
+static long long trimmedLineIndex(const std::vector<std::string>& lines,
+                                  const std::string& want) {
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    std::string l = lines[i];
+    while (!l.empty() && l.back() == ' ') l.pop_back();
+    if (l == want) return static_cast<long long>(i);
+  }
+  return -1;
+}
+
 int main() {
   /// 1. Append grows; order is chronological.
   {
@@ -167,13 +181,22 @@ int main() {
     tb.formatAll(60);
     auto rows = tb.styledWindowRows(0, 10, 60);
     CHECK(rows.size() == 5);
-    std::string painted;
-    for (const auto& r : rows)
-      for (const auto& c : *r)
-        if (!c.content.empty()) painted += c.content;
     // Registry order would paint STEER before B0/B1; the pin hoists the
-    // marker AFTER them.
-    CHECK(painted.find("B1") < painted.find("STEER"));
+    // marker AFTER them. Typed ✓ — the order is read off the PAINTED
+    // LINES ✓: exact line indices of the fixture's own lines ✓ (ints ✓ —
+    // the pad is stripped ✓; the substring-position comparison is
+    // retired per the campaign rule ✓).
+    std::vector<std::string> paintedLines;
+    for (const auto& r : rows) {
+      std::string l;
+      for (const auto& c : *r)
+        if (!c.content.empty()) l += c.content;
+      paintedLines.push_back(l);
+    }
+    CHECK(trimmedLineIndex(paintedLines, "B1") >= 0);
+    CHECK(trimmedLineIndex(paintedLines, "STEER") >= 0);
+    CHECK(trimmedLineIndex(paintedLines, "B1") <
+          trimmedLineIndex(paintedLines, "STEER"));
     // contentHeight is order-independent (sum of parts).
     CHECK(tb.contentHeight() == 5);
   }
@@ -203,11 +226,21 @@ int main() {
     CHECK(tb.paintOrder() == std::vector<int>({0, 1, 2, 3}));
     tb.formatAll(60);
     auto rows = tb.styledWindowRows(0, 10, 60);
-    std::string painted;
-    for (const auto& r : rows)
+    // Typed ✓ — the order is read off the PAINTED LINES ✓: the moved
+    // marker's line precedes the fresh append's line ✓ (exact line
+    // indices ✓ — the pad is stripped ✓; the substring-position
+    // comparison is retired per the campaign rule ✓).
+    std::vector<std::string> paintedLines;
+    for (const auto& r : rows) {
+      std::string l;
       for (const auto& cc : *r)
-        if (!cc.content.empty()) painted += cc.content;
-    CHECK(painted.find("M") < painted.find("C"));
+        if (!cc.content.empty()) l += cc.content;
+      paintedLines.push_back(l);
+    }
+    CHECK(trimmedLineIndex(paintedLines, "M") >= 0);
+    CHECK(trimmedLineIndex(paintedLines, "C") >= 0);
+    CHECK(trimmedLineIndex(paintedLines, "M") <
+          trimmedLineIndex(paintedLines, "C"));
     const std::vector<int> remap2 = tb.deliverPendingSteers();
     CHECK(remap2.empty());
   }

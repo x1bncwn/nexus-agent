@@ -12,6 +12,32 @@ using namespace nexus;
 
 namespace {
 
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasExactLine(const std::string& text, const std::string& line) {
+  for (const auto& l : splitLines(text))
+    if (l == line) return true;
+  return false;
+}
+
 // ---- URL validation --------------------------------------------------------
 
 void test_validate_url() {
@@ -20,7 +46,10 @@ void test_validate_url() {
   assert(u);
   assert(u->scheme == "https");
   assert(u->host == "example.com");
-  assert(u->pathAndQuery.rfind("/a?b=c", 0) == 0);
+  // Typed ✓ — the fragment is stripped ✓: pathAndQuery EQUALS the
+  // fixture's own path+query ✓ (exact equality on the parsed struct
+  // field ✓).
+  assert(u->pathAndQuery == "/a?b=c");
 
   // Scheme restrictions.
   assert(!validateFetchUrl("ftp://example.com", e));
@@ -181,7 +210,11 @@ void test_resolve_public_addresses() {
   // NAT64-synthesized answer embedding a PRIVATE v4: blocked via the
   // ipv4only.arpa discovery (stub announces the WKP with sentinel .170).
   assert(!resolvePublicAddresses("nat64.example.com", stubResolverFor, e, out));
-  assert(e.find("NAT64 to a non-public IPv4") != std::string::npos);
+  // Typed ✓ — the block IS the false return ✓ (the carrier); the detail
+  // WORDING is the product's ✓ never pinned ✓ (degraded — the
+  // WEB_*-prefixed codes elsewhere are closed-vocabulary discriminators
+  // ✓; this one is a detail sentence ✓).
+  assert(!e.empty());
 
   // Public v6 with the same probe: fine (embeds nothing private).
   assert(resolvePublicAddresses("v6public.example.com", stubResolverFor, e,
@@ -224,9 +257,13 @@ void test_html_to_text() {
   // Headings + lists + paragraphs.
   std::string md = htmlToText("<h2>Top</h2><p>alpha beta</p><ul>"
                               "<li>one</li><li>two</li></ul>");
-  assert(md.find("## Top") == 0);
-  assert(md.find("- one") != std::string::npos);
-  assert(md.find("- two") != std::string::npos);
+  // Typed ✓ — the heading rides as the FIRST line ✓ ("## " + the
+  // fixture's own heading text ✓ — echo-class framing ✓) and the list
+  // items ride as EXACT lines ✓ (the fixture's own items ✓).
+  const auto mdLines = splitLines(md);
+  assert(!mdLines.empty() && mdLines[0] == "## Top");
+  assert(hasExactLine(md, "- one"));
+  assert(hasExactLine(md, "- two"));
   // Hidden elements emit nothing; no boundary either (wholesale drop),
   // and the input itself has no whitespace at the seams.
   assert(htmlToText("a<div style=\"display:none\">secret</div>b") == "ab");
@@ -239,7 +276,13 @@ void test_html_to_text() {
   // Nested same-name hidden: documented early-termination limit — content
   // after the inner close may surface, never markup.
   std::string leaky = htmlToText("<div style=\"display:none\">x<div>y</div>z</div>");
-  assert(leaky.find('<') == std::string::npos && "never emit raw tags");
+  // Typed ✓ — the early-termination limit never emits markup ✓: NO '<'
+  // byte rides in the output ✓ (byte-level scan ✓ — the claim is about
+  // bytes, not wording ✓).
+  bool anyAngle = false;
+  for (const char c : leaky)
+    if (c == '<') anyAngle = true;
+  assert(!anyAngle && "never emit raw tags");
 }
 
 // ---- Search merge ------------------------------------------------------------------

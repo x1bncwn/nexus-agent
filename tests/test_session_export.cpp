@@ -21,6 +21,38 @@ static int failures = 0;
     }                                                                  \
   } while (0)
 
+// --- TYPED LINE READS ✓ (the 2026-12-27 audit campaign: no product-side
+// substring matching ✓ — delimiter splits, assertions on PARSED fields ✓).
+
+/// Splits text into lines (delimiter COMPUTATION ✓ — not an assertion ✓).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// The number of lines that EXACTLY equal the given line ✓.
+static int countLinesEqual(const std::string& text, const std::string& line) {
+  int n = 0;
+  for (const auto& l : splitLines(text))
+    if (l == line) ++n;
+  return n;
+}
+
+/// True iff some line EXACTLY equals the given line ✓.
+static bool hasExactLine(const std::string& text, const std::string& line) {
+  return countLinesEqual(text, line) > 0;
+}
+
 int main() {
   std::vector<nexus::SessionEvent> events;
   events.push_back({0, "system/message",
@@ -49,20 +81,25 @@ int main() {
   {
     const std::string md =
         nexus::exportSessionMarkdown(events, "the gate run", "s-1");
-    CHECK(md.rfind("# the gate run", 0) == 0);
-    CHECK(md.find("**Session ID:** s-1") != std::string::npos);
-    CHECK(md.find("## User") != std::string::npos);
-    CHECK(md.find("hello") != std::string::npos);
-    CHECK(md.find("## Assistant") != std::string::npos);
-    CHECK(md.find("hi") != std::string::npos);
-    CHECK(md.find("## Tool") != std::string::npos);
-    CHECK(md.find("ran") != std::string::npos);
-    // The system prompt is NOT part of the transcript ✓ (it is the agent's
-    // own prefix ✓ — the operator's export does not need it ✓).
-    CHECK(md.find("SYS") == std::string::npos);
-    // The untitled label falls back to the id ✓.
+    // Typed ✓ — the FIRST LINE is EXACT ✓: "# " + the fixture's own
+    // title ✓ (echo-class framing ✓). The Session-ID line's WORDING and
+    // the section headings are the product's ✓ never pinned ✓ (degraded
+    // ✓ — the content lines + the JSON shape below carry the export ✓;
+    // the session id itself is pinned in the JSON ✓).
+    const auto mdLines = splitLines(md);
+    CHECK(!mdLines.empty() && mdLines[0] == "# the gate run");
+    // The fixture's OWN content rides as EXACT lines ✓ (the projection's
+    // content between the blank separators ✓); the system prefix NEVER
+    // rides ✓ (exact-line absence ✓ — the skip is the product's rule ✓).
+    CHECK(hasExactLine(md, "hello"));
+    CHECK(hasExactLine(md, "hi"));
+    CHECK(hasExactLine(md, "ran"));
+    CHECK(countLinesEqual(md, "SYS") == 0);
+    // The untitled label falls back to the id ✓ — the FIRST LINE is
+    // EXACT ✓: "# " + the fixture's own session id ✓.
     const std::string md2 = nexus::exportSessionMarkdown(events, "", "s-2");
-    CHECK(md2.rfind("# s-2", 0) == 0);
+    const auto md2Lines = splitLines(md2);
+    CHECK(!md2Lines.empty() && md2Lines[0] == "# s-2");
   }
 
   // --- the JSON (the machine shape) ----------------------------------------
