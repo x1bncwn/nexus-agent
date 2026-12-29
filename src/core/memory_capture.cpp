@@ -479,6 +479,18 @@ bool MemoryCapture::pass() {
   // it must outlive the session that learned it ✓. The content-addressed
   // id means the same fact learned in two sessions collapses into one
   // chain ✓ ✓.
+  // THE HONEST COUNT ✓ (2026-12-28 — the operator's live diagnosis: the
+  // count treated verbatim re-emissions as new records): the row count
+  // BEFORE the loop splits the writes AFTER it into NEW rows vs
+  // ALREADY-KNOWN facts — the content-addressed dedup returns the
+  // existing id WITHOUT a row ✓ (rememberRecord's frozen rule), so the
+  // split is exact for the capture's own writes ✓ (a concurrent
+  // remember-tool write inside the loop inflates "new" by one —
+  // informational ✓).
+  const long long t0 =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
   int written = 0;
   int refused = 0;
   for (const auto& rec : records) {
@@ -507,17 +519,27 @@ bool MemoryCapture::pass() {
                     "store refused them)",
                 Logger::WARN, "memory-capture");
   }
+  const long long fresh = ctx_->countRecordsCreatedSince(t0);
+  const long long known = written - fresh;  // verbatim dedup hits ✓
   appendWatermark(sessionId, growth.lastSeq, written);
   Logger::log("[memory-capture] distilled " + std::to_string(written) +
-                  " record(s) from the log up to seq " +
+                  " fact(s) (" + std::to_string(fresh) + " new, " +
+                  std::to_string(known) + " already known) from the log up to seq " +
                   std::to_string(growth.lastSeq),
               Logger::INFO, "memory-capture");
-  // THE OBSERVABILITY ✓ (G6): success CLEARS the failure episode ✓ and
-  // reports ✓ (the operator sees the capture ALIVE without grepping ✓).
+  // THE OBSERVABILITY ✓ (G6, AMENDED 2026-12-28 — the operator's live
+  // ruling: "we shouldn't be getting all these distill messages in the
+  // tui, its noise"): the AUTO pass goes QUIET (the file log carries the
+  // honest count ✓); the FAILURES still report ✓ (reportFailureInfo —
+  // episode-limited ✓); the FORCED pass (/distill — the operator asked
+  // for it ✓) reports its outcome ✓. Success still CLEARS the failure
+  // episode ✓.
   failureNotified_ = false;
-  reportInfo("memory: distilled " + std::to_string(written) +
-             " record(s) from the log up to seq " +
-             std::to_string(growth.lastSeq));
+  if (forced)
+    reportInfo("memory: distilled " + std::to_string(written) +
+               " fact(s) (" + std::to_string(fresh) + " new, " +
+               std::to_string(known) + " already known) up to seq " +
+               std::to_string(growth.lastSeq));
   return true;
 }
 

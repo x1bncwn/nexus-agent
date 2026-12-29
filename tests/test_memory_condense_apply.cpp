@@ -574,6 +574,12 @@ void case_distill_sees_manifest() {
   nexus::CondensePolicy off;
   off.enabled = false;  // isolate the DISTILL branch ✓
   startEngine(f, body, off);
+  // THE QUIET-AUTO-PASS PIN (the 2026-12-28 operator ruling: the distill
+  // messages are TUI noise ✓): the InfoSink stays EMPTY for a successful
+  // AUTO pass ✓ (typed: the row count ✓ — the file log carries the honest
+  // count ✓; the FAILURES still report ✓ — pinned by cases (i)/(j) ✓).
+  std::vector<std::string> infos;
+  f.cap->setInfoSink([&infos](const std::string& s) { infos.push_back(s); });
   // THE TRIGGER ✓ — ≥5K tokens of growth AND 3 tool calls since the
   // watermark ✓: three tool/call events + one large operator message.
   for (int i = 0; i < 3; ++i)
@@ -583,6 +589,7 @@ void case_distill_sees_manifest() {
                      "{\"message\":{\"role\":\"user\",\"content\":\"" +
                          std::string(24000, 'x') + "\"}}");
   CHECK(f.cap->passForTest());
+  CHECK(infos.empty());  // the AUTO pass went quiet ✓
   // THE DUMP carries the manifest facts ✓ + the contract ✓.
   std::ifstream in(dumpPath);
   const std::string dumped((std::istreambuf_iterator<char>(in)),
@@ -638,9 +645,15 @@ void case_forced_distill() {
   nexus::CondensePolicy off;
   off.enabled = false;  // isolate the DISTILL branch ✓
   startEngine(f, body, off);
+  // THE FORCED-PASS FEEDBACK PIN ✓: /distill is the operator ASKING ✓ —
+  // the outcome Info fires exactly ONCE ✓ (typed: the row count ✓; the
+  // wording itself is the product's ✓ never pinned ✓).
+  std::vector<std::string> infos;
+  f.cap->setInfoSink([&infos](const std::string& s) { infos.push_back(s); });
   // THE FORCED PASS ✓ — below the trigger ✓, the record lands anyway ✓.
   f.cap->requestDistill();
   CHECK(f.cap->passForTest());
+  CHECK(infos.size() == 1);  // the forced pass reported ✓
   bool landed = false;
   for (const auto& r : f.ctx->listRecords("main"))
     if (r.fact == "the forced distill pin fact") landed = true;
@@ -658,6 +671,7 @@ void case_forced_distill() {
   g_logs.clear();
   CHECK(f.cap->passForTest());
   CHECK(!std::filesystem::exists(hDump));  // NOT re-fired ✓
+  CHECK(infos.size() == 1);  // the unforced second pass added NOTHING ✓
   unsetenv("CONDENSE_DUMP");
   std::filesystem::remove(hDump);
   teardown(f, "h");
