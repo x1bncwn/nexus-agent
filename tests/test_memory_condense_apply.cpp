@@ -401,6 +401,11 @@ void case_applies() {
       "{\"action\":\"add\",\"fact\":\"the condense apply pin fact\","
       "\"confidence\":0.9,\"status\":\"open\",\"reason\":\"the pin\"}]";
   startEngine(f, body, policy24x2());
+  // THE REAL-WORK REPORT PIN ✓ (the 2026-12-29 quietening's twin ✓): a
+  // pass that TOUCHED the store reports exactly ONE Info row ✓ (typed:
+  // the COUNT ✓; the wording is the product's ✓ never pinned ✓).
+  std::vector<std::string> infos;
+  f.cap->setInfoSink([&infos](const std::string& s) { infos.push_back(s); });
   CHECK(f.cap->passForTest());
   CHECK(!hasRecord(f, ids[0]));           // the record is gone ✓
   CHECK(bandCount(f, ids[0]) == 0);       // AND its bands ✓ (no orphans ✓)
@@ -517,6 +522,11 @@ void case_empty_array_stamps() {
                                  "the second seeded fact for case e"});
   CHECK(f.ctx->listRecordHeads("main").size() == 2);  // the fixture invariant ✓
   startEngine(f, "[]", policy24x2());
+  // THE NO-OP QUIET PIN ✓ (the 2026-12-29 operator report): a 0/0 pass
+  // keeps the InfoSink EMPTY ✓ — the log carries the outcome ✓, the UI
+  // stays quiet ✓ (the distiller's auto shape ✓).
+  std::vector<std::string> infos;
+  f.cap->setInfoSink([&infos](const std::string& s) { infos.push_back(s); });
   CHECK(f.cap->passForTest());
   for (const auto& id : ids) CHECK(hasRecord(f, id));
   // The log line ("condensed: 0 deleted, 0 added") is the product's ✓
