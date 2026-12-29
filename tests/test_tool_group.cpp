@@ -1,7 +1,8 @@
 // The tool-group classification seam (plans/2026-12-28-tool-grouping-
-// plan.md Task 1) — the pins: every tool name classifies per the ruling,
-// the path extraction is the PARSED member (never a text match), and the
-// compatibility matrix is exact. Pure logic: no TUI, no network.
+// plan.md Task 1) — the pins: every tool name classifies per the
+// contract, the path extraction is the PARSED member (never a text
+// match), and the compatibility matrix is exact. Pure logic: no TUI, no
+// network.
 #include "tui/tool_group.h"
 
 #include <cstdio>
@@ -33,8 +34,8 @@ static void test_classification() {
       {"grep", ToolGroupKind::Exploration},
       {"web_fetch", ToolGroupKind::Exploration},
       {"web_search", ToolGroupKind::Exploration},
-      // Mutations — same-path folding ✓ (the operator's "same file"
-      // requirement ✓; the fold is ONE entry with ONE body ✓).
+      // Mutations — same-path folding ✓ (the fold is ONE entry with ONE
+      // body ✓).
       {"edit_file", ToolGroupKind::Mutation},
       {"write_file", ToolGroupKind::Mutation},
       // None — never folds.
@@ -78,7 +79,7 @@ static void test_path_extraction() {
         "src/a.cpp");
 }
 
-/// The compatibility matrix ✓ (the 2026-12-29 rulings, exact).
+/// The compatibility matrix ✓ (exact).
 static void test_compatibility() {
   const auto E = ToolGroupKind::Exploration;
   const auto M = ToolGroupKind::Mutation;

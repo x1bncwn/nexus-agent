@@ -51,12 +51,9 @@ public:
       if (!w.good()) return "Error: write failed for " + fr.path;
     }
     // The result: the PER-FILE EDITED summaries + the diff bodies ✓ —
-    // the patch tool IS the edit tool, batched ✓. THE OPERATOR'S RULING
-    // (2026-12-29): opencode NEVER prints "Patched" — the batch summary
-    // was an addition ✓ and is GONE ✓; each file's line mirrors
-    // edit_file's summary ✓ (the count = the edits applied to that file
-    // ✓; the "(s)" form when the file had more than one edit or a
-    // replace_all among them ✓ — edit_file's shape ✓).
+    // each file's line mirrors edit_file's summary ✓ (the count = the
+    // edits applied to that file ✓; the "(s)" form when the file had
+    // more than one edit or a replace_all among them ✓).
     std::string out;
     int budget = kTotalDiffLines;
     for (const auto& fr : applied.files) {

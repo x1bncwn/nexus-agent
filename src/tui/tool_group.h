@@ -2,24 +2,18 @@
 #define NEXUS_TOOL_GROUP_H
 
 /** @file tool_group.h
- *  @brief The tool-group classification seam (the opencode-style
- *         transcript folding, plans/2026-12-28-tool-grouping-plan.md).
+ *  @brief The tool-group classification seam (plans/2026-12-28-tool-
+ *         grouping-plan.md).
  *
- *  TWO GROUP CLASSES (the operator's rulings 2026-12-29):
- *   - Exploration = read_file, glob, grep, web_fetch, web_search —
- *     opencode's explorationTools set (routes/session/grouping/
- *     session.ts) mapped to our tool names. KIND-based: any two
- *     consecutive exploration calls fold. The group is ONE entry: the
- *     summary header; expanded, the BARE call lines (the opencode
- *     shape — "Explored: 1 read" → click → "Read path:range") and
- *     NOTHING else: a member's result body is NEVER drawn ✓.
+ *  TWO GROUP CLASSES:
+ *   - Exploration = read_file, glob, grep, web_fetch, web_search.
+ *     KIND-based: any two consecutive exploration calls fold. The group
+ *     is ONE entry: the summary label row + every call line as a child;
+ *     a member's result body is NEVER drawn ✓.
  *   - Mutation = edit_file, write_file. PATH-based: consecutive calls
- *     fold only when the `path` argument is EQUAL and non-empty (the
- *     operator's "same file" requirement). The fold is ONE entry with
- *     ONE body: the header + a SINGLE accumulated result body (the
- *     member results joined ✓) — "two successive edits to one file
- *     fold into ONE tool call body, JUST LIKE OPENCODE" ✓. Joiners
- *     paint NO call line ✓.
+ *     fold only when the `path` argument is EQUAL and non-empty. The
+ *     fold is ONE entry with ONE accumulated result body (the member
+ *     results joined ✓); joiners paint no call line ✓.
  *   - Everything else is None — never folds.
  *
  *  The seam is PURE (the tool_output.h / transcript_layout.h pattern):
@@ -64,8 +58,7 @@ inline std::string toolGroupPath(const std::string& toolArgJson) {
   return getString(doc, "path");
 }
 
-/// Whether a NEW call folds into the OPEN group ✓ (the 2026-12-29
-/// rulings, exact):
+/// Whether a NEW call folds into the OPEN group ✓ (exact):
 ///   - exploration × exploration → true (any paths, including empty ✓ —
 ///     kind-based ✓);
 ///   - mutation × mutation → true only when BOTH paths are non-empty and
