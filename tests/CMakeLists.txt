@@ -405,6 +405,11 @@ target_include_directories(test_tool_group PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_tool_group PRIVATE rapidjson)
 add_test(NAME tool_group COMMAND test_tool_group)
 
+add_executable(test_patch_ops EXCLUDE_FROM_ALL test_patch_ops.cpp)
+target_include_directories(test_patch_ops PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_patch_ops PRIVATE rapidjson)
+add_test(NAME patch_ops COMMAND test_patch_ops)
+
 # Lane navigation (the 2026-10-26 subagent plan, Task 4): the pure cycle
 # order + focus movement. Header-only, no TUI, no network.
 add_executable(test_lane_nav EXCLUDE_FROM_ALL test_lane_nav.cpp)
@@ -1001,7 +1006,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_context_compaction test_api_key_rotator test_http_retry
   test_provider_reservation
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
-  test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy test_tool_group
+  test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy test_tool_group test_patch_ops
   test_vt_parser_alt test_vt_parser_reader test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
   test_job_registry test_subagent test_mb_part test_transcript_buffer test_status_bar
   test_lane_input test_input_readonly test_picker_close test_tap_capture test_row_anchor
