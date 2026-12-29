@@ -2780,14 +2780,20 @@ int main(int argc, char** argv) {
           curTarget->openGroup.reset();
       }
       const bool joining = curTarget->openGroup != nullptr;
+      // The GAP part (the blank line addGutterRow lays BEFORE the row —
+      // the per-call spacing the operator expects ✓): its id is captured
+      // by the part-count delta ✓ (robust to gapBeforeBlockRow's
+      // first-row guard ✓). The joiner's gap FOLDS with the group (a
+      // child part ✓ — hidden while collapsed, shown while expanded);
+      // the header's gap stays visible (it precedes the group ✓).
+      const int partsBefore = curTarget->parts.parts();
       StyledText st;
       st.bold(ev.toolName);
       const std::string marquee = nexus::toolArgMarquee(ev.toolName, ev.toolArg);
       if (!marquee.empty())
         st.colored("(" + marquee + ")", theme.secondary);
       auto gr = addGutterRow("● ", theme.secondary, st,
-                             /*clickableBody=*/gKind != nexus::ToolGroupKind::None,
-                             /*blockGap=*/!joining);
+                             /*clickableBody=*/gKind != nexus::ToolGroupKind::None);
       const std::string rowLabel =
           ev.toolName + (marquee.empty() ? "" : " (" + marquee + ")");
       curTarget->liveRows.push_back(
@@ -2804,13 +2810,18 @@ int main(int argc, char** argv) {
       }
       // The group bookkeeping (the row painted above).
       const int rowPart = curTarget->partOf(gr.row);
+      const bool gapAdded = rowPart > partsBefore;  // a gap part precedes the row
       if (joining) {
         auto& G = *curTarget->openGroup;
         G.count++;
+        if (gapAdded) G.childPartIds.push_back(partsBefore);  // the gap folds ✓
         G.childPartIds.push_back(rowPart);
         if (!ev.toolCallId.empty()) G.callRowParts[ev.toolCallId] = rowPart;
         G.lastPaintPart = rowPart;
-        if (!G.expanded) curTarget->parts.hide(rowPart);
+        if (!G.expanded) {
+          if (gapAdded) curTarget->parts.hide(partsBefore);
+          curTarget->parts.hide(rowPart);
+        }
         updateGroupHeader(*curTarget, G);
         // The joiner's row clicks toggle the group too ✓ (any row of the
         // fold is a handle). The weak_ptr + owner ride BY VALUE (the
