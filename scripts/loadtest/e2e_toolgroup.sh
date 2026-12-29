@@ -1,14 +1,21 @@
 #!/bin/sh
 # Live probe for the TOOL GROUPING (plans/2026-12-28-tool-grouping-plan.md
-# Task 2, the AGENTS.md live-test rule). MODE=toolgroup drives:
+# Task 2 + the 2026-12-28 one-click parity fix, the AGENTS.md live-test
+# rule). MODE=toolgroup drives:
 #   pass 0-2: one read_file EACH across THREE rounds (cross-round
-#             adjacency must fold them: ONE collapsed "read_file ×3" row);
-#   pass 3-4: edit_file to the SAME scratch path (the mutation group:
-#             ONE "edit_file ×2 (/tmp/...)" row);
+#             adjacency must fold them: ONE "read_file ×3" header —
+#             born COLLAPSED, the summary line, opencode's low shape);
+#   pass 3-4: edit_file to the SAME scratch path (the mutation group —
+#             born EXPANDED: the "edit_file ×2 (/tmp/...)" header PLUS
+#             both call rows PLUS both FULL diff bodies, no per-call
+#             folds — the diffs are visible with zero clicks);
 #   pass 5+:  the final prose ("grouping probe done.").
-# The pane must show the two folded rows + the final reply. The harness
-# creates the scratch file (alpha→beta→gamma); the probe file is removed
-# at teardown.
+# The pane must show: the collapsed read header, the expanded mutation
+# group with both diffs, + the final reply. (The exploration group's
+# ONE-CLICK expansion needs a mouse event — tmux cannot inject one; that
+# path is exercised by the operator's live session.) The harness creates
+# the scratch file (alpha→beta→gamma); the probe file is removed at
+# teardown.
 #
 # The harness flow MIRRORS verify_record.sh's proven mechanisms (the
 # 2026-10-22 round-12 fixes): reap leftover servers before the bind;

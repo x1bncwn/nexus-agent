@@ -311,8 +311,17 @@ struct ExpandableResult {
 /// joiners' call rows and result rows) HIDE while collapsed — the
 /// buffer's hide/show is the mechanism (content height responds ✓). The
 /// header's click toggles the fold (a lone call's click is a no-op ✓).
-/// The part ids ride here — remapParts rebases them on a steer delivery
-/// ✓ (a group finalized before the delivery stays toggleable after it).
+/// THE BIRTH STATE + THE ONE-CLICK PARITY (the 2026-12-28 operator fix —
+/// "we have to click the group then expand each individual tool call;
+/// tail is no longer displayed; not matching opencode"): a MUTATION group
+/// opens EXPANDED — its diffs are visible without any click (opencode's
+/// edit block shows the diff directly, never folded); an EXPLORATION
+/// group opens COLLAPSED — the summary header (opencode's low-verbosity
+/// "Explored: N reads") and ONE click reveals every call line + the FULL
+/// result bodies (no per-call click anywhere; collapsing is the opt-in
+/// compactness). The part ids ride here — remapParts rebases them on a
+/// steer delivery ✓ (a group finalized before the delivery stays
+/// toggleable after it).
 struct ToolGroup {
   nexus::ToolGroupKind kind = nexus::ToolGroupKind::None;
   std::string path;  ///< mutation groups: the shared path argument
@@ -2652,6 +2661,25 @@ int main(int argc, char** argv) {
   // Expand/collapse a tool-result row (shared by the click handler and
   // the Ctrl+O key binding — Claude Code's binding; on touchscreens the
   // keyboard path is the reliable one).
+  // Repaint ONE result row's body at the given expansion state (shared by
+  // the click toggle and the group's expand ✓ — the one-click parity fix:
+  // the group toggle brings its collapsed children to the FULL body, so
+  // no result inside a group ever needs its own click).
+  auto repaintResultBody = [&](PaintTarget& T, ExpandableResult& r,
+                               bool expanded) {
+    r.expanded = expanded;
+    r.body->set_styled(nexus::buildResultBody(r.ev.toolName, r.ev.toolResult,
+                                              r.ev.isError, expanded,
+                                              r.settledLine));
+    fitPara(r.body, transcript->width - r.gutterWidth);
+    if (r.row) {
+      r.row->fixed_height = r.body->fixed_height;
+      // MBUF: the compound row IS the result part's engine — the body
+      // must re-render through it (markDirty; the render loop wraps).
+      T.parts.part(T.partOf(r.row)).markDirty();
+    }
+  };
+
   auto toggleResult = [&](size_t idx, PaintTarget* owner = nullptr) {
     // THE OWNER (the 2026-11-16 parity task 2): a lane's result row is
     // clicked LONG AFTER the lane's event finished — curTarget is the
@@ -2660,15 +2688,7 @@ int main(int argc, char** argv) {
     PaintTarget& T = owner ? *owner : *curTarget;
     if (idx >= T.expandables.size()) return;
     auto& r = T.expandables[idx];
-    r.expanded = !r.expanded;
-    r.body->set_styled(nexus::buildResultBody(r.ev.toolName, r.ev.toolResult, r.ev.isError, r.expanded, r.settledLine));
-    fitPara(r.body, transcript->width - r.gutterWidth);
-    if (r.row) r.row->fixed_height = r.body->fixed_height;
-    // MBUF: the compound row IS the result part's engine — the toggled
-    // body must re-render through it (markDirty; the render loop wraps).
-    if (r.row) {
-      T.parts.part(T.partOf(r.row)).markDirty();
-    }
+    repaintResultBody(T, r, !r.expanded);
     // (1) Anchor the toggled row: an expanded 40-line block pushes its
     // "(click to collapse)" hint past the fold when the tail pin shows
     // the transcript's end — open blocks from their TOP instead
@@ -2718,6 +2738,22 @@ int main(int argc, char** argv) {
       if (pid < 0 || pid >= T.parts.parts()) continue;
       if (g->expanded) T.parts.show(pid);
       else T.parts.hide(pid);
+    }
+    if (g->expanded) {
+      // ONE-CLICK PARITY (the 2026-12-28 fix): a child painted while the
+      // group was COLLAPSED carries the short fold — bring every collapsed
+      // child result to the FULL body now, so the group toggle is the only
+      // click (the operator's "expand each individual tool call" retires).
+      for (auto& r : T.expandables) {
+        if (r.expanded || !r.row) continue;
+        const int pid = T.partOf(r.row);
+        if (pid < 0) continue;
+        for (int cpid : g->childPartIds)
+          if (cpid == pid) {
+            repaintResultBody(T, r, true);
+            break;
+          }
+      }
     }
     updateGroupHeader(T, *g);
     requestInputFocus();
@@ -2838,6 +2874,12 @@ int main(int argc, char** argv) {
       } else if (gKind != nexus::ToolGroupKind::None) {
         auto g = std::make_shared<ToolGroup>();
         g->kind = gKind;
+        // THE BIRTH STATE (the 2026-12-28 fix): a MUTATION group opens
+        // EXPANDED — its diffs are visible without any click (opencode's
+        // edit block shows the diff directly, never folded); an
+        // EXPLORATION group opens COLLAPSED — the summary header (one
+        // click reveals every call line + the full bodies ✓).
+        g->expanded = (gKind == nexus::ToolGroupKind::Mutation);
         g->path = gPath;
         g->toolName = ev.toolName;
         g->headerRowPart = rowPart;
@@ -2919,8 +2961,16 @@ int main(int argc, char** argv) {
       if (matched || !curTarget->liveRows.empty()) {
         // Normal case: hang under its call row via the ↳ gutter, with a
         // CLICKABLE body that toggles collapsed/expanded.
+        // --- TOOL GROUPING (the 2026-12-28 one-click fix): a result that
+        // joins an EXPANDED group paints at the FULL body — the group's
+        // single click shows everything (no per-call expand inside a
+        // group; the tail is displayed, not folded away).
+        const bool inGroup =
+            curTarget->openGroup && !ev.toolCallId.empty() &&
+            curTarget->openGroup->callRowParts.count(ev.toolCallId) > 0;
+        const bool bodyExpanded = inGroup && curTarget->openGroup->expanded;
         auto gr = addGutterRow("  ↳  ", theme.input_placeholder,
-                               nexus::buildResultBody(ev.toolName, ev.toolResult, ev.isError, false, std::string()),
+                               nexus::buildResultBody(ev.toolName, ev.toolResult, ev.isError, bodyExpanded, std::string()),
                                /*clickableBody=*/true, /*blockGap=*/false);
         // THE ANCHOR (the 2026-11-22 bundle, Task 4): the result row
         // paints DIRECTLY UNDER ITS OWN call row ✓ (the paint order moves
@@ -2937,7 +2987,7 @@ int main(int argc, char** argv) {
               curTarget->parts.anchorResultAfter(callPartId, resultPartId);
           }
         }
-        curTarget->expandables.push_back({gr.row, gr.body, ev, false,
+        curTarget->expandables.push_back({gr.row, gr.body, ev, bodyExpanded,
                                      gr.gutter->fixed_width, ev.jobId,
                                      std::string()});
         const size_t idx = curTarget->expandables.size() - 1;
@@ -2952,8 +3002,7 @@ int main(int argc, char** argv) {
         // hide it too ✓) and hidden now when the group is collapsed ✓.
         // Membership is the NATIVE call id ✓ (the id-less fallback is a
         // malformed-entry edge ✓ — its row stays visible, v1 scope).
-        if (curTarget->openGroup && !ev.toolCallId.empty() &&
-            curTarget->openGroup->callRowParts.count(ev.toolCallId)) {
+        if (inGroup) {
           auto& G = *curTarget->openGroup;
           const int resultPart = curTarget->partOf(gr.row);
           G.childPartIds.push_back(resultPart);
