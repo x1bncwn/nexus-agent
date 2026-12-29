@@ -55,6 +55,7 @@ _pass_lock = threading.Lock()  # M10: counters race under
                                # ThreadingHTTPServer otherwise
 _length_pass = 0
 _tool_pass = 0
+_toolgroup_pass = 0
 _skillcall_pass = 0
 _webcall_pass = 0
 _jobcall_pass = 0
@@ -1500,6 +1501,44 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send_message(native_message(
                     'Tool ran. Output was 40 numbered lines.'))
+            return
+        if mode == 'toolgroup':
+            # Tool-grouping probe (plans/2026-12-28-tool-grouping-plan.md
+            # Task 2): multi-pass — pass 0-2: ONE read_file EACH across
+            # THREE ROUNDS (cross-round adjacency must group them: the
+            # header grows ×3); pass 3-4: edit_file to the SAME scratch
+            # path (the mutation group, ×2); pass 5+: the final prose.
+            # The harness creates the scratch file (alpha→beta→gamma
+            # edits land, both green).
+            global _toolgroup_pass
+            first = _toolgroup_pass
+            _toolgroup_pass += 1
+            if first == 0:
+                self._send_message(native_message('', [
+                    native_entry('tg_r1', 'read_file',
+                                 {'path': 'README.md'})]))
+            elif first == 1:
+                self._send_message(native_message('', [
+                    native_entry('tg_r2', 'read_file',
+                                 {'path': 'AGENTS.md'})]))
+            elif first == 2:
+                self._send_message(native_message('', [
+                    native_entry('tg_r3', 'read_file',
+                                 {'path': 'config.example.json'})]))
+            elif first == 3:
+                self._send_message(native_message('', [
+                    native_entry('tg_e1', 'edit_file',
+                                 {'path': '/tmp/nexus-toolgroup-probe.txt',
+                                  'old_string': 'alpha',
+                                  'new_string': 'beta'})]))
+            elif first == 4:
+                self._send_message(native_message('', [
+                    native_entry('tg_e2', 'edit_file',
+                                 {'path': '/tmp/nexus-toolgroup-probe.txt',
+                                  'old_string': 'beta',
+                                  'new_string': 'gamma'})]))
+            else:
+                self._send_message(native_message('grouping probe done.'))
             return
         if mode == 'stall':
             # Zombie connection: one reasoning delta, then the socket stays

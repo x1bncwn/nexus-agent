@@ -28,6 +28,7 @@
 #include "tui/theme.h"
 #include "tui/mini_highlight.h"
 #include "tui/clickable_paragraph.h"
+#include "tui/tool_group.h"
 #include "tui/mb_part.h"
 #include "tui/transcript_buffer.h"
 #include "tui/paint_target.h"
@@ -304,6 +305,29 @@ struct ExpandableResult {
   std::string settledLine;
 };
 
+/// A tool group (opencode-style folding, plans/2026-12-28-tool-grouping-
+/// plan.md): ONE run of compatible calls folded under its FIRST call's
+/// row (the header). The children (the header's own result row + the
+/// joiners' call rows and result rows) HIDE while collapsed — the
+/// buffer's hide/show is the mechanism (content height responds ✓). The
+/// header's click toggles the fold (a lone call's click is a no-op ✓).
+/// The part ids ride here — remapParts rebases them on a steer delivery
+/// ✓ (a group finalized before the delivery stays toggleable after it).
+struct ToolGroup {
+  nexus::ToolGroupKind kind = nexus::ToolGroupKind::None;
+  std::string path;  ///< mutation groups: the shared path argument
+  std::string toolName;
+  int headerRowPart = -1;  ///< the header call row's part id (ALWAYS visible)
+  std::shared_ptr<Horizontal> headerRow;
+  std::shared_ptr<ClickableParagraph> headerBody;
+  int gutterWidth = 2;
+  bool expanded = false;
+  int count = 1;  ///< the calls in the group
+  std::vector<int> childPartIds;  ///< hidden-while-collapsed part ids
+  std::map<std::string, int> callRowParts;  ///< native call id → call row part
+  int lastPaintPart = -1;  ///< the group's newest painted part (adjacency)
+};
+
 /// One paint target: the parts buffer plus the per-target state the
 /// transcript's painters read (the 2026-11-15 parity plan, step 1).
 ///
@@ -343,6 +367,11 @@ struct PaintTarget {
   /// through it ✓ (the 2026-11-22 bundle, Task 4 ✓ — two same-round
   /// calls must not share a result row ✓).
   std::map<std::string, std::deque<int>> callParts;
+  /// The tool groups (opencode-style folding): EVERY group ever opened on
+  /// this target (the headers stay toggleable after the run closes ✓) +
+  /// the CURRENT open group (null when no compatible call is painting).
+  std::vector<std::shared_ptr<ToolGroup>> groups;
+  std::shared_ptr<ToolGroup> openGroup;
   /// The recorder (which session the rows belong to).
   std::function<void(const std::string&, const rapidjson::Value&)> record;
   /// The target's VIEW stores (the scroll offset + the tail-follow flag ✓
@@ -392,6 +421,17 @@ struct PaintTarget {
     for (auto& [w, id] : widgetToPart) {
       if (id >= 0 && id < (int)remap.size()) id = remap[(size_t)id];
     }
+    // The group state rides part ids too ✓ — rebase them (a group
+    // finalized before a steer delivery stays toggleable after it ✓).
+    auto fix = [&remap](int& id) {
+      if (id >= 0 && id < (int)remap.size()) id = remap[(size_t)id];
+    };
+    for (auto& g : groups) {
+      fix(g->headerRowPart);
+      fix(g->lastPaintPart);
+      for (auto& pid : g->childPartIds) fix(pid);
+      for (auto& [cid, pid] : g->callRowParts) fix(pid);
+    }
   }
   /// Append a row widget (the target's row list IS the row order).
   void addRow(const std::shared_ptr<Widget>& w) { rows.push_back(w); }
@@ -406,6 +446,8 @@ struct PaintTarget {
     jobRows.clear();
     callParts.clear();
     compactionBanners.clear();
+    groups.clear();
+    openGroup.reset();
   }
 };
 
@@ -2649,6 +2691,38 @@ int main(int argc, char** argv) {
     requestInputFocus();
   };
 
+  // --- TOOL GROUPING (opencode-style folding) — the header repaint +
+  // the fold toggle (plans/2026-12-28-tool-grouping-plan.md). Main scope
+  // like toggleResult ✓ (the click lambda fires long after the paint).
+  auto updateGroupHeader = [&](PaintTarget& T, ToolGroup& G) {
+    if (!G.headerBody || G.headerRowPart < 0) return;
+    StyledText st;
+    st.bold(G.toolName);
+    if (G.count >= 2) st.add(" ×" + std::to_string(G.count));
+    if (G.kind == nexus::ToolGroupKind::Mutation && !G.path.empty())
+      st.colored(" (" + G.path + ")", theme.secondary);
+    if (G.count >= 2)
+      st.colored(G.expanded ? "  ▾" : "  ▸", theme.input_placeholder);
+    G.headerBody->set_styled(st);
+    fitPara(G.headerBody, transcript->width - G.gutterWidth);
+    if (G.headerRow) G.headerRow->fixed_height = G.headerBody->fixed_height;
+    T.parts.part(G.headerRowPart).markDirty();
+  };
+
+  auto toggleToolGroup = [&](const std::shared_ptr<ToolGroup>& g,
+                             PaintTarget* owner) {
+    if (!g || g->count < 2) return;  // a lone call has nothing to fold ✓
+    PaintTarget& T = owner ? *owner : *curTarget;
+    g->expanded = !g->expanded;
+    for (int pid : g->childPartIds) {
+      if (pid < 0 || pid >= T.parts.parts()) continue;
+      if (g->expanded) T.parts.show(pid);
+      else T.parts.hide(pid);
+    }
+    updateGroupHeader(T, *g);
+    requestInputFocus();
+  };
+
   // Render a structured tool event into transcript rows (claudex tool style):
   //   start  → "● name(args-preview)"   — dim dot (pending)
   //   end    → matching row's dot turns green (red on error), plus the
@@ -2688,12 +2762,32 @@ int main(int argc, char** argv) {
          curTarget->live.liveReplyPara.reset();
          curTarget->live.liveReplyRow.reset();
        }
+      // --- TOOL GROUPING (opencode-style folding, the 2026-12-28 plan) ---
+      // The group class decides: a compatible open group ABSORBS this
+      // call (its rows paint then HIDE while collapsed; the header grows
+      // ×N); a fresh class OPENS a group on this row (the header — its
+      // click toggles the fold once a joiner arrives); incompatible or
+      // None CLOSES the open group. Adjacency is proven by part-id
+      // contiguity (the registry is append-only ⇒ the group's last
+      // painted part must STILL be the newest) + no steer pin.
+      const nexus::ToolGroupKind gKind = nexus::toolGroupKind(ev.toolName);
+      const std::string gPath = nexus::toolGroupPath(ev.toolArg);
+      if (curTarget->openGroup) {
+        const auto& G0 = *curTarget->openGroup;
+        if (G0.lastPaintPart != curTarget->parts.parts() - 1 ||
+            curTarget->parts.hasPendingSteerPins() ||
+            !nexus::toolGroupCompatible(G0.kind, G0.path, gKind, gPath))
+          curTarget->openGroup.reset();
+      }
+      const bool joining = curTarget->openGroup != nullptr;
       StyledText st;
       st.bold(ev.toolName);
       const std::string marquee = nexus::toolArgMarquee(ev.toolName, ev.toolArg);
       if (!marquee.empty())
         st.colored("(" + marquee + ")", theme.secondary);
-      auto gr = addGutterRow("● ", theme.secondary, st);
+      auto gr = addGutterRow("● ", theme.secondary, st,
+                             /*clickableBody=*/gKind != nexus::ToolGroupKind::None,
+                             /*blockGap=*/!joining);
       const std::string rowLabel =
           ev.toolName + (marquee.empty() ? "" : " (" + marquee + ")");
       curTarget->liveRows.push_back(
@@ -2707,6 +2801,48 @@ int main(int argc, char** argv) {
         const int callPartId = curTarget->partOf(gr.row);
         if (callPartId >= 0)
           curTarget->callParts[ev.toolCallId].push_back(callPartId);
+      }
+      // The group bookkeeping (the row painted above).
+      const int rowPart = curTarget->partOf(gr.row);
+      if (joining) {
+        auto& G = *curTarget->openGroup;
+        G.count++;
+        G.childPartIds.push_back(rowPart);
+        if (!ev.toolCallId.empty()) G.callRowParts[ev.toolCallId] = rowPart;
+        G.lastPaintPart = rowPart;
+        if (!G.expanded) curTarget->parts.hide(rowPart);
+        updateGroupHeader(*curTarget, G);
+        // The joiner's row clicks toggle the group too ✓ (any row of the
+        // fold is a handle). The weak_ptr + owner ride BY VALUE (the
+        // lambda outlives the paint ✓); toggleToolGroup rides by
+        // reference — main scope, alive for every click ✓ (the
+        // toggleResult pattern ✓).
+        if (auto cp = std::dynamic_pointer_cast<ClickableParagraph>(gr.body)) {
+          std::weak_ptr<ToolGroup> wg = curTarget->openGroup;
+          PaintTarget* owner = curTarget;
+          cp->on_activate = [wg, owner, &toggleToolGroup]() {
+            toggleToolGroup(wg.lock(), owner);
+          };
+        }
+      } else if (gKind != nexus::ToolGroupKind::None) {
+        auto g = std::make_shared<ToolGroup>();
+        g->kind = gKind;
+        g->path = gPath;
+        g->toolName = ev.toolName;
+        g->headerRowPart = rowPart;
+        g->headerRow = gr.row;
+        g->headerBody = std::static_pointer_cast<ClickableParagraph>(gr.body);
+        g->gutterWidth = gr.gutter->fixed_width;
+        if (!ev.toolCallId.empty()) g->callRowParts[ev.toolCallId] = rowPart;
+        g->lastPaintPart = rowPart;
+        curTarget->groups.push_back(g);
+        curTarget->openGroup = g;
+        std::weak_ptr<ToolGroup> wg = g;
+        PaintTarget* owner = curTarget;
+        if (g->headerBody)
+          g->headerBody->on_activate = [wg, owner, &toggleToolGroup]() {
+            toggleToolGroup(wg.lock(), owner);
+          };
       }
       /// Plan-C record (see recordTranscript): the start row is painted —
       /// persist its twin. `arg` holds the ENGINE's arg preview (not the
@@ -2800,6 +2936,19 @@ int main(int argc, char** argv) {
         if (!ev.jobId.empty()) curTarget->jobRows[ev.jobId] = idx;
         std::static_pointer_cast<ClickableParagraph>(gr.body)->on_activate =
             [&, idx, owner = curTarget]() { toggleResult(idx, owner); };
+        // --- TOOL GROUPING: the result row joins the open group's
+        // children ✓ — recorded UNCONDITIONALLY (a later collapse must
+        // hide it too ✓) and hidden now when the group is collapsed ✓.
+        // Membership is the NATIVE call id ✓ (the id-less fallback is a
+        // malformed-entry edge ✓ — its row stays visible, v1 scope).
+        if (curTarget->openGroup && !ev.toolCallId.empty() &&
+            curTarget->openGroup->callRowParts.count(ev.toolCallId)) {
+          auto& G = *curTarget->openGroup;
+          const int resultPart = curTarget->partOf(gr.row);
+          G.childPartIds.push_back(resultPart);
+          G.lastPaintPart = resultPart;
+          if (!G.expanded) curTarget->parts.hide(resultPart);
+        }
       } else {
         // Orphan finish (start event missed, e.g. mid-turn collapse): show
         // the result with the tool name so it isn't free-floating.
@@ -2886,6 +3035,8 @@ int main(int argc, char** argv) {
       curTarget->liveRows.clear();
       curTarget->expandables.clear();
       curTarget->jobRows.clear();  // the job-id keys belong to the OLD session's rows ✓
+      curTarget->groups.clear();   // the groups belong to the OLD session's rows ✓
+      curTarget->openGroup.reset();
       curTarget->live.collapsedThink.clear();
       curTarget->live.liveReplyPara.reset();
       curTarget->live.liveReplyRow.reset();
