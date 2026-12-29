@@ -300,6 +300,15 @@ plans/                        Design/plan documents
   rationale but NOT for interface documentation. Existing comments convert
   opportunistically when their file is touched for other reasons — no
   bulk-rewrite commits.
+- **Comments carry CONTRACTS ONLY — no commentary** (operator rule,
+  2026-12-29; precedent `8a1d184` "retire the incident narration, keep the
+  contracts"). FORBIDDEN in code comments: claims about another project's
+  behavior ("X does/doesn't do Y"), operator/ruling/paste references,
+  incident narration, history, justification. **Rulings, decisions and
+  history go in their own files** — plans/ docs, memory, this file — never
+  inline in code. A comment MAY carry the invariant as the code stands
+  (thread-safety, ownership, units, lifetime, the non-obvious WHY). Test:
+  if the comment narrates WHO decided or WHAT changed — cut it.
 - Follow the existing style: 2-space indent, `#ifndef` include guards (`NEXUS_*_H` / `AGENT_*_H`), Google-ish naming (classes `CamelCase`, methods `camelCase`, members `trailing_underscore_`).
 - Heavy header comments are the norm — every non-trivial file and most public methods carry a contract comment (thread-safety, ownership, units). When you change behavior, update the comment; when you add a method, document its thread-safety and lifetime contract.
 - Concurrency rules are documented inline (mutex guards, snapshot-at-entry patterns). Preserve them: e.g. curl/network calls must not be made while holding `LlamaClient::mutex_`.

@@ -138,3 +138,18 @@ Written as its own plan when A lands.
   folding is always on; a knob can follow if the operator wants it off.
 - File lists in exploration headers (v1 shows ×N; mutation shows the path).
 - Grouping on the coarse history-reconstruction path.
+
+## 2026-12-29 rulings (operator)
+
+Recorded here per the comment rule (code comments carry contracts only;
+rulings live in their own files):
+
+- An exploration group = its OWN label row ("Exploring/Explored: N reads,
+  M searches") + EVERY call line as a child — the first call's line
+  included (the header must not consume it); member result bodies are
+  never drawn; a lone exploration call folds too (label + hidden line).
+- A mutation = successive same-path edits fold into ONE entry + ONE
+  combined body (member results joined, exactly one newline); joiners
+  paint no call line; born EXPANDED (the diffs visible without a click).
+- The group label flips "Exploring" → "Explored" when the last result
+  arrives; the glyph shows at any exploration count.

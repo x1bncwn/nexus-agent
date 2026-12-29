@@ -140,3 +140,17 @@ diff — fewer round-trips, one honest diff per file.
 
 Add/Delete File sections; multi-hunk diffs; patch grouping in the tool
 groups; the MCP expose surface; removing edit_file.
+
+## 2026-12-29 rulings (operator)
+
+Recorded here per the comment rule (code comments carry contracts only;
+rulings live in their own files):
+
+- The call line wears the "edit" display alias — the transcript NEVER
+  shows "patch" as a tool name (months of opencode use, never a "patch"
+  display); the model-facing name stays "patch" (manifest + wire).
+- The result = per-file "Edited <path> (N occurrence(s) replaced)"
+  summaries + the diff bodies; the batch "Patched N file(s), M edit(s)"
+  count is never used.
+- Diff bodies are numbered + bordered; width > 120 renders the split
+  view.
