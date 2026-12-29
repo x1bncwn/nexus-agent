@@ -173,6 +173,19 @@ inline std::string toolArgMarquee(const std::string& name,
     }
     if (name == "glob" || name == "grep")
       return oneLine(getString(a, "pattern"), 100);
+    if (name == "patch") {
+      // The FIRST edit's path + the remaining count ✓ — the group chrome
+      // carries the per-file detail ✓ (the batch is the whole point ✓).
+      std::string s;
+      if (a.HasMember("edits") && a["edits"].IsArray() &&
+          a["edits"].Size() > 0) {
+        const rapidjson::Value& first = a["edits"][0];
+        if (first.IsObject()) s = getString(first, "path");
+        if (a["edits"].Size() > 1)
+          s += " (+" + std::to_string(a["edits"].Size() - 1) + ")";
+      }
+      return s;
+    }
     if (name == "web_search")
       return oneLine(getString(a, "query"), 100);
     if (name == "remember")
@@ -290,8 +303,10 @@ inline StyledText buildResultBody(const std::string& toolName,
   const std::string& text = expanded ? expandedText : pv.text;
   const std::string& note2 = expanded ? std::string() : pv.note;
   const int hidden2 = expanded ? 0 : pv.hidden;
-  const bool isDiff = toolName == "edit_file" && !pv.error &&
-                      text.find('\n') != std::string::npos;
+  // The DIFF-KEYED body ✓ — edit_file's and patch's results are diff
+  // bodies ✓ (the same coloring ✓; the tool NAME is the key ✓).
+  const bool isDiff = (toolName == "edit_file" || toolName == "patch") &&
+                      !pv.error && text.find('\n') != std::string::npos;
   const Color bodyC = pv.error ? theme.error : theme.secondary;
   if (text.empty() && note2.empty())
     st.colored(pv.error ? "(error)" : "(no output)", theme.input_placeholder);

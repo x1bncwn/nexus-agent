@@ -56,6 +56,7 @@ _pass_lock = threading.Lock()  # M10: counters race under
 _length_pass = 0
 _tool_pass = 0
 _toolgroup_pass = 0
+_patchcall_pass = 0
 _skillcall_pass = 0
 _webcall_pass = 0
 _jobcall_pass = 0
@@ -1539,6 +1540,34 @@ class Handler(BaseHTTPRequestHandler):
                                   'new_string': 'gamma'})]))
             else:
                 self._send_message(native_message('grouping probe done.'))
+            return
+        if mode == 'patchcall':
+            # Patch-tool probe (plans/2026-12-28-patch-tool-plan.md
+            # Task 3): pass 0 = ONE patch call batching THREE edits
+            # across TWO files (the same file twice + a second file —
+            # the batch is the whole point); pass 1+ = the final prose.
+            # The harness creates BOTH scratch files; the pane must show
+            # the single patch call row + its diff bodies (diff coloring)
+            # + "Patched 2 file(s), 3 edit(s)" + the final reply.
+            global _patchcall_pass
+            first = _patchcall_pass
+            _patchcall_pass += 1
+            if first == 0:
+                self._send_message(native_message('', [
+                    native_entry('pt_p1', 'patch', {
+                        'edits': [
+                            {'path': '/tmp/nexus-patch-probe.txt',
+                             'old_string': 'alpha',
+                             'new_string': 'beta'},
+                            {'path': '/tmp/nexus-patch-probe.txt',
+                             'old_string': 'line two',
+                             'new_string': 'LINE TWO'},
+                            {'path': '/tmp/nexus-patch-probe2.txt',
+                             'old_string': 'x',
+                             'new_string': 'y'},
+                        ]})]))
+            else:
+                self._send_message(native_message('patch probe done.'))
             return
         if mode == 'stall':
             # Zombie connection: one reasoning delta, then the socket stays

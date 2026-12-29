@@ -148,9 +148,12 @@ src/
                               rebuild); a bad config leaves the previous set
                               intact. Worker-thread only; mutex_ keeps the
                               loaded-set swap atomic.
-    plugins/                  One TU per tool (19), each building the .so the
+    plugins/                  One TU per tool (20), each building the .so the
                               ToolManager dlopens: shell (background:true ->
                               JobRegistry), read_file, write_file, edit_file,
+                              patch (batch edits in ONE call — the seam
+                              src/core/patch_ops.h: all-or-nothing simulation,
+                              unified-diff bodies),
                               glob, grep (shared fs_walk.h walker), todo, think,
                               web_search (multi-query 1-5, serper, round-robin
                               merged, capped 8, untrusted-notice + cite
@@ -241,9 +244,9 @@ src/
   replay paints into BOTH views ✓ (the main's + the child's lane ✓).
   Plan: `plans/2026-11-14-child-lane-rendering-plan.md` ✓ — ledger:
   `.superpowers/sdd/2026-11-14-child-lane-rendering-plan/progress.md` ✓.
-tests/                        88 unit-test binaries (no TUI, no outbound
+tests/                        89 unit-test binaries (no TUI, no outbound
                               network — the few that need an HTTP peer bind
-                              127.0.0.1 only; 89 CTest entries — the
+                              127.0.0.1 only; 90 CTest entries — the
                               cpu_probe suite runs twice, off and on)
 prompts/                      system.md (system prompt), native-output-format.md
                               (the native contract), init.md (/init), compact.md

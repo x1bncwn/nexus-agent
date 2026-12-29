@@ -122,6 +122,6 @@
   },
   "permissions": {
     "mode": "ask",
-    "gated_tools": ["edit_file", "write_file"]
+    "gated_tools": ["edit_file", "write_file", "patch"]
   }
 }

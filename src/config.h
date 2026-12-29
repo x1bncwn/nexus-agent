@@ -48,7 +48,8 @@ struct Config {
   /// gatedTools names the tools the mode applies to (write-class by
   /// default). Empty list = ungated regardless of mode.
   std::string permissionMode = "ask";
-  std::vector<std::string> permissionGatedTools = {"edit_file", "write_file"};
+  std::vector<std::string> permissionGatedTools = {"edit_file", "write_file",
+                                                   "patch"};
   // Tool-plugin manifest + library dir (the ONLY tool path — qt-irc
   // tool_manager port). Defaults resolve from the working directory.
   std::string toolsConfigPath = "tools/tools.json";
