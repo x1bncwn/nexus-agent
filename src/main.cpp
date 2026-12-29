@@ -335,6 +335,12 @@ struct ToolGroup {
   std::vector<int> childPartIds;  ///< hidden-while-collapsed part ids
   std::map<std::string, int> callRowParts;  ///< native call id → call row part
   int lastPaintPart = -1;  ///< the group's newest painted part (adjacency)
+  /// Per-tool call counts (FIRST-SEEN order ✓ — the exploration label's
+  /// shape ✓: "3 reads, 1 search").
+  std::vector<std::pair<std::string, int>> toolCounts;
+  /// Calls whose results have NOT joined yet ✓ — the label's
+  /// Exploring/Explored state ✓ (0 = every result arrived ✓).
+  int pendingResults = 0;
 };
 
 /// One paint target: the parts buffer plus the per-target state the
@@ -2670,7 +2676,8 @@ int main(int argc, char** argv) {
     r.expanded = expanded;
     r.body->set_styled(nexus::buildResultBody(r.ev.toolName, r.ev.toolResult,
                                               r.ev.isError, expanded,
-                                              r.settledLine));
+                                              r.settledLine,
+                                              transcript->width));
     fitPara(r.body, transcript->width - r.gutterWidth);
     if (r.row) {
       r.row->fixed_height = r.body->fixed_height;
@@ -2717,8 +2724,29 @@ int main(int argc, char** argv) {
   auto updateGroupHeader = [&](PaintTarget& T, ToolGroup& G) {
     if (!G.headerBody || G.headerRowPart < 0) return;
     StyledText st;
-    st.bold(G.toolName);
-    if (G.count >= 2) st.add(" ×" + std::to_string(G.count));
+    if (G.count >= 2 && G.kind == nexus::ToolGroupKind::Exploration) {
+      // THE OPENCODE LABEL ✓: "Explored: 3 reads, 1 search" — the counts
+      // per tool, pluralized ✓ ("search"/"fetch" take -es ✓); while the
+      // last result is still pending: "Exploring: …" ✓. The kind-based
+      // group carries NO path ✓ (opencode's label shape ✓).
+      st.colored(G.pendingResults > 0 ? "Exploring: " : "Explored: ",
+                 theme.input_placeholder);
+      for (std::size_t ci = 0; ci < G.toolCounts.size(); ++ci) {
+        if (ci) st.add(", ");
+        const std::string& tn = G.toolCounts[ci].first;
+        const int cn = G.toolCounts[ci].second;
+        const std::string base = tn == "read_file"
+                                     ? "read"
+                                     : (tn == "web_fetch" ? "fetch" : "search");
+        st.add(std::to_string(cn) + " " + base +
+               (cn == 1 ? ""
+                        : (base == "search" || base == "fetch") ? "es"
+                                                                : "s"));
+      }
+    } else {
+      st.bold(G.toolName);
+      if (G.count >= 2) st.add(" ×" + std::to_string(G.count));
+    }
     if (G.kind == nexus::ToolGroupKind::Mutation && !G.path.empty())
       st.colored(" (" + G.path + ")", theme.secondary);
     if (G.count >= 2)
@@ -2850,6 +2878,16 @@ int main(int argc, char** argv) {
       if (joining) {
         auto& G = *curTarget->openGroup;
         G.count++;
+        // The per-tool counts + the pending tally ✓ (the label ✓).
+        bool counted = false;
+        for (auto& tc : G.toolCounts)
+          if (tc.first == ev.toolName) {
+            tc.second++;
+            counted = true;
+            break;
+          }
+        if (!counted) G.toolCounts.push_back({ev.toolName, 1});
+        G.pendingResults++;
         if (gapAdded) G.childPartIds.push_back(partsBefore);  // the gap folds ✓
         G.childPartIds.push_back(rowPart);
         if (!ev.toolCallId.empty()) G.callRowParts[ev.toolCallId] = rowPart;
@@ -2888,6 +2926,8 @@ int main(int argc, char** argv) {
         g->gutterWidth = gr.gutter->fixed_width;
         if (!ev.toolCallId.empty()) g->callRowParts[ev.toolCallId] = rowPart;
         g->lastPaintPart = rowPart;
+        g->toolCounts.push_back({ev.toolName, 1});
+        g->pendingResults = 1;
         curTarget->groups.push_back(g);
         curTarget->openGroup = g;
         std::weak_ptr<ToolGroup> wg = g;
@@ -2970,7 +3010,7 @@ int main(int argc, char** argv) {
             curTarget->openGroup->callRowParts.count(ev.toolCallId) > 0;
         const bool bodyExpanded = inGroup && curTarget->openGroup->expanded;
         auto gr = addGutterRow("  ↳  ", theme.input_placeholder,
-                               nexus::buildResultBody(ev.toolName, ev.toolResult, ev.isError, bodyExpanded, std::string()),
+                               nexus::buildResultBody(ev.toolName, ev.toolResult, ev.isError, bodyExpanded, std::string(), transcript->width),
                                /*clickableBody=*/true, /*blockGap=*/false);
         // THE ANCHOR (the 2026-11-22 bundle, Task 4): the result row
         // paints DIRECTLY UNDER ITS OWN call row ✓ (the paint order moves
@@ -3008,6 +3048,11 @@ int main(int argc, char** argv) {
           G.childPartIds.push_back(resultPart);
           G.lastPaintPart = resultPart;
           if (!G.expanded) curTarget->parts.hide(resultPart);
+          // THE LABEL STATE ✓ — the pending tally steps down and the
+          // header repaints (Exploring → Explored ✓); only a FOLDED group
+          // carries a label ✓ (a lone call's row IS its own marquee ✓).
+          if (G.pendingResults > 0) --G.pendingResults;
+          if (G.count >= 2) updateGroupHeader(*curTarget, G);
         }
       } else {
         // Orphan finish (start event missed, e.g. mid-turn collapse): show
@@ -3219,7 +3264,7 @@ int main(int argc, char** argv) {
           r.settledLine =
               nexus::jobSettledLine(jobId, status, detail);
           r.body->set_styled(
-              nexus::buildResultBody(r.ev.toolName, r.ev.toolResult, r.ev.isError, r.expanded, r.settledLine));
+              nexus::buildResultBody(r.ev.toolName, r.ev.toolResult, r.ev.isError, r.expanded, r.settledLine, transcript->width));
           fitPara(r.body, transcript->width - r.gutterWidth);
           if (r.row) r.row->fixed_height = r.body->fixed_height;
           curTarget->markDirty(r.row);
@@ -4251,7 +4296,7 @@ int main(int argc, char** argv) {
           auto& r = curTarget->expandables[it->second];
           r.settledLine = nexus::jobSettledLine(ev.jobId, ev.jobStatus,
                                                 ev.jobDetail);
-          r.body->set_styled(nexus::buildResultBody(r.ev.toolName, r.ev.toolResult, r.ev.isError, r.expanded, r.settledLine));
+          r.body->set_styled(nexus::buildResultBody(r.ev.toolName, r.ev.toolResult, r.ev.isError, r.expanded, r.settledLine, transcript->width));
           fitPara(r.body, transcript->width - r.gutterWidth);
           if (r.row) r.row->fixed_height = r.body->fixed_height;
           curTarget->markDirty(r.row);

@@ -251,22 +251,185 @@ struct SpanBuilder {
 };
 
 // ---- diff --------------------------------------------------------------
-inline StyledText highlightDiff(const std::string& text, SpanBuilder& sb) {
-  std::string line;
-  std::istringstream is(text);
+// THE NUMBERED DIFF BLOCK (the 2026-12-28 opencode parity — the
+// operator's "implement all"): every content line carries its FILE LINE
+// NUMBER ✓ (the @@ header seeds the counters ✓; context shows the shared
+// number ✓, '-' the OLD file's ✓, '+' the NEW file's ✓), and the whole
+// block rides a LEFT BORDER ✓ (the BlockTool shape ✓). WIDTH > 120 →
+// SPLIT VIEW ✓ (opencode's auto rule ✓): each del/ins run pairs across
+// the divider — OLD left, NEW right ✓ — each half numbered ✓; a half
+// longer than its column truncates with "…" (the unified view carries
+// the full line ✓). Header/hunk/context lines span the width ✓.
+// width <= 120 (or 0) → unified ✓ — the default for every caller that
+// predates the seam ✓.
+inline StyledText highlightDiff(const std::string& text, SpanBuilder& sb,
+                                int width = 0) {
+  enum Kind { KHeader, KHunk, KDel, KIns, KCtx, KOther };
+  struct Row {
+    Kind kind = KOther;
+    std::string line;  ///< the RAW line ✓ (the sign rides with it ✓)
+    int num = 0;       ///< the displayed number (0 = none ✓)
+  };
+  // The hunk-header number parse: the FIRST integer after the marker ✓
+  // — the comma that follows it separates the START from the COUNT
+  // ("@@ -1,3" seeds line 1, not 13 ✓), so any non-digit ENDS the
+  // number ✓; 0 = absent ✓ (the counters keep their course ✓).
+  auto hunkNumber = [](const std::string& l, char marker) {
+    const std::size_t p = l.find(marker);
+    if (p == std::string::npos) return 0;
+    int v = 0;
+    bool any = false;
+    for (std::size_t i = p + 1; i < l.size(); ++i) {
+      const char c = l[i];
+      if (c >= '0' && c <= '9') {
+        v = v * 10 + (c - '0');
+        any = true;
+      } else {
+        break;  // the "," (or a space / anything) ends it ✓
+      }
+    }
+    return any ? v : 0;
+  };
+  // The file headers ("--- a/x" / "+++ b/x") are NOT del/ins lines ✓ —
+  // they carry no number ✓ (a bare "-" line IS a deletion ✓).
+  auto isFileHeader = [](const std::string& l) {
+    return l == "---" || l.rfind("--- ", 0) == 0 || l == "+++" ||
+           l.rfind("+++ ", 0) == 0;
+  };
+  auto digitsOf = [](int v) {
+    int d = 1;
+    for (; v >= 10; v /= 10) ++d;
+    return d;
+  };
+
+  std::vector<Row> rows;
+  int oldNo = 1, newNo = 1, maxDigits = 1;
+  {
+    std::string line;
+    std::istringstream is(text);
+    while (std::getline(is, line)) {
+      Row r;
+      r.line = line;
+      if (line.rfind("@@", 0) == 0) {
+        r.kind = KHunk;
+        const int o = hunkNumber(line, '-');
+        const int n = hunkNumber(line, '+');
+        if (o > 0) oldNo = o;
+        if (n > 0) newNo = n;
+      } else if (isFileHeader(line)) {
+        r.kind = KHeader;
+      } else if (!line.empty() && line[0] == '-') {
+        r.kind = KDel;
+        r.num = oldNo++;
+      } else if (!line.empty() && line[0] == '+') {
+        r.kind = KIns;
+        r.num = newNo++;
+      } else if (!line.empty() && line[0] == '=') {
+        r.kind = KOther;
+      } else {
+        r.kind = KCtx;
+        r.num = oldNo;
+        ++oldNo;
+        ++newNo;
+      }
+      if (r.num > maxDigits) maxDigits = digitsOf(r.num);
+      rows.push_back(std::move(r));
+    }
+  }
+
+  const bool split = width > 120;
+  // The column geometry ✓: the result row's gutter is 5 cells ✓ and the
+  // border "┃ " takes 2 ✓; the split subtracts the divider cell and
+  // halves what remains (the odd cell goes to the LEFT ✓).
+  const int avail = width - 7;
+  const int halfL = split && avail > 3 ? avail / 2 : 0;
+  const int halfR = split && avail > 3 ? avail - 1 - halfL : 0;
+  auto numField = [&](int num) {
+    std::string s = std::to_string(num);
+    if ((int)s.size() < maxDigits)
+      s = std::string(maxDigits - (int)s.size(), ' ') + s;
+    return s;
+  };
+  // Fit to EXACTLY w cells ✓ — over-length truncates with "…" (the
+  // marker is one CELL ✓ — the narrow-glyph patch ✓; it rides as a
+  // UTF-8 string ✓ — a char literal cannot hold it ✓).
+  auto fit = [](std::string s, int w) {
+    if (w <= 0) return std::string();
+    if ((int)s.size() > w)
+      return w == 1 ? std::string("…") : s.substr(0, w - 1) + "…";
+    if ((int)s.size() < w) s.append(w - (int)s.size(), ' ');
+    return s;
+  };
+  auto roleOf = [&](Kind k) -> const Color& {
+    if (k == KIns) return sb.th_.diffAdd;
+    if (k == KDel) return sb.th_.diffDel;
+    return sb.th_.diffMuted;
+  };
   bool first = true;
-  while (std::getline(is, line)) {
+  auto newline = [&]() {
     if (!first) sb.plain("\n");
     first = false;
-    if (!line.empty() && (line[0] == '+' || line[0] == '-')) {
-      sb.push(line, line[0] == '+' ? sb.th_.diffAdd : sb.th_.diffDel);
-    } else if (!line.empty() && line[0] == '=') {
-      sb.push(line, sb.th_.diffMuted);
-    } else if (line.rfind("@@", 0) == 0) {
-      sb.push(line, sb.th_.diffMuted);
-    } else {
-      sb.push(line, sb.th_.diffMuted);
+  };
+  const std::string border = "┃ ";
+
+  if (!split) {
+    // UNIFIED ✓ — one line per row: border + number + the raw line ✓
+    // (the raw line keeps its role color ✓ — the sign rides with it ✓).
+    for (const Row& r : rows) {
+      newline();
+      sb.push(border, sb.th_.diffMuted);
+      if (r.num > 0) sb.push(numField(r.num) + " ", sb.th_.diffMuted);
+      sb.push(r.line, roleOf(r.kind));
     }
+    return sb.take();
+  }
+
+  // SPLIT ✓ — headers/hunks/context span the width ✓; del/ins runs pair
+  // across the divider ✓ (OLD left ✓, NEW right ✓ — the halves pad to
+  // their columns so the divider sits at a FIXED column ✓).
+  const int colL = halfL - maxDigits - 1;  // the content columns ✓
+  const int colR = halfR - maxDigits - 1;
+  std::size_t i = 0;
+  while (i < rows.size()) {
+    if (rows[i].kind != KDel && rows[i].kind != KIns) {
+      const Row& r = rows[i];
+      newline();
+      sb.push(border, sb.th_.diffMuted);
+      if (r.num > 0) sb.push(numField(r.num) + " ", sb.th_.diffMuted);
+      sb.push(r.line, roleOf(r.kind));
+      ++i;
+      continue;
+    }
+    std::size_t j = i;
+    while (j < rows.size() && (rows[j].kind == KDel || rows[j].kind == KIns))
+      ++j;
+    std::vector<const Row*> lefts, rights;
+    for (std::size_t k = i; k < j; ++k) {
+      if (rows[k].kind == KDel) lefts.push_back(&rows[k]);
+      else rights.push_back(&rows[k]);
+    }
+    const std::size_t n = lefts.size() > rights.size() ? lefts.size()
+                                                       : rights.size();
+    for (std::size_t k = 0; k < n; ++k) {
+      newline();
+      sb.push(border, sb.th_.diffMuted);
+      if (k < lefts.size()) {
+        const Row* lr = lefts[k];
+        sb.push(numField(lr->num) + " ", sb.th_.diffMuted);
+        sb.push(fit(lr->line, colL), roleOf(lr->kind));
+      } else {
+        sb.push(std::string(halfL, ' '), sb.th_.diffMuted);
+      }
+      sb.push("│", sb.th_.diffMuted);
+      if (k < rights.size()) {
+        const Row* rr = rights[k];
+        sb.push(numField(rr->num) + " ", sb.th_.diffMuted);
+        sb.push(fit(rr->line, colR), roleOf(rr->kind));
+      } else {
+        sb.push(std::string(halfR, ' '), sb.th_.diffMuted);
+      }
+    }
+    i = j;
   }
   return sb.take();
 }
@@ -488,11 +651,12 @@ inline StyledText highlightGeneric(const std::string& text,
 inline StyledText highlightCode(const std::string& text, const std::string& lang,
                                 const MiniTheme& th = MiniTheme(),
                                 const Color* dimBase = nullptr,
-                                double alpha = 1.0) {
+                                double alpha = 1.0,
+                                int width = 0) {
   using namespace mini_detail;
   SpanBuilder sb(th, dimBase, alpha);
   const std::string l = canonLang(lang);
-  if (l == "diff") return highlightDiff(text, sb);
+  if (l == "diff") return highlightDiff(text, sb, width);
   if (l == "json") return highlightJson(text, sb);
   if (l == "yaml") return highlightYaml(text, sb);
   const LangSpec* spec = specFor(l);

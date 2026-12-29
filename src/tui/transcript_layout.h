@@ -159,6 +159,41 @@ inline std::string toolArgMarquee(const std::string& name,
     }
     if (name == "read_file" || name == "write_file" || name == "edit_file") {
       std::string s = getString(a, "path");
+      if (name == "read_file") {
+        // THE RANGE SUFFIX ✓ (opencode parity — the 2026-12-28
+        // "implement all"): ":start-end" ONLY when the call carries an
+        // offset/limit ✓ (a bare read shows the path alone ✓). The
+        // plugin's keys: offset_line (fallback offset) + max_lines
+        // (fallback limit) ✓; end = start+count-1 ✓; a start alone is
+        // OPEN-ENDED (trailing dash ✓ — the "260-" shape ✓).
+        long start = 0;
+        bool hasStart = false;
+        if (a.HasMember("offset_line") && a["offset_line"].IsInt() &&
+            a["offset_line"].GetInt() > 0) {
+          start = a["offset_line"].GetInt();
+          hasStart = true;
+        } else if (a.HasMember("offset") && a["offset"].IsInt() &&
+                   a["offset"].GetInt() > 0) {
+          start = a["offset"].GetInt();
+          hasStart = true;
+        }
+        long count = 0;
+        bool hasCount = false;
+        if (a.HasMember("max_lines") && a["max_lines"].IsInt() &&
+            a["max_lines"].GetInt() > 0) {
+          count = a["max_lines"].GetInt();
+          hasCount = true;
+        } else if (a.HasMember("limit") && a["limit"].IsInt() &&
+                   a["limit"].GetInt() > 0) {
+          count = a["limit"].GetInt();
+          hasCount = true;
+        }
+        if (hasStart || hasCount) {
+          if (!hasStart) start = 1;
+          s += ":" + std::to_string(start);
+          s += hasCount ? ("-" + std::to_string(start + count - 1)) : "-";
+        }
+      }
       if (name == "write_file" && a.HasMember("content"))
         s += " (" + std::to_string(getString(a, "content").size()) +
              " bytes)";
@@ -264,10 +299,14 @@ inline ResultPreview toolResultPreview(const std::string& toolResult,
 /// to expand)") ✓, the expanded form ("(click to collapse)") ✓, the
 /// diff colouring for edit_file ✓ and the "(no output)"/"(error)" forms ✓.
 /// The lane and the main paint the SAME body ✓ (the parity ✓).
+/// `width` = the pane's width ✓ (0 = unknown): the DIFF bodies take it —
+/// > 120 switches the diff renderer to opencode's SPLIT view ✓ (the
+/// numbered/bordered block ✓ — mini_highlight's seam ✓).
 inline StyledText buildResultBody(const std::string& toolName,
                                   const std::string& toolResult,
                                   bool isError, bool expanded,
-                                  const std::string& settledLine) {
+                                  const std::string& settledLine,
+                                  int width = 0) {
   const auto& theme = Theme::current();
   const MiniTheme miniTheme;  // the callable theme factory ✓
   // THE SETTLED ROW ✓: a background job that finished flips its launch
@@ -313,12 +352,13 @@ inline StyledText buildResultBody(const std::string& toolName,
   if (!text.empty()) {
     if (isDiff) {
       // First line is the "Edited path (N replaced)" summary; the rest are
-      // diff lines → MiniHighlight's diff role colors.
+      // diff lines → MiniHighlight's diff role colors (the NUMBERED,
+      // BORDERED block ✓ — split above 120 columns ✓).
       const size_t nl = text.find('\n');
       st.colored(text.substr(0, nl), bodyC);
       st.colored("\n", bodyC);
       appendSpans(st, highlightCode(text.substr(nl + 1), "diff", miniTheme,
-                                     nullptr, 1.0));
+                                     nullptr, 1.0, width));
     } else {
       st.colored(text, bodyC);
     }

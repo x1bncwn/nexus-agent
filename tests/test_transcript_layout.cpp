@@ -58,6 +58,57 @@ static bool hasLine(const std::vector<std::string>& lines,
   return false;
 }
 
+/// Trailing-space trim ✓ (the padded split halves ✓).
+static std::string trimEnd(std::string s) {
+  while (!s.empty() && s.back() == ' ') s.pop_back();
+  return s;
+}
+
+/// The border lead ✓ — U+2503 is THREE UTF-8 bytes ✓ (a char literal
+/// cannot hold it ✓ — the byte comparison is the precise form ✓).
+static bool hasBorder(const std::string& l) {
+  return l.size() >= 3 && (unsigned char)l[0] == 0xE2 &&
+         (unsigned char)l[1] == 0x94 && (unsigned char)l[2] == 0x83;
+}
+
+/// Parse a numbered diff segment ✓: "<num> <sign><content>" — the num
+/// field is right-aligned ✓ (leading spaces skipped ✓) and EXACTLY one
+/// separator space follows ✓ (the raw line's own leading space becomes
+/// the context SIGN ✓). `end` bounds the content ✓ — the SPLIT line's
+/// LEFT half must stop at the divider ✓ (the scans stay inside the
+/// segment ✓). ok=false on a shape mismatch ✓.
+struct Side {
+  int num = 0;
+  char sign = ' ';
+  std::string content;
+  bool ok = false;
+};
+static Side parseSide(const std::string& line, std::size_t from,
+                      std::size_t end = std::string::npos) {
+  Side s;
+  std::size_t i = from;
+  while (i < line.size() && (end == std::string::npos || i < end) &&
+         line[i] == ' ')
+    ++i;
+  const std::size_t d0 = i;
+  while (i < line.size() && (end == std::string::npos || i < end) &&
+         line[i] >= '0' && line[i] <= '9')
+    ++i;
+  if (i == d0) return s;
+  s.num = std::stoi(line.substr(d0, i - d0));
+  if (i >= line.size() || (end != std::string::npos && i >= end) ||
+      line[i] != ' ')
+    return s;  // one separator ✓
+  ++i;
+  if (i >= line.size() || (end != std::string::npos && i >= end)) return s;
+  s.sign = line[i];
+  s.content = line.substr(
+      i + 1,
+      end == std::string::npos ? std::string::npos : end - (i + 1));
+  s.ok = true;
+  return s;
+}
+
 int main() {
   // 1. THE ARG MARQUEE (the tool call row's label ✓): the ONE identifying
   //    field per tool ✓ — the shell's command ✓, a file's path ✓, a
@@ -68,6 +119,20 @@ int main() {
         "sh -c echo hi");
   CHECK(nexus::toolArgMarquee("read_file", "{\"path\":\"src/main.cpp\"}") ==
         "src/main.cpp");
+  // THE RANGE SUFFIX ✓ (the 2026-12-28 opencode parity — "implement
+  // all"): offset+limit → the fixture's OWN ":260-339" ✓ (260+80-1 ✓);
+  // a start alone → open-ended ✓; a count alone → from line 1 ✓;
+  // neither → the bare path ✓ (pinned above ✓).
+  CHECK(nexus::toolArgMarquee(
+            "read_file",
+            "{\"path\":\"f.txt\",\"offset_line\":260,\"limit\":80}") ==
+        "f.txt:260-339");
+  CHECK(nexus::toolArgMarquee("read_file",
+                              "{\"path\":\"f.txt\",\"offset_line\":260}") ==
+        "f.txt:260-");
+  CHECK(nexus::toolArgMarquee("read_file",
+                              "{\"path\":\"f.txt\",\"max_lines\":50}") ==
+        "f.txt:1-50");
   CHECK(nexus::toolArgMarquee("glob", "{\"pattern\":\"*.md\"}") == "*.md");
   CHECK(nexus::toolArgMarquee("grep", "{\"pattern\":\"needle\"}") == "needle");
   // An unknown tool renders NO marquee ✓ (the row shows the bare name ✓).
@@ -191,6 +256,66 @@ int main() {
     const std::string& out = nexus::laneLiveBody(huge);
     CHECK(out.size() == huge.size());   // no cut ✓
     CHECK(out == huge);                 // byte-identical ✓ (no marker ✓)
+  }
+
+  // 8. THE NUMBERED DIFF BODY ✓ (the 2026-12-28 opencode parity —
+  // "implement all"): the summary line stays bare ✓; the file headers +
+  // the hunk header carry the border but NO number ✓; the content lines
+  // are numbered from the @@ seed ✓ (ctx 1, del 2, ins 2 — the fixture's
+  // OWN values ✓ — parsed fields, no substring matching ✓). The width
+  // (> 120) switches the body to the SPLIT geometry ✓ (the del/ins pair
+  // across the divider at its FIXED column ✓).
+  {
+    const std::string diff =
+        "Edited f.txt (1 occurrence replaced)\n"
+        "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n ctx\n-old\n+new\n";
+    const std::string body = textOf(nexus::buildResultBody(
+        "edit_file", diff, false, /*expanded=*/true, std::string(), 0));
+    const auto lines = splitLines(body);
+    // 8 = the fixture's 7 lines + the expanded form's collapse hint ✓
+    // (the hint's WORDING is the product's ✓ never pinned ✓).
+    CHECK(lines.size() == 8);
+    if (lines.size() == 8) {
+      // The summary = the fixture's OWN first line ✓.
+      CHECK(lines[0] == "Edited f.txt (1 occurrence replaced)");
+      // The file headers + hunk: border ✓, NO number ✓ (the parse fails
+      // at the number field ✓ — a non-digit follows the border ✓; the
+      // border "┃ " is FOUR BYTES ✓ — the field starts at 4 ✓).
+      for (int li = 1; li <= 3; ++li) {
+        CHECK(hasBorder(lines[li]));
+        CHECK(!parseSide(lines[li], 4).ok);
+      }
+      // ctx/del/ins: numbered from the @@ seed ✓ (parsed).
+      const Side c = parseSide(lines[4], 4);
+      const Side d = parseSide(lines[5], 4);
+      const Side i2 = parseSide(lines[6], 4);
+      CHECK(c.ok && c.num == 1 && c.sign == ' ' && c.content == "ctx");
+      CHECK(d.ok && d.num == 2 && d.sign == '-' && d.content == "old");
+      CHECK(i2.ok && i2.num == 2 && i2.sign == '+' && i2.content == "new");
+    }
+    // THE SPLIT GEOMETRY ✓ (width 200 → the divider at COLUMN 98 =
+    // BYTE 100 ✓ — the 4-byte border + the 96-byte left half ✓): the
+    // del+ins pair into ONE run line ✓ (6 lines total ✓); the context
+    // line still spans ✓.
+    const std::string bodyW = textOf(nexus::buildResultBody(
+        "edit_file", diff, false, /*expanded=*/true, std::string(), 200));
+    const auto wlines = splitLines(bodyW);
+    // 7 = 6 rendered lines (the del+ins PAIR into one run ✓) + the
+    // collapse hint ✓.
+    CHECK(wlines.size() == 7);
+    if (wlines.size() == 7) {
+      const std::string& run = wlines[5];
+      const std::size_t div = run.find("│");  // the delimiter scan ✓
+      CHECK(div == 100);
+      const Side left = parseSide(run, 4, div);  // bounded at the divider ✓
+      const Side right = parseSide(run, div + 3);  // "│" = 3 bytes ✓
+      CHECK(left.ok && left.num == 2 && left.sign == '-' &&
+            trimEnd(left.content) == "old");
+      CHECK(right.ok && right.num == 2 && right.sign == '+' &&
+            trimEnd(right.content) == "new");
+      const Side c = parseSide(wlines[4], 4);
+      CHECK(c.ok && c.num == 1 && c.sign == ' ' && c.content == "ctx");
+    }
   }
 
   if (failures == 0) std::printf("transcript_layout: all passed\n");

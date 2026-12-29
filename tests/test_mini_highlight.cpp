@@ -2,7 +2,9 @@
 // language roles, diff coloring, markdown structure, subtle-alpha mixing,
 // and the data-driven language registry.
 #include <cstdio>
+#include <cstddef>
 #include <string>
+#include <vector>
 
 #include "tui/mini_highlight.h"
 
@@ -29,6 +31,80 @@ static bool hasSpan(const StyledText& st, const Color& c,
   return false;
 }
 
+/// The rendered text of a StyledText ✓.
+static std::string textOf(const StyledText& st) {
+  std::string out;
+  for (const auto& sp : st.spans()) out += sp.text;
+  return out;
+}
+
+/// Splits text into lines ✓ (delimiter COMPUTATION ✓ — not an assertion).
+static std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> out;
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) {
+      out.push_back(text.substr(pos));
+      break;
+    }
+    out.push_back(text.substr(pos, nl - pos));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+/// Trailing-space trim ✓ (the padded split halves ✓).
+static std::string trimEnd(std::string s) {
+  while (!s.empty() && s.back() == ' ') s.pop_back();
+  return s;
+}
+
+/// The border lead ✓ — U+2503 is THREE UTF-8 bytes ✓ (a char literal
+/// cannot hold it ✓ — the byte comparison is the precise form ✓).
+static bool hasBorder(const std::string& l) {
+  return l.size() >= 3 && (unsigned char)l[0] == 0xE2 &&
+         (unsigned char)l[1] == 0x94 && (unsigned char)l[2] == 0x83;
+}
+
+/// Parse a numbered diff segment ✓: "<num> <sign><content>" — the num
+/// field is right-aligned ✓ (leading spaces skipped ✓) and EXACTLY one
+/// separator space follows ✓ (the raw line's own leading space becomes
+/// the context SIGN ✓). `end` bounds the content ✓ — the SPLIT line's
+/// LEFT half must stop at the divider ✓ (the scans stay inside the
+/// segment ✓). ok=false on a shape mismatch ✓.
+struct Side {
+  int num = 0;
+  char sign = ' ';
+  std::string content;
+  bool ok = false;
+};
+static Side parseSide(const std::string& line, std::size_t from,
+                      std::size_t end = std::string::npos) {
+  Side s;
+  std::size_t i = from;
+  while (i < line.size() && (end == std::string::npos || i < end) &&
+         line[i] == ' ')
+    ++i;
+  const std::size_t d0 = i;
+  while (i < line.size() && (end == std::string::npos || i < end) &&
+         line[i] >= '0' && line[i] <= '9')
+    ++i;
+  if (i == d0) return s;
+  s.num = std::stoi(line.substr(d0, i - d0));
+  if (i >= line.size() || (end != std::string::npos && i >= end) ||
+      line[i] != ' ')
+    return s;  // one separator ✓
+  ++i;
+  if (i >= line.size() || (end != std::string::npos && i >= end)) return s;
+  s.sign = line[i];
+  s.content = line.substr(
+      i + 1,
+      end == std::string::npos ? std::string::npos : end - (i + 1));
+  s.ok = true;
+  return s;
+}
+
 int main() {
   MiniTheme th;
 
@@ -48,12 +124,60 @@ int main() {
     CHECK(hasSpan(st, th.keyword, "true"));
   }
 
-  // --- diff: +/- signs and content ----------------------------------------
+  // --- diff: the NUMBERED BLOCK (the 2026-12-28 opencode parity) ---------
   {
     StyledText st = highlightCode("+added\n-removed\n ctx\n", "diff");
+    // The role coloring survives ✓ — the raw lines are STILL the role
+    // spans ✓ (the numbers/border are the adjacent muted spans ✓).
     CHECK(hasSpan(st, th.diffAdd, "+added"));
     CHECK(hasSpan(st, th.diffDel, "-removed"));
     CHECK(hasSpan(st, th.diffMuted, " ctx"));
+    // THE NUMBERING ✓ (parsed fields ✓ — no substring matching ✓): no @@
+    // header → the counters start at 1 ✓; the ins takes the NEW counter
+    // ✓, the del the OLD ✓, the context the shared one ✓ (the fixture's
+    // own values ✓); the border "┃ " leads every line ✓.
+    const auto lines = splitLines(textOf(st));
+    CHECK(lines.size() == 3);
+    if (lines.size() == 3) {
+      for (const auto& l : lines)
+        CHECK(hasBorder(l) && l.size() >= 4 && l[3] == ' ');
+      // The border "┃ " is FOUR BYTES ✓ (U+2503 = 3 + the space) — the
+      // number field starts at byte 4 ✓.
+      const Side a = parseSide(lines[0], 4);
+      const Side b = parseSide(lines[1], 4);
+      const Side c = parseSide(lines[2], 4);
+      CHECK(a.ok && a.num == 1 && a.sign == '+' && a.content == "added");
+      CHECK(b.ok && b.num == 1 && b.sign == '-' && b.content == "removed");
+      CHECK(c.ok && c.num == 2 && c.sign == ' ' && c.content == "ctx");
+    }
+  }
+  {
+    // THE SPLIT VIEW ✓ (width > 120 — opencode's auto rule ✓): the
+    // del/ins run pairs across the divider ✓ — OLD left ✓, NEW right ✓.
+    // Width 200 → avail 193 → halves 96/96 → the divider sits at COLUMN
+    // 98 ✓ = BYTE offset 100 ✓ (the 4-byte border + the 96-byte left
+    // half ✓ — the halves pad to their columns ✓). The context line
+    // spans the width ✓ (its content equality proves the divider's
+    // absence ✓).
+    StyledText st = highlightCode("+added\n-removed\n ctx\n", "diff",
+                                  MiniTheme(), nullptr, 1.0, 200);
+    const auto lines = splitLines(textOf(st));
+    // The del+ins PAIR into ONE run line ✓ — the fixture renders as the
+    // run + the context line ✓ (2 lines ✓).
+    CHECK(lines.size() == 2);
+    if (lines.size() == 2) {
+      const std::string& run = lines[0];
+      const std::size_t div = run.find("│");  // the delimiter scan ✓
+      CHECK(div == 100);
+      const Side left = parseSide(run, 4, div);  // bounded at the divider ✓
+      const Side right = parseSide(run, div + 3);  // "│" = 3 bytes ✓
+      CHECK(left.ok && left.num == 1 && left.sign == '-' &&
+            trimEnd(left.content) == "removed");
+      CHECK(right.ok && right.num == 1 && right.sign == '+' &&
+            trimEnd(right.content) == "added");
+      const Side c = parseSide(lines[1], 4);
+      CHECK(c.ok && c.num == 2 && c.sign == ' ' && c.content == "ctx");
+    }
   }
 
   // --- markdown: heading + fenced json routes to the json role ------------

@@ -3,8 +3,8 @@
 # Task 2 + the 2026-12-28 one-click parity fix, the AGENTS.md live-test
 # rule). MODE=toolgroup drives:
 #   pass 0-2: one read_file EACH across THREE rounds (cross-round
-#             adjacency must fold them: ONE "read_file ×3" header —
-#             born COLLAPSED, the summary line, opencode's low shape);
+#             adjacency must fold them: ONE "Explored: 3 reads" header
+#             — born COLLAPSED, the summary line, opencode's low shape);
 #   pass 3-4: edit_file to the SAME scratch path (the mutation group —
 #             born EXPANDED: the "edit_file ×2 (/tmp/...)" header PLUS
 #             both call rows PLUS both FULL diff bodies, no per-call
