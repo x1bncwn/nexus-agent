@@ -4,18 +4,17 @@
 # rule). MODE=toolgroup drives:
 #   pass 0-2: one read_file EACH across THREE rounds (cross-round
 #             adjacency must fold them: ONE "Explored: 3 reads" header
-#             — born COLLAPSED, the summary line, opencode's low shape);
-#   pass 3-4: edit_file to the SAME scratch path (the mutation group —
-#             born EXPANDED: the "edit_file ×2 (/tmp/...)" header PLUS
-#             both call rows PLUS both FULL diff bodies, no per-call
-#             folds — the diffs are visible with zero clicks);
+#             — COLLAPSED, the summary line only, opencode's low shape);
+#   pass 3-4: edit_file to the SAME scratch path — mutations NEVER fold
+#             (the 2026-12-29 ruling ✓): TWO standalone edit rows, each
+#             with its own result body;
 #   pass 5+:  the final prose ("grouping probe done.").
-# The pane must show: the collapsed read header, the expanded mutation
-# group with both diffs, + the final reply. (The exploration group's
-# ONE-CLICK expansion needs a mouse event — tmux cannot inject one; that
-# path is exercised by the operator's live session.) The harness creates
-# the scratch file (alpha→beta→gamma); the probe file is removed at
-# teardown.
+# The pane must show: the collapsed read header, the two standalone edit
+# rows, + the final reply — and NO per-call result bodies inside the
+# group. (Expanding the group needs a mouse event — tmux cannot inject
+# one; that path is exercised by the operator's live session.) The
+# harness creates the scratch file (alpha→beta→gamma); the probe file is
+# removed at teardown.
 #
 # The harness flow MIRRORS verify_record.sh's proven mechanisms (the
 # 2026-10-22 round-12 fixes): reap leftover servers before the bind;

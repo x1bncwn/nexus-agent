@@ -306,25 +306,22 @@ struct ExpandableResult {
 };
 
 /// A tool group (opencode-style folding, plans/2026-12-28-tool-grouping-
-/// plan.md): ONE run of compatible calls folded under its FIRST call's
-/// row (the header). The children (the header's own result row + the
-/// joiners' call rows and result rows) HIDE while collapsed — the
-/// buffer's hide/show is the mechanism (content height responds ✓). The
-/// header's click toggles the fold (a lone call's click is a no-op ✓).
-/// THE BIRTH STATE + THE ONE-CLICK PARITY (the 2026-12-28 operator fix —
-/// "we have to click the group then expand each individual tool call;
-/// tail is no longer displayed; not matching opencode"): a MUTATION group
-/// opens EXPANDED — its diffs are visible without any click (opencode's
-/// edit block shows the diff directly, never folded); an EXPLORATION
-/// group opens COLLAPSED — the summary header (opencode's low-verbosity
-/// "Explored: N reads") and ONE click reveals every call line + the FULL
-/// result bodies (no per-call click anywhere; collapsing is the opt-in
-/// compactness). The part ids ride here — remapParts rebases them on a
-/// steer delivery ✓ (a group finalized before the delivery stays
-/// toggleable after it).
+/// plan.md; the 2026-12-29 OPENCODE-PARITY ruling): ONE run of compatible
+/// EXPLORATION calls folded under its FIRST call's row (the header). The
+/// group is ONE entry: the summary header ("Explored: N reads" /
+/// "Exploring: …") and, expanded, the BARE call lines ONLY — opencode's
+/// shape ✓. A member's result body is NEVER drawn (the operator's
+/// "multiple tool calls in the grouping — ONE tool call body" report ✓ —
+/// the per-call ↳ bodies are retired ✓). The children (the joiners' call
+/// rows + their gaps) HIDE while collapsed — the buffer's hide/show is
+/// the mechanism (content height responds ✓). The header's click toggles
+/// the fold (a lone call's click is a no-op ✓). The part ids ride here —
+/// remapParts rebases them on a steer delivery ✓ (a group finalized
+/// before the delivery stays toggleable after it).
 struct ToolGroup {
   nexus::ToolGroupKind kind = nexus::ToolGroupKind::None;
-  std::string path;  ///< mutation groups: the shared path argument
+  std::string path;  ///< the first call's path (record-keeping only ✓ —
+                     ///< kind-based folding ignores paths ✓)
   std::string toolName;
   int headerRowPart = -1;  ///< the header call row's part id (ALWAYS visible)
   std::shared_ptr<Horizontal> headerRow;
@@ -341,6 +338,14 @@ struct ToolGroup {
   /// Calls whose results have NOT joined yet ✓ — the label's
   /// Exploring/Explored state ✓ (0 = every result arrived ✓).
   int pendingResults = 0;
+  /// THE MUTATION FOLD'S SINGLE BODY ✓ (the 2026-12-29 ruling:
+  /// successive same-file edits fold into ONE tool call body ✓ —
+  /// "two successive edits to one file fold into ONE tool call body,
+  /// JUST LIKE OPENCODE"): the member results joined, rendered through
+  /// ONE ↳ row ✓. Joiners paint NO call line ✓.
+  std::string resultText;
+  int bodyPart = -1;         ///< the body row's part id ✓
+  int bodyExpandIdx = -1;    ///< the body's expandables index ✓
 };
 
 /// One paint target: the parts buffer plus the per-target state the
@@ -444,6 +449,7 @@ struct PaintTarget {
     for (auto& g : groups) {
       fix(g->headerRowPart);
       fix(g->lastPaintPart);
+      fix(g->bodyPart);
       for (auto& pid : g->childPartIds) fix(pid);
       for (auto& [cid, pid] : g->callRowParts) fix(pid);
     }
@@ -2724,11 +2730,12 @@ int main(int argc, char** argv) {
   auto updateGroupHeader = [&](PaintTarget& T, ToolGroup& G) {
     if (!G.headerBody || G.headerRowPart < 0) return;
     StyledText st;
-    if (G.count >= 2 && G.kind == nexus::ToolGroupKind::Exploration) {
-      // THE OPENCODE LABEL ✓: "Explored: 3 reads, 1 search" — the counts
+    if (G.kind == nexus::ToolGroupKind::Exploration) {
+      // THE OPENCODE LABEL ✓ — ANY count ✓ (opencode groups a lone read
+      // too: "Explored: 1 read" ✓ — the operator's paste ✓). The counts
       // per tool, pluralized ✓ ("search"/"fetch" take -es ✓); while the
-      // last result is still pending: "Exploring: …" ✓. The kind-based
-      // group carries NO path ✓ (opencode's label shape ✓).
+      // last result is pending: "Exploring: …" ✓. The kind-based group
+      // carries NO path ✓.
       st.colored(G.pendingResults > 0 ? "Exploring: " : "Explored: ",
                  theme.input_placeholder);
       for (std::size_t ci = 0; ci < G.toolCounts.size(); ++ci) {
@@ -2749,7 +2756,9 @@ int main(int argc, char** argv) {
     }
     if (G.kind == nexus::ToolGroupKind::Mutation && !G.path.empty())
       st.colored(" (" + G.path + ")", theme.secondary);
-    if (G.count >= 2)
+    // The glyph: an exploration group folds at ANY count ✓ (opencode
+    // groups a lone read ✓); a mutation group folds from two ✓.
+    if (G.kind == nexus::ToolGroupKind::Exploration || G.count >= 2)
       st.colored(G.expanded ? "  ▾" : "  ▸", theme.input_placeholder);
     G.headerBody->set_styled(st);
     fitPara(G.headerBody, transcript->width - G.gutterWidth);
@@ -2759,29 +2768,17 @@ int main(int argc, char** argv) {
 
   auto toggleToolGroup = [&](const std::shared_ptr<ToolGroup>& g,
                              PaintTarget* owner) {
-    if (!g || g->count < 2) return;  // a lone call has nothing to fold ✓
+    if (!g) return;
+    if (g->kind != nexus::ToolGroupKind::Exploration && g->count < 2)
+      return;  // a lone MUTATION call has nothing to fold ✓ — an
+               // EXPLORATION group folds even at ONE ✓ (opencode groups
+               // a lone read ✓ — its label + the hidden call line ✓).
     PaintTarget& T = owner ? *owner : *curTarget;
     g->expanded = !g->expanded;
     for (int pid : g->childPartIds) {
       if (pid < 0 || pid >= T.parts.parts()) continue;
       if (g->expanded) T.parts.show(pid);
       else T.parts.hide(pid);
-    }
-    if (g->expanded) {
-      // ONE-CLICK PARITY (the 2026-12-28 fix): a child painted while the
-      // group was COLLAPSED carries the short fold — bring every collapsed
-      // child result to the FULL body now, so the group toggle is the only
-      // click (the operator's "expand each individual tool call" retires).
-      for (auto& r : T.expandables) {
-        if (r.expanded || !r.row) continue;
-        const int pid = T.partOf(r.row);
-        if (pid < 0) continue;
-        for (int cpid : g->childPartIds)
-          if (cpid == pid) {
-            repaintResultBody(T, r, true);
-            break;
-          }
-      }
     }
     updateGroupHeader(T, *g);
     requestInputFocus();
@@ -2844,6 +2841,47 @@ int main(int argc, char** argv) {
           curTarget->openGroup.reset();
       }
       const bool joining = curTarget->openGroup != nullptr;
+      // THE MUTATION JOINER PAINTS NOTHING ✓ (the 2026-12-29 ruling:
+      // successive same-file edits fold into ONE entry — the header +
+      // the single body ✓; a joiner's own call line is one of the
+      // "multiple tool calls" the operator killed ✓). The bookkeeping
+      // still runs ✓ (the count, the label, the membership — the -1
+      // sentinel: nothing to rebase ✓).
+      const bool mutationJoiner =
+          joining &&
+          curTarget->openGroup->kind == nexus::ToolGroupKind::Mutation;
+      if (mutationJoiner) {
+        auto& G = *curTarget->openGroup;
+        G.count++;
+        bool counted = false;
+        for (auto& tc : G.toolCounts)
+          if (tc.first == ev.toolName) {
+            tc.second++;
+            counted = true;
+            break;
+          }
+        if (!counted) G.toolCounts.push_back({ev.toolName, 1});
+        G.pendingResults++;
+        if (!ev.toolCallId.empty()) G.callRowParts[ev.toolCallId] = -1;
+        updateGroupHeader(*curTarget, G);
+      } else {
+      // THE EXPLORATION LABEL ROW ✓ — drawn ABOVE the call line when a
+      // fresh exploration group opens (opencode's shape ✓ — the summary
+      // row is its OWN row; every call line, the first one INCLUDED, is
+      // a child ✓). The body is a placeholder; the creation branch fills
+      // it through updateGroupHeader ✓ (one paint, no flash ✓).
+      std::shared_ptr<Horizontal> labelRow;
+      std::shared_ptr<ClickableParagraph> labelBody;
+      int labelGutterWidth = 2;
+      if (gKind == nexus::ToolGroupKind::Exploration && !joining) {
+        StyledText placeholder;
+        placeholder.add(" ");
+        auto lgr = addGutterRow("● ", theme.secondary, placeholder,
+                                /*clickableBody=*/true);
+        labelRow = lgr.row;
+        labelBody = std::static_pointer_cast<ClickableParagraph>(lgr.body);
+        labelGutterWidth = lgr.gutter->fixed_width;
+      }
       // The GAP part (the blank line addGutterRow lays BEFORE the row —
       // the per-call spacing the operator expects ✓): its id is captured
       // by the part-count delta ✓ (robust to gapBeforeBlockRow's
@@ -2909,15 +2947,49 @@ int main(int argc, char** argv) {
             toggleToolGroup(wg.lock(), owner);
           };
         }
-      } else if (gKind != nexus::ToolGroupKind::None) {
+      } else if (gKind == nexus::ToolGroupKind::Exploration) {
+        // THE OPENCODE SHAPE ✓ (group-view.tsx): the summary row is its
+        // OWN row and EVERY call line — the first one INCLUDED — is a
+        // child ✓. The old design reused the first call's row as the
+        // header and relabeled it, which ATE the first call's line (the
+        // operator's "wheres the read?" paste ✓). Born COLLAPSED ✓ —
+        // this call's own row (+ its gap) is the first child and hides
+        // now ✓; the label row stays visible ✓.
         auto g = std::make_shared<ToolGroup>();
         g->kind = gKind;
-        // THE BIRTH STATE (the 2026-12-28 fix): a MUTATION group opens
-        // EXPANDED — its diffs are visible without any click (opencode's
-        // edit block shows the diff directly, never folded); an
-        // EXPLORATION group opens COLLAPSED — the summary header (one
-        // click reveals every call line + the full bodies ✓).
-        g->expanded = (gKind == nexus::ToolGroupKind::Mutation);
+        g->expanded = false;
+        g->path = gPath;
+        g->toolName = ev.toolName;
+        g->toolCounts.push_back({ev.toolName, 1});
+        g->pendingResults = 1;
+        g->headerRow = labelRow;
+        g->headerBody = labelBody;
+        g->headerRowPart = curTarget->partOf(labelRow);
+        g->gutterWidth = labelGutterWidth;
+        if (!ev.toolCallId.empty()) g->callRowParts[ev.toolCallId] = rowPart;
+        if (gapAdded) g->childPartIds.push_back(partsBefore);
+        g->childPartIds.push_back(rowPart);
+        g->lastPaintPart = rowPart;
+        curTarget->groups.push_back(g);
+        curTarget->openGroup = g;
+        updateGroupHeader(*curTarget, *g);
+        if (gapAdded) curTarget->parts.hide(partsBefore);
+        curTarget->parts.hide(rowPart);
+        std::weak_ptr<ToolGroup> wg = g;
+        PaintTarget* owner = curTarget;
+        if (g->headerBody)
+          g->headerBody->on_activate = [wg, owner, &toggleToolGroup]() {
+            toggleToolGroup(wg.lock(), owner);
+          };
+      } else if (gKind == nexus::ToolGroupKind::Mutation) {
+        auto g = std::make_shared<ToolGroup>();
+        g->kind = gKind;
+        // MUTATION ✓: born EXPANDED — the single accumulated body (the
+        // diffs) is visible without a click ✓ (the operator's "diffs
+        // directly" ✓); the header is the first call's own row (the
+        // joiners paint NO line ✓ — the fold is ONE entry) relabeled
+        // ×N + the path ✓.
+        g->expanded = true;
         g->path = gPath;
         g->toolName = ev.toolName;
         g->headerRowPart = rowPart;
@@ -2937,6 +3009,8 @@ int main(int argc, char** argv) {
             toggleToolGroup(wg.lock(), owner);
           };
       }
+      }  // the mutationJoiner guard ✓ — the record below runs for ALL
+         // starts ✓ (joiners included ✓).
       /// Plan-C record (see recordTranscript): the start row is painted —
       /// persist its twin. `arg` holds the ENGINE's arg preview (not the
       /// marquee): replay re-runs toolArgMarquee on it so the painted row
@@ -3001,16 +3075,76 @@ int main(int argc, char** argv) {
       if (matched || !curTarget->liveRows.empty()) {
         // Normal case: hang under its call row via the ↳ gutter, with a
         // CLICKABLE body that toggles collapsed/expanded.
-        // --- TOOL GROUPING (the 2026-12-28 one-click fix): a result that
-        // joins an EXPANDED group paints at the FULL body — the group's
-        // single click shows everything (no per-call expand inside a
-        // group; the tail is displayed, not folded away).
+        // --- TOOL GROUPING (the 2026-12-29 OPENCODE-PARITY ruling): a
+        // grouped call's result body is NEVER drawn — opencode's group
+        // is the summary header + the bare call lines and NOTHING else
+        // ✓ (the per-call ↳ bodies were the operator's "multiple tool
+        // calls in the grouping" report ✓). The member's result still
+        // RECORDS below ✓ (replay consistency ✓) and steps the label's
+        // pending tally ✓ — handled BEFORE this gate so no body paints.
         const bool inGroup =
             curTarget->openGroup && !ev.toolCallId.empty() &&
             curTarget->openGroup->callRowParts.count(ev.toolCallId) > 0;
-        const bool bodyExpanded = inGroup && curTarget->openGroup->expanded;
+        if (inGroup) {
+          auto& G = *curTarget->openGroup;
+          if (G.pendingResults > 0) --G.pendingResults;
+          // The label updates at ANY exploration count ✓ (a lone group's
+          // label flips Exploring → Explored on its result ✓); a mutation
+          // group's header relabels from two ✓.
+          if (G.count >= 2 || G.kind == nexus::ToolGroupKind::Exploration)
+            updateGroupHeader(*curTarget, G);
+          if (G.kind == nexus::ToolGroupKind::Mutation) {
+            // THE ONE BODY ✓ — the member's result JOINS the group's
+            // single accumulated body ✓ (the 2026-12-29 ruling:
+            // successive same-file edits fold into ONE tool call body
+            // ✓). The first member draws the ↳ row (anchored under the
+            // header ✓); later members re-render it ✓ (the expandables
+            // copy carries the joined text ✓ — toggleResult reads IT ✓).
+            // The join keeps EXACTLY ONE newline ✓ — a member result
+            // ends with its own trailing newline ✓ and the naive "\n"
+            // joiner left an EMPTY numbered line in the body ✓.
+            if (!G.resultText.empty() && G.resultText.back() == '\n')
+              G.resultText.pop_back();
+            G.resultText += (G.resultText.empty() ? std::string() : "\n") +
+                            ev.toolResult;
+            if (G.bodyPart < 0) {
+              auto gr = addGutterRow(
+                  "  ↳  ", theme.input_placeholder,
+                  nexus::buildResultBody(G.toolName, G.resultText, false, true,
+                                         std::string(), transcript->width),
+                  /*clickableBody=*/true, /*blockGap=*/false);
+              const int bodyPart = curTarget->partOf(gr.row);
+              if (bodyPart >= 0 && G.headerRowPart >= 0)
+                curTarget->parts.anchorResultAfter(G.headerRowPart, bodyPart);
+              G.bodyPart = bodyPart;
+              // THE ADJACENCY ✓ — the body IS the group's newest painted
+              // part now: without this the NEXT joiner's contiguity check
+              // (lastPaintPart != parts-1) would close the group and the
+              // fold would die at member two ✓.
+              G.lastPaintPart = bodyPart;
+              G.childPartIds.push_back(bodyPart);
+              if (!G.expanded) curTarget->parts.hide(bodyPart);
+              curTarget->expandables.push_back(
+                  {gr.row, gr.body, ev, true, gr.gutter->fixed_width,
+                   std::string(), std::string()});
+              G.bodyExpandIdx = (int)curTarget->expandables.size() - 1;
+              std::static_pointer_cast<ClickableParagraph>(gr.body)
+                  ->on_activate =
+                      [&, idx = G.bodyExpandIdx, owner = curTarget]() {
+                        toggleResult(idx, owner);
+                      };
+            } else if (G.bodyExpandIdx >= 0 &&
+                       G.bodyExpandIdx < (int)curTarget->expandables.size()) {
+              auto& r = curTarget->expandables[G.bodyExpandIdx];
+              r.ev.toolResult = G.resultText;
+              repaintResultBody(*curTarget, r, r.expanded);
+            }
+          }
+          // Exploration members paint NOTHING ✓ — the bare call lines
+          // ARE the group's expanded content ✓.
+        } else {
         auto gr = addGutterRow("  ↳  ", theme.input_placeholder,
-                               nexus::buildResultBody(ev.toolName, ev.toolResult, ev.isError, bodyExpanded, std::string(), transcript->width),
+                               nexus::buildResultBody(ev.toolName, ev.toolResult, ev.isError, false, std::string(), transcript->width),
                                /*clickableBody=*/true, /*blockGap=*/false);
         // THE ANCHOR (the 2026-11-22 bundle, Task 4): the result row
         // paints DIRECTLY UNDER ITS OWN call row ✓ (the paint order moves
@@ -3027,7 +3161,7 @@ int main(int argc, char** argv) {
               curTarget->parts.anchorResultAfter(callPartId, resultPartId);
           }
         }
-        curTarget->expandables.push_back({gr.row, gr.body, ev, bodyExpanded,
+        curTarget->expandables.push_back({gr.row, gr.body, ev, false,
                                      gr.gutter->fixed_width, ev.jobId,
                                      std::string()});
         const size_t idx = curTarget->expandables.size() - 1;
@@ -3037,23 +3171,8 @@ int main(int argc, char** argv) {
         if (!ev.jobId.empty()) curTarget->jobRows[ev.jobId] = idx;
         std::static_pointer_cast<ClickableParagraph>(gr.body)->on_activate =
             [&, idx, owner = curTarget]() { toggleResult(idx, owner); };
-        // --- TOOL GROUPING: the result row joins the open group's
-        // children ✓ — recorded UNCONDITIONALLY (a later collapse must
-        // hide it too ✓) and hidden now when the group is collapsed ✓.
-        // Membership is the NATIVE call id ✓ (the id-less fallback is a
-        // malformed-entry edge ✓ — its row stays visible, v1 scope).
-        if (inGroup) {
-          auto& G = *curTarget->openGroup;
-          const int resultPart = curTarget->partOf(gr.row);
-          G.childPartIds.push_back(resultPart);
-          G.lastPaintPart = resultPart;
-          if (!G.expanded) curTarget->parts.hide(resultPart);
-          // THE LABEL STATE ✓ — the pending tally steps down and the
-          // header repaints (Exploring → Explored ✓); only a FOLDED group
-          // carries a label ✓ (a lone call's row IS its own marquee ✓).
-          if (G.pendingResults > 0) --G.pendingResults;
-          if (G.count >= 2) updateGroupHeader(*curTarget, G);
-        }
+        }  // the group member's result painted NOTHING ✓ — the tally and
+           // the label stepped in the branch above ✓.
       } else {
         // Orphan finish (start event missed, e.g. mid-turn collapse): show
         // the result with the tool name so it isn't free-floating.

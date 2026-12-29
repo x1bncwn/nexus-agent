@@ -33,7 +33,8 @@ static void test_classification() {
       {"grep", ToolGroupKind::Exploration},
       {"web_fetch", ToolGroupKind::Exploration},
       {"web_search", ToolGroupKind::Exploration},
-      // Mutation — same-path folding only.
+      // Mutations — same-path folding ✓ (the operator's "same file"
+      // requirement ✓; the fold is ONE entry with ONE body ✓).
       {"edit_file", ToolGroupKind::Mutation},
       {"write_file", ToolGroupKind::Mutation},
       // None — never folds.
@@ -77,7 +78,7 @@ static void test_path_extraction() {
         "src/a.cpp");
 }
 
-/// The compatibility matrix ✓ (the ruling-1 semantics, exact).
+/// The compatibility matrix ✓ (the 2026-12-29 rulings, exact).
 static void test_compatibility() {
   const auto E = ToolGroupKind::Exploration;
   const auto M = ToolGroupKind::Mutation;
@@ -90,9 +91,9 @@ static void test_compatibility() {
   // Mutation × mutation → same non-empty path ONLY.
   CHECK(nexus::toolGroupCompatible(M, "src/a.cpp", M, "src/a.cpp"));
   CHECK(!nexus::toolGroupCompatible(M, "src/a.cpp", M, "src/b.cpp"));
-  CHECK(!nexus::toolGroupCompatible(M, "", M, ""));       // empty ✗
-  CHECK(!nexus::toolGroupCompatible(M, "", M, "src/a.cpp"));  // empty ✗
-  CHECK(!nexus::toolGroupCompatible(M, "src/a.cpp", M, ""));  // empty ✗
+  CHECK(!nexus::toolGroupCompatible(M, "", M, ""));          // empty ✗
+  CHECK(!nexus::toolGroupCompatible(M, "", M, "src/a.cpp")); // empty ✗
+  CHECK(!nexus::toolGroupCompatible(M, "src/a.cpp", M, "")); // empty ✗
   // Cross-class ✗ (both directions ✓).
   CHECK(!nexus::toolGroupCompatible(E, "a", M, "a"));
   CHECK(!nexus::toolGroupCompatible(M, "a", E, "a"));
