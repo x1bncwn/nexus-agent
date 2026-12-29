@@ -4,8 +4,9 @@
 #   pass 0: ONE patch call batching THREE edits across TWO files
 #           (the same file twice + a second file — the batch is the
 #           point); the pane must show the single patch call row
-#           (marquee: first path + "(+2)"), the summary line
-#           "Patched 2 file(s), 3 edit(s)", and the per-file diff
+#           (marquee: first path + "(+2)"), the PER-FILE "Edited <path>
+#           (…)" summary lines (the 2026-12-29 ruling: the EDIT wording
+#           — NEVER a batch "Patched" count ✓), and the per-file diff
 #           bodies through the diff coloring;
 #   pass 1+: the final prose ("patch probe done.").
 # The harness creates BOTH scratch files; after the run it cats them

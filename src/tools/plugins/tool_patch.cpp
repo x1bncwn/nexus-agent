@@ -50,12 +50,26 @@ public:
       w.write(fr.after.data(), static_cast<std::streamsize>(fr.after.size()));
       if (!w.good()) return "Error: write failed for " + fr.path;
     }
-    // The result: the summary + the per-file diff bodies ✓.
-    std::string out = "Patched " + std::to_string(applied.files.size()) +
-                      " file(s), " + std::to_string(parsed.edits.size()) +
-                      " edit(s)\n";
+    // The result: the PER-FILE EDITED summaries + the diff bodies ✓ —
+    // the patch tool IS the edit tool, batched ✓. THE OPERATOR'S RULING
+    // (2026-12-29): opencode NEVER prints "Patched" — the batch summary
+    // was an addition ✓ and is GONE ✓; each file's line mirrors
+    // edit_file's summary ✓ (the count = the edits applied to that file
+    // ✓; the "(s)" form when the file had more than one edit or a
+    // replace_all among them ✓ — edit_file's shape ✓).
+    std::string out;
     int budget = kTotalDiffLines;
     for (const auto& fr : applied.files) {
+      int edits = 0;
+      bool allMode = false;
+      for (const auto& ed : parsed.edits)
+        if (ed.path == fr.path) {
+          ++edits;
+          if (ed.replace_all) allMode = true;
+        }
+      out += "Edited " + fr.path + " (" + std::to_string(edits) + " " +
+             ((edits > 1 || allMode) ? "occurrence(s) replaced)\n"
+                                     : "occurrence replaced)\n");
       const std::string d =
           nexus::patch_ops::unifiedDiffFor(fr.path, fr.before, fr.after);
       if (d.empty()) continue;
