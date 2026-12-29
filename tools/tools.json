@@ -52,6 +52,52 @@
       }
     },
     {
+      "name": "patch",
+      "description": "Apply MULTIPLE edits in ONE call — the batching tool. Args: {\"edits\":[{\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\"?: bool}, ...]}. Multiple edits to the same file (or several files) belong in ONE patch call — fewer round-trips, one diff body per file. All-or-nothing: any edit that fails (not found / ambiguous) rejects the WHOLE call and NOTHING is written. The match rules are edit_file's own (exact, unique unless replace_all).",
+      "handler": "libtool_patch.so",
+      "admin_only": false,
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "edits": {
+            "description": "the edits, applied IN ORDER (each sees the previous ones' output)",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "new_string": {
+                  "description": "replacement text",
+                  "type": "string"
+                },
+                "old_string": {
+                  "description": "exact text to find",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "existing file path",
+                  "type": "string"
+                },
+                "replace_all": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "old_string",
+                "new_string",
+                "path"
+              ],
+              "type": "object"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "edits"
+        ],
+        "type": "object"
+      }
+    },
+    {
       "name": "glob",
       "description": "Find files by shell wildcard pattern (fnmatch-style, e.g. \"src/**/*.h\", \"*.cpp\"). Args: {\"pattern\": string, \"root\"?: string (default .)}",
       "handler": "libtool_glob.so",

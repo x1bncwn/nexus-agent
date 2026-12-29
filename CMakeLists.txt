@@ -117,6 +117,7 @@ nexus_tool_plugin(shell    src/tools/plugins/tool_shell.cpp)
 nexus_tool_plugin(read_file   src/tools/plugins/tool_read_file.cpp)
 nexus_tool_plugin(write_file  src/tools/plugins/tool_write_file.cpp)
 nexus_tool_plugin(edit_file   src/tools/plugins/tool_edit_file.cpp)
+nexus_tool_plugin(patch   src/tools/plugins/tool_patch.cpp)
 nexus_tool_plugin(glob     src/tools/plugins/tool_glob.cpp)
 nexus_tool_plugin(grep     src/tools/plugins/tool_grep.cpp)
 nexus_tool_plugin(web_search  src/tools/plugins/tool_web_search.cpp
