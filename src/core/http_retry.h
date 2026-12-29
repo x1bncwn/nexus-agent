@@ -108,6 +108,24 @@ inline bool asyncRetryBudgetExhausted(int attempts) {
   return attempts >= asyncRetryAttempts();
 }
 
+// The TRANSIENT-TRANSPORT retry budget (the async engine's curl-error
+// path — llama_client.cpp's stepInflight): the production default is 10,
+// the SAME bound the sync driver's kMaxAttempts carries (the log's
+// "attempt N/10"). THE TEST SEAM (the NEXUS_TEST_RETRY_ATTEMPTS key ✓,
+// the asyncRetryAttempts pattern ✓): an engine test that drives a DEAD
+// endpoint must not burn the full backoffFor5xx curve (1+2+4+8+16+30×4
+// ≈ 181s of sleeps — the subagent failure-isolation pin cost ~190s per
+// run until this seam). Read PER CHECK (no latching ✓); garbage or
+// non-positive → the production default ✓.
+inline int transportRetryAttempts() {
+  if (const char* env = std::getenv("NEXUS_TEST_RETRY_ATTEMPTS")) {
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end != nullptr && *end == '\0' && v > 0) return static_cast<int>(v);
+  }
+  return 10;
+}
+
 // ---------------------------------------------------------------------------
 // THE RATE-LIMIT RESET (the operator's OpenRouter finding, 2026-12-22).
 // ---------------------------------------------------------------------------

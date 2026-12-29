@@ -3372,10 +3372,13 @@ bool LlamaClient::stepInflightHttp(InflightRequest& req) {
         }
         return true;  // re-add the easy to multi
       }
-      // Pool exhausted: the retry driver bounds TOTAL attempts at 10 (our
-      // sync path uses the same). Back off (the backoffFor5xx curve) and
-      // retry the pool; the rotator resumes at index 0 with a fresh round.
-      constexpr int kMaxTransportAttempts = 10;  // matches kMaxAttempts
+      // Pool exhausted: the retry driver bounds TOTAL attempts (the
+      // production default 10 — the sync path uses the same; THE TEST
+      // SEAM reads NEXUS_TEST_RETRY_ATTEMPTS ✓ so a dead-endpoint pin
+      // does not burn the full backoff curve). Back off (the
+      // backoffFor5xx curve) and retry the pool; the rotator resumes at
+      // index 0 with a fresh round.
+      const int kMaxTransportAttempts = nexus::transportRetryAttempts();
       if (req.transportRetries < kMaxTransportAttempts) {
         req.phase = InflightPhase::AwaitingRetryBackoff;
         req.retryReadyAt = std::chrono::steady_clock::now() +

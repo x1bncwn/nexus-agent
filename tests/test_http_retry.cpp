@@ -341,6 +341,21 @@ static void test_async_retry_attempts_env_seam() {
   CHECK(nexus::asyncRetryAttempts() == 16);
 }
 
+// THE TRANSIENT-TRANSPORT SEAM (the SAME env key ✓): the production
+// default is 10 (the sync driver's bound ✓); a test-set cap overrides;
+// garbage or non-positive falls back to the default ✓.
+static void test_transport_retry_attempts_seam() {
+  ::unsetenv("NEXUS_TEST_RETRY_ATTEMPTS");
+  CHECK(nexus::transportRetryAttempts() == 10);
+  ::setenv("NEXUS_TEST_RETRY_ATTEMPTS", "2", 1);
+  CHECK(nexus::transportRetryAttempts() == 2);
+  ::setenv("NEXUS_TEST_RETRY_ATTEMPTS", "garbage", 1);
+  CHECK(nexus::transportRetryAttempts() == 10);
+  ::setenv("NEXUS_TEST_RETRY_ATTEMPTS", "-3", 1);
+  CHECK(nexus::transportRetryAttempts() == 10);
+  ::unsetenv("NEXUS_TEST_RETRY_ATTEMPTS");
+}
+
 // THE X-RATELIMIT-RESET HONORING (the operator's OpenRouter finding,
 // 2026-12-22): a bounded live probe proved OpenRouter's free-model/daily
 // 429s carry X-RateLimit-Reset (epoch ms) and NO Retry-After. The engine
@@ -385,6 +400,7 @@ int main() {
   test_no_retry_after_backoff_grows_across_exhaustions();
   test_async_retry_budget();
   test_async_retry_attempts_env_seam();
+  test_transport_retry_attempts_seam();
   test_rate_limit_reset_wait();
 
   if (g_failures == 0) {

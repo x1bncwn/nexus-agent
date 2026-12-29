@@ -1115,6 +1115,14 @@ void test_run_parallel() {
   // (per-child LlamaConfig override: the runner API takes per-request
   // portOverride for this test; production passes none)
   {
+    // THE TEST SEAM (the NEXUS_TEST_RETRY_ATTEMPTS key ✓): the dead
+    // child's connection-refused IS a transient transport failure —
+    // without the cap the engine walks the FULL backoffFor5xx curve
+    // (~190s of sleeps per run: 1+2+4+8+16+30×4). The cap keeps the
+    // retry path intact (the child still fails through the engine's
+    // honest error envelope ✓ — the rotation + pool-exhaustion verdict
+    // still run ✓); only the budget shrinks ✓.
+    ::setenv("NEXUS_TEST_RETRY_ATTEMPTS", "1", 1);
     std::filesystem::remove(stamps);
     auto runner = makeRunner(2, 1);
     auto cs = mkChildren(2);
@@ -1129,6 +1137,7 @@ void test_run_parallel() {
     CHECK(results[0].ok);
     CHECK(!results[1].ok);
     close(deadFd);  // the reservation's lifetime ends with the case ✓
+    ::unsetenv("NEXUS_TEST_RETRY_ATTEMPTS");
   }
 
   // 5. budgets: usage counters populate
