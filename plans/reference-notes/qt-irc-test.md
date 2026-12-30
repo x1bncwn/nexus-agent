@@ -34,13 +34,21 @@ noted. Keep current — this is the durable record, not a chat summary.
   mutation site. nexus-agent's TranscriptBuffer generalizes this: parts
   keyed by id, styledWindowRows as the viewport read. PORT COMPLETE.
 
-## Memory system — THE GAP (src/bot/memory_seed.{h,cpp},
-src/bot/memory_writer.{h,cpp}, memory_seed_helpers.cpp)
+## Memory system — PORTED 2026-11-16; LLM distill/condense SUPERSEDED
+## 2026-12-30 (src/bot/memory_seed.{h,cpp}, src/bot/memory_writer.{h,cpp},
+## memory_seed_helpers.cpp)
 
-Nexus-agent has agent_memory (KV: set/get/list/delete, session-scoped)
-but NONE of the distill/condense machinery. This is the known gap
-(handoff queue item 4 — memory-system gap analysis). The qt-irc-test
-design, in full:
+Status 2026-12-30: the design below is HISTORICAL. Nexus ported the worker
+shape (2026-11-16) and grew the full machinery since (record store, sketch,
+seed snapshot, guards, ledger-as-watermark). The live run then proved the
+MODEL-driven distill/condense flaky (prose answers, replies outside
+`message.content`, http=0 span drops — session s-20261226-144305); the
+operator ruled NO REMOTE MODEL in the memory path, and the deterministic
+design replaces the LLM distill/condense with C++ extraction + merge —
+`plans/2026-12-30-deterministic-memory-distill-design.md`. NOTHING further
+ports from the bot for memory: the seed (`nexus-seed-v1`), the
+ledger/watermark, and the guards are all nexus's own already. The bot design,
+in full (historical):
 
 - **Live writer** (memory_writer.h): writeMemoryNote INSERTs into
   irc_<host>_memory with source tags — session-start / periodic /
@@ -107,6 +115,11 @@ collision to dodge ✓), and the condense pass ✓ (the delete/update/add
 action list ✓ — nexus-agent's store has no destructive action list ✓; a
 record's revision chain IS the history ✓).
 
+(Status 2026-12-30: the condense pass HAS since landed — G1's
+LLM-executed lifecycle under deterministic guards — and the deterministic
+design keeps the action-list shape with a deterministic decider under the
+same guards. The DELETE-then-INSERT note still holds.)
+
 ## Compaction — LINEAGE ONLY, not an agent design (operator ruling 2026-11-11)
 
 qt-irc-test is the codebase our harness/planner shape was ported from, but
@@ -140,18 +153,18 @@ the planner shape and the "never destroy the model's working memory" rule
 This mismatch is the root cause of our own *"auto-compaction never fires"*
 bug — see `plans/2026-11-11-compaction-trigger-investigation.md`.
 
-## Portable to nexus-agent (recommendation)
+## Portable to nexus-agent — IMPLEMENTED, then SUPERSEDED (status 2026-12-30)
 
-1. Distill/condense machinery against agent_memory + conversation_
-   history: the ledger, the two-layer parse gates, the classify rules,
-   and the delete-before-insert variant discipline all transfer
-   directly. The worker would ride the existing actor mailbox instead
-   of a raw thread (or a deliberate, documented worker thread per the
-   2026-10-23 guidance).
-2. Known-facts section in EVERY re-pass prompt (cheap, kills paraphrase
-   duplication).
-3. Source tags on memory rows (operator/model/periodic/…) — agent_
-   memory's bare KV has no provenance today.
+The original recommendation list is closed: the worker shape + two-layer
+gates + known-facts section + source tags landed with the 2026-11-16 port
+and the G1 passes; the ledger became nexus's watermark; the classify rules
+are covered by the revision chain + sketch dedup. The 2026-12-30
+deterministic design
+(`plans/2026-12-30-deterministic-memory-distill-design.md`) then replaced
+the LLM distill/condense outright — the two-layer parse gates and the
+known-facts prompt section die WITH the LLM path (there is no model output
+to gate), and the condense action list survives with a deterministic
+decider. What remains from the bot for memory is prior art only.
 
 ## Tests (qt-irc-test)
 
