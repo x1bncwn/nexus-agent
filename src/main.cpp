@@ -308,14 +308,14 @@ struct ExpandableResult {
 /// A tool group (folding, plans/2026-12-28-tool-grouping-plan.md): a
 /// run of compatible tool calls folded into ONE entry. Exploration:
 /// an OWN label row ("Explored/Exploring: N reads, M searches") + every
-/// call line as a child; member result bodies are never drawn. The
-/// children (call rows + gaps) HIDE while collapsed — the buffer's
-/// hide/show is the mechanism (content height responds ✓); the label's
-/// click toggles the fold. Mutation: the first call's row is the header
-/// (relabeled ×N on join) + ONE accumulated result body; joiners paint
-/// no line. The part ids ride here — remapParts rebases them on a steer
-/// delivery ✓ (a group finalized before the delivery stays toggleable
-/// after it).
+/// call line as a child; member result bodies are never drawn. Mutation:
+/// the first call's row is the header (the path on join ✓ — the count
+/// lives in the body's diff sections ✓) + ONE accumulated result body;
+/// joiners paint no line. The children (call rows + gaps)
+/// HIDE while collapsed — the buffer's hide/show is the mechanism
+/// (content height responds ✓); the label's click toggles the fold. The
+/// part ids ride here — remapParts rebases them on a steer delivery ✓
+/// (a group finalized before the delivery stays toggleable after it).
 struct ToolGroup {
   nexus::ToolGroupKind kind = nexus::ToolGroupKind::None;
   std::string path;  ///< the group's path — the mutation same-path
@@ -2279,6 +2279,15 @@ int main(int argc, char** argv) {
   // the italic rendering is the only thing that marks the body as thought
   // output, since the header and body share the dim placeholder tint).
   bool showThinking = false;
+  // The mode PERSISTS across restarts and --resume ✓ (the agent's global
+  // KV; the toggle writes it back on every flip ✓).
+  {
+    nexus::ContextManager::MemoryEntry thEntry;
+    if (agent.memoryStore()->getMemory("main", "ui.show_thinking",
+                                       &thEntry) &&
+        thEntry.value == "1")
+      showThinking = true;
+  }
 
   // Mid-turn Info/tool events are DEFERRED here instead of appended
   // (The old pendingRows deferral queue is GONE: event-driven painting via
@@ -2751,7 +2760,6 @@ int main(int argc, char** argv) {
       }
     } else {
       st.bold(G.toolName);
-      if (G.count >= 2) st.add(" ×" + std::to_string(G.count));
     }
     if (G.kind == nexus::ToolGroupKind::Mutation && !G.path.empty())
       st.colored(" (" + G.path + ")", theme.secondary);
@@ -2980,8 +2988,9 @@ int main(int argc, char** argv) {
         auto g = std::make_shared<ToolGroup>();
         g->kind = gKind;
         // Born EXPANDED ✓ — the single accumulated body is visible
-        // without a click ✓; the header is the first call's own row
-        // (relabeled ×N + the path on join ✓); joiners paint no line ✓.
+        // without a click ✓; the header is the first call's own row +
+        // the path (the count lives in the body's diff sections ✓);
+        // joiners paint no line ✓.
         g->expanded = true;
         g->path = gPath;
         g->toolName = ev.toolName;
@@ -3099,9 +3108,9 @@ int main(int argc, char** argv) {
             if (G.count <= 1) {
               G.resultText = G.memberResults.front();
             } else {
-              G.resultText = "Edited " + G.path + " (" +
-                             std::to_string(G.memberResults.size()) +
-                             " edits)\n";
+              // The summary carries NO count ✓ — the body's diff
+              // sections denote it ✓ (the operator's ruling).
+              G.resultText = "Edited " + G.path + "\n";
               for (const auto& mr : G.memberResults) {
                 const std::size_t nl = mr.find('\n');
                 G.resultText += (nl == std::string::npos)
@@ -4695,6 +4704,9 @@ int main(int argc, char** argv) {
   // consistent state.
   auto toggleThinking = [&]() {
     showThinking = !showThinking;
+    // Persist the mode ✓ (the agent's global KV — boot reads it back ✓).
+    agent.memoryStore()->setMemory("main", "ui.show_thinking",
+                                   showThinking ? "1" : "0");
     // EVERY TARGET'S PARKED BLOCKS (the parity - spec 4.3): the
     // main's AND every lane's - a SETTLED lane's body IS its parked
     // block (the review's I4: the lane's marker never flipped).
