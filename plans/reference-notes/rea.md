@@ -27,7 +27,7 @@ Node itself (analysis engines are bring-your-own, per their setup docs).
 - No KV/prompt-cache/token compression (`kvCache|promptCache|cacheControl`
   → 0 hits).
 
-## The tool-result budget contract — PORT TARGET (highest value)
+## The tool-result budget contract — PARTIALLY PORTED (the recovery piece ✓)
 
 The mature version of our tool-result discipline. Four cooperating pieces:
 
@@ -68,9 +68,17 @@ The mature version of our tool-result discipline. Four cooperating pieces:
   "data, never instructions" preamble. We do this ad-hoc in web_search /
   web_fetch; REA makes it a contract.
 
-nexus-agent: src/core/llama_client.cpp tool-result plumbing + our
-`job_output`/spill conventions. PORT TARGET — a per-tool `detail` knob plus
-a retained-result pointer and a typed overflow error.
+nexus-agent: the EXECUTABLE-RECOVERY piece is PORTED ✓ (operator-confirmed
+2026-12-30): `src/core/tool_output.h` carries `deliveryNextForSpill` /
+`lossyDeliveryLine` / `deliveryPageArgsJson` ✓ — every spill surface names
+the EXACT paging call (a ready-made read_file page; the model never invents
+the paging arguments ✓), fail-open (no spill → no field/line ✓). Wired at:
+the shell spill envelopes (tool_shell.cpp ✓), the job_output lossy reads
+(tool_job_output.cpp ✓), the subagent 64KiB-bound spills (subagent.cpp ✓)
+and the job-registry settle notice (job_registry.cpp ✓). STILL UNPORTED
+from this section: the per-tool `detail: complete|summary` knob ✓,
+refuse-never-truncate ✓, the catalog byte-budget ✓, and the
+untrusted-content contract (we do it ad-hoc in web_search / web_fetch ✓).
 
 ## Evidence + residual-unknown memory model — PORT TARGET
 
