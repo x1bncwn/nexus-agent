@@ -30,9 +30,8 @@ sequential dependencies.
    budget before claiming success — a child that hit its budget
    may have truncated work.
 
-5. **Subagent results:** decoded message text only, bounded 64KiB
-   head+tail with in-band spill. `[desc]-prefixed child tool
-   events render in the transcript.
+5. **Subagent results:** the decoded message text, bounded — with
+   in-band spill for the overflow.
 
 ## What NOT to do
 

@@ -1,6 +1,6 @@
 ---
 name: nexus-tui
-description: Apply when editing src/main.cpp UI composition, src/tui/*, third_party/nexus-tui/*, or anything composing nexustui widgets — widget tree, layout, key dispatch, event/post update model, width semantics, patch list.
+description: Apply when working on the vendored/patched TUI library (third_party/nexus-tui/*) — its widgets, layout, key dispatch, event/post update model, width semantics, or its patch list.
 ---
 
 # nexus-tui Library Skill
@@ -38,38 +38,6 @@ nexustui is THIS REPO'S vendored, maintained fork of cpp-tui
 5. **Every patch lands in `third_party/nexus-tui/README`** with a reason.
    That file is the delta contract between us and upstream.
 
-## The Agent-Specific TUI Contract (2026-10-19 — read before editing src/main.cpp)
-
-- **Single render path (MessageBuffer):** the transcript has ONE layout
-  (parts → `content_height` → `pinTail()` — layout precedes render, the pin
-  never sees a stale height) and ONE render (window blit, scroll clamped by
-  `tailOffset()`, the SAME formula as the pin). The offscreen machinery and
-  the legacy widget-tree walk are DELETED. If you're adding a render or
-  layout branch, you're reintroducing a deleted path — stop.
-- **THE WIDGET IS THE SOURCE OF TRUTH:** `MbPart::widget` is the format
-  engine (render into the owned Buffer + 1:1 cell readback). `spans` feed
-  only the fallback engine (null-widget parts). `wrapAt()` NEVER re-feeds
-  `spans` to a caller-owned widget — that clobbered every live set_styled.
-- **Every widget mutation site fires `mbufMarkDirty()`** — or the part
-  paints stale/empty forever. The known sites: the thinking header
-  (live + tick), the settle merge, the final-reply overwrite, the
-  parked-block re-render, the tool-row dot recolor.
-- **Drag events NEVER forward to part widgets.** Only PRESS + RELEASE
-  reach them (tap-to-expand's state machine). Drags are SCROLL intent —
-  the container owns them. Forwarding a drag lets any part that returns
-  true eat the event (the drag branch never runs; the pin snaps back).
-- **Picker dialogs route through `g_activePicker`** — the app's
-  pre-existing registered keys (Enter/Esc/arrows) check the global first.
-  The picker NEVER registers or unregisters keys (the collision-erase
-  class killed the submit handler permanently).
-- **Transcript bg:** default cell bgs stay DEFAULT (terminal's own bg);
-  only EXPLICIT bgs paint (you-row band, tool rows, errors). The paint
-  must not resolve default bg against the panel color.
-- **The tail window is `+1`** — content's last row sits one row above
-  the input line (`tailOffset() = content_height - height + 1`).
-- **Steer-output rows are pure appends** — nothing removes transcript
-  rows, so the pin holds +1 above them with no bounce.
-
 ## Reference Map
 
 | File | Purpose | When to Read |
@@ -79,6 +47,6 @@ nexustui is THIS REPO'S vendored, maintained fork of cpp-tui
 | `references/gotchas/REFERENCE.md` | The local patch list + width/focus/height pitfalls | Before "fixing" rendering |
 | `third_party/nexus-tui/docs/` | Full upstream API reference | Widget-level questions |
 
-Application composition patterns (transcript rows, status bar, themes) live
-in the application (`src/main.cpp`, `src/tui/`) — read the code there;
-they change with the UI, the library contract does not.
+Application composition patterns live in the application's own code —
+the project's convention docs carry the app-side contract; they change
+with the UI, the library contract does not.

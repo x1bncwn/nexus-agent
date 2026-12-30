@@ -27,7 +27,8 @@ Completing a task, implementing a major feature, or before committing
 4. **The review checklist:**
    - Does the change fix the ROOT cause (not a guard around a symptom)?
    - Are the matching tests updated and pinned?
-   - Is the clean gate green (22+ tests)?
+   - Is the clean gate green (the project's full test suite)?
    - Does the live battery pass (if rendering changed)?
-   - Are the contract comments updated (AGENTS.md, the file's banner)?
+   - Are the contract comments updated (the project's convention
+     docs, the file's banner)?
    - Is there any defensive code that should be removed?

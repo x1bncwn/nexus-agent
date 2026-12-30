@@ -14,18 +14,13 @@ About to claim work is complete, fixed, or passing — BEFORE committing.
 1. **Evidence before assertions ALWAYS.** Run the verification command
    and read the output before saying anything works.
 
-2. **The clean gate is the minimum bar:**
-   ```sh
-   cmake --build build --clean-first --target tests
-   cmake --build build
-   ctest --test-dir build
-   ```
-   All pass or the claim is FALSE.
+2. **The clean gate is the minimum bar:** run the project's
+   documented build + test commands (clean rebuild, main build, test
+   suite). All pass or the claim is FALSE.
 
-3. **For ANY change touching rendering** (src/main.cpp, src/tui/,
-   third_party/nexus-tui/): also run the live test battery —
-   the app under tmux against the fake server, drive the interaction,
-   capture the pane, and EYEBALL IT before claiming the rendering works.
+3. **For ANY change touching rendering:** also run the live test
+   battery — the project's harness drives the app end-to-end, capture
+   the pane, and EYEBALL IT before claiming the rendering works.
 
 4. **Run the gate AFTER your last edit.** If you edit a file after
    the last gate run, the gate is stale. Run it again.

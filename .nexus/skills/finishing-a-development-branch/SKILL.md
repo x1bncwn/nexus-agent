@@ -12,18 +12,18 @@ how to integrate the work.
 
 ## The rules
 
-1. **The clean gate is green.** All tests pass on a clean build.
-   `ninja: no work to do` on the final `cmake --build build`.
+1. **The clean gate is green.** All tests pass on a clean build —
+   the final build reports no pending work.
 
-2. **The live battery passes** (for any change touching rendering,
-   the TUI, or tool-result display). The app works against the
-   fake server under tmux.
+2. **The live battery passes** (for any change touching rendering or
+   the UI): the project's harness drives the app end-to-end.
 
-3. **AGENTS.md is current.** The architecture conventions match
-   the code. If you changed a contract, update the contract comment.
+3. **The project's convention docs are current.** The architecture
+   conventions match the code. If you changed a contract, update the
+   contract comment.
 
-4. **The ledger is updated.** The session ledger (.superpowers/sdd/
-   or .remember/remember.md) reflects the final state.
+4. **The ledger is updated.** The session ledger reflects the final
+   state.
 
 5. **The operator decides the merge strategy.** Present the summary:
    what landed, what's pinned, what's open. Let the operator choose

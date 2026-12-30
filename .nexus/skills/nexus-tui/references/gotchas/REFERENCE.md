@@ -1,6 +1,6 @@
 # Gotchas
 
-Every one of these produced real bugs in this repo. All are fixed in the
+Every one of these produced real bugs in this fork. All are fixed in the
 vendored header — read them before "optimizing" anything back.
 
 ## Ambiguous-width glyphs
@@ -40,23 +40,24 @@ timer for CONTENT, you're regressing.
 ## Scroll pinning
 
 `ScrollableVertical` never clamps `scroll_offset`. Pinning inside posted
-callbacks sees stale `content_height` — that's what `TailScroll` (pin at
-layout time) exists for. followTail must be re-derived from the scroll
-offset on every paint (wheel scrolling sets the offset directly).
+callbacks sees stale `content_height` — pin at layout time instead.
+followTail must be re-derived from the scroll offset on every paint (wheel
+scrolling sets the offset directly).
 
 ## Focus
 
 A focusable Label added BEFORE the Input becomes focusables[0] and steals
 initial focus every render (idle repaint churn). Gutter/rail/pad Labels
 must set `focusable = false`. The Input's placeholder keeps a LEADING
-SPACE: cpptui paints the solid cursor block at x+0 when the value is empty.
+SPACE: the library paints the solid cursor block at x+0 when the value is
+empty.
 
 ## Paragraph heights
 
-A Paragraph has no auto-height; every transcript row's `fixed_height` must
-be pinned by `fitParagraph` with the paragraph's real settings, and
-re-pinned on width change (`refitOnResize` walks children; gutter rows
-refit body against `width - gutter` and mirror the row height).
+A Paragraph has no auto-height; every row's `fixed_height` must be pinned
+against the paragraph's real settings, and re-pinned on width change
+(gutter rows refit the body against `width - gutter` and mirror the row
+height).
 
 ## The THREE focus registries (2026-09-22 tap-to-type incident)
 
@@ -66,9 +67,9 @@ pointer that `set_focus(true)` swaps), and the per-widget `focused_` flag.
 A tap can steal typing through any of them:
 
 1. App's Global Click-to-Focus (moves/clears focus on every tap) — gated
-   by `App::focus_on_click = false` in this app.
+   by `App::focus_on_click = false` where the app opts out.
 2. `Paragraph::on_event` mouse-press `set_focus(true)` whenever
-   `selectable` — transcript rows here set `selectable = false`.
+   `selectable` — non-selectable rows set `selectable = false`.
 3. `ScrollableVertical::on_event` empty-space/scrollbar self-focus,
    previously unconditional — now gated on `focusable` (patch #7).
 

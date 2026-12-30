@@ -17,7 +17,7 @@ adding functionality, or modifying behavior.
    to accomplish?" if the request is ambiguous.
 
 2. **What exists already?** Read the relevant code, config, and
-   architecture conventions (AGENTS.md) BEFORE proposing anything.
+   the project's architecture conventions BEFORE proposing anything.
 
 3. **What are the options?** List 2-3 approaches with their
    trade-offs. The industry-standard one vs. the minimal one vs.

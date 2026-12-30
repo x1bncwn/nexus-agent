@@ -31,12 +31,13 @@ work before deployment.
    then ask the agent to load it via the `skill` tool and verify
    the body arrives.
 
-6. **Skills are DISCIPLINE, not documentation.** The TUI reference
-   lives in AGENTS.md; the skills carry the operational rules
+6. **Skills are DISCIPLINE, not documentation.** The project's
+   reference material lives in its convention docs; the skills carry
+   the operational rules
    (check logs first, reproduce before fixing, clean gate, etc.).
 
 ## What NOT to do
 
 - Do NOT write a skill that's just documentation
 - Do NOT bulk-inject skill bodies into the system prompt
-- Do NOT create skills that duplicate AGENTS.md content
+- Do NOT create skills that duplicate the convention docs' content

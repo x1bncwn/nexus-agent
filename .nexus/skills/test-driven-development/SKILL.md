@@ -24,21 +24,16 @@ Implementing any feature or bugfix — BEFORE writing implementation code.
 
 4. **Watch it pass.** Run the test again — it must pass.
 
-5. **The full clean gate before claiming done:**
-   ```sh
-   cmake --build build --clean-first --target tests
-   cmake --build build
-   ctest --test-dir build
-   ```
-   All 22+ tests pass or the work is NOT done. When everything is
-   current: `cmake --build build` prints `ninja: no work to do.`
+5. **The full clean gate before claiming done:** run the project's
+   documented build + test commands (clean rebuild, main build, test
+   suite). All pass or the work is NOT done. When everything is
+   current: the build reports no pending work.
 
 ## Wire the test
 
-New tests go in `tests/test_*.cpp` + `tests/CMakeLists.txt`. If the
-component is header-only (like `tool_call_parse.h` or
-`context_compaction.h`), the test includes it standalone — no linking
-against the full client.
+New tests go in the project's test layout — as its convention docs
+define. A header-only component gets a standalone test (no linking
+against the full client).
 
 ## What NOT to do
 

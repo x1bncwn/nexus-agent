@@ -29,12 +29,9 @@ implementer yourself.
 5. **Commit after each verified step** (or per the plan's cadence).
    Each commit is a complete, tested, self-contained change.
 
-6. **The clean gate before EVERY commit** — no exceptions:
-   ```sh
-   cmake --build build --clean-first --target tests
-   cmake --build build
-   ctest --test-dir build
-   ```
+6. **The clean gate before EVERY commit** — no exceptions: run the
+   project's documented build + test commands (clean rebuild, main
+   build, test suite).
 
 ## What NOT to do
 
