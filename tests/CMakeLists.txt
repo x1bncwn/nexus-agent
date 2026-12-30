@@ -886,6 +886,35 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME memory_condense_apply COMMAND test_memory_condense_apply)
 
+# The distill CORRECTION RETRY: the two-attempt loop on the schema gate,
+# against a real store + a real LlamaClient riding a sequenced fake endpoint
+# (the condense_apply's shape ✓ — engine-linked; NO plugin deps ✓).
+add_executable(test_memory_distill_retry EXCLUDE_FROM_ALL
+  test_memory_distill_retry.cpp
+  ../src/core/memory_capture.cpp
+  ../src/core/context_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
+target_include_directories(test_memory_distill_retry PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_memory_distill_retry PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_memory_distill_retry PRIVATE rapidjson
+                            SQLite::SQLite3 CURL::libcurl OpenSSL::Crypto)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_memory_distill_retry PRIVATE HAVE_VALIJSON)
+endif()
+add_test(NAME memory_distill_retry COMMAND test_memory_distill_retry)
+
 # The raw-call cancel pin (G2 — Task 9): the stall-and-cancel guarantee the
 # audit claimed was missing actually holds — this is its pin. Engine-linked
 # (LlamaClient + deps); NO plugin deps ✓ — nothing dlopens.
@@ -1019,7 +1048,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_compaction_summary
   test_compaction_banner
   test_memory_sketch test_memory_store test_memory_capture test_memory_condense
-  test_memory_condense_apply test_raw_cancel
+  test_memory_condense_apply test_memory_distill_retry test_raw_cancel
   test_seed_snapshot test_provider_pool test_assistant_reply test_provider_knobs test_reply_parse
   test_session_projection test_live_reply_text test_tool_abi_atomic
   # The four extracted-core tests (the envelope/response-schema/SSE-state/

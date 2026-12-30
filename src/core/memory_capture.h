@@ -245,6 +245,10 @@ inline const char* captureContract() {
       "No prose, no markdown, no extra keys. An empty array [] is the right "
       "answer when nothing is durable.\n"
       "\n"
+      "Every double-quote inside a fact string MUST be escaped as \\\" — or, "
+      "preferred, describe code/config/JSON content in prose instead of "
+      "quoting it verbatim (an unescaped quote breaks the array).\n"
+      "\n"
       // THE WRITE-TIME DEDUP (G1 Task 4 ✓ — claude-code's
       // extractMemories/prompts.ts:30-33 ✓: "Check this list before writing
       // — update an existing file rather than creating a duplicate"): the
@@ -435,6 +439,26 @@ inline bool parseDistillRecords(const std::string& raw,
   }
   out = std::move(recs);
   return true;
+}
+
+/// THE CORRECTION ADDENDUM ✓ — the re-issue instruction + a bounded echo of
+/// the unparseable response (the echo is the model's evidence of its own
+/// escaping mistake ✓). The bound keeps the retry prompt bounded ✓ (the
+/// kManifestFactCharCap pattern ✓).
+inline constexpr std::size_t kDistillEchoCap = 2000;
+
+inline std::string distillCorrectionAddendum(const std::string& raw) {
+  std::string echoed = raw;
+  if (echoed.size() > kDistillEchoCap)
+    echoed = echoed.substr(0, kDistillEchoCap) + "…(truncated)";
+  return "--- correction ---\n"
+         "Your previous response could not be parsed as the required JSON "
+         "array. Re-emit the records as ONE valid JSON array; each item is "
+         "an object with exactly {\"fact\", \"confidence\", \"status\"}. "
+         "Every double-quote inside a string value MUST be escaped as \\\" — "
+         "or, preferred, describe code/config/JSON content in prose instead "
+         "of quoting it verbatim. Your previous response was:\n" +
+         echoed + "\n--- end of correction ---";
 }
 
 /**

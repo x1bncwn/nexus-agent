@@ -457,18 +457,38 @@ bool MemoryCapture::pass() {
 
   std::vector<DistilledRecord> records;
   if (!parseDistillRecords(raw, records)) {
-    // THE GATE REFUSED THE BODY ✓ — advance the watermark anyway ✓ (the
-    // qt-irc-test rule ✓): a rogue endpoint that always answers with junk
-    // must not re-distill the same span forever ✓.
+    // ONE CORRECTION RETRY: the first gate failure earns one re-issue
+    // carrying the addendum (the re-issue instruction + a bounded echo of
+    // the unparseable response); the second failure takes the drop path.
+    // A transport failure on the retry keeps the span for the next pass
+    // (the same contract as the refusal/empty paths above).
     Logger::log("[memory-capture] the distiller's output failed the schema "
-                "gate (the span is dropped)",
+                "gate — one correction retry",
                 Logger::WARN, "memory-capture");
-    // NOT episode-limited ✓ — the span is dropped + the watermark moves ✓
-    // (no retry loop ✓; each occurrence reports ✓).
-    reportInfo("memory: the distiller's output failed the schema gate — the "
-               "span is dropped");
-    appendWatermark(sessionId, growth.lastSeq, 0);
-    return true;
+    const std::string retry =
+        llama_->generateRaw(prompt + "\n\n" + distillCorrectionAddendum(raw),
+                            spec.systemPrompt, spec.role);
+    if (retry.rfind("Error:", 0) == 0 || retry.empty()) {
+      reportFailureInfo("memory: the distiller's correction retry failed — "
+                        "the span stays and retries after the backoff");
+      return false;
+    }
+    if (parseDistillRecords(retry, records)) {
+      raw = std::move(retry);
+    } else {
+      // THE GATE REFUSED THE BODY ✓ — advance the watermark anyway ✓ (the
+      // qt-irc-test rule ✓): a rogue endpoint that always answers with junk
+      // must not re-distill the same span forever ✓.
+      Logger::log("[memory-capture] the distiller's output failed the schema "
+                  "gate twice (the span is dropped)",
+                  Logger::WARN, "memory-capture");
+      // NOT episode-limited ✓ — the span is dropped + the watermark moves ✓
+      // (no retry loop ✓; each occurrence reports ✓).
+      reportInfo("memory: the distiller's output failed the schema gate — the "
+                 "span is dropped (the correction retry also failed)");
+      appendWatermark(sessionId, growth.lastSeq, 0);
+      return true;
+    }
   }
 
   // THE RECORDS ✓ — the store merges a near-duplicate ✓ (the revision chain

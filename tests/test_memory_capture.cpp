@@ -391,6 +391,33 @@ int main() {
       CHECK(recs[0].fact == "the operator prefers dark mode");
   }
 
+  // 5b. THE UNESCAPED-QUOTE CORRUPTION CLASS — a fact whose value carries a
+  // JSON shape with UNESCAPED quotes is invalid at the string boundary →
+  // the gate refuses it ✓; the same content with escaped quotes passes ✓.
+  {
+    std::vector<DistilledRecord> recs;
+    CHECK(!parseDistillRecords(
+        "[{\"fact\": \"the delivery carries {\"tool\": \"read_file\"}\","
+        "\"confidence\":0.9,\"status\":\"open\"}]",
+        recs));
+    CHECK(recs.empty());
+    CHECK(parseDistillRecords(
+        "[{\"fact\": \"the delivery carries {\\\"tool\\\": \\\"read_file\\\"}\","
+        "\"confidence\":0.9,\"status\":\"open\"}]",
+        recs));
+    CHECK(recs.size() == 1);
+  }
+
+  // 5c. THE CORRECTION ADDENDUM — non-empty ✓; the echo bound keeps the
+  // retry prompt bounded ✓ (an arithmetic bound ✓).
+  {
+    CHECK(!distillCorrectionAddendum("raw body").empty());
+    const std::string big(10000, 'x');
+    const std::string add = distillCorrectionAddendum(big);
+    CHECK(add.size() <= kDistillEchoCap + 1024);
+    CHECK(distillCorrectionAddendum(big).size() == add.size());
+  }
+
   // 4c. THE DISTILLER NEVER SEES THE RAW BYTES ✓ (2026-12-11 ✓) — the
   //     distiller is a model too ✓: the tool result reaches it in its
   //     TEXT-ONLY shape ✓ (the binary bytes would trigger the provider's
