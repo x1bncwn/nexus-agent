@@ -340,6 +340,11 @@ struct ToolGroup {
   /// results joined, rendered through ONE ↳ row ✓. Joiners paint no
   /// call line ✓.
   std::string resultText;
+  /// The member results in arrival order ✓ — the fold's single body is
+  /// rebuilt from them on every arrival: at count 1 the body IS the
+  /// member's own result ✓; from two on, ONE synthesized summary heads
+  /// the joined diff portions ✓.
+  std::vector<std::string> memberResults;
   int bodyPart = -1;         ///< the body row's part id ✓
   int bodyExpandIdx = -1;    ///< the body's expandables index ✓
 };
@@ -3082,16 +3087,28 @@ int main(int argc, char** argv) {
           if (G.count >= 2 || G.kind == nexus::ToolGroupKind::Exploration)
             updateGroupHeader(*curTarget, G);
           if (G.kind == nexus::ToolGroupKind::Mutation) {
-            // The member's result joins the group's single accumulated
-            // body ✓. The first member draws the ↳ row (anchored under
-            // the header ✓); later members re-render it ✓ (the
-            // expandables copy carries the joined text ✓ — toggleResult
-            // reads IT ✓). The join keeps EXACTLY ONE newline ✓ (a
-            // member result ends with its own trailing newline ✓).
-            if (!G.resultText.empty() && G.resultText.back() == '\n')
-              G.resultText.pop_back();
-            G.resultText += (G.resultText.empty() ? std::string() : "\n") +
-                            ev.toolResult;
+            // THE FOLD'S SINGLE BODY ✓ — rebuilt from the member
+            // results on EVERY arrival: at count 1 the body IS the
+            // member's own result ✓; from two on, ONE synthesized
+            // summary heads the joined diff portions ✓ (each member's
+            // summary line — the first line ✓ the renderer's own
+            // convention — is stripped ✓; a single-line result (an
+            // error ✓) stays whole ✓).
+            G.memberResults.push_back(ev.toolResult);
+            G.resultText.clear();
+            if (G.count <= 1) {
+              G.resultText = G.memberResults.front();
+            } else {
+              G.resultText = "Edited " + G.path + " (" +
+                             std::to_string(G.memberResults.size()) +
+                             " edits)\n";
+              for (const auto& mr : G.memberResults) {
+                const std::size_t nl = mr.find('\n');
+                G.resultText += (nl == std::string::npos)
+                                    ? mr
+                                    : mr.substr(nl + 1);
+              }
+            }
             if (G.bodyPart < 0) {
               auto gr = addGutterRow(
                   "  ↳  ", theme.input_placeholder,
@@ -4672,8 +4689,10 @@ int main(int argc, char** argv) {
     std::string usage;   // shown by /help
     std::function<void(const std::string&)> run;
   };
-  // Toggle "show thinking" (Ctrl+T): delegates to a parallel lambda that
-  // redoes the same paragraphs — call it so we land on a consistent state.
+  // Toggle "show thinking" — /thinking IS the master (the per-block click
+  // owns a single block between master syncs). Delegates to a parallel
+  // lambda that redoes the same paragraphs — call it so we land on a
+  // consistent state.
   auto toggleThinking = [&]() {
     showThinking = !showThinking;
     // EVERY TARGET'S PARKED BLOCKS (the parity - spec 4.3): the
@@ -5459,11 +5478,10 @@ int main(int argc, char** argv) {
 
       {"/thinking", "", "/thinking",
        [&](const std::string&) {
-         // opencode's thinking mode cycle: show -> hide -> show. The
-         // binding (Ctrl+T) and the command drive the same toggle; the
-         // choice persists in the agent's global KV so restarts keep it.
+         // Thinking mode cycle: show -> hide -> show. The choice persists
+         // in the agent's global KV so restarts keep it.
          toggleThinking();  // the block re-render IS the feedback — no
-                            // command echo line (opencode shows none either)
+                            // command echo line
        }},
       {"/models", "", "/models",
        [&](const std::string&) {
@@ -6388,10 +6406,6 @@ int main(int argc, char** argv) {
     appendLine("·cmd", "interrupting subagent " + focusedSession + "…");
   }, /*ctrl=*/true);
 
-  // Ctrl+T toggles thinking. nexustui decodes the Ctrl+T byte (20) into
-  // key='t' with ctrl=true, so register with the ctrl modifier (NOT raw key
-  // 20, which never matches).
-  app.register_key('t', toggleThinking, /*ctrl=*/true);
   // Ctrl+P opens the command palette (/help) — the "ctrl+p commands" hint.
   auto openCommands = [&]() {
     appendChromeLine("·help", nexus::tui::helpCommandsLine());

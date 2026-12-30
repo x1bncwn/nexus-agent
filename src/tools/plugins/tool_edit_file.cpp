@@ -28,6 +28,7 @@
 
 #include "core/json_util.h"
 #include "core/logger.hpp"
+#include "core/patch_ops.h"
 
 namespace fs = std::filesystem;
 
@@ -95,23 +96,11 @@ public:
     w.write(out.data(), static_cast<std::streamsize>(out.size()));
     if (!w.good()) return "Error: write failed for " + path;
 
-    // Unified-diff payload for the TUI's colored rendering (opencode-style:
-    // sign-colored +/- lines, no @@ headers). Bounded to 40 lines total so
-    // a replace_all over a huge pattern can't flood the tool result.
-    std::string diff;
-    {
-      std::istringstream oldIs(oldS), newIs(newS);
-      std::vector<std::string> oldL, newL;
-      std::string ln;
-      while (std::getline(oldIs, ln)) oldL.push_back(ln);
-      while (std::getline(newIs, ln)) newL.push_back(ln);
-      int emitted = 0;
-      const int kMaxDiffLines = 40;
-      for (size_t i = 0; i < oldL.size() && emitted < kMaxDiffLines; ++i, ++emitted)
-        diff += "-" + oldL[i] + "\n";
-      for (size_t i = 0; i < newL.size() && emitted < kMaxDiffLines; ++i, ++emitted)
-        diff += "+" + newL[i] + "\n";
-    }
+    // The unified diff of the WHOLE file (before → after) ✓ — the same
+    // renderer the patch tool uses ✓ (---/+++/@@ + context + per-hunk
+    // numbering ✓); bounded by the seam's per-file cap ✓.
+    const std::string diff =
+        nexus::patch_ops::unifiedDiffFor(path, content, out);
     return "Edited " + path + " (" + std::to_string(hits) +
            (replaceAll ? " occurrence(s) replaced)\n" : " occurrence replaced)\n") +
            diff;
