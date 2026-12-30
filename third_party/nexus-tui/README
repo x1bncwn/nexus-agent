@@ -8,6 +8,11 @@ set (audit: git history; the classification table lived in AUDIT.md pre-fold).
 Mechanics: upstream's `namespace cpptui` renamed to `namespace nexustui`
 (including its internal self-references) so app code compiles unchanged.
 
+(2026-12-29 audit: every patch below verified against the vendored header —
+all present, all matching; the duplicate "8." numbering is fixed and the
+list now runs 1-18. No undocumented local modification found: every
+`nexus-tui patch` marker in the code maps to an entry here.)
+
 1. (2026-09-25, re-applied 2026-10-11 over upstream) Paragraph wrap-layout
    cache: key = content_version_ (set_text/set_styled ONLY — direct writes
    to the public text/styled_content bypass the bump) + width + indents +
@@ -84,9 +89,9 @@ unbroken 70-char run at width 63) do NOT hard-split — upstream wraps them
 as one long line and the paint clips it at the width; the fork's dropped
 core used to hard-split by cells. Long URLs/paths/base64 in the transcript
 render clipped instead of flowing across rows. Re-add hard-split ONLY with
-an operator ruling (it would be a new patch (8), not a restoration).
+an operator ruling (it would be a NEW patch, not a restoration).
 
-8. (2026-10-29) StatusBar::render SKIPS zero-width sections instead of
+9. (2026-10-29) StatusBar::render SKIPS zero-width sections instead of
    terminating the left-to-right walk (`continue`, not `break`), and draws a
    separator only when a later section will actually paint. An intentionally
    empty section (the idle subagent-lane segment) or a zero-width filler
@@ -98,7 +103,7 @@ an operator ruling (it would be a new patch (8), not a restoration).
    columns. The lookahead keeps a dropped trailing section from leaving a
    dangling separator.
 
-9. (2026-10-30) The key parser FLUSHES a pending lone ESC as a Key event
+10. (2026-10-30) The key parser FLUSHES a pending lone ESC as a Key event
    (27) when the reader's 50ms grace period expires without the rest of an
    escape sequence. Upstream's parser entered its Escape state on 0x1b and
    only emitted an event when a FOLLOWING byte arrived ("Alt + key"), so a
@@ -106,7 +111,7 @@ an operator ruling (it would be a new patch (8), not a restoration).
    (cancel the turn, return to the parent lane) never fired. Measured: the
    ctrl+x lane navigation could not leave a child lane with Esc.
 
-10. (2026-11-01) Paragraph::render looks the span covering a character up by
+11. (2026-11-01) Paragraph::render looks the span covering a character up by
     BINARY SEARCH over the (sorted) span map instead of walking it BACKWARDS
     from the end for every painted character. The lookup is per character:
     upstream's O(spans) scan cost ~16M comparisons per paint on a span-heavy
@@ -117,7 +122,7 @@ an operator ruling (it would be a new patch (8), not a restoration).
     Pinned by tests/test_wrap_spans.cpp case 7 (200 single-char spans, every
     painted cell must carry its own span's color).
 
-11. (2026-11-15, RE-APPLIED, THEN TRIMMED) The INCREMENTAL (prefix-extension)
+12. (2026-11-15, RE-APPLIED, THEN TRIMMED) The INCREMENTAL (prefix-extension)
     wrap — the 2026-10-31 attempt, reverted then, is back. The revert's
     reason ("produced NO measurable benefit") was measured on the 2026-10-31
     workload; the operator's 2026-11-14 probe shows exactly the case it
@@ -145,7 +150,7 @@ an operator ruling (it would be a new patch (8), not a restoration).
     Pinned by tests/test_wrap_spans.cpp (the layout equality ✓) and
     tests/test_clickable_paragraph.cpp ✓.
 
-12. (2026-11-20) VTParser: the Alt/meta PREFIX form. Terminals send
+13. (2026-11-20) VTParser: the Alt/meta PREFIX form. Terminals send
     Alt+arrow in two shapes — the CSI form ("ESC [ 1;3 A", the modifier is
     IN the sequence) and the meta form ("ESC ESC [ A", a second ESC
     prefixes the sequence). The CSI form always decoded; the meta form did
@@ -213,7 +218,7 @@ an operator ruling (it would be a new patch (8), not a restoration).
     mouse report, the bracketed paste surviving the grace flush, the
     design's Escape semantics, and the meta forms through the reader).
 
-13. (2026-11-22) StatusBar: the OPT-IN transparent background. The status
+14. (2026-11-22) StatusBar: the OPT-IN transparent background. The status
     bar's fill used `bg_color.resolve(Theme::current().panel_bg)`
     unconditionally, so a bar always painted a panel_bg band and the app
     could not ask for the terminal's own background (`Color::resolve` maps
@@ -235,7 +240,7 @@ an operator ruling (it would be a new patch (8), not a restoration).
     the transparent fill is the default color; the foreground is
     untouched).
 
-14. (2026-11-22) Input: the OPT-IN read-only composer. The widget had
+15. (2026-11-22) Input: the OPT-IN read-only composer. The widget had
     no way to refuse input: `Input::on_event` called `set_focus(true)`
     on a mouse press and `Widget::set_focus` ignores `focusable`, so an
     app that set `focusable = false` still got a focusable, typable
@@ -254,7 +259,7 @@ an operator ruling (it would be a new patch (8), not a restoration).
     (~/claude/cpp-tui, branch feature/meta-alt-keys) and NOT pushed.
     Pinned by tests/test_input_readonly.cpp.
 
-15. (2026-11-22) Input: the MULTILINE PLACEHOLDER. `render_multiline`
+16. (2026-11-22) Input: the MULTILINE PLACEHOLDER. `render_multiline`
     never painted the placeholder — the placeholder branch lived only in
     the single-line path, and a multiline input takes the other path
     entirely — so a multiline composer showed NO placeholder at all (the
@@ -271,7 +276,7 @@ an operator ruling (it would be a new patch (8), not a restoration).
     Pinned by tests/test_input_readonly.cpp (the multiline placeholder
     paints on an empty composer and yields to the value on a typed one).
 
-16. (2026-11-22) Input: the VERTICAL CARET — the public capability
+17. (2026-11-22) Input: the VERTICAL CARET — the public capability
     `can_move_cursor_up()` / `can_move_cursor_down()` (the question)
     and `move_cursor_up()` / `move_cursor_down()` (the move: the caret
     to the same CELL column on the previous/next WRAPPED row, the row
@@ -299,7 +304,7 @@ an operator ruling (it would be a new patch (8), not a restoration).
     Pinned by tests/test_input_multiline.cpp (the caret's row/column
     after each move; a single-line input never moves).
 
-17. (2026-11-26) VTParser: the CTRL+ALT COMBO — ESC followed by a
+18. (2026-11-26) VTParser: the CTRL+ALT COMBO — ESC followed by a
     CONTROL byte decodes to the letter with ctrl=true and alt=true
     (xterm's "meta sends escape" convention: ctrl+alt+b is ESC 0x02).
     The bytes that are not letters (backspace, tab, LF, CR, Escape)
