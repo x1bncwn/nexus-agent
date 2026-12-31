@@ -805,6 +805,13 @@ void Agent::refreshMemorySystemBlock() {
     const auto snapshot = buildSeedSnapshot(entries, std::string(), sessionId_);
     const std::string section = mainSeedSection(snapshot);
     if (!section.empty()) sys += "\n\n" + section;
+    // THE COMMITMENT ✓ — the snapshot's sha256 digest rides the SESSION KV
+    // ✓ (seed.digest ✓ — the same auditability as the child handoff ✓,
+    // which records seed.digest in the child's scope ✓). Recorded
+    // UNCONDITIONALLY ✓ (an empty snapshot commits to its own digest ✓);
+    // the internal-key filter (seed.* ✓) keeps it out of the model-facing
+    // injection ✓.
+    ctx_->setMemory(sessionId_, "seed.digest", snapshot.digest);
   }
 
   /// THE MEMORY BLOCK IS NOT COMPOSED HERE ✓ — the CLIENT owns it ✓
