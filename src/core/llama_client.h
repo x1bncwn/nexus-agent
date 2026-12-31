@@ -17,6 +17,7 @@
 #include "context_compaction.h"
 #include "core/assistant_reply.h"
 #include "core/json_util.h"
+#include "core/repeat_guard.h"
 #include "tools/tool_manager.h"
 #include "api_key_rotator.h"
 #include "http_retry.h"  // RetryHeaderCapture (the 429/5xx header pair)
@@ -866,6 +867,11 @@ private:
     // "CURL error" in the TUI — same policy as 429/5xx, bounded so a truly
     // dead pool still fails honestly.
     int transportRetries = 0;
+
+    // THE REPEAT GUARD ✓ — the per-turn advisory chain over the tool loop's
+    // calls ✓ (the seam: core/repeat_guard.h ✓). A new request is a fresh
+    // chain ✓; an operator steer mid-turn resets it ✓.
+    RepeatGuard repeatGuard;
 
     // === Per-request snapshots ====================================
     // The synchronous path reads config_, currentSessionId_ and currentUser_

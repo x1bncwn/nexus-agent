@@ -19,7 +19,10 @@
 //   3. the schema carrier (the model writes the native message as text) may
 //      still write a tool call in the final step — the call is dropped, the
 //      prose is kept;
-//   4. a steer that arrives while the final step is in flight is not lost.
+//   4. a steer that arrives while the final step is in flight is not lost;
+//   5. the repeat guard's threshold reminder rides the tool/result event
+//      IN-BAND through the engine loop (the engine-level pin for
+//      core/repeat_guard.h — the pure suite is test_repeat_guard).
 //
 // Offline by contract: a loopback fake server on 127.0.0.1, no outbound
 // network, its own db_path.
@@ -30,6 +33,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -500,6 +504,17 @@ std::string assistantEventText(const nexus::SessionEvent& ev) {
   return out;
 }
 
+/// The CONTENT of a logged tool/result event ✓ (the `message.content`
+/// member ✓). Structural read ✓ — the payload is parsed ✓ and the members
+/// are asked for ✓.
+std::string toolResultContent(const nexus::SessionEvent& ev) {
+  rapidjson::Document p;
+  if (!nexus::parseJsonObject(ev.data, p)) return std::string();
+  auto m = p.FindMember("message");
+  if (m == p.MemberEnd() || !m->value.IsObject()) return std::string();
+  return nexus::getString(m->value, "content");
+}
+
 /// THE CONTRACT ✓ — at the cap the turn ends with the model's SUMMARY ✓
 /// (never an error row ✓) and the final request ships NO tools ✓.
 void test_final_step_is_tool_free_and_summarizes() {
@@ -731,11 +746,64 @@ void test_reasoning_persists_in_the_typed_log() {
   CHECK(sawReasoning);
 }
 
+/// THE REPEAT GUARD THROUGH THE ENGINE LOOP ✓: the fake model repeats the
+/// SAME probe call (name + arguments "{}") on consecutive rounds ✓. The
+/// threshold-3 reminder rides the tool/result event IN-BAND ✓. THE ORACLE
+/// is the typed log's content sizes ✓: content3 > content1 == content2 ✓ —
+/// the first two results are byte-identical ✓ (no reminder before the
+/// threshold ✓), the third carries the appended reminder ✓ (the tool's own
+/// result stays its prefix ✓ — the guard enriches ✓, never rewrites ✓), and
+/// the fourth (count 4 — between thresholds ✓) is silent ✓. The structure is
+/// pinned ✓ (sizes + presence of a repeat marker ✓), never the wording ✓.
+void test_repeat_guard_reminder_rides_the_engine_loop() {
+  Harness h;
+  if (!h.start(/*maxToolIterations=*/5)) {
+    std::printf("FAIL: the harness did not start\n");
+    ++failures;
+    return;
+  }
+  const bool got = h.runTurn("work");
+  CHECK(got);
+
+  std::vector<std::string> contents;
+  for (const auto& ev : h.ctx->getEvents("s-cap"))
+    if (ev.type == "tool/result") contents.push_back(toolResultContent(ev));
+
+  std::printf("DIAG(repeat): results=%zu sizes=", contents.size());
+  for (const auto& c : contents) std::printf("%zu ", c.size());
+  std::printf("\n");
+  std::fflush(stdout);
+
+  // Five identical calls ran (cap 5 ✓ — the turn ends on the cap's final
+  // step ✓; the third result is NOT cut by the cap ✓).
+  CHECK(contents.size() == 5);
+  if (contents.size() < 4) return;
+
+  // THE ORACLE ✓: the first two results are byte-identical ✓; the third is
+  // LONGER ✓ (the threshold-3 reminder appended in-band ✓).
+  CHECK(contents[0] == contents[1]);
+  CHECK(contents[2].size() > contents[0].size());
+  // THE IN-BAND APPEND ✓ — the tool's own result stays the prefix ✓.
+  CHECK(contents[2].compare(0, contents[0].size(), contents[0]) == 0);
+  // THE REMINDER IS PRESENT ✓ — a repeat marker ✓ (the structure, not the
+  // exact wording ✓).
+  {
+    std::string lower = contents[2];
+    for (char& ch : lower)
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    CHECK(lower.find("repeat") != std::string::npos);
+  }
+  // THE EXACT-COUNT SEMANTICS THROUGH THE ENGINE ✓: count 4 sits between
+  // the thresholds ✓ — silent ✓ (byte-identical to the first result ✓).
+  CHECK(contents[3] == contents[0]);
+}
+
 int main() {
   test_final_step_is_tool_free_and_summarizes();
   test_schema_carrier_final_step_drops_the_call();
   test_steer_during_the_final_step_is_not_lost();
   test_reasoning_persists_in_the_typed_log();
+  test_repeat_guard_reminder_rides_the_engine_loop();
   if (failures) {
     std::printf("tool_loop_cap: %d failure(s)\n", failures);
     return 1;

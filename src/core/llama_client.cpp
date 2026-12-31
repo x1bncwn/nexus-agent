@@ -2819,6 +2819,7 @@ int LlamaClient::drainSteers(InflightRequest& req, rapidjson::Document& msgs,
   for (const auto& s : batch)
     inputs.push_back(nexus::SteerInput{s.text, s.notice, s.label});
   const std::vector<nexus::SteerGroup> groups = nexus::coalesceSteers(inputs);
+  bool operatorSteer = false;
   auto& alloc = msgs.GetAllocator();
   for (const auto& g : groups) {
     // The NOTICE rides as a developer message in the typed log — the
@@ -2847,7 +2848,12 @@ int LlamaClient::drainSteers(InflightRequest& req, rapidjson::Document& msgs,
     if (seq > 0 && anchor) *anchor = seq;
     Logger::log("steer injected: " + g.text, Logger::INFO, "llama_client");
     emitSteerEcho(g.notice, g.label, g.text);
+    if (!g.notice) operatorSteer = true;
   }
+  // THE GUARD RESET ✓ — an operator steer (the user-role group ✓) changes
+  // the turn's context ✓; repetition across it is not a stuck loop ✓. A
+  // settle notice (the developer-role group ✓) does NOT reset ✓.
+  if (operatorSteer) req.repeatGuard.reset();
   return (int)groups.size();
 }
 
@@ -4091,6 +4097,17 @@ bool LlamaClient::stepToolCallPending(InflightRequest& req) {
       // the cost that does NOT scale with the streamed bytes ✓.
       cpu_probe::ScopeProbe probeTool("tool_exec");
       tool_result = toolManager_->executeTool(tool_name, call.args);
+    }
+    // THE REPEAT GUARD ✓ (advisory ✓ — a call is NEVER blocked ✓): the call
+    // is counted POST-execution ✓; a threshold hit appends the reminder to
+    // the result IN-BAND ✓ (the UI row, the typed log and the model's
+    // context all carry it ✓).
+    {
+      const bool callOk = tool_result.rfind("Error:", 0) != 0 &&
+                          tool_result.rfind("Error", 0) != 0;
+      const std::string repeatReminder =
+          req.repeatGuard.observe(tool_name, call.args, callOk);
+      if (!repeatReminder.empty()) tool_result += "\n\n" + repeatReminder;
     }
     if (toolSink) {
       constexpr std::size_t kPreviewCap = 8192;

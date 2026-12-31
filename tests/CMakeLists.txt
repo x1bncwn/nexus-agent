@@ -915,6 +915,14 @@ if(HAVE_VALIJSON)
 endif()
 add_test(NAME memory_distill_retry COMMAND test_memory_distill_retry)
 
+# The repeat guard — the advisory chain's pure pins (canonicalization,
+# exact-threshold firing, exclusion transparency, restart semantics, the
+# preview bound). Header-only seam — the suite is pure ✓.
+add_executable(test_repeat_guard EXCLUDE_FROM_ALL test_repeat_guard.cpp)
+target_include_directories(test_repeat_guard PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_repeat_guard PRIVATE rapidjson)
+add_test(NAME repeat_guard COMMAND test_repeat_guard)
+
 # The raw-call cancel pin (G2 — Task 9): the stall-and-cancel guarantee the
 # audit claimed was missing actually holds — this is its pin. Engine-linked
 # (LlamaClient + deps); NO plugin deps ✓ — nothing dlopens.
@@ -1044,7 +1052,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_lane_status test_picker_activation
   test_settle_route test_session_fold test_job_notice test_session_registry
   test_session_export test_tool_output test_context_window
-  test_steer_coalesce test_steer_rearm test_steer_error_close test_set_model_lock test_set_model_scope test_paint_target test_tool_loop_cap test_transcript_layout test_job_owner
+  test_steer_coalesce test_steer_rearm test_steer_error_close test_set_model_lock test_set_model_scope test_paint_target test_tool_loop_cap test_repeat_guard test_transcript_layout test_job_owner
   test_compaction_summary
   test_compaction_banner
   test_memory_sketch test_memory_store test_memory_capture test_memory_condense
