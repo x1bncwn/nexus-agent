@@ -304,9 +304,9 @@ bool MemoryCapture::condensePass(const std::vector<SessionEvent>& events) {
   Logger::log("[memory-capture] " + outcome, Logger::INFO, "memory-capture");
   // THE OBSERVABILITY ✓ (G6): success CLEARS the failure episode ✓.
   failureNotified_ = false;
-  // A no-op pass (nothing touched) reports to the LOG only ✓; real
-  // store work still reports ✓; failures report as before ✓.
-  if (deleted > 0 || added > 0) reportInfo("memory: " + outcome);
+  // The condense outcome is LOG-ONLY ✓ — Logger::log above carries it and
+  // there is deliberately NO per-pass TUI row ✓. Failures still report
+  // loudly through their own paths ✓.
   return true;
 }
 
