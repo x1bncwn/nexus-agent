@@ -300,11 +300,10 @@ inline RawCallSpec distillRawCallSpec() {
 }
 
 /// The manifest row ✓ — one existing record as a prompt shows it ✓. The
-/// DISTILLER's write-time-dedup manifest (Task 4 ✓) and the CONDENSER's
-/// manifest (Task 3a ✓) SHARE the shape ✓ (the condense header aliases it ✓).
+/// DISTILLER's write-time-dedup manifest ✓.
 struct ManifestRow {
-  std::string id;      ///< the record's id (or prefix ✓ — the condense side
-                       ///< echoes it ✓; the distiller never needs it ✓).
+  std::string id;      ///< the record's id (or prefix ✓; the distiller
+                       ///< never needs it ✓).
   std::string fact;    ///< the fact text ✓ (truncated at the prompt seam ✓).
   int ageDays = 0;     ///< the age in days ✓ — staleness is visible ✓.
   std::string status;  ///< the record's status ✓.
@@ -551,14 +550,14 @@ class MemoryCapture {
   /// (the caller backs off ✓ and the span stays undistilled ✓).
   bool pass();
 
-  /// One condense pass ✓ (G1 Task 3b) — manifest → prompt → the distill-role
-  /// raw call → the action gate → the guards (unknown-id drop ✓, the >50%
-  /// whole-pass reject ✓, the backup veto ✓) → apply → stamp. Returns false
-  /// on TRANSPORT/role failure or a fired veto ✓ (the caller backs off ✓,
-  /// NO stamp ✓ — the gate re-fires ✓); true on every COMPLETED pass ✓
-  /// (no-op ✓, malformed ✓, rejected ✓ — all stamp ✓: the no-re-loop rule ✓
-  /// — a rogue body must not re-fire the LLM forever ✓).
-  bool condensePass(const std::vector<SessionEvent>& events);
+  /// One condense pass ✓ — the chain heads → the decider's delete-only
+  /// actions ✓ (memory_condense_decide.h ✓ — NO LLM call ✓) → the guards
+  /// (unknown-id drop ✓, the >50% whole-pass reject ✓, the backup veto ✓)
+  /// → apply → stamp. Returns false ONLY on a fired veto ✓ (the caller
+  /// backs off ✓, NO stamp ✓ — the gate re-fires ✓); true on every
+  /// COMPLETED pass ✓ (no-op ✓ and rejected ✓ both stamp ✓: the no-re-loop
+  /// rule ✓).
+  bool condensePass();
 
   /// Stamp the condense state ✓ (condense.last_run_at = now ✓,
   /// condense.last_run_count = the store's total ✓ — the observability

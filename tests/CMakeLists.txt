@@ -880,12 +880,39 @@ target_link_libraries(test_memory_seed_main PRIVATE rapidjson SQLite::SQLite3
                        OpenSSL::Crypto)
 add_test(NAME memory_seed_main COMMAND test_memory_seed_main)
 
-add_executable(test_memory_condense EXCLUDE_FROM_ALL test_memory_condense.cpp)
+# The CONDENSE PASS (the deterministic memory distill, Task 4): the
+# scheduled pass rides the deterministic decider — delete-only actions
+# applied under the UNCHANGED guards (unknown-id drop, >50% whole-pass
+# reject, backup veto). Real store (a temp DB ✓) + a default LlamaClient
+# the condense path NEVER calls ✓ (the decider is local ✓). Engine-linked
+# (the memory_condense_apply's recipe ✓); NO plugin deps ✓.
+add_executable(test_memory_condense EXCLUDE_FROM_ALL
+  test_memory_condense.cpp
+  ../src/core/memory_capture.cpp
+  ../src/core/context_manager.cpp
+  ../src/tools/skill_manager.cpp
+  ../src/tools/job_registry.cpp
+  ../src/core/tool_validator.cpp
+  ../src/tools/tool_manager.cpp
+  ../src/tools/subagent.cpp
+  ../src/core/llama_client.cpp
+  ../src/core/http_retry.cpp
+  ../src/core/api_key_rotator.cpp
+  ../src/core/build_request_body.cpp
+  ../src/core/sse_adapter.cpp
+  ../src/core/model_catalog.cpp
+  ../src/core/session_projection.cpp)
 target_include_directories(test_memory_condense PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_memory_condense PRIVATE rapidjson)
+target_compile_definitions(test_memory_condense PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_memory_condense PRIVATE rapidjson
+                            SQLite::SQLite3 CURL::libcurl OpenSSL::Crypto)
+if(HAVE_VALIJSON)
+  target_compile_definitions(test_memory_condense PRIVATE HAVE_VALIJSON)
+endif()
 add_test(NAME memory_condense COMMAND test_memory_condense)
 
-# The condense APPLY (G1 Task 3b): the end-to-end pin against a real store +
+# The DISTILL APPLY: the end-to-end pin against a real store +
 # a real LlamaClient riding the test-local fake endpoint (the
 # test_subagent's shape ✓ — engine-linked; NO plugin deps ✓ — nothing dlopens).
 add_executable(test_memory_condense_apply EXCLUDE_FROM_ALL

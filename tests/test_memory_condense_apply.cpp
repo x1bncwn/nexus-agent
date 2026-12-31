@@ -1,29 +1,20 @@
-// THE CONDENSE APPLY — the end-to-end pin (G1 Task 3b): the scheduled
-// consolidation pass against a REAL store + a REAL LlamaClient riding a
-// test-local fake endpoint ✓.
+// THE DISTILL APPLY — the end-to-end pin: the scheduled distillation pass
+// against a REAL store + a REAL LlamaClient riding a test-local fake
+// endpoint ✓.
 //
-// WHY A NEW SUITE (the plan said test_memory_capture.cpp — reality wins):
-// that suite is contractually PURE (no DB, no network, no thread ✓ — its
-// banner says so), and the plan's "the suite's existing fake shape" does
-// not exist there. The repo pattern for engine-linked suites is a separate
-// binary (test_subagent's shape ✓ — a forked fake server on an ephemeral
-// loopback port ✓); this suite mirrors it with a COMPACT test-local server
-// (the envelope is the proven non-streaming shape ✓ — choices[0].
-// message.content carries the canned body ✓).
+// The CONDENSE pass's apply coverage lives in tests/test_memory_condense.cpp
+// ✓ — the condense path is deterministic now ✓ (the decider ✓ — there is
+// no LLM call to fake ✓).
 //
-// THE SIX CASES (the plan's Task 3b Step 1 ✓):
-//   (a) a canned delete+add body APPLIES ✓ — the deleted record AND its
-//       bands are gone ✓ (the orphan-band shape must not recur ✓); the add
-//       rides with provenance "condense" ✓.
-//   (b) an UNKNOWN id is DROPPED ✓, the rest apply ✓ (the honest log line).
-//   (c) a >50%-destructive body → the WHOLE pass rejects ✓ (zero rows
-//       touched ✓) + the honest line ✓ + the stamp (the no-re-loop rule ✓ —
-//       an un-stamped rejection would re-fire the LLM forever ✓).
-//   (d) the BACKUP VETO ✓ — backupDatabase failing → zero rows touched ✓,
-//       NO stamp ✓ (infrastructure failure: the pass retries ✓).
-//   (e) an empty-array body → zero changes ✓ + the stamp ✓ (no re-loop ✓).
-//   (f) the gate CLOSED → the branch never runs ✓ (the destructive body is
-//       never sent ✓ — the records survive ✓, the state is untouched ✓).
+// WHAT THIS PINS (the distill branch ✓):
+//   (g) the distiller sees the write-time-dedup manifest ✓ + the distilled
+//       record lands with provenance "distill" ✓; the AUTO pass is quiet ✓.
+//   (h) /distill forces one pass below the trigger ✓; the flag is consumed
+//       ✓ (no re-fire ✓).
+//   (i) the role refusal is loud ✓ (episode-limited ✓) and the pass
+//       returns false ✓ (the span stays ✓).
+//   (j) the role-fallback knob ✓ — the refused call retries on the general
+//       pool ✓ and the refusal never surfaces ✓.
 //
 // Offline by contract ✓: the fake endpoint binds 127.0.0.1 on an ephemeral
 // port ✓; every DB is a temp file ✓ (never the production DB ✓).
@@ -32,12 +23,9 @@
 #include "../src/core/logger.hpp"
 #include "../src/core/memory_capture.h"
 
-#include <sqlite3.h>
-
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -338,222 +326,7 @@ void teardown(Fixture& f, const std::string& name) {
   std::filesystem::remove(f.db);
   std::filesystem::remove(f.db + "-wal");
   std::filesystem::remove(f.db + "-shm");
-  // The backup artifact ✓ — the veto case leaves a DIRECTORY (case d ✓),
-  // the success cases leave a FILE ✓; both clean up ✓.
-  ::remove((f.db + ".pre-condense").c_str());
-  ::rmdir((f.db + ".pre-condense").c_str());
   (void)name;
-}
-
-long long kvAsMs(Fixture& f, const std::string& key) {
-  nexus::ContextManager::MemoryEntry e;
-  if (!f.ctx->getMemory("main", key, &e)) return 0;
-  return strtoll(e.value.c_str(), nullptr, 10);
-}
-
-long long bandCount(Fixture& f, const std::string& id) {
-  sqlite3* raw = nullptr;
-  long long n = -1;
-  if (sqlite3_open(f.db.c_str(), &raw) == SQLITE_OK) {
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(raw, "SELECT COUNT(*) FROM memory_band WHERE "
-                                "memory_id = ?;",
-                           -1, &st, nullptr) == SQLITE_OK) {
-      sqlite3_bind_text(st, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-      if (sqlite3_step(st) == SQLITE_ROW) n = sqlite3_column_int64(st, 0);
-      sqlite3_finalize(st);
-    }
-    sqlite3_close(raw);
-  }
-  return n;
-}
-
-bool hasRecord(Fixture& f, const std::string& id) {
-  for (const auto& r : f.ctx->listRecords("main"))
-    if (r.id == id) return true;
-  return false;
-}
-
-nexus::CondensePolicy policy24x2() {
-  nexus::CondensePolicy p;  // on, 24h ✓
-  p.minNewRecords = 2;      // the test's accumulation knob ✓
-  return p;
-}
-
-// (a) THE DELETE+ADD APPLIES ✓ — bands go with the record ✓; the add rides
-// with provenance "condense" ✓; the state stamps ✓.
-void case_applies() {
-  g_logs.clear();
-  Fixture f;
-  const auto ids =
-      seed(f, "a", {"the first seeded fact for case a", "the second seeded fact for case a"});
-  CHECK(ids.size() == 2);
-  CHECK(!ids[0].empty() && !ids[1].empty());
-  // THE FIXTURE INVARIANT ✓ — the seeded facts must stay SEPARATE chains:
-  // the manifest is the chain HEADS ✓, and near-duplicate facts MERGE
-  // (the store's revision chain ✓) — a collapsed fixture would silently
-  // change what the pass sees ✓ (the 2026-12-26 case-(c) lesson ✓).
-  CHECK(f.ctx->listRecordHeads("main").size() == 2);
-  CHECK(bandCount(f, ids[0]) == 8);  // the bands exist before ✓
-  const std::string body =
-      "[{\"action\":\"delete\",\"id\":\"" + ids[0] +
-      "\",\"reason\":\"superseded by case a\"},"
-      "{\"action\":\"add\",\"fact\":\"the condense apply pin fact\","
-      "\"confidence\":0.9,\"status\":\"open\",\"reason\":\"the pin\"}]";
-  startEngine(f, body, policy24x2());
-  // A pass that TOUCHED the store reports exactly ONE Info row ✓
-  // (typed: the COUNT ✓; the wording is the product's ✓ never pinned ✓).
-  std::vector<std::string> infos;
-  f.cap->setInfoSink([&infos](const std::string& s) { infos.push_back(s); });
-  CHECK(f.cap->passForTest());
-  CHECK(!hasRecord(f, ids[0]));           // the record is gone ✓
-  CHECK(bandCount(f, ids[0]) == 0);       // AND its bands ✓ (no orphans ✓)
-  CHECK(hasRecord(f, ids[1]));            // the untouched record rides ✓
-  bool added = false;
-  for (const auto& r : f.ctx->listRecords("main"))
-    if (r.fact == "the condense apply pin fact") {
-      added = true;
-      CHECK(r.provenance == "condense");
-      // Typed ✓ — the payload's source member is PARSED ✓ (the JSON
-      // module ✓; the parsed member equals the closed provenance value
-      // ✓ — enum-adjacent ✓).
-      rapidjson::Document doc;
-      const bool parsed = nexus::parseJsonObject(r.payload, doc);
-      std::string source;
-      CHECK(parsed);
-      if (parsed && doc.IsObject() && doc.HasMember("source") &&
-          doc["source"].IsString())
-        source = doc["source"].GetString();
-      CHECK(source == "condense");
-    }
-  CHECK(added);
-  // The log line ("condensed: N deleted, M added") is the product's ✓
-  // never pinned ✓ — the STATE checks above ARE the outcome ✓.
-  CHECK(kvAsMs(f, "condense.last_run_at") > nowMs() - 60000);  // stamped ✓
-  teardown(f, "a");
-}
-
-// (b) THE UNKNOWN ID DROPS ✓ — the rest apply ✓, the log says so ✓.
-void case_unknown_id_drops() {
-  g_logs.clear();
-  Fixture f;
-  const auto ids = seed(f, "b", {"the first seeded fact for case b",
-                                 "the second seeded fact for case b"});
-  CHECK(f.ctx->listRecordHeads("main").size() == 2);  // the fixture invariant ✓
-  const std::string body =
-      "[{\"action\":\"delete\",\"id\":\"" + ids[0] + "\",\"reason\":\"stale\"},"
-      "{\"action\":\"delete\",\"id\":\"ev_deadbeef00000000000000000000000000000000000000000000000000000000\","
-      "\"reason\":\"hallucinated\"},"
-      "{\"action\":\"add\",\"fact\":\"the unknown-drop pin fact\","
-      "\"confidence\":0.8,\"status\":\"open\"}]";
-  startEngine(f, body, policy24x2());
-  CHECK(f.cap->passForTest());
-  CHECK(!hasRecord(f, ids[0]));   // the valid delete applied ✓
-  CHECK(hasRecord(f, ids[1]));    // the untouched record rides ✓
-  // Typed ✓ — the ADD landed ✓ (the unknown id dropped WITHOUT taking the
-  // batch ✓ — "the rest applied" IS the state ✓). The log-wording claim
-  // ("1 unknown dropped") is the product's ✓ never pinned ✓ (degraded —
-  // the state is the oracle ✓).
-  bool addLanded = false;
-  for (const auto& r : f.ctx->listRecords("main"))
-    if (r.fact == "the unknown-drop pin fact") addLanded = true;
-  CHECK(addLanded);
-  teardown(f, "b");
-}
-
-// (c) THE >50% REJECT ✓ — zero rows touched ✓, the honest line ✓, the
-// stamp ✓ (the no-re-loop rule ✓).
-void case_destructive_rejected() {
-  g_logs.clear();
-  Fixture f;
-  // The facts are DISJOINT on purpose ✓ — near-duplicate facts MERGE into
-  // one chain (the store's revision ✓), and the manifest is the HEADS ✓:
-  // the 2026-12-26 first run's fixture collapse made two of the three
-  // deletes resolve as unknowns ✓ and the ratio guard never fired ✓.
-  const auto ids =
-      seed(f, "c", {"the northern deploy pipeline lives in infra/deploy-north",
-                    "the southern build cache lives in infra/cache-south",
-                    "the eastern test rig lives in infra/rig-east",
-                    "the western log shipper lives in infra/shipper-west"});
-  CHECK(f.ctx->listRecordHeads("main").size() == 4);  // the fixture invariant ✓
-  // 3 of 4 = 75% > 50% ✓.
-  const std::string body =
-      "[{\"action\":\"delete\",\"id\":\"" + ids[0] + "\",\"reason\":\"r\"},"
-      "{\"action\":\"delete\",\"id\":\"" + ids[1] + "\",\"reason\":\"r\"},"
-      "{\"action\":\"delete\",\"id\":\"" + ids[2] + "\",\"reason\":\"r\"}]";
-  startEngine(f, body, policy24x2());
-  CHECK(f.cap->passForTest());  // the pass COMPLETED (rejected) ✓ — true ✓
-  for (const auto& id : ids) CHECK(hasRecord(f, id));  // ZERO touched ✓
-  // The honest line ("REJECTED whole") is the product's ✓ never pinned ✓
-  // — the zero-touch state above IS the rejection ✓ (degraded).
-  CHECK(kvAsMs(f, "condense.last_run_at") > nowMs() - 60000);  // stamped ✓
-  teardown(f, "c");
-}
-
-// (d) THE BACKUP VETO ✓ — backupDatabase failing (the path is a DIRECTORY
-// ✓) → zero rows touched ✓ + NO stamp ✓ (infrastructure failure retries ✓).
-void case_backup_veto() {
-  g_logs.clear();
-  Fixture f;
-  const auto ids = seed(f, "d", {"the first seeded fact for case d",
-                                 "the second seeded fact for case d"});
-  CHECK(f.ctx->listRecordHeads("main").size() == 2);  // the fixture invariant ✓
-  ::mkdir((f.db + ".pre-condense").c_str(), 0755);  // the veto ✓
-  // 1 of 2 = 50% — NOT >50% ✓ (guard 2 passes; guard 3 is the one under test).
-  const std::string body =
-      "[{\"action\":\"delete\",\"id\":\"" + ids[0] + "\",\"reason\":\"stale\"}]";
-  startEngine(f, body, policy24x2());
-  CHECK(!f.cap->passForTest());  // transport-class failure ✓ (false ✓)
-  CHECK(hasRecord(f, ids[0]));   // ZERO rows touched ✓
-  // The veto log line is the product's ✓ never pinned ✓ — the false pass
-  // + the untouched record + the absent stamp below ARE the veto ✓
-  // (degraded).
-  // The state is NOT stamped ✓ (the seeded 25h-old value stands ✓).
-  CHECK(kvAsMs(f, "condense.last_run_at") < nowMs() - 24LL * 60LL * 60LL * 1000LL);
-  teardown(f, "d");
-}
-
-// (e) THE EMPTY ARRAY ✓ — zero changes ✓ + the stamp ✓ (no re-loop ✓).
-void case_empty_array_stamps() {
-  g_logs.clear();
-  Fixture f;
-  const auto ids = seed(f, "e", {"the first seeded fact for case e",
-                                 "the second seeded fact for case e"});
-  CHECK(f.ctx->listRecordHeads("main").size() == 2);  // the fixture invariant ✓
-  startEngine(f, "[]", policy24x2());
-  // A 0/0 pass keeps the InfoSink EMPTY ✓ — the log carries the
-  // outcome ✓.
-  std::vector<std::string> infos;
-  f.cap->setInfoSink([&infos](const std::string& s) { infos.push_back(s); });
-  CHECK(f.cap->passForTest());
-  for (const auto& id : ids) CHECK(hasRecord(f, id));
-  // The log line ("condensed: 0 deleted, 0 added") is the product's ✓
-  // never pinned ✓ — the zero-change state above IS it ✓ (degraded).
-  CHECK(kvAsMs(f, "condense.last_run_at") > nowMs() - 60000);  // stamped ✓
-  teardown(f, "e");
-}
-
-// (f) THE GATE CLOSED ✓ — the branch never runs ✓ (the destructive body is
-// never sent ✓; the records + the state survive ✓).
-void case_gate_closed() {
-  g_logs.clear();
-  Fixture f;
-  const auto ids = seed(f, "f", {"the first seeded fact for case f",
-                                 "the second seeded fact for case f"});
-  CHECK(f.ctx->listRecordHeads("main").size() == 2);  // the fixture invariant ✓
-  const std::string body =
-      "[{\"action\":\"delete\",\"id\":\"" + ids[0] + "\",\"reason\":\"r\"}]";
-  nexus::CondensePolicy off = policy24x2();
-  off.enabled = false;  // the kill switch ✓
-  startEngine(f, body, off);
-  CHECK(f.cap->passForTest());  // the pass runs (the distill trigger misses ✓)
-  CHECK(hasRecord(f, ids[0]));  // UNTOUCHED ✓ — the branch never ran ✓
-  // The absence of the condensed line is the product's ✓ never pinned ✓ —
-  // the untouched record above IS the proof the branch never ran ✓
-  // (degraded).
-  // The state is untouched ✓ (the seeded 25h-old value stands ✓).
-  CHECK(kvAsMs(f, "condense.last_run_at") < nowMs() - 24LL * 60LL * 60LL * 1000LL);
-  teardown(f, "f");
 }
 
 // (g) THE DISTILLER SEES THE MANIFEST ✓ (G1 Task 4 — write-time dedup):
@@ -750,12 +523,6 @@ int main() {
     if (module == "memory-capture") g_logs.push_back(msg);
   });
 
-  case_applies();
-  case_unknown_id_drops();
-  case_destructive_rejected();
-  case_backup_veto();
-  case_empty_array_stamps();
-  case_gate_closed();
   case_distill_sees_manifest();
   case_forced_distill();
   case_role_refusal_loud();
