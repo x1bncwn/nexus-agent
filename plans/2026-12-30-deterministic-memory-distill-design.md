@@ -51,7 +51,8 @@ nothing on ambiguity. Better a missing fact than a polluted store.
 
 - Maximizing recall. The ceiling is accepted; nuance recovery is a LATER
   layer (a local model over the same history/records — its own design, its own
-  runtime decision).
+  runtime decision; the named candidates are recorded at "Deferred layer — the
+  three-tier model candidates" below).
 - Any new ML runtime (ONNX, llama.cpp, Python sidecar). Not now, not here.
 - Changes to capture, the record store, per-request recall, the condense
   guards/scheduling, the trigger, the watermark.
@@ -331,6 +332,35 @@ certain per-request cost against a speculative durability benefit), and
 **merge auditability rides the backup, not `prev_digest`** (a delete-only
 merge sets no chain link; `linkRevision` is the named future seam, refused
 now).
+
+## Deferred layer — the three-tier model candidates (recorded 2026-12-31)
+
+CONDITIONAL, not committed: this layer activates only if the deterministic
+distill/condense underperforms — the deterministic pipeline lands first as the
+baseline to evaluate against. NVIDIA's guidance for the direction: a
+**task-dependent multi-model approach** — a decision model, a small fast task
+model, and a large main model. The three named candidates map onto the two
+acknowledged deterministic weaknesses:
+
+| Role | Candidate | Memory fit |
+| --- | --- | --- |
+| Decision | Nemotron 3.5 Decision 8B — structured judgments (choice / yes-no probability / rubric scores), NO text generation | **Condense judgment** — contradiction detection (the deterministic decider's acknowledged weakness; sketch similarity catches near-duplicates but cannot reason about contradiction), supersede/durability classification |
+| Small fast task | Nemotron 3.5 Lightning 30B-A3B — small generative model | **Distill generation** — nuance recovery the extractor's recall ceiling misses (paraphrase, cross-turn synthesis); also the other lightweight generative subtasks |
+| Large main | Nemotron 3.5 Super VL 120B-A12B | **Main agent loop** — the primary chat/tool model tier |
+
+Cards:
+- https://build.nvidia.com/nvidia/nemotron-3.5-decision-8b/modelcard
+- https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b/modelcard
+- https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b/modelcard
+
+Note on ruling 1 ("no remote model in the memory path"): that ruling targeted
+the GENERATIVE distiller's flakiness class (prose-vs-JSON, replies landing
+outside `content`). A decision model's output is structured by construction,
+so hosted-vs-local is a genuine option for that leg rather than an inherited
+prohibition; the generative leg would be re-evaluated on its own terms.
+Decision-8B is locally servable too (~17GB BF16 / ~7GB NVFP4, 128K context,
+Ampere+). Any activation gets its own design — this section records the
+candidates and the shape, not an implementation plan.
 
 ## Coordination note
 
