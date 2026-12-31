@@ -869,6 +869,17 @@ target_include_directories(test_memory_condense_decide PRIVATE
   ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME memory_condense_decide COMMAND test_memory_condense_decide)
 
+# The MAIN-AGENT SEED (the deterministic memory distill, Task 3): the
+# established-head set (query-independent), the marked section (empty store
+# → OMITTED) and the child strip (byte-identical readback). SQLite (a temp
+# DB ✓ — never the production one ✓).
+add_executable(test_memory_seed_main EXCLUDE_FROM_ALL test_memory_seed_main.cpp
+  ../src/core/context_manager.cpp)
+target_include_directories(test_memory_seed_main PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_memory_seed_main PRIVATE rapidjson SQLite::SQLite3
+                       OpenSSL::Crypto)
+add_test(NAME memory_seed_main COMMAND test_memory_seed_main)
+
 add_executable(test_memory_condense EXCLUDE_FROM_ALL test_memory_condense.cpp)
 target_include_directories(test_memory_condense PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_memory_condense PRIVATE rapidjson)
@@ -1073,8 +1084,8 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_compaction_summary
   test_compaction_banner
   test_memory_sketch test_memory_store test_memory_capture test_memory_extract
-  test_memory_condense_decide test_memory_condense test_memory_condense_apply
-  test_memory_distill_retry test_raw_cancel
+  test_memory_condense_decide test_memory_seed_main test_memory_condense
+  test_memory_condense_apply test_memory_distill_retry test_raw_cancel
   test_seed_snapshot test_provider_pool test_assistant_reply test_provider_knobs test_reply_parse
   test_session_projection test_live_reply_text test_tool_abi_atomic
   # The four extracted-core tests (the envelope/response-schema/SSE-state/

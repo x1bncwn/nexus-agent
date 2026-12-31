@@ -662,6 +662,46 @@ static std::string memoryRecordLine(const ContextManager::MemoryRecord& r,
   return "- " + r.fact + " (saved " + std::to_string(ageDays) + " days ago)\n";
 }
 
+std::vector<ContextManager::MemoryRecord> ContextManager::selectEstablishedHeads(
+    const std::string& sessionScope, long long tokenBudget) {
+  std::vector<MemoryRecord> out;
+  if (tokenBudget <= 0) return out;
+  const auto heads = listRecordHeads(sessionScope);
+  const long long now = nowMs();
+  // THE RANK ✓ — confidence × recency ✓ (the recency weight 1/(1+age) ✓;
+  // a same-day record carries age 0 ✓ — clock skew clamps ✓).
+  std::vector<std::pair<double, MemoryRecord>> scored;
+  scored.reserve(heads.size());
+  for (auto r : heads) {
+    double ageDays = 0.0;
+    if (r.updatedAt > 0) {
+      const long long d = (now - r.updatedAt) / (1000LL * 60LL * 60LL * 24LL);
+      if (d > 0) ageDays = (double)d;
+    }
+    scored.emplace_back(r.confidence / (1.0 + ageDays), std::move(r));
+  }
+  std::sort(scored.begin(), scored.end(),
+            [](const std::pair<double, MemoryRecord>& a,
+               const std::pair<double, MemoryRecord>& b) {
+              if (a.first != b.first) return a.first > b.first;
+              if (a.second.updatedAt != b.second.updatedAt)
+                return a.second.updatedAt > b.second.updatedAt;
+              return a.second.id < b.second.id;
+            });
+  // THE TOKEN BUDGET ✓ — the shipped-line charge ✓ (the same estimator
+  // selectRecords uses ✓); an oversized record is skipped ✓, never fatal ✓
+  // (a smaller one may fit ✓).
+  long long used = 0;
+  for (const auto& sc : scored) {
+    const long long tokens =
+        nexus::estimateTokens(memoryRecordLine(sc.second, now));
+    if (used + tokens > tokenBudget) continue;
+    used += tokens;
+    out.push_back(sc.second);
+  }
+  return out;
+}
+
 std::vector<ContextManager::MemoryRecord> ContextManager::selectRecords(
     const std::string& sessionScope, const std::string& query,
     long long tokenBudget) {

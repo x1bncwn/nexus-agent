@@ -4,6 +4,7 @@
 
 #include "core/context_compaction.h"
 #include "core/logger.hpp"
+#include "core/memory_seed_main.h"
 #include "core/model_catalog.h"
 #include "tools/skill_manager.h"
 #include "tools/job_registry.h"
@@ -182,8 +183,14 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
       ctx_, skills_, cfg_.llama,
       cfg_.toolsLibDir.empty() ? "tools/lib" : cfg_.toolsLibDir);
   subagents_->setSession(sessionId_);
-  subagents_->setSystemPromptProvider(
-      [this] { return llama_->currentSystemPrompt(); });
+  // THE CHILD STRIP ✓ — children ride the parent's composed system prompt,
+  // which carries the marked main-seed section ✓; the strip removes it so
+  // the child's system prompt is exactly the prompt without the section ✓
+  // (the child keeps its OWN task-selected seed handoff ✓ — no duplicated
+  // parent-seed tokens ✓).
+  subagents_->setSystemPromptProvider([this] {
+    return nexus::stripMainSeedSection(llama_->currentSystemPrompt());
+  });
   subagents_->setToolEventForwarder(
       [this](const nexus::LlamaClient::ToolEvent& te) { forwardToolEvent(te); });
   // The memory CAPTURE (the 2026-11-16 memory system redesign, phase 4 ✓):
@@ -774,6 +781,32 @@ void Agent::refreshMemorySystemBlock() {
              catalog;
       skillCount = skills_->listSkills().size();
     }
+  }
+
+  // THE MAIN SEED ✓ — the established-head set (query-INDEPENDENT ✓:
+  // chain heads ranked confidence × recency, capped ✓), FACT ENTRIES ONLY
+  // ✓ (the resumed surface already carries the compaction checkpoint ✓).
+  // It fires on BOTH a fresh start AND a resume ✓ (this method runs at
+  // construction and on every session switch ✓). An EMPTY store yields NO
+  // section ✓. The child dispatch strips it ✓ (setSystemPromptProvider ✓).
+  // COMPLEMENTARY, not a replacement ✓ — the per-request memory block
+  // (buildMemoryBlock ✓, query-driven ✓) stays as it is ✓.
+  if (ctx_) {
+    const auto established =
+        ctx_->selectEstablishedHeads("main", kMainSeedTokenBudget);
+    std::vector<SeedEntry> entries;
+    entries.reserve(established.size());
+    for (const auto& r : established) {
+      SeedEntry e;
+      e.id = r.id;
+      e.fact = r.fact;
+      e.confidence = r.confidence;
+      e.provenance = r.provenance;
+      entries.push_back(std::move(e));
+    }
+    const auto snapshot = buildSeedSnapshot(entries, std::string(), sessionId_);
+    const std::string section = mainSeedSection(snapshot);
+    if (!section.empty()) sys += "\n\n" + section;
   }
 
   /// THE MEMORY BLOCK IS NOT COMPOSED HERE ✓ — the CLIENT owns it ✓

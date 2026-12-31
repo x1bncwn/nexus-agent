@@ -154,6 +154,15 @@ public:
   /// The chain HEADS ✓ (the records nothing supersedes ✓) — the live set ✓.
   std::vector<MemoryRecord> listRecordHeads(const std::string& sessionScope);
 
+  /// The ESTABLISHED-HEAD SET ✓ (the main seed's selection ✓ —
+  /// QUERY-INDEPENDENT ✓): the scope's chain heads ranked by confidence ×
+  /// recency (score = confidence / (1 + age in days) ✓; ties break on
+  /// updatedAt, then id ✓), capped by the TOKEN budget — the shipped-line
+  /// charge ✓ (the same estimator selectRecords uses ✓). An empty scope or
+  /// a non-positive budget → empty ✓. READ-ONLY ✓ (no store change ✓).
+  std::vector<MemoryRecord> selectEstablishedHeads(
+      const std::string& sessionScope, long long tokenBudget);
+
   /// Delete one record AND every band row pointing at it (ONE transaction —
   /// the lifecycle's delete primitive ✓, G1/G8 ✓; consumed by the condense
   /// apply, `remember clear`, and the operator surface). An ABSENT id or a
