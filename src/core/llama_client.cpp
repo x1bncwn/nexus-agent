@@ -418,17 +418,6 @@ bool LlamaClient::init(const LlamaConfig& config) {
   // single-URL/multi-key configs synthesize one Provider per key.
   rebuildKeyPool();
 
-  // THE DISTILL ROLE'S PROVIDER: the memory distiller dispatches to the
-  // providers RESERVED for the "distill" role. With no such provider the
-  // distiller is DISABLED — say so loudly at startup.
-  if (!config_.providers.empty() &&
-      nexus::roleProviderPool(config_.providers, nexus::kDistillRole).empty()) {
-    Logger::log("[distill] NO provider carries role=\"distill\" — the memory "
-                "distiller is disabled (its calls are refused, not silently "
-                "sent to the chat rotation)",
-                Logger::WARN, "llama_client");
-  }
-
   // Backfill config_.model from the GENERAL pool's head when it's still
   // empty — the flat field arrives empty unless the config set
   // `inference.model` alongside provider entries. A role-reserved provider

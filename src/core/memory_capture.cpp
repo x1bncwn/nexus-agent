@@ -1,17 +1,16 @@
-// The memory CAPTURE — the distiller thread (the 2026-11-16 memory system
-// redesign, phase 4, task 3; the spec §5).
+// The memory CAPTURE — the distiller thread (the spec §5).
 //
 // The thread's job: watch the session's log ✓, and when the trigger fires
-// (claude-code's shape: ≥5K tokens of growth AND 3 tool calls ✓), run the
-// distiller fork over the finished turns since the watermark ✓ and write
-// the memory records ✓.
+// (≥5K tokens of growth AND 3 tool calls since the watermark ✓), run the
+// DETERMINISTIC extractor over the finished turns and write the memory
+// records ✓. There is NO LLM call on either pass ✓ (the distill pass rides
+// memory_extract.h ✓; the condense pass rides memory_condense_decide.h ✓).
 //
 // THE LIFETIME CONTRACT ✓ (the AGENTS.md requirement ✓ — the jobs registry
 // is the precedent ✓): `start()` spawns the thread ✓; `stop()` signals it ✓
 // and JOINS it ✓ — and the join MUST happen before the ContextManager and
-// the LlamaClient die ✓ (the raw pointers are borrowed ✓). The Agent calls
-// it right after `cancelCurrent()` ✓ — the cancel aborts the distiller's
-// in-flight request ✓ so the join does not wait out the HTTP timeout ✓.
+// the LlamaClient die ✓ (the raw pointers are borrowed ✓). The thread's
+// work is deterministic and bounded ✓ — the join never waits on I/O ✓.
 //
 // THE WATERMARK ✓ — the log IS the watermark ✓ (the spec ✓): the last
 // `memory/distill` event's covered seq ✓. The thread keeps the value in
@@ -25,10 +24,10 @@
 #include <cstdlib>
 
 #include "core/context_manager.h"
-#include "core/llama_client.h"
 #include "core/logger.hpp"
 #include "core/memory_condense.h"
 #include "core/memory_condense_decide.h"
+#include "core/memory_extract.h"
 
 namespace nexus {
 namespace {
@@ -37,8 +36,8 @@ namespace {
 /// poll is cheap ✓ (one bounded log read ✓) and responsive enough ✓.
 constexpr std::chrono::milliseconds kCapturePollMs{5000};
 
-/// The failure backoff ✓ — a transport failure must not turn into a retry
-/// every 5 seconds ✓ (the provider would see a request storm ✓).
+/// The failure backoff ✓ — a fired veto must not turn into a retry every
+/// 5 seconds ✓ (the backup failure needs an operator fix ✓).
 constexpr std::chrono::milliseconds kCaptureFailureBackoffMs{60000};
 
 }  // namespace
@@ -233,8 +232,10 @@ void MemoryCapture::run() {
     const auto now = std::chrono::steady_clock::now();
     if (now < backoffUntil) continue;
     if (!pass()) {
-      // A transport failure ✓ — back off ✓ (the watermark is NOT advanced
-      // ✓: the span is still undistilled ✓ and the next pass retries it ✓).
+      // The condense backup veto ✓ — the only false source ✓ (the distill
+      // pass is deterministic ✓ and always completes ✓). Back off ✓; the
+      // stamp did NOT happen ✓ so the gate re-fires ✓ once the operator
+      // fixes the disk/path ✓.
       backoffUntil = now + kCaptureFailureBackoffMs;
     }
   }
@@ -292,116 +293,13 @@ bool MemoryCapture::pass() {
   const auto growth = captureGrowth(events, watermark);
   if (!shouldDistill(growth, trigger) && !forced) return true;
 
-  // THE FORK ✓ — the same nested facility the compaction summarizer uses ✓
-  // (the compaction agent's shape ✓): one raw call ✓, no tools shipped ✓
-  // (so a tool call is impossible ✓), the output gated by the schema ✓.
-  // THE MANIFEST ✓ (G1 Task 4 — write-time dedup ✓): the existing records
-  // (the "main" heads ✓), NEWEST-first ✓ (listRecordHeads is oldest-first ✓
-  // — reversed here ✓), bounded by the seam ✓. The fetch rides HERE ✓ (the
-  // trigger already fired ✓ — an idle poll pays nothing ✓).
-  std::vector<ManifestRow> manifest;
-  {
-    const auto heads = ctx_->listRecordHeads("main");
-    const long long tNow =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count();
-    for (auto it = heads.rbegin();
-         it != heads.rend() && manifest.size() < kManifestMaxRows; ++it) {
-      ManifestRow row;
-      row.id = it->id;
-      row.fact = it->fact;
-      row.ageDays = it->updatedAt > 0
-                        ? (int)((tNow - it->updatedAt) /
-                                (1000LL * 60LL * 60LL * 24LL))
-                        : 0;
-      row.status = it->status;
-      manifest.push_back(std::move(row));
-    }
-  }
-  const std::string prompt = buildDistillPrompt(events, watermark, manifest);
-  // THE DISTILLER'S CALL SPEC ✓ (2026-11-18 ✓ — the live run ✓): its own
-  // system prompt ✓ (the raw fork's default is the compaction's neutral
-  // "plain prose, no JSON" prompt ✓ and the system prompt outranks the user
-  // message ✓ — the live model answered with PROSE ✓ and the gate dropped
-  // the span ✓ — the fake server ignored the system prompt ✓ — a false
-  // green ✓) AND the DISTILL ROLE ✓ (the role-dispatched provider pool ✓ —
-  // the operator's dedicated, thinking-off endpoint ✓ — the live run's
-  // distiller rode the general pool ✓, inherited `reasoning_effort: "max"` ✓
-  // and timed out before its first token ✓).
-  const auto spec = distillRawCallSpec();
-  std::string raw = llama_->generateRaw(prompt, spec.systemPrompt, spec.role);
-  if (raw.rfind("Error:", 0) == 0 && roleFallback_) {
-    // THE FALLBACK ✓ (G6 — the operator's opt-in ✓): the role pool is
-    // missing ✓ — the call retries on the GENERAL pool ✓ (the reservation
-    // is deliberate by default ✓; the knob is the escape hatch ✓). The
-    // intermediate refusal is SWALLOWED by the retry ✓ (no Info ✓ — case
-    // (j) pins it ✓).
-    Logger::log("[memory-capture] the role pool is missing and the fallback "
-                "is ON — retrying on the general pool",
-                Logger::WARN, "memory-capture");
-    raw = llama_->generateRaw(prompt, spec.systemPrompt, std::string());
-  }
-  if (raw.rfind("Error:", 0) == 0) {
-    // THE ROLE POOL IS MISSING ✓ (2026-11-18 ✓): the call was REFUSED ✓
-    // (no provider carries the role ✓) — the span stays undistilled ✓ (the
-    // watermark holds ✓) so the next pass retries it ✓ once the operator
-    // configures the provider ✓. LOUD + honest ✓ (G6 — no silent memory
-    // loss ✓): the episode-limited Info row makes it VISIBLE ✓ (the 60s
-    // retry does not spam ✓).
-    Logger::log("[memory-capture] the distiller's call was refused: " + raw +
-                    " (add a provider block with \"role\": \"distill\")",
-                Logger::WARN, "memory-capture");
-    reportFailureInfo("memory: the distiller's call was refused — no "
-                      "provider carries role=\"distill\"; the span stays "
-                      "undistilled and retries. Add such a provider block, "
-                      "or set inference.memory_capture_role_fallback: true");
-    return false;
-  }
-  if (raw.empty()) {
-    Logger::log("[memory-capture] the distiller's call returned nothing "
-                "(the span is not distilled; the next pass retries it)",
-                Logger::WARN, "memory-capture");
-    reportFailureInfo("memory: the distiller's call returned nothing — the "
-                      "span stays and retries after the backoff");
-    return false;  // the transport failed ✓ — the watermark stays ✓
-  }
-
-  std::vector<DistilledRecord> records;
-  if (!parseDistillRecords(raw, records)) {
-    // ONE CORRECTION RETRY: the first gate failure earns one re-issue
-    // carrying the addendum (the re-issue instruction + a bounded echo of
-    // the unparseable response); the second failure takes the drop path.
-    // A transport failure on the retry keeps the span for the next pass
-    // (the same contract as the refusal/empty paths above).
-    Logger::log("[memory-capture] the distiller's output failed the schema "
-                "gate — one correction retry",
-                Logger::WARN, "memory-capture");
-    const std::string retry =
-        llama_->generateRaw(prompt + "\n\n" + distillCorrectionAddendum(raw),
-                            spec.systemPrompt, spec.role);
-    if (retry.rfind("Error:", 0) == 0 || retry.empty()) {
-      reportFailureInfo("memory: the distiller's correction retry failed — "
-                        "the span stays and retries after the backoff");
-      return false;
-    }
-    if (parseDistillRecords(retry, records)) {
-      raw = std::move(retry);
-    } else {
-      // THE GATE REFUSED THE BODY ✓ — advance the watermark anyway ✓ (the
-      // qt-irc-test rule ✓): a rogue endpoint that always answers with junk
-      // must not re-distill the same span forever ✓.
-      Logger::log("[memory-capture] the distiller's output failed the schema "
-                  "gate twice (the span is dropped)",
-                  Logger::WARN, "memory-capture");
-      // NOT episode-limited ✓ — the span is dropped + the watermark moves ✓
-      // (no retry loop ✓; each occurrence reports ✓).
-      reportInfo("memory: the distiller's output failed the schema gate — the "
-                 "span is dropped (the correction retry also failed)");
-      appendWatermark(sessionId, growth.lastSeq, 0);
-      return true;
-    }
-  }
+  // THE EXTRACTOR ✓ — memory_extract.h ✓: the typed events in, the records
+  // out ✓; ambiguity emits NOTHING ✓. There is NO LLM call on this path ✓
+  // (the extractor reads the log, not a model ✓) — so there is NO transport
+  // failure, NO schema gate and NO correction retry ✓: the pass stores what
+  // the extractor emitted (possibly nothing ✓) and the watermark ALWAYS
+  // advances ✓ (no re-distill loop ✓).
+  const auto records = extractFacts(events);
 
   // THE RECORDS ✓ — the store merges a near-duplicate ✓ (the revision chain
   // ✓) and appends a new one ✓ (the frozen payload ✓).
@@ -411,14 +309,12 @@ bool MemoryCapture::pass() {
   // conventions ✓, the build commands ✓, the operator's preferences ✓) —
   // it must outlive the session that learned it ✓. The content-addressed
   // id means the same fact learned in two sessions collapses into one
-  // chain ✓ ✓.
-  // THE HONEST COUNT ✓ (2026-12-28 — the operator's live diagnosis: the
-  // count treated verbatim re-emissions as new records): the row count
-  // BEFORE the loop splits the writes AFTER it into NEW rows vs
-  // ALREADY-KNOWN facts — the content-addressed dedup returns the
-  // existing id WITHOUT a row ✓ (rememberRecord's frozen rule), so the
-  // split is exact for the capture's own writes ✓ (a concurrent
-  // remember-tool write inside the loop inflates "new" by one —
+  // chain ✓.
+  // THE HONEST COUNT ✓: the row count BEFORE the loop splits the writes
+  // AFTER it into NEW rows vs ALREADY-KNOWN facts — the content-addressed
+  // dedup returns the existing id WITHOUT a row ✓ (rememberRecord's frozen
+  // rule ✓), so the split is exact for the capture's own writes ✓ (a
+  // concurrent remember-tool write inside the loop inflates "new" by one —
   // informational ✓).
   const long long t0 =
       std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -429,16 +325,14 @@ bool MemoryCapture::pass() {
   for (const auto& rec : records) {
     rapidjson::Document payload;
     payload.SetObject();
-    payload.AddMember("source", makeString("distill", payload.GetAllocator()),
+    payload.AddMember("source", makeString("extract", payload.GetAllocator()),
                       payload.GetAllocator());
     payload.AddMember("coversSeq", makeInt64(growth.lastSeq),
                       payload.GetAllocator());
-    // THE COUNT IS THE TRUTH ✓ (2026-11-18 ✓ — the live defect ✓): the
-    // store returns an EMPTY id when the write did NOT land ✓ — so a
-    // refused write is not counted ✓ (the live run logged "distilled 6
-    // record(s)" ✓ for ZERO rows ✓ because the count was unconditional ✓).
+    // THE COUNT IS THE TRUTH ✓: the store returns an EMPTY id when the
+    // write did NOT land ✓ — so a refused write is not counted ✓.
     const std::string id = ctx_->rememberRecord(
-        "main", rec.fact, "distill", serializeJson(payload),
+        "main", rec.fact, "extract", serializeJson(payload),
         rec.confidence, rec.status);
     if (id.empty()) {
       ++refused;
@@ -460,13 +354,10 @@ bool MemoryCapture::pass() {
                   std::to_string(known) + " already known) from the log up to seq " +
                   std::to_string(growth.lastSeq),
               Logger::INFO, "memory-capture");
-  // THE OBSERVABILITY ✓ (G6, AMENDED 2026-12-28 — the operator's live
-  // ruling: "we shouldn't be getting all these distill messages in the
-  // tui, its noise"): the AUTO pass goes QUIET (the file log carries the
-  // honest count ✓); the FAILURES still report ✓ (reportFailureInfo —
-  // episode-limited ✓); the FORCED pass (/distill — the operator asked
-  // for it ✓) reports its outcome ✓. Success still CLEARS the failure
-  // episode ✓.
+  // THE OBSERVABILITY ✓ (G6): the AUTO pass goes QUIET ✓ (the file log
+  // carries the honest count ✓); the FORCED pass (/distill — the operator
+  // asked for it ✓) reports its outcome ✓. Success still CLEARS the
+  // failure episode ✓.
   failureNotified_ = false;
   if (forced)
     reportInfo("memory: distilled " + std::to_string(written) +

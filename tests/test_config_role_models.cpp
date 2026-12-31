@@ -296,7 +296,6 @@ void test_memory_capture_knobs() {
     "memory_capture_min_tool_calls": 5,
     "memory_condense": false,
     "memory_condense_min_new_records": 32,
-    "memory_capture_role_fallback": true,
     "providers": [
       { "name": "nim", "api_key": "nvapi-A" }
     ]
@@ -310,7 +309,6 @@ void test_memory_capture_knobs() {
   CHECK(cfg.llama.memoryCaptureMinToolCalls == 5);
   CHECK(!cfg.llama.memoryCondense);
   CHECK(cfg.llama.memoryCondenseMinNewRecords == 32);
-  CHECK(cfg.llama.memoryCaptureRoleFallback);
   // The DEFAULTS when absent ✓ (the audit's measured values ✓).
   const std::string path2 = g_dir + "/memory-knobs-defaults.json";
   CHECK(writeFile(path2, R"CFG({
@@ -330,8 +328,6 @@ void test_memory_capture_knobs() {
   CHECK(cfg2.llama.memoryCaptureMinToolCalls == 3);
   CHECK(cfg2.llama.memoryCondense);
   CHECK(cfg2.llama.memoryCondenseMinNewRecords == 16);
-  // The fallback default ✓ — OFF (the reservation is deliberate ✓).
-  CHECK(!cfg2.llama.memoryCaptureRoleFallback);
 }
 
 }  // namespace

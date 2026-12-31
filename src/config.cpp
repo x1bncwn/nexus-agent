@@ -304,11 +304,6 @@ void applyInference(const rapidjson::Value& inf, nexus::LlamaConfig& cfg) {
   if (inf.HasMember("memory_condense_min_new_records"))
     cfg.memoryCondenseMinNewRecords =
         (int)nexus::getInt64(inf, "memory_condense_min_new_records");
-  // THE ROLE-FALLBACK ESCAPE HATCH ✓ (G6): the reservation is deliberate
-  // by default ✓ — the knob is the operator's opt-in ✓.
-  if (inf.HasMember("memory_capture_role_fallback"))
-    cfg.memoryCaptureRoleFallback =
-        nexus::getBool(inf, "memory_capture_role_fallback");
   // Requests ship stream:true ONLY when streaming is explicitly enabled.
   if (inf.HasMember("stream")) cfg.stream = nexus::getBool(inf, "stream");
   // Carrier for provider-block inheritance (see applyProviderBlock): the

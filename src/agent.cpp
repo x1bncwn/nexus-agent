@@ -218,8 +218,6 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
     capture_->setInfoSink([this](const std::string& s) {
       if (sink_) sink_({AgentEvent::Info, s});
     });
-    // THE ROLE-FALLBACK KNOB ✓ (G6): the config seam carries it ✓.
-    capture_->setRoleFallback(cfg_.llama.memoryCaptureRoleFallback);
   }
   /// Background children (the 2026-10-26 plan, Task 2): the wake triple
   /// (pump at the loop top, fds + deadline in the single wait) — the
