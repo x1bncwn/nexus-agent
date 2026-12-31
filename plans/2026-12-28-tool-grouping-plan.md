@@ -153,3 +153,23 @@ rulings live in their own files):
   paint no call line; born EXPANDED (the diffs visible without a click).
 - The group label flips "Exploring" → "Explored" when the last result
   arrives; the glyph shows at any exploration count.
+
+## 2026-12-30 rulings (operator)
+
+- **Successive same-file exploration actions fold into ONE line**: a
+  read_file joiner whose path matches an existing member line GROWS that
+  line (×N) instead of painting a new one. The trigger: the operator
+  expanded a 4-reads group, saw four separate call lines for the same
+  file, and required the fold — "successive actions to the same file
+  should be folded into one."
+- Different paths keep their own lines ✓; non-read tools never fold ✓
+  (each call is distinct work — a grep's pattern is its identity); the
+  group's label, collapse behavior and replay derivation are unchanged ✓.
+- The reproduction harness: `scripts/loadtest/e2e_sameread.sh` (the
+  sameread fake-server mode — four same-file reads in ONE round; the
+  pane shows the collapsed label in BOTH the live and the resumed boot).
+  The fold itself manifests in the EXPANDED view — a click tmux cannot
+  inject — so its verification is the operator's live session ✓.
+- Status 2026-12-31: EXECUTED — gate green (clean-first tests → binary →
+  ctest 93/94; job_registry load-flake passed standalone); the harness ran
+  green: BOTH panes show "Explored: 4 reads" as one collapsed line.

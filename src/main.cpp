@@ -328,6 +328,20 @@ struct ToolGroup {
   bool expanded = false;
   int count = 1;  ///< the calls in the group
   std::vector<int> childPartIds;  ///< hidden-while-collapsed part ids
+  /// THE SAME-FILE FOLD ✓ — an exploration member line keyed by the read
+  /// path: the line's widgets + its ×N count ✓. A same-path joiner GROWS
+  /// the line instead of painting a new one ✓ (successive same-file
+  /// actions fold into ONE line ✓).
+  struct MemberLine {
+    int part = -1;
+    int count = 1;
+    std::shared_ptr<Horizontal> row;
+    std::shared_ptr<ClickableParagraph> body;
+    int gutterWidth = 2;
+    std::string name;     ///< the display name (the label rebuild ✓)
+    std::string marquee;  ///< the first call's marquee ✓
+  };
+  std::map<std::string, MemberLine> memberLines;  ///< read path → line ✓
   std::map<std::string, int> callRowParts;  ///< native call id → call row part
   int lastPaintPart = -1;  ///< the group's newest painted part (adjacency)
   /// Per-tool call counts (FIRST-SEEN order ✓ — the label's shape:
@@ -453,6 +467,7 @@ struct PaintTarget {
       fix(g->bodyPart);
       for (auto& pid : g->childPartIds) fix(pid);
       for (auto& [cid, pid] : g->callRowParts) fix(pid);
+      for (auto& [mpath, ml] : g->memberLines) fix(ml.part);
     }
   }
   /// Append a row widget (the target's row list IS the row order).
@@ -2773,6 +2788,22 @@ int main(int argc, char** argv) {
     T.parts.part(G.headerRowPart).markDirty();
   };
 
+  /// THE SAME-FILE FOLD's line growth ✓ — the member line IS the call ✓:
+  /// its label rebuilds with the ×N count (successive same-file actions
+  /// fold into ONE line ✓). The row's height follows the body ✓.
+  auto growMemberLine = [&](PaintTarget& T, ToolGroup::MemberLine& ml) {
+    if (!ml.body || ml.part < 0) return;
+    StyledText st;
+    st.bold(ml.name);
+    if (!ml.marquee.empty())
+      st.colored("(" + ml.marquee + ")", theme.secondary);
+    st.colored(" ×" + std::to_string(ml.count), theme.secondary);
+    ml.body->set_styled(st);
+    fitPara(ml.body, transcript->width - ml.gutterWidth);
+    if (ml.row) ml.row->fixed_height = ml.body->fixed_height;
+    T.parts.part(ml.part).markDirty();
+  };
+
   auto toggleToolGroup = [&](const std::shared_ptr<ToolGroup>& g,
                              PaintTarget* owner) {
     if (!g) return;
@@ -2891,34 +2922,63 @@ int main(int argc, char** argv) {
       // child part ✓ — hidden while collapsed, shown while expanded);
       // the header's gap stays visible (it precedes the group ✓).
       const int partsBefore = curTarget->parts.parts();
-      // The call line's display name — "patch" paints as "edit"; every
-      // model-facing surface keeps the real name ✓.
-      const std::string displayName =
-          ev.toolName == "patch" ? "edit" : ev.toolName;
-      StyledText st;
-      st.bold(displayName);
-      const std::string marquee = nexus::toolArgMarquee(ev.toolName, ev.toolArg);
-      if (!marquee.empty())
-        st.colored("(" + marquee + ")", theme.secondary);
-      auto gr = addGutterRow("● ", theme.secondary, st,
-                             /*clickableBody=*/gKind != nexus::ToolGroupKind::None);
-      const std::string rowLabel =
-          ev.toolName + (marquee.empty() ? "" : " (" + marquee + ")");
-      curTarget->liveRows.push_back(
-          {gr.gutter, ev.toolName, rowLabel, gr.body, false, gr.row,
-           ev.toolCallId});
-      // THE CALL-ID KEY (the 2026-11-22 bundle, Task 4): the call row's
-      // part id is remembered under the NATIVE call id ✓ — the end event
-      // anchors ITS result under ITS OWN call row through it ✓ (FIFO per
-      // id ✓ — a repeated id still pairs in order ✓).
-      if (!ev.toolCallId.empty()) {
-        const int callPartId = curTarget->partOf(gr.row);
-        if (callPartId >= 0)
-          curTarget->callParts[ev.toolCallId].push_back(callPartId);
+      // THE SAME-FILE FOLD ✓ — an exploration joiner reading the SAME
+      // path as an existing member line GROWS that line (×N) instead of
+      // painting a new one ✓: successive same-file actions fold into ONE
+      // line ✓. The decision precedes the paint ✓ (the fold paints no
+      // row — like the mutation joiner ✓).
+      int foldLinePart = -1;
+      if (joining &&
+          curTarget->openGroup->kind == nexus::ToolGroupKind::Exploration &&
+          gKind == nexus::ToolGroupKind::Exploration &&
+          ev.toolName == "read_file" && !gPath.empty()) {
+        auto it = curTarget->openGroup->memberLines.find(gPath);
+        if (it != curTarget->openGroup->memberLines.end()) {
+          it->second.count++;
+          foldLinePart = it->second.part;
+        }
       }
-      // The group bookkeeping (the row painted above).
-      const int rowPart = curTarget->partOf(gr.row);
-      const bool gapAdded = rowPart > partsBefore;  // a gap part precedes the row
+      // The call row — the fold paints none ✓ (the existing line grows;
+      // its widgets are already known ✓).
+      std::shared_ptr<Horizontal> callRow;
+      std::shared_ptr<ClickableParagraph> callBody;
+      int callGutterWidth = 2;
+      int rowPart = -1;
+      bool gapAdded = false;
+      if (foldLinePart < 0) {
+        // The call line's display name — "patch" paints as "edit"; every
+        // model-facing surface keeps the real name ✓.
+        const std::string displayName =
+            ev.toolName == "patch" ? "edit" : ev.toolName;
+        StyledText st;
+        st.bold(displayName);
+        const std::string marquee =
+            nexus::toolArgMarquee(ev.toolName, ev.toolArg);
+        if (!marquee.empty())
+          st.colored("(" + marquee + ")", theme.secondary);
+        auto gr = addGutterRow(
+            "● ", theme.secondary, st,
+            /*clickableBody=*/gKind != nexus::ToolGroupKind::None);
+        callRow = gr.row;
+        callBody = std::dynamic_pointer_cast<ClickableParagraph>(gr.body);
+        callGutterWidth = gr.gutter->fixed_width;
+        const std::string rowLabel =
+            ev.toolName + (marquee.empty() ? "" : " (" + marquee + ")");
+        curTarget->liveRows.push_back(
+            {gr.gutter, ev.toolName, rowLabel, gr.body, false, gr.row,
+             ev.toolCallId});
+        // THE CALL-ID KEY (the 2026-11-22 bundle, Task 4): the call row's
+        // part id is remembered under the NATIVE call id ✓ — the end event
+        // anchors ITS result under ITS OWN call row through it ✓ (FIFO per
+        // id ✓ — a repeated id still pairs in order ✓).
+        if (!ev.toolCallId.empty()) {
+          const int callPartId = curTarget->partOf(gr.row);
+          if (callPartId >= 0)
+            curTarget->callParts[ev.toolCallId].push_back(callPartId);
+        }
+        rowPart = curTarget->partOf(gr.row);
+        gapAdded = rowPart > partsBefore;  // a gap part precedes the row
+      }
       if (joining) {
         auto& G = *curTarget->openGroup;
         G.count++;
@@ -2932,27 +2992,53 @@ int main(int argc, char** argv) {
           }
         if (!counted) G.toolCounts.push_back({ev.toolName, 1});
         G.pendingResults++;
-        if (gapAdded) G.childPartIds.push_back(partsBefore);  // the gap folds ✓
-        G.childPartIds.push_back(rowPart);
-        if (!ev.toolCallId.empty()) G.callRowParts[ev.toolCallId] = rowPart;
-        G.lastPaintPart = rowPart;
-        if (!G.expanded) {
-          if (gapAdded) curTarget->parts.hide(partsBefore);
-          curTarget->parts.hide(rowPart);
+        if (foldLinePart >= 0) {
+          // THE FOLD ✓ — the call joins the existing line ✓: no row, no
+          // gap, no hide ✓ (the line rides the group's visibility ✓);
+          // the call id rides the membership ✓ (the -1 sentinel: no own
+          // row ✓); the line GROWS (×N ✓).
+          if (!ev.toolCallId.empty()) G.callRowParts[ev.toolCallId] = -1;
+          auto it = G.memberLines.find(gPath);
+          if (it != G.memberLines.end())
+            growMemberLine(*curTarget, it->second);
+        } else {
+          if (gapAdded) G.childPartIds.push_back(partsBefore);  // the gap folds ✓
+          G.childPartIds.push_back(rowPart);
+          if (!ev.toolCallId.empty()) G.callRowParts[ev.toolCallId] = rowPart;
+          G.lastPaintPart = rowPart;
+          if (!G.expanded) {
+            if (gapAdded) curTarget->parts.hide(partsBefore);
+            curTarget->parts.hide(rowPart);
+          }
+          // THE SAME-FILE FOLD's registration ✓ — a read line painted in
+          // an exploration group owns its path ✓ (a later same-path join
+          // folds into it ✓).
+          if (gKind == nexus::ToolGroupKind::Exploration &&
+              ev.toolName == "read_file" && !gPath.empty() && callRow) {
+            ToolGroup::MemberLine ml;
+            ml.part = rowPart;
+            ml.count = 1;
+            ml.row = callRow;
+            ml.body = callBody;
+            ml.gutterWidth = callGutterWidth;
+            ml.name = ev.toolName;
+            ml.marquee = nexus::toolArgMarquee(ev.toolName, ev.toolArg);
+            G.memberLines[gPath] = std::move(ml);
+          }
+          // The joiner's row clicks toggle the group too ✓ (any row of the
+          // fold is a handle). The weak_ptr + owner ride BY VALUE (the
+          // lambda outlives the paint ✓); toggleToolGroup rides by
+          // reference — main scope, alive for every click ✓ (the
+          // toggleResult pattern ✓).
+          if (callBody) {
+            std::weak_ptr<ToolGroup> wg = curTarget->openGroup;
+            PaintTarget* owner = curTarget;
+            callBody->on_activate = [wg, owner, &toggleToolGroup]() {
+              toggleToolGroup(wg.lock(), owner);
+            };
+          }
         }
         updateGroupHeader(*curTarget, G);
-        // The joiner's row clicks toggle the group too ✓ (any row of the
-        // fold is a handle). The weak_ptr + owner ride BY VALUE (the
-        // lambda outlives the paint ✓); toggleToolGroup rides by
-        // reference — main scope, alive for every click ✓ (the
-        // toggleResult pattern ✓).
-        if (auto cp = std::dynamic_pointer_cast<ClickableParagraph>(gr.body)) {
-          std::weak_ptr<ToolGroup> wg = curTarget->openGroup;
-          PaintTarget* owner = curTarget;
-          cp->on_activate = [wg, owner, &toggleToolGroup]() {
-            toggleToolGroup(wg.lock(), owner);
-          };
-        }
       } else if (gKind == nexus::ToolGroupKind::Exploration) {
         // The label row is the header; EVERY call line — the first one
         // included — is a child ✓. Born COLLAPSED ✓: this call's own row
@@ -2973,6 +3059,19 @@ int main(int argc, char** argv) {
         if (gapAdded) g->childPartIds.push_back(partsBefore);
         g->childPartIds.push_back(rowPart);
         g->lastPaintPart = rowPart;
+        // THE SAME-FILE FOLD's seed ✓ — the first read of a path owns
+        // its line ✓; same-path joiners grow it ✓.
+        if (ev.toolName == "read_file" && !gPath.empty() && callRow) {
+          ToolGroup::MemberLine ml;
+          ml.part = rowPart;
+          ml.count = 1;
+          ml.row = callRow;
+          ml.body = callBody;
+          ml.gutterWidth = callGutterWidth;
+          ml.name = ev.toolName;
+          ml.marquee = nexus::toolArgMarquee(ev.toolName, ev.toolArg);
+          g->memberLines[gPath] = std::move(ml);
+        }
         curTarget->groups.push_back(g);
         curTarget->openGroup = g;
         updateGroupHeader(*curTarget, *g);
@@ -2995,9 +3094,9 @@ int main(int argc, char** argv) {
         g->path = gPath;
         g->toolName = ev.toolName;
         g->headerRowPart = rowPart;
-        g->headerRow = gr.row;
-        g->headerBody = std::static_pointer_cast<ClickableParagraph>(gr.body);
-        g->gutterWidth = gr.gutter->fixed_width;
+        g->headerRow = callRow;
+        g->headerBody = callBody;
+        g->gutterWidth = callGutterWidth;
         if (!ev.toolCallId.empty()) g->callRowParts[ev.toolCallId] = rowPart;
         g->lastPaintPart = rowPart;
         g->toolCounts.push_back({ev.toolName, 1});

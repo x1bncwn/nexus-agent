@@ -56,6 +56,7 @@ _pass_lock = threading.Lock()  # M10: counters race under
 _length_pass = 0
 _tool_pass = 0
 _toolgroup_pass = 0
+_sameread_pass = 0
 _patchcall_pass = 0
 _skillcall_pass = 0
 _webcall_pass = 0
@@ -1502,6 +1503,31 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send_message(native_message(
                     'Tool ran. Output was 40 numbered lines.'))
+            return
+        if mode == 'sameread':
+            # The operator's grouping case (2026-12-30): FOUR read_file
+            # calls to the SAME file in ONE round (the parallel batch).
+            # pass 0 = the 4-call message; pass 1+ = the final prose.
+            global _sameread_pass
+            first = _sameread_pass
+            _sameread_pass += 1
+            if first == 0:
+                self._send_message(native_message('', [
+                    native_entry('sr_1', 'read_file',
+                                 {'path': '/tmp/nexus-sameread-probe.txt',
+                                  'offset': 1, 'limit': 10}),
+                    native_entry('sr_2', 'read_file',
+                                 {'path': '/tmp/nexus-sameread-probe.txt',
+                                  'offset': 11, 'limit': 10}),
+                    native_entry('sr_3', 'read_file',
+                                 {'path': '/tmp/nexus-sameread-probe.txt',
+                                  'offset': 21, 'limit': 10}),
+                    native_entry('sr_4', 'read_file',
+                                 {'path': '/tmp/nexus-sameread-probe.txt',
+                                  'offset': 31, 'limit': 10}),
+                ]))
+            else:
+                self._send_message(native_message('sameread probe done.'))
             return
         if mode == 'toolgroup':
             # Tool-grouping probe (plans/2026-12-28-tool-grouping-plan.md
