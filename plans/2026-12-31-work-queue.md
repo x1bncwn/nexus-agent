@@ -6,14 +6,16 @@ until the memory system is fully ironed out and the operator says so.
 
 ## Queue
 
-1. **[IN FLIGHT] Task 5 + seed digest — memory-distill plan close-out.**
-   Distill rewire onto the deterministic extractor; delete the LLM distill
-   machinery (`captureContract`, `buildDistillPrompt`, `parseDistillRecords`,
-   correction-retry, `memory_capture_role_fallback`); operator-approved removal
-   of the retry test harness (`tests/test_memory_distill_retry.cpp`, the
-   fake-server retry mode). Follow-up: the main seed's sha256 digest recorded
-   in session KV (design line 203; the plan had dropped it). Subagent
-   dispatched; controller reviews on report. Expected: two commits, gate 94/94.
+1. **[DONE — the memory-distill plan is CLOSED] Task 5 + seed digest.**
+   `cab2e6e` (distill rides the deterministic extractor; the LLM machinery
+   and the retry test are deleted — no fake-server harness ever existed; the
+   retry test spawned its own server) + `10d377b` (the seed digest,
+   `seed.digest` in the session KV) + `dbd1abe` (the dead LlamaClient borrow
+   removed from MemoryCapture — the flagged concern). Clean gate 94/94 green.
+   History note: the retry-test deletion rode in `5d69d17` (a controller
+   commit swept the staged `git rm`); its CMake registration removal is in
+   `cab2e6e`; `5d69d17` is not independently buildable — accepted as-is, no
+   rewrite (operator veto).
 
 2. **[QUEUED] Phase 3 — reasoning-body indentation bug.**
    First sentence of paragraphs over-indented in particular. Lead hypothesis
