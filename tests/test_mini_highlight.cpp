@@ -179,6 +179,80 @@ int main() {
       CHECK(c.ok && c.num == 2 && c.sign == ' ' && c.content == "ctx");
     }
   }
+  {
+    // THE UNIFIED WRAP ✓ — a line longer than the width wraps ✓; the
+    // continuation rows carry the gutter's indent ✓. Structural pins ✓:
+    // the first row leads with the border ✓; the continuations lead with
+    // the gutter's spaces (no border ✓); every row fits the width ✓; the
+    // chunks reassemble to the fixture's own line ✓.
+    const std::string longLine =
+        "+the quick brown fox jumps over the lazy dog again and again";
+    StyledText st = highlightCode(longLine + "\n", "diff", MiniTheme(),
+                                  nullptr, 1.0, 60);
+    const auto lines = splitLines(textOf(st));
+    CHECK(lines.size() > 1);
+    for (const auto& l : lines)
+      CHECK(nexustui::utf8_display_width(l) <= 60);
+    if (lines.size() > 1) {
+      CHECK(hasBorder(lines[0]));
+      // ONE numbered row → maxDigits 1 → the gutter = "┃ " + "1 " = 4
+      // cells ✓ — the continuations indent by exactly that ✓.
+      for (std::size_t k = 1; k < lines.size(); ++k) {
+        CHECK(!hasBorder(lines[k]));
+        std::size_t i = 0;
+        while (i < lines[k].size() && lines[k][i] == ' ') ++i;
+        CHECK(i == 4);
+      }
+      // The reassembly ✓ — the chunks equal the fixture's line ✓.
+      std::string rejoined = lines[0].substr(6);  // the border (4 bytes) + "1 "
+      for (std::size_t k = 1; k < lines.size(); ++k)
+        rejoined += lines[k].substr(4);
+      CHECK(rejoined == longLine);
+    }
+    // width ≤ 0 (unknown) → NO wrap ✓ (one row per line ✓).
+    StyledText st0 = highlightCode(longLine + "\n", "diff");
+    CHECK(splitLines(textOf(st0)).size() == 1);
+  }
+  {
+    // THE WRAP IS CELL-BASED ✓ — a multi-byte line of 1-cell codepoints
+    // wraps at the CELL column ✓ (a byte-based wrap would cut a third as
+    // early ✓ — the full first row proves the cell rule ✓).
+    std::string multi = "+";
+    for (int i = 0; i < 40; ++i) multi += "\xC3\xA9";  // 41 cells, 81 bytes
+    StyledText st = highlightCode(multi + "\n", "diff", MiniTheme(),
+                                  nullptr, 1.0, 40);
+    const auto lines = splitLines(textOf(st));
+    CHECK(lines.size() == 2);
+    if (lines.size() == 2) {
+      // gutter 4 + the full 36-cell content column ✓.
+      CHECK(nexustui::utf8_display_width(lines[0]) == 40);
+      CHECK(nexustui::utf8_display_width(lines[1]) == 4 + 5);
+    }
+  }
+  {
+    // THE SPLIT FIT IS CELL-BASED ✓ — the divider's CELL column stays
+    // fixed across runs of differing multi-byte content ✓ (byte-based
+    // padding shifts it ✓).
+    StyledText st = highlightCode("-\xC3\xA9\n+\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\n"
+                                  "-\xC3\xA9\xC3\xA9\n+x\n ctx\n",
+                                  "diff", MiniTheme(), nullptr, 1.0, 200);
+    const auto lines = splitLines(textOf(st));
+    CHECK(lines.size() == 3);  // two runs + the context line ✓
+    int dividerCol = -1;
+    bool allEqual = true;
+    for (std::size_t k = 0; k + 1 < lines.size(); ++k) {
+      const std::size_t div = lines[k].find("\xE2\x94\x82");  // "│" scan ✓
+      if (div == std::string::npos) {
+        allEqual = false;
+        break;
+      }
+      const int col = nexustui::utf8_display_width(lines[k].substr(0, div));
+      if (dividerCol < 0) dividerCol = col;
+      else if (col != dividerCol) allEqual = false;
+    }
+    CHECK(allEqual);
+    CHECK(dividerCol == 98);  // the border (2) + the left half (96) ✓
+  }
 
   // --- markdown: heading + fenced json routes to the json role ------------
   {

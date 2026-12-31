@@ -250,6 +250,36 @@ struct SpanBuilder {
   StyledText take() { return std::move(out_); }
 };
 
+/// Split `line` into chunks of at most `w` CELLS each ✓ (w ≤ 0 → one
+/// chunk, no wrap ✓). Cuts land on codepoint boundaries ✓; a codepoint
+/// wider than the column rides its own chunk ✓ (it is never split ✓).
+/// The measurement is the vendored DISPLAY width ✓ — the same cell rule
+/// the widget's own wrap uses ✓.
+inline std::vector<std::string> chunkByCells(const std::string& line, int w) {
+  std::vector<std::string> out;
+  if (w <= 0) {
+    out.push_back(line);
+    return out;
+  }
+  std::string cur;
+  int col = 0;
+  std::size_t i = 0;
+  while (i < line.size()) {
+    const int len = nexustui::utf8_char_byte_length(line, i);
+    const int cw = nexustui::utf8_display_width(line.substr(i, len));
+    if (col + cw > w && !cur.empty()) {
+      out.push_back(std::move(cur));
+      cur.clear();
+      col = 0;
+    }
+    cur.append(line, i, len);
+    col += cw;
+    i += len;
+  }
+  out.push_back(std::move(cur));
+  return out;
+}
+
 // ---- diff --------------------------------------------------------------
 // THE NUMBERED DIFF BLOCK (the 2026-12-28 opencode parity — the
 // operator's "implement all"): every content line carries its FILE LINE
@@ -350,14 +380,29 @@ inline StyledText highlightDiff(const std::string& text, SpanBuilder& sb,
       s = std::string(maxDigits - (int)s.size(), ' ') + s;
     return s;
   };
-  // Fit to EXACTLY w cells ✓ — over-length truncates with "…" (the
+  // Fit to EXACTLY w CELLS ✓ — over-length truncates with "…" (the
   // marker is one CELL ✓ — the narrow-glyph patch ✓; it rides as a
-  // UTF-8 string ✓ — a char literal cannot hold it ✓).
+  // UTF-8 string ✓ — a char literal cannot hold it ✓). The cut lands on a
+  // codepoint boundary ✓ (a multi-byte codepoint is never split ✓); the
+  // padding is cell-based ✓ (the divider's column stays fixed with
+  // multi-byte content ✓).
   auto fit = [](std::string s, int w) {
     if (w <= 0) return std::string();
-    if ((int)s.size() > w)
-      return w == 1 ? std::string("…") : s.substr(0, w - 1) + "…";
-    if ((int)s.size() < w) s.append(w - (int)s.size(), ' ');
+    const int dw = nexustui::utf8_display_width(s);
+    if (dw > w) {
+      if (w == 1) return std::string("…");
+      int col = 0;
+      std::size_t cut = 0;
+      while (cut < s.size()) {
+        const int len = nexustui::utf8_char_byte_length(s, cut);
+        const int cw = nexustui::utf8_display_width(s.substr(cut, len));
+        if (col + cw > w - 1) break;
+        col += cw;
+        cut += len;
+      }
+      return s.substr(0, cut) + "…";
+    }
+    if (dw < w) s.append(w - dw, ' ');
     return s;
   };
   auto roleOf = [&](Kind k) -> const Color& {
@@ -373,13 +418,27 @@ inline StyledText highlightDiff(const std::string& text, SpanBuilder& sb,
   const std::string border = "┃ ";
 
   if (!split) {
-    // UNIFIED ✓ — one line per row: border + number + the raw line ✓
-    // (the raw line keeps its role color ✓ — the sign rides with it ✓).
+    // UNIFIED ✓ — one row per line: border + number + the line's content
+    // ✓ (the content keeps its role color ✓ — the sign rides with it ✓).
+    // A line longer than the width WRAPS ✓: the continuation rows carry
+    // the gutter's indent ✓ (the wrapped body stays under the border's
+    // column ✓ — the fragments never escape the gutter ✓). width ≤ 0
+    // (unknown) → no wrap ✓.
     for (const Row& r : rows) {
-      newline();
-      sb.push(border, sb.th_.diffMuted);
-      if (r.num > 0) sb.push(numField(r.num) + " ", sb.th_.diffMuted);
-      sb.push(r.line, roleOf(r.kind));
+      const bool numbered = r.num > 0;
+      const int gutterCells = 2 + (numbered ? maxDigits + 1 : 0);
+      const int contentW = width > 0 ? width - gutterCells : 0;
+      const std::vector<std::string> chunks = chunkByCells(r.line, contentW);
+      for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+        newline();
+        if (ci == 0) {
+          sb.push(border, sb.th_.diffMuted);
+          if (numbered) sb.push(numField(r.num) + " ", sb.th_.diffMuted);
+        } else {
+          sb.push(std::string(gutterCells, ' '), sb.th_.diffMuted);
+        }
+        sb.push(chunks[ci], roleOf(r.kind));
+      }
     }
     return sb.take();
   }
