@@ -25,13 +25,17 @@ until the memory system is fully ironed out and the operator says so.
    the compaction path (the design doc's non-goals keep it as a separate
    track). Same failure class that flaked the old LLM distiller.
 
-4. **[QUEUED] Interrupt reliability.**
+4. **[QUEUED] Interrupt reliability + steer-drain feedback.**
    Operator report: "interrupt is not working reliably." Triage FIRST:
    distinguish the by-design behavior (a steer pending at Esc DRAINS into the
    turn and keeps it open; a second Esc kills it) from a genuine defect
-   (cancel path, re-arm stall class, UI stuck busy). If it is the design
-   behavior misfeling as a defect, the fix may be UX (visible "steer drained —
-   Esc again to kill" state), not the cancel path.
+   (cancel path, re-arm stall class, UI stuck busy).
+   Operator refinement (2026-12-31): the drain path MUST give visible
+   feedback — something like "escape again cancels the turn" — so the
+   two-step Esc is discoverable and the first Esc never feels like a no-op.
+   The feedback line is a requirement even if triage finds no defect in the
+   cancel path itself. Surface: main.cpp (Esc routing / queuedPrompts /
+   steer) — subject to the frozen-WIP constraint above.
 
 5. **[QUEUED] Connection hardening — loss/reconnect.**
    Resilience to connection loss and reconnection, e.g. network switching
