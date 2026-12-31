@@ -44,7 +44,6 @@
 namespace nexus {
 
 class ContextManager;
-class LlamaClient;
 
 /// The distill event's type ✓ — LOG-ONLY ✓ (the fold skips it ✓ — it never
 /// reaches the model's surface ✓).
@@ -214,17 +213,17 @@ inline std::string captureTrim(const std::string& s) {
  * The capture thread ✓ — the distiller over the finished turns ✓.
  *
  * LIFETIME ✓: `start()` spawns the thread ✓; `stop()` signals it ✓ and
- * JOINS it ✓ — it must run BEFORE the ContextManager and the LlamaClient
- * are torn down ✓ (the raw pointers are borrowed ✓ — the join is the
- * contract ✓, exactly like the jobs registry's ✓).
+ * JOINS it ✓ — it must run BEFORE the ContextManager is torn down ✓ (the
+ * raw pointer is borrowed ✓ — the join is the contract ✓, exactly like the
+ * jobs registry's ✓).
  *
  * The thread is NOT copyable or movable ✓ (it owns a std::thread ✓).
  */
 class MemoryCapture {
  public:
-  /// The capture's dependencies ✓ — borrowed ✓ (the join contract ✓).
-  MemoryCapture(ContextManager* ctx, LlamaClient* llama,
-                std::string sessionId, CaptureTrigger trigger = CaptureTrigger{});
+  /// The capture's dependency ✓ — borrowed ✓ (the join contract ✓).
+  MemoryCapture(ContextManager* ctx, std::string sessionId,
+                CaptureTrigger trigger = CaptureTrigger{});
   ~MemoryCapture();
 
   MemoryCapture(const MemoryCapture&) = delete;
@@ -264,7 +263,7 @@ class MemoryCapture {
 
   /// THE INFO SINK ✓ (G6 — observability ✓): every capture outcome reports
   /// ✓ — distilled N / condensed N / rejected / veto ✓ (the failure rows
-  /// are episode-limited ✓). The LlamaClient::setInfoSink shape ✓; the
+  /// are episode-limited ✓). The
   /// Agent wires it to the UI Info rows ✓ (the compaction Info's precedent
   /// ✓). THREAD CONTRACT ✓: set BEFORE start() ✓ (the same posture as the
   /// trigger/policy ✓); the sink fires on the CAPTURE thread ✓ (the
@@ -329,7 +328,6 @@ class MemoryCapture {
                        int records);
 
   ContextManager* ctx_;
-  LlamaClient* llama_;
   mutable std::mutex sessionMutex_;
   std::string sessionId_;
   /// The watermark's in-memory CACHE ✓ (not a ledger ✓ — the log is the

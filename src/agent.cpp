@@ -194,15 +194,15 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   subagents_->setToolEventForwarder(
       [this](const nexus::LlamaClient::ToolEvent& te) { forwardToolEvent(te); });
   // The memory CAPTURE (the 2026-11-16 memory system redesign, phase 4 ✓):
-  // the distiller thread ✓ — it borrows the context manager and the llama
-  // client ✓ (the JOIN contract ✓ is the lifetime guarantee ✓ — stop()
-  // joins it before either dies ✓). Off when the operator turned it off ✓
+  // the distiller thread ✓ — it borrows the context manager ✓ (the JOIN
+  // contract ✓ is the lifetime guarantee ✓ — stop() joins it before it
+  // dies ✓). Off when the operator turned it off ✓
   // (`inference.memory_capture: false` ✓).
   if (cfg_.llama.memoryCapture) {
     // THE TRIGGER'S KNOBS ✓ (G5 Task 7): the config seam carries them ✓ —
     // setTrigger's zero-caller era is over ✓ (the audit's G5 ✓).
     capture_ = std::make_unique<nexus::MemoryCapture>(
-        ctx_.get(), llama_.get(), sessionId_,
+        ctx_.get(), sessionId_,
         nexus::CaptureTrigger{cfg_.llama.memoryCaptureMinTokens,
                               cfg_.llama.memoryCaptureMinToolCalls});
     // THE CONDENSE POLICY ✓ (G5 Task 7): the kill switch + the

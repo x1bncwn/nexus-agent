@@ -1,7 +1,7 @@
 // THE DISTILL APPLY — the end-to-end pin of the DETERMINISTIC distill pass:
-// a REAL store ✓ + a MemoryCapture driving the extractor ✓. The LlamaClient
-// is a default the path NEVER calls ✓ (there is NO LLM call on the distill
-// path ✓ — the extractor is local ✓, memory_extract.h).
+// a REAL store ✓ + a MemoryCapture driving the extractor ✓ (there is NO
+// LLM call on the distill path ✓ — the extractor is local ✓,
+// memory_extract.h).
 //
 // The CONDENSE pass's apply coverage lives in tests/test_memory_condense.cpp
 // ✓ — the condense path is deterministic too ✓.
@@ -19,7 +19,6 @@
 // DB ✓); no server, no network ✓.
 #include "../src/core/context_manager.h"
 #include "../src/core/json_util.h"
-#include "../src/core/llama_client.h"
 #include "../src/core/logger.hpp"
 #include "../src/core/memory_capture.h"
 
@@ -77,11 +76,10 @@ std::string shellCallEvent(const std::string& bin,
 }
 
 /// The fixture ✓ — declaration order is the DESTRUCTION order ✓: the
-/// capture (raw-borrowed ✓) dies BEFORE the client and the store ✓.
+/// capture (raw-borrowed ✓) dies BEFORE the store ✓.
 struct Fixture {
   std::string db;
   std::shared_ptr<nexus::ContextManager> ctx;
-  nexus::LlamaClient llama;
   std::unique_ptr<nexus::MemoryCapture> cap;
 };
 
@@ -114,16 +112,9 @@ std::vector<std::string> seed(Fixture& f, const std::string& name,
   return ids;
 }
 
-/// Phase 2 ✓ — the client (a default the distill path NEVER calls ✓ — the
-/// extractor is local ✓) and the capture ✓.
+/// Phase 2 ✓ — the capture ✓.
 void startEngine(Fixture& f, const nexus::CondensePolicy& policy) {
-  nexus::LlamaConfig cfg;
-  cfg.apiUrl = "http://127.0.0.1:1/v1/chat/completions";  // never dialed ✓
-  cfg.apiKey = "test";
-  cfg.model = "loadtest/fake";
-  f.llama.init(cfg);
-  f.cap = std::make_unique<nexus::MemoryCapture>(f.ctx.get(), &f.llama,
-                                                 "s-distill");
+  f.cap = std::make_unique<nexus::MemoryCapture>(f.ctx.get(), "s-distill");
   f.cap->setCondensePolicy(policy);
 }
 

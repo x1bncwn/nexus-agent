@@ -2,8 +2,8 @@
 // (the deterministic memory distill, Task 4): the scheduled pass rides the
 // decider (memory_condense_decide.h ✓ — delete-only ✓) and applies its
 // actions under the UNCHANGED guards ✓. A REAL store (a temp DB ✓ — never
-// the production DB ✓); the LlamaClient is default-constructed and NEVER
-// called ✓ (the decider is local ✓ — there is no LLM seam on this path ✓).
+// the production DB ✓); there is NO LLM seam on this path ✓ (the decider
+// is local ✓).
 //
 // WHAT THIS PINS:
 //   (a) A DELETE APPLIES ✓ — the superseded head is gone ✓ AND its bands
@@ -21,7 +21,6 @@
 //
 // Offline by contract ✓: no server, no network ✓; every DB is a temp file ✓.
 #include "../src/core/context_manager.h"
-#include "../src/core/llama_client.h"
 #include "../src/core/logger.hpp"
 #include "../src/core/memory_capture.h"
 
@@ -59,13 +58,10 @@ long long nowMs() {
 }
 
 /// The fixture ✓ — declaration order is the DESTRUCTION order ✓: the
-/// capture (raw-borrowed ✓) dies BEFORE the client and the store ✓. The
-/// LlamaClient is NEVER called on the condense path ✓ (the decider is
-/// local ✓) — it exists because the capture borrows it ✓.
+/// capture (raw-borrowed ✓) dies BEFORE the store ✓.
 struct Fixture {
   std::string db;
   std::shared_ptr<nexus::ContextManager> ctx;
-  nexus::LlamaClient llama;
   std::unique_ptr<nexus::MemoryCapture> cap;
 };
 
@@ -101,8 +97,7 @@ std::vector<std::string> seed(Fixture& f, const std::string& name,
 
 /// Phase 2 ✓ — the capture ✓ (the gate policy rides it ✓).
 void startEngine(Fixture& f, const nexus::CondensePolicy& policy) {
-  f.cap = std::make_unique<nexus::MemoryCapture>(f.ctx.get(), &f.llama,
-                                                 "s-condense");
+  f.cap = std::make_unique<nexus::MemoryCapture>(f.ctx.get(), "s-condense");
   f.cap->setCondensePolicy(policy);
 }
 

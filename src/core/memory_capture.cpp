@@ -8,8 +8,8 @@
 //
 // THE LIFETIME CONTRACT ✓ (the AGENTS.md requirement ✓ — the jobs registry
 // is the precedent ✓): `start()` spawns the thread ✓; `stop()` signals it ✓
-// and JOINS it ✓ — and the join MUST happen before the ContextManager and
-// the LlamaClient die ✓ (the raw pointers are borrowed ✓). The thread's
+// and JOINS it ✓ — and the join MUST happen before the ContextManager
+// dies ✓ (the raw pointer is borrowed ✓). The thread's
 // work is deterministic and bounded ✓ — the join never waits on I/O ✓.
 //
 // THE WATERMARK ✓ — the log IS the watermark ✓ (the spec ✓): the last
@@ -42,10 +42,9 @@ constexpr std::chrono::milliseconds kCaptureFailureBackoffMs{60000};
 
 }  // namespace
 
-MemoryCapture::MemoryCapture(ContextManager* ctx, LlamaClient* llama,
-                             std::string sessionId, CaptureTrigger trigger)
+MemoryCapture::MemoryCapture(ContextManager* ctx, std::string sessionId,
+                             CaptureTrigger trigger)
     : ctx_(ctx),
-      llama_(llama),
       sessionId_(std::move(sessionId)),
       trigger_(trigger) {}
 
@@ -118,7 +117,7 @@ void MemoryCapture::stampCondenseState() {
 }
 
 bool MemoryCapture::condensePass() {
-  if (!ctx_ || !llama_) return true;  // the pass()'s guard ✓ (defense ✓).
+  if (!ctx_) return true;  // the pass()'s guard ✓ (defense ✓).
   // THE DECIDER ✓ — the "main" scope's chain heads ✓ (the learned channel
   // ✓) map to the candidate view ✓; decideCondense emits DELETE-ONLY
   // actions ✓ (merge + supersede ✓ — it authors NOTHING ✓). There is NO
@@ -242,7 +241,7 @@ void MemoryCapture::run() {
 }
 
 bool MemoryCapture::pass() {
-  if (!ctx_ || !llama_) return true;
+  if (!ctx_) return true;
   std::string sessionId;
   long long watermark = 0;
   bool warm = false;
