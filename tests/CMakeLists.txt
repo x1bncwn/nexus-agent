@@ -860,6 +860,15 @@ target_include_directories(test_memory_extract PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_memory_extract PRIVATE rapidjson)
 add_test(NAME memory_extract COMMAND test_memory_extract)
 
+# The deterministic CONDENSE DECIDER (the deterministic memory distill,
+# Task 2): delete-only merge + supersede over the local candidate view.
+# Header-only seam — the suite is pure (no context_manager.h, no sqlite).
+add_executable(test_memory_condense_decide EXCLUDE_FROM_ALL
+  test_memory_condense_decide.cpp)
+target_include_directories(test_memory_condense_decide PRIVATE
+  ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME memory_condense_decide COMMAND test_memory_condense_decide)
+
 add_executable(test_memory_condense EXCLUDE_FROM_ALL test_memory_condense.cpp)
 target_include_directories(test_memory_condense PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_memory_condense PRIVATE rapidjson)
@@ -1064,8 +1073,8 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_compaction_summary
   test_compaction_banner
   test_memory_sketch test_memory_store test_memory_capture test_memory_extract
-  test_memory_condense test_memory_condense_apply test_memory_distill_retry
-  test_raw_cancel
+  test_memory_condense_decide test_memory_condense test_memory_condense_apply
+  test_memory_distill_retry test_raw_cancel
   test_seed_snapshot test_provider_pool test_assistant_reply test_provider_knobs test_reply_parse
   test_session_projection test_live_reply_text test_tool_abi_atomic
   # The four extracted-core tests (the envelope/response-schema/SSE-state/
