@@ -55,19 +55,13 @@ until the memory system is fully ironed out and the operator says so.
    against the gaps: in-flight reconnect/resume after an IP change, connect-
    phase DNS/IP churn, retry coverage for the non-streaming request phases.
 
-6. **[QUEUED] The history tool — reimplemented, agent-only (no IRC logic).**
-   The 2026-12-07 removal stands on its facts (the crash trigger — the
-   shared_ptr use-after-free, since fixed at the TYPE level by PluginOwner<T>
-   and pinned by test_tool_abi_atomic ✓), but the capability gap is real:
-   the projection truncates tool results and the typed log is the only
-   complete record — with no tool, the model cannot read it back (the
-   full-diff recovery ask rides the same gap ✓). Reimplementation: a
-   `history` plugin reading the SESSION's typed events (the transcript_events
-   table / session_fold ✓), bounded by the tool_output cap ✓ + the delivery
-   line on truncation ✓ (the REA contract ✓); session-scoped (the owner
-   fence ✓); the qt-irc-test original's surface ported AGENT-ONLY
-   (plans/reference-notes/qt-irc-test.md ✓). The child-tools decision
-   rides with it (children get the reduced set ✓).
+6. **[DONE — `61c8b7b`] The history tool — reimplemented, agent-only (no IRC logic).**
+   Reads the SESSION's typed event log so the model can read back its own
+   history. Bounded by the tool_output cap (16 KiB / 1000 lines) with the
+   delivery line on truncation (the REA contract); session-scoped; agent-only
+   (not in child-tools.json — children get the reduced set ✓).
+   Plugin: src/tools/plugins/tool_history.cpp; declared in tools/tools.json;
+   registered in CMakeLists.txt + tests/CMakeLists.txt. test_tools passes.
 
 7. **[QUEUED — SCOPED BY OPERATOR RULING] web_search — the key rides CONFIG,
    not env.** VERIFIED 2026-12-31: the tool EXISTS (tools.json +
@@ -145,30 +139,6 @@ until the memory system is fully ironed out and the operator says so.
     the turn. Record findings at plans/reference-notes/opencode.md if
     there's a portable design; otherwise defer until the operator selects
     an approach.
-
-14. **[QUEUED] TUI rendering bug — blank block beneath model reply before tool call.**
-    Operator observation: a large block of blank space appears beneath the
-    model's reply row and before the tool call row that follows it. Related
-    to the reply row's height computation (fitPara width vs paint width
-    drift, Paragraph fixed_height set before full wrap, or a blank gap
-    paragraph painted between rows). Check the live reply paint path
-    (main.cpp ~3830-3840, ~4230-4237, ~4445-4459) and the gapBeforeBlockRow
-    addGutterRow path. Verify against the log + session history to confirm
-    whether blank rows are actually persisted or just painted.
-
-15. **[QUEUED] TUI rendering bug — reasoning output not wrapping correctly.**
-    Operator observation: reasoning text does not wrap at the expected width
-    (lines run too long or too short). Related to the thinking block's
-    fitPara calls (main.cpp ~4015, ~4072, ~4140, ~4184) and the settled
-    block's wrap. Check against the mini_highlight diff wrap (cell-based)
-    path — the reasoning block may be measuring bytes instead of cells or
-    using the wrong gutter/subtraction width.
-
-16. **[QUEUED] Audit logs + session history for other rendering bugs.**
-    Check nexus-agent-*.log and the typed session history (transcript_events)
-    against painted output to surface any remaining rendering defects
-    (blank rows, wrap mismatches, missing rows, duplicate rows). Triage
-    what's real vs render artifact.
 
 ## Sequencing constraints
 
