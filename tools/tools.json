@@ -216,6 +216,33 @@
       }
     },
     {
+      "name": "history",
+      "description": "Read the session's typed event log so the model can read back its own history — the calls it made, the results it got, the replies it sent. Bounded by the tool_output cap (16 KiB / 1000 lines) with an executable delivery line on truncation — page the rest with a later call using `from_seq`. Session-scoped: pass the active session id. Args: {session: string, from_seq?: number, limit?: number}",
+      "handler": "libtool_history.so",
+      "admin_only": false,
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "description": "the session id to read history from",
+            "type": "string"
+          },
+          "from_seq": {
+            "description": "start reading after this seq (page forward)",
+            "type": "number"
+          },
+          "limit": {
+            "description": "max number of events to return",
+            "type": "number"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "type": "object"
+      }
+    },
+    {
       "name": "shell",
       "description": "Run commands directly via execvp (NO shell). A free-form `command` string is REJECTED — you must use exactly one of the three shapes below.\n\nTHE CORE RULE — send EXACTLY ONE shape per call; never combine them:\n  • ONE COMMAND: {\"bin\":\"grep\",\"args\":[\"-r\",\"x\",\".\"]}\n  • PIPELINE (unix |): {\"pipeline\":[[\"curl\",\"-sL\",url],[\"grep\",\"x\"]]} — stages run CONCURRENTLY, each stage's stdout feeds the next's stdin. Use ONLY for literal piping.\n  • SEQUENCE (unix &&): {\"sequence\":[[\"cmake\",\"--build\",\"build\"],[\"ctest\",\"--test-dir\",\"build\"]]} — stages run ONE AFTER ANOTHER and STOP at the first failure; outputs concatenate. Use for build → test → verify chains.\n\nSending two shapes in one call (e.g. `bin` AND `pipeline`) is an ERROR — split them into separate calls. Commands needing `||`, `;`, redirects (`>`/`<`), globbing (`*`) or `$VAR` require a real shell; decompose them into these shapes or run the pieces as separate calls.\n\n`background:true` runs ANY shape detached (one command, pipeline, OR sequence): you'll be notified when it completes — do NOT poll; end your turn.\n\nTRUNCATED OUTPUT: when a stream exceeds its cap the envelope carries `delivery` — the EXACT read_file call that pages the FULL spilled record (`delivery.next.args.path` names the spill file; the in-band '[output truncated; full output: …]' notice says the same). Copy it to read the rest instead of inventing paging arguments.",
       "handler": "libtool_shell.so",

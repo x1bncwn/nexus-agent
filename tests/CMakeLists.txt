@@ -69,7 +69,7 @@ add_executable(test_tools EXCLUDE_FROM_ALL test_tools.cpp
 # into tools/lib/ is what keeps the tracked artifact in step ✓).
 add_dependencies(test_tools tool_shell tool_read_file tool_write_file
   tool_edit_file tool_glob tool_grep tool_web_search tool_web_fetch
-  tool_todo tool_think tool_ask_user tool_remember tool_skill
+  tool_todo tool_think tool_ask_user tool_remember tool_skill tool_history
   tool_job_output tool_job_list tool_job_kill tool_subagent
   tool_subagent_status tool_self_prompt)
 target_include_directories(test_tools PRIVATE ${CMAKE_SOURCE_DIR}/src)
