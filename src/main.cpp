@@ -3998,15 +3998,15 @@ int main(int argc, char** argv) {
         curTarget->live.thinkTailPara->visible = false;
         // Preserve whitespace in the reasoning body: models embed code
         // blocks (fenced, indented) in their thinking. Safe since the
-        // vendored char-count span fix. UNIFORM BODY INDENT: every body
-        // line indents 2 — the SAME cell as the agent reply's body
-        // (operator ruling 2026-10-24: reasoning body/tail padded and
-        // wrapped identically to the reply beneath; at the full fit
-        // width the indent yields the reply's exact content width and
-        // right edge). The HEADER is its own para and stays flush.
+        // vendored char-count span fix. FIRST LINE FLUSH: the first line of
+        // each paragraph keeps only its own leading whitespace — the TUI
+        // adds no padding on top (first_line_indent = 0). Wrapped
+        // continuations indent 2 (hanging_indent = 2), matching the settled
+        // block (collapseThinking) and the reply beneath. The HEADER is its
+        // own para and stays flush.
         for (auto* p : {curTarget->live.thinkingPara.get(), curTarget->live.thinkTailPara.get()}) {
           p->preserve_whitespace = true;
-          p->first_line_indent = 2;
+          p->first_line_indent = 0;
           p->hanging_indent = 2;
         }
         curTarget->live.reasonClosedDirty = false;
