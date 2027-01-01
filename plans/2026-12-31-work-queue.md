@@ -17,9 +17,15 @@ until the memory system is fully ironed out and the operator says so.
    `cab2e6e`; `5d69d17` is not independently buildable — accepted as-is, no
    rewrite (operator veto).
 
-2. **[DONE — `774dfa8`] Phase 3 — reasoning-body indentation bug.**
-   First line flush (first_line_indent 0, was 2); hanging_indent 2 only on
-   wrapped continuations, matching the settled block.
+2. **[REOPENED — `774dfa8` INCOMPLETE] Phase 3 — reasoning-body indentation.**
+   774dfa8 set the STREAMING body's first_line_indent to 0, but the PARKED
+   block indents its whole body 2 (the body sits below the header line, so
+   every body line is a hanging continuation). Result: while streaming the
+   first line is FLUSH (lines up with "Thinking"); on park the same line is
+   indented 2. Still inconsistent — operator: "the reasoning body should be
+   consistently indented whether active or parked." CHECK THE REFERENCE
+   (opencode) for the reasoning-block indent model. Live-test in tmux before
+   commit.
 
 3. **[DONE 2026-12-31 — `cf187b1`] H2 — raw-generate robustness (`doRawGenerate`).**
    The unwrap rides a pure seam (`src/core/raw_generate.h` ✓): the
@@ -30,10 +36,14 @@ until the memory system is fully ironed out and the operator says so.
    Pinned by `tests/test_raw_generate.cpp` (ctest `raw_generate` ✓).
    Gate 95/95 ✓.
 
-4. **[DONE — `08a5ef7`] Interrupt reliability + steer-drain feedback.**
-   Esc with pending steer: collapseThinking + deliverPendingSteers parks the
-   thinking block above the steer line; post-Esc reasoning opens fresh below.
-   Drain feedback line added; second Esc closes the turn.
+4. **[REOPENED — `08a5ef7` INCOMPLETE] Interrupt reliability + steer-drain feedback.**
+   08a5ef7 added the Esc-with-pending-steer park (collapseThinking +
+   deliverPendingSteers). Operator: "still not parking thinking block on
+   interrupt with steer … not consistently, anyway." The park fires only
+   when `hasPendingSteerPins()` is true at cancel() — if the steer was
+   already delivered (pins cleared) or the reasoning stream re-opens a live
+   block after the park, it does not hold. Triage the full interrupt+steer
+   path. Live-test in tmux before commit.
 
 5. **[DONE — `0a05287`] Connection hardening — loss/reconnect.**
    DNS cache TTL 60s (was 120s) + TCP keepalive (idle 60s, probe 5s) so
@@ -135,6 +145,20 @@ until the memory system is fully ironed out and the operator says so.
     boundary math in Paragraph (colored spans painting past their cell
     range), the collapse/fold family (memberLines, pending-result hide)
     leaving orphan cells, gutter/body width mismatch in Horizontal rows.
+
+18. **[QUEUED] The max_tokens cut error must NEVER surface.**
+    Operator hit: "✻ Reply cut by the max_tokens limit after 3 in-turn
+    continuations — raise inference.max_tokens". This must never appear for
+    a legitimate long reply. Root cause to verify: the output budget
+    (`inference.max_tokens`, default 8192) is a FIXED config value, and the
+    in-turn continuation is not actually completing long replies. CHECK THE
+    REFERENCE (opencode): `model-request.ts` derives `maxTokens` from the
+    MODEL's output limit (`outputLimit(model.limit, inputTokens,
+    WINDOW_HEADROOM)`), not a fixed number; `runner/llm.ts
+    continueOutputLimit` keeps continuing until the model's real limit is
+    hit, only failing after the streak. Fix direction: derive the output
+    budget from the model's limit and make the continuation carry the reply
+    to completion so the cut never fires. Live-test in tmux before commit.
 
 ## Sequencing constraints
 
