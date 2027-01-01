@@ -35,12 +35,11 @@ until the memory system is fully ironed out and the operator says so.
    thinking block above the steer line; post-Esc reasoning opens fresh below.
    Drain feedback line added; second Esc closes the turn.
 
-5. **[QUEUED] Connection hardening — loss/reconnect.**
-   Resilience to connection loss and reconnection, e.g. network switching
-   (WiFi -> 5G, IP change mid-stream). Audit the existing three stacked guards
-   (zombie-SSE low-speed limit, appdata watchdog, transient rotate/retry x2)
-   against the gaps: in-flight reconnect/resume after an IP change, connect-
-   phase DNS/IP churn, retry coverage for the non-streaming request phases.
+5. **[DONE — `0a05287`] Connection hardening — loss/reconnect.**
+   DNS cache TTL 60s (was 120s) + TCP keepalive (idle 60s, probe 5s) so
+   connection loss / IP change is detected at the TCP layer (~15s) instead
+   of application timeouts. Sits alongside the zombie-SSE, appdata watchdog,
+   and transient-transport guards.
 
 6. **[DONE — `61c8b7b`] The history tool — reimplemented, agent-only (no IRC logic).**
    Reads the SESSION's typed event log so the model can read back its own
