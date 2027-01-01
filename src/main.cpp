@@ -6175,6 +6175,17 @@ int main(int argc, char** argv) {
       applyFocus();
       return;
     }
+    // Esc WITH a pending steer: park the live thinking block above the steer
+    // line so post-Esc reasoning opens fresh below it, hoist the steer
+    // block to the tail, and give the drain feedback — the second Esc (no
+    // pending steers) closes the turn as before. agent.interrupt() drains
+    // ALL pending steers (coalesced into one user message) and re-arms a
+    // fresh attempt — the turn stays open.
+    if (curTarget->parts.hasPendingSteerPins()) {
+      if (curTarget->live.thinkingPara) collapseThinking();
+      curTarget->remapParts(curTarget->parts.deliverPendingSteers());
+      appendLine("·info", "steer draining — escape again cancels the turn");
+    }
     agent.interrupt();
     appendLine("·cmd", "interrupting current generation...");
   };
