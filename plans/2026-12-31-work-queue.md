@@ -30,23 +30,10 @@ until the memory system is fully ironed out and the operator says so.
    Pinned by `tests/test_raw_generate.cpp` (ctest `raw_generate` ✓).
    Gate 95/95 ✓.
 
-4. **[QUEUED] Interrupt reliability + steer-drain feedback.**
-   Operator report: "interrupt is not working reliably." Triage FIRST:
-   distinguish the by-design behavior (a steer pending at Esc DRAINS into the
-   turn and keeps it open; a second Esc kills it) from a genuine defect
-   (cancel path, re-arm stall class, UI stuck busy).
-   Operator refinement (2026-12-31): the drain path MUST give visible
-   feedback — something like "escape again cancels the turn" — so the
-   two-step Esc is discoverable and the first Esc never feels like a no-op.
-   The feedback line is a requirement even if triage finds no defect in the
-   cancel path itself. Surface: main.cpp (Esc routing / queuedPrompts /
-   steer) — subject to the frozen-WIP constraint above.
-   Operator symptom (2026-12-31, the ESC variant): Esc WITH a pending steer
-   — reasoning SOMETIMES CONTINUES IN THE ORIGINAL BLOCK (above the steer
-   line) instead of opening a fresh one below. Same class as the
-   2026-10-22 steer-during-thinking report: the drain/re-arm path must
-   park the live thinking block (collapse before the drain) so post-Esc
-   reasoning opens fresh below the steer line ✓.
+4. **[DONE — `08a5ef7`] Interrupt reliability + steer-drain feedback.**
+   Esc with pending steer: collapseThinking + deliverPendingSteers parks the
+   thinking block above the steer line; post-Esc reasoning opens fresh below.
+   Drain feedback line added; second Esc closes the turn.
 
 5. **[QUEUED] Connection hardening — loss/reconnect.**
    Resilience to connection loss and reconnection, e.g. network switching
