@@ -140,6 +140,30 @@ until the memory system is fully ironed out and the operator says so.
     there's a portable design; otherwise defer until the operator selects
     an approach.
 
+14. **[QUEUED] TUI rendering bug — blank block beneath model reply before tool call.**
+    Operator observation: a large block of blank space appears beneath the
+    model's reply row and before the tool call row that follows it. Related
+    to the reply row's height computation (fitPara width vs paint width
+    drift, Paragraph fixed_height set before full wrap, or a blank gap
+    paragraph painted between rows). Check the live reply paint path
+    (main.cpp ~3830-3840, ~4230-4237, ~4445-4459) and the gapBeforeBlockRow
+    addGutterRow path. Verify against the log + session history to confirm
+    whether blank rows are actually persisted or just painted.
+
+15. **[QUEUED] TUI rendering bug — reasoning output not wrapping correctly.**
+    Operator observation: reasoning text does not wrap at the expected width
+    (lines run too long or too short). Related to the thinking block's
+    fitPara calls (main.cpp ~4015, ~4072, ~4140, ~4184) and the settled
+    block's wrap. Check against the mini_highlight diff wrap (cell-based)
+    path — the reasoning block may be measuring bytes instead of cells or
+    using the wrong gutter/subtraction width.
+
+16. **[QUEUED] Audit logs + session history for other rendering bugs.**
+    Check nexus-agent-*.log and the typed session history (transcript_events)
+    against painted output to surface any remaining rendering defects
+    (blank rows, wrap mismatches, missing rows, duplicate rows). Triage
+    what's real vs render artifact.
+
 ## Sequencing constraints
 
 - Anything touching `src/main.cpp` (items 2, 4 likely) must WAIT for the
