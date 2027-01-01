@@ -15,6 +15,7 @@
 #include "response_schema.h"
 #include "sse_state.h"
 #include "length_cut.h"
+#include "raw_generate.h"
 #include "context_compaction.h"
 #include "context_window.h"
 #include "provider_pool.h"
@@ -1445,6 +1446,13 @@ std::string LlamaClient::compactedHistorySummary(const std::string& sessionId,
 
 // One-shot raw LLM call over the main provider pool. No conversation history,
 // no tool-call loop, no response_format, no envelope post-processing.
+// THE REPLY CONTRACT (raw_generate.h ✓): the unwrap runs through the pure
+// seam ✓ — a finish_reason=="length" reply is TRUNCATED and degrades to
+// the empty string ✓ (the one-shot has no continuation loop ✓); the content
+// member accepts BOTH wire shapes ✓; reasoning_content / refusal are never
+// borrowed ✓. Failures (non-200, parse, missing choices/message/content,
+// truncation) propagate as an empty string so a transient hiccup degrades
+// to the plain sliding window (no failed turn) ✓.
 std::string LlamaClient::doRawGenerate(const std::string& prompt,
                                        const std::string& systemPrompt,
                                        const ApiKeyRotator* altRotator) {
@@ -1498,9 +1506,9 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
   curl_easy_cleanup(curl);
 
 // Unwrap the OpenAI/NIM chat-completion envelope and return the content.
-// Failures (non-200, empty choices, missing content, JSON parse error)
-// propagate as an empty string so a transient hiccup degrades to the plain
-// sliding window (no failed turn).
+// The unwrap runs through the pure seam (raw_generate.h ✓): every failure
+// class logs its reason WITH the finish_reason (the silence class is dead
+// ✓) and degrades to the empty string ✓.
   auto bodyPreview = [](const std::string& body) {
     return body.size() > 200 ? body.substr(0, 200) + "..." : body;
   };
@@ -1511,40 +1519,46 @@ std::string LlamaClient::doRawGenerate(const std::string& prompt,
                 Logger::INFO, "llama_client");
     return std::string();
   }
-  rapidjson::Document root;
-  std::string errs;
-  if (!parseJson(result.body, root, &errs)) {
-    Logger::log("generateRaw: body JSON parse failed: " + errs +
-                " | body preview: " + bodyPreview(result.body),
-                Logger::INFO, "llama_client");
+  const RawGenerateResult parsed = parseRawGenerateResult(result.body);
+  if (parsed.fail != RawGenerateResult::Fail::None) {
+    const char* cls = "";
+    switch (parsed.fail) {
+      case RawGenerateResult::Fail::ParseError:
+        cls = "body JSON parse failed";
+        break;
+      case RawGenerateResult::Fail::NoChoices:
+        cls = "choices missing/empty";
+        break;
+      case RawGenerateResult::Fail::NoMessage:
+        cls = "message missing";
+        break;
+      case RawGenerateResult::Fail::NoContent:
+        cls = "message.content missing (neither the string nor the "
+              "text-blocks shape)";
+        break;
+      case RawGenerateResult::Fail::Truncated:
+        cls = "finish_reason=length — the reply is TRUNCATED; the partial "
+              "is discarded";
+        break;
+      case RawGenerateResult::Fail::None:
+        break;  // guarded above — unreachable ✓
+    }
+    Logger::log(std::string("generateRaw: ") + cls + " | finish_reason=" +
+                    (parsed.finishReason.empty() ? std::string("<none>")
+                                                 : parsed.finishReason) +
+                    " | body preview: " + bodyPreview(result.body),
+                parsed.fail == RawGenerateResult::Fail::Truncated
+                    ? Logger::WARN
+                    : Logger::INFO,
+                "llama_client");
     return std::string();
   }
-  if (!root.IsObject() || !root.HasMember("choices") ||
-      !root["choices"].IsArray() || root["choices"].Empty()) {
-    Logger::log("generateRaw: choices missing/empty | body preview: " +
-                bodyPreview(result.body),
-                Logger::INFO, "llama_client");
-    return std::string();
-  }
-  const rapidjson::Value& choice = root["choices"][0];
-  if (!choice.IsObject() || !choice.HasMember("message")) {
-    Logger::log("generateRaw: message missing | choice preview: " +
-                bodyPreview(serializeJson(choice)),
-                Logger::INFO, "llama_client");
-    return std::string();
-  }
-  const rapidjson::Value& message = choice["message"];
-  if (!message.IsObject() || !message.HasMember("content") ||
-      !message["content"].IsString()) {
-    Logger::log("generateRaw: message.content missing | message preview: " +
-                bodyPreview(serializeJsonPretty(message)),
-                Logger::INFO, "llama_client");
-    return std::string();
-  }
-  const std::string content = getString(message, "content");
-  Logger::log("generateRaw: ok, content=" + bodyPreview(content),
+  Logger::log("generateRaw: ok, finish_reason=" +
+                  (parsed.finishReason.empty() ? std::string("<none>")
+                                              : parsed.finishReason) +
+                  ", content=" + bodyPreview(parsed.content),
               Logger::INFO, "llama_client");
-  return content;
+  return parsed.content;
 }
 
 // ============================================================================

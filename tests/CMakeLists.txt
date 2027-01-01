@@ -860,6 +860,14 @@ target_include_directories(test_memory_extract PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_memory_extract PRIVATE rapidjson)
 add_test(NAME memory_extract COMMAND test_memory_extract)
 
+# The RAW-GENERATE reply contract (the H2 item) — the envelope unwrap seam:
+# the finish_reason check + the dual-form content + the no-borrowing rule.
+# Header-only seam — the suite is pure.
+add_executable(test_raw_generate EXCLUDE_FROM_ALL test_raw_generate.cpp)
+target_include_directories(test_raw_generate PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_raw_generate PRIVATE rapidjson)
+add_test(NAME raw_generate COMMAND test_raw_generate)
+
 # The deterministic CONDENSE DECIDER (the deterministic memory distill,
 # Task 2): delete-only merge + supersede over the local candidate view.
 # Header-only seam — the suite is pure (no context_manager.h, no sqlite).
@@ -1083,7 +1091,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_compaction_banner
   test_memory_sketch test_memory_store test_memory_capture test_memory_extract
   test_memory_condense_decide test_memory_seed_main test_memory_condense
-  test_memory_condense_apply test_raw_cancel
+  test_memory_condense_apply test_raw_cancel test_raw_generate
   test_seed_snapshot test_provider_pool test_assistant_reply test_provider_knobs test_reply_parse
   test_session_projection test_live_reply_text test_tool_abi_atomic
   # The four extracted-core tests (the envelope/response-schema/SSE-state/
