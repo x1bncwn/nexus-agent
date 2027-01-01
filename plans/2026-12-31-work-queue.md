@@ -65,23 +65,12 @@ until the memory system is fully ironed out and the operator says so.
 
 7. **[DONE — committed but uncommitted-with-queue] web_search — the key rides CONFIG, not env.** VERIFIED 2026-12-31: the tool EXISTS (tools.json + child-tools.json, loaded every boot) but was DEAD for this agent — it required `SERPER_API_KEY` env which was not set. Fix: `inference.web_search_api_key` in config (config.local.json, gitignored) first, `SERPER_API_KEY` env as documented fallback; `PluginOwner<std::string>` for atomic publish/consume (no operator-> trap); `ToolManager::setWebSearchApiKey` + `tool_set_web_search_api_key` ABI setter; plugin reads `g_searchKey.acquire()`. Honest "no web_search API key configured" error when empty. Changes: src/config.h (+webSearchApiKey field), src/tools/tool_manager.{h,cpp} (+setWebSearchApiKey + dlsym resolution + pushState), src/agent.cpp (wires cfg value), src/tools/plugins/tool_web_search.cpp (config-first read), tools/tools.json (description notes config key). Gate 95/95 ✓.
 
-8. **[QUEUED] The patch diff earns REA recovery — one truncation path.**
-   Operator finding (2026-12-31): the patch tool's 200-line diff budget is
-   a bespoke FINAL truncation — "... +N more diff lines omitted" with no
-   spill and no delivery call ✓ — the full diff is UNRECOVERABLE (git
-   recovers only uncommitted edits to tracked files ✓). Fix: mirror the
-   proven REA pattern ✓ — the inline head stays; on overflow the FULL
-   result spills to a nexus-agent-patch-XXXXXX file (the shell's mkstemp
-   convention ✓) + the in-band path notice + lossyDeliveryLine
-   (tool_output.h ✓ — the ONE source ✓); fail-open (a failed spill keeps
-   the honest marker ✓ — never a fake path ✓). Pinned by a dlopen-style
-   suite: the delivery line parses ✓, the page constants are exact ✓, the
-   spill holds the full diff ✓; a small edit emits NO delivery line
-   (absence is the contract ✓). RELATED SURFACE (the operator's "multiple
-   truncation paths" remark — scope is the operator's call ✓): the
-   projection layer (boundToolResult ✓ 16KiB/1000 lines) cuts any tool's
-   result with no spill/delivery ✓; the shell escapes it only because the
-   plugin spills first ✓.
+8. **[DONE — `817b628`] The patch diff earns REA recovery — one truncation path.**
+   Line-budget truncation spills the full result to a `nexus-agent-patch-XXXXXX`
+   file + `lossyDeliveryLine` (the REA contract). Fail-open: failed spill keeps
+   the honest marker. Pinned by `test_patch_rea` (dlopen-style suite: delivery
+   line parses, page constants exact, spill holds full diff, small edit emits
+   no delivery line). Gate 96/96 ✓.
 
 9. **[QUEUED] TUI rendering bug — pgrep tool output swallows the thinking row.**
    Operator observation: running `pgrep -af ninja|cmake --build` in the
@@ -150,6 +139,16 @@ until the memory system is fully ironed out and the operator says so.
     against painted output to surface any remaining rendering defects
     (blank rows, wrap mismatches, missing rows, duplicate rows). Triage
     what's real vs render artifact.
+
+17. **[QUEUED] Additional display/rendering artifacts — text bleeding.**
+    Operator observation: text bleeding and similar artifacts observed
+    during the session beyond items 14-15. Triage together with 14-16:
+    capture the live pane, diff against the typed session history, identify
+    the render path responsible. Suspects: stale cells not cleared on
+    re-wrap (wrap width changes leave old text on the grid), span
+    boundary math in Paragraph (colored spans painting past their cell
+    range), the collapse/fold family (memberLines, pending-result hide)
+    leaving orphan cells, gutter/body width mismatch in Horizontal rows.
 
 ## Sequencing constraints
 
