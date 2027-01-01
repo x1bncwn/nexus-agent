@@ -17,9 +17,9 @@ until the memory system is fully ironed out and the operator says so.
    `cab2e6e`; `5d69d17` is not independently buildable — accepted as-is, no
    rewrite (operator veto).
 
-2. **[QUEUED] Phase 3 — reasoning-body indentation bug.**
-   First sentence of paragraphs over-indented in particular. Lead hypothesis
-   (operator): TUI padding AND the model's own indentation stacking.
+2. **[DONE — `774dfa8`] Phase 3 — reasoning-body indentation bug.**
+   First line flush (first_line_indent 0, was 2); hanging_indent 2 only on
+   wrapped continuations, matching the settled block.
 
 3. **[DONE 2026-12-31 — `cf187b1`] H2 — raw-generate robustness (`doRawGenerate`).**
    The unwrap rides a pure seam (`src/core/raw_generate.h` ✓): the
