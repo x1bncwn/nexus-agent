@@ -989,6 +989,14 @@ LlamaClient::RetryResult LlamaClient::performWithRotation(CURL* curl,
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 300L);
   curl_easy_setopt(curl, CURLOPT_MAXFILESIZE, 10L * 1024L * 1024L);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, retryAfterHeaderCallback);
+  // CONNECTION HARDENING (item 5): DNS cache TTL bounds connect-phase DNS/IP
+  // churn after an IP change to one minute (curl default: 120 s). TCP
+  // keepalive detects dead connections at the TCP layer (~15 s) instead of
+  // waiting for application-level timeouts (60 s LOW_SPEED / 300 s overall).
+  curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, kConnectionDnsCacheTimeoutMs);
+  curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, kConnectionTcpKeepalive);
+  curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, kConnectionTcpKeepIdleSec);
+  curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, kConnectionTcpKeepIntervalSec);
 
   // Carrier for the per-attempt state that buildAndStartAttempt needs to
   // touch. We do NOT populate the original PromptRequest fields — the sync

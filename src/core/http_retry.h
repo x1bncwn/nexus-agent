@@ -154,6 +154,26 @@ struct RetryHeaderCapture {
 /// true reset time.
 inline constexpr long long kRetryWaitCapMs{120'000};
 
+/// CONNECTION HARDENING (item 5, work queue 2026-12-31): curl options for
+/// resilience to connection loss and reconnection (WiFi -> 5G, IP change
+/// mid-stream). Set on every easy handle via performWithRotation's static
+/// setopts. These sit alongside the three runtime guards
+/// (zombie-SSE LOW_SPEED, appdata watchdog, transient-transport rotate/retry)
+/// — the guards detect and recover; these shorten detection time.
+
+/// DNS cache TTL. curl defaults to 120 s; after an IP change a stale entry
+/// makes every connect attempt fail until it expires. 60 s bounds the
+/// connect-phase DNS/IP churn penalty to one minute.
+inline constexpr long kConnectionDnsCacheTimeoutMs = 60000;
+
+/// TCP keepalive: detect dead connections at the TCP layer instead of
+/// waiting for application-level timeouts (60 s LOW_SPEED, 300 s overall).
+/// Idle 60 s before the first probe, then probe every 5 s — a dead
+/// connection is detected in ~15 s rather than minutes.
+inline constexpr long kConnectionTcpKeepalive = 1L;
+inline constexpr long kConnectionTcpKeepIdleSec = 60;
+inline constexpr long kConnectionTcpKeepIntervalSec = 5;
+
 /// Parse X-RateLimit-Reset (epoch MILLISECONDS — OpenRouter's shape:
 /// "1797984000000"). Empty/garbage/negative → nullopt (the caller falls
 /// to the backoff curve).

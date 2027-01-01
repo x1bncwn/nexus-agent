@@ -385,6 +385,18 @@ static void test_rate_limit_reset_wait() {
   CHECK(!nexus::resetWaitMs("", now, nexus::kRetryWaitCapMs));
 }
 
+// CONNECTION HARDENING (item 5): the curl option constants that bound
+// detection time after connection loss / IP change.
+static void test_connection_hardening_constants() {
+  // DNS cache TTL: 60 s (curl default is 120 s).
+  CHECK(nexus::kConnectionDnsCacheTimeoutMs == 60000);
+  // TCP keepalive: enabled.
+  CHECK(nexus::kConnectionTcpKeepalive == 1L);
+  // First probe after 60 s idle; re-probe every 5 s → ~15 s detection.
+  CHECK(nexus::kConnectionTcpKeepIdleSec == 60);
+  CHECK(nexus::kConnectionTcpKeepIntervalSec == 5);
+}
+
 int main() {
   ::unsetenv("NEXUS_TEST_RETRY_ATTEMPTS");  // the pins below want the default
   test_success_no_rotation_no_sleep();
@@ -402,6 +414,7 @@ int main() {
   test_async_retry_attempts_env_seam();
   test_transport_retry_attempts_seam();
   test_rate_limit_reset_wait();
+  test_connection_hardening_constants();
 
   if (g_failures == 0) {
     std::printf("ALL HTTP-RETRY TESTS PASSED\n");
