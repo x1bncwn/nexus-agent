@@ -72,6 +72,7 @@ class ToolManager {
   void setSelfPromptHandler(NexusToolSelfPromptFn fn, void* userData);
   void setSession(const std::string& s);
   void setPluginLibDir(const std::string& dir);
+  void setWebSearchApiKey(const std::string& key);
 
   /// Permission gate (2026-10-13, the unauthorized-edit incident):
   /// tools named in gatedTools_ consult permissionFn_ BEFORE dispatch.
@@ -149,6 +150,7 @@ class ToolManager {
   std::string configPath_;
   std::string libDir_;
   std::string session_;
+  std::string webSearchApiKey_;   ///< config-first, env fallback for web_search
   std::map<std::string, ToolDefinition> tools_;
   std::map<std::string, LoadedTool> loaded_;
   struct VirtualTool {

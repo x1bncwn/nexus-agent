@@ -154,6 +154,12 @@ bool ToolManager::loadToolLibrary(const ToolDefinition& def) {
     if (auto s = (SetSess)dlsym(handle, "tool_set_session"))
       if (!dlerror()) s(session_.c_str());
   }
+  if (!webSearchApiKey_.empty()) {
+    using SetKey = void (*)(const char*);
+    dlerror();
+    if (auto s = (SetKey)dlsym(handle, "tool_set_web_search_api_key"))
+      if (!dlerror()) s(webSearchApiKey_.c_str());
+  }
 
   loaded_[def.name] = std::move(lt);
   Logger::log("Loaded tool: " + def.name + " from " + libPath, Logger::INFO,
@@ -506,6 +512,9 @@ void ToolManager::setSelfPromptHandler(NexusToolSelfPromptFn fn,
 }
 void ToolManager::setSession(const std::string& s) { session_ = s; }
 void ToolManager::setPluginLibDir(const std::string& dir) { libDir_ = dir; }
+void ToolManager::setWebSearchApiKey(const std::string& key) {
+  webSearchApiKey_ = key;
+}
 
 void ToolManager::pushStateToPlugins() {
   // Re-run the optional setters against every loaded library (used after
@@ -554,6 +563,12 @@ void ToolManager::pushStateToPlugins() {
       dlerror();
       if (auto s = (SetSess)dlsym(h, "tool_set_session"))
         if (!dlerror()) s(session_.c_str());
+    }
+    if (!webSearchApiKey_.empty()) {
+      using SetKey = void (*)(const char*);
+      dlerror();
+      if (auto s = (SetKey)dlsym(h, "tool_set_web_search_api_key"))
+        if (!dlerror()) s(webSearchApiKey_.c_str());
     }
   }
 }

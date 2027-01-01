@@ -46,6 +46,10 @@ size_t serperWriteCb(void* contents, size_t sz, size_t nm, void* up) {
 
 namespace {
 
+// The injected web-search API key — config-first, env fallback (the
+// plugin-global race; tool_abi.h). PluginOwner has NO operator->.
+nexus::PluginOwner<std::string> g_searchKey;
+
 // One Serper query -> sources (url/title/snippet/date). Empty on failure.
 bool serperOneQuery(CURL* curl, const std::string& apiKey,
                     const std::string& query,
@@ -119,9 +123,18 @@ class WebSearchTool {
                                  }),
                   queries.end());
 
-    const char* api_key = std::getenv("SERPER_API_KEY");
-    if (!api_key || std::strlen(api_key) == 0)
-      return "Error: SERPER_API_KEY not set in environment";
+    // Config-first, env fallback (the operator's ruling): the key rides the
+    // config overlay (config.local.json, gitignored); SERPER_API_KEY is the
+    // documented fallback. Empty = honest "no key configured" error.
+    const auto keyCopy = g_searchKey.acquire();
+    const std::string configuredKey = keyCopy ? *keyCopy : std::string();
+    const char* envKey = std::getenv("SERPER_API_KEY");
+    const std::string apiKey =
+        !configuredKey.empty() ? configuredKey
+                               : (envKey && *envKey ? envKey : std::string());
+    if (apiKey.empty())
+      return "Error: no web_search API key configured (set "
+             "inference.web_search_api_key in config, or SERPER_API_KEY)";
 
     CURL* curl = curl_easy_init();
     if (!curl) return "Error: Failed to initialize curl";
@@ -130,7 +143,7 @@ class WebSearchTool {
     bool anyOk = false;
     for (const auto& q : queries) {
       std::vector<nexus::WebSource> sources;
-      if (serperOneQuery(curl, api_key, q, sources, answer)) {
+      if (serperOneQuery(curl, apiKey, q, sources, answer)) {
         anyOk = true;
         perQuery.push_back(std::move(sources));
       } else {
@@ -178,6 +191,11 @@ class WebSearchTool {
 };
 
 }  // namespace
+
+extern "C" void tool_set_web_search_api_key(const char* key) {
+  g_searchKey.publish(key ? std::make_shared<std::string>(key)
+                          : std::make_shared<std::string>());
+}
 
 extern "C" std::string tool_execute(const rapidjson::Value& args) {
   return WebSearchTool().execute(args);

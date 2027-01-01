@@ -49,6 +49,8 @@ Agent::Agent(const Config& cfg) : cfg_(cfg) {
   ctx_ = std::make_shared<nexus::ContextManager>(cfg_.dbPath);
   tools_ = std::make_shared<nexus::ToolManager>();
   tools_->setContextManager(ctx_);
+  if (!cfg_.webSearchApiKey.empty())
+    tools_->setWebSearchApiKey(cfg_.webSearchApiKey);
 
   // Skills (qt-irc-test port, deepseek catalog/body split): discover from
   // the USER dir first and the PROJECT dir LAST so project wins collisions.

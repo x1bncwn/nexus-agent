@@ -65,6 +65,12 @@ struct Config {
   // mcp__<normalized-server>__<tool> virtuals. Empty = none.
   std::map<std::string, McpServerConfig> mcpServers;
   SubagentConfig subagent;
+
+  // Web-search API key (the web_search plugin needs it). Config-first:
+  // the overlay (config.local.json, gitignored) carries the live key;
+  // the env var SERPER_API_KEY is the documented fallback. Empty = the
+  // tool reports "no key configured" instead of silently failing.
+  std::string webSearchApiKey;
 };
 
 // Expand ${VAR} references from the current environment; unset -> empty

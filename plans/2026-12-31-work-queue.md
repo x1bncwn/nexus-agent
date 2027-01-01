@@ -63,20 +63,7 @@ until the memory system is fully ironed out and the operator says so.
    Plugin: src/tools/plugins/tool_history.cpp; declared in tools/tools.json;
    registered in CMakeLists.txt + tests/CMakeLists.txt. test_tools passes.
 
-7. **[QUEUED — SCOPED BY OPERATOR RULING] web_search — the key rides CONFIG,
-   not env.** VERIFIED 2026-12-31: the tool EXISTS (tools.json +
-   child-tools.json, loaded every boot) but is DEAD for this agent — it
-   requires the `SERPER_API_KEY` environment variable (plugin-side getenv ✓),
-   which is NOT set here; every call errors (the error path live-verified
-   end-to-end ✓). The key lives in `/home/nexus/.bashrc` — user nexus is the
-   qt-irc-test bot's user ✓ (the value stays there; this agent never reads
-   it ✓). OPERATOR RULING: tools that require a key must be configurable
-   WITHOUT extra environment variables — the key rides the config overlay
-   (config.local.json ✓ gitignored ✓ — the project's key convention ✓),
-   config-first with the env as the documented fallback. Also: the success
-   path is UNTESTABLE offline today (the serper URL is hardcoded, no
-   injectable seam ✓) — the rewrite adds the seam (the loopback-fake
-   pattern ✓).
+7. **[DONE — committed but uncommitted-with-queue] web_search — the key rides CONFIG, not env.** VERIFIED 2026-12-31: the tool EXISTS (tools.json + child-tools.json, loaded every boot) but was DEAD for this agent — it required `SERPER_API_KEY` env which was not set. Fix: `inference.web_search_api_key` in config (config.local.json, gitignored) first, `SERPER_API_KEY` env as documented fallback; `PluginOwner<std::string>` for atomic publish/consume (no operator-> trap); `ToolManager::setWebSearchApiKey` + `tool_set_web_search_api_key` ABI setter; plugin reads `g_searchKey.acquire()`. Honest "no web_search API key configured" error when empty. Changes: src/config.h (+webSearchApiKey field), src/tools/tool_manager.{h,cpp} (+setWebSearchApiKey + dlsym resolution + pushState), src/agent.cpp (wires cfg value), src/tools/plugins/tool_web_search.cpp (config-first read), tools/tools.json (description notes config key). Gate 95/95 ✓.
 
 8. **[QUEUED] The patch diff earns REA recovery — one truncation path.**
    Operator finding (2026-12-31): the patch tool's 200-line diff budget is

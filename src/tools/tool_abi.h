@@ -157,6 +157,7 @@ void tool_set_ask_handler(NexusToolAskFn fn, void* userData);
 void tool_set_self_prompt_handler(NexusToolSelfPromptFn fn, void* userData);
 void tool_set_subagent_runner(std::shared_ptr<nexus::SubagentRunner> runner);
 void tool_set_session(const char* session);
+void tool_set_web_search_api_key(const char* key);
 }
 
 #if defined(__clang__)
