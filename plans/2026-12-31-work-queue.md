@@ -41,6 +41,12 @@ until the memory system is fully ironed out and the operator says so.
    The feedback line is a requirement even if triage finds no defect in the
    cancel path itself. Surface: main.cpp (Esc routing / queuedPrompts /
    steer) — subject to the frozen-WIP constraint above.
+   Operator symptom (2026-12-31, the ESC variant): Esc WITH a pending steer
+   — reasoning SOMETIMES CONTINUES IN THE ORIGINAL BLOCK (above the steer
+   line) instead of opening a fresh one below. Same class as the
+   2026-10-22 steer-during-thinking report: the drain/re-arm path must
+   park the live thinking block (collapse before the drain) so post-Esc
+   reasoning opens fresh below the steer line ✓.
 
 5. **[QUEUED] Connection hardening — loss/reconnect.**
    Resilience to connection loss and reconnection, e.g. network switching
@@ -48,6 +54,97 @@ until the memory system is fully ironed out and the operator says so.
    (zombie-SSE low-speed limit, appdata watchdog, transient rotate/retry x2)
    against the gaps: in-flight reconnect/resume after an IP change, connect-
    phase DNS/IP churn, retry coverage for the non-streaming request phases.
+
+6. **[QUEUED] The history tool — reimplemented, agent-only (no IRC logic).**
+   The 2026-12-07 removal stands on its facts (the crash trigger — the
+   shared_ptr use-after-free, since fixed at the TYPE level by PluginOwner<T>
+   and pinned by test_tool_abi_atomic ✓), but the capability gap is real:
+   the projection truncates tool results and the typed log is the only
+   complete record — with no tool, the model cannot read it back (the
+   full-diff recovery ask rides the same gap ✓). Reimplementation: a
+   `history` plugin reading the SESSION's typed events (the transcript_events
+   table / session_fold ✓), bounded by the tool_output cap ✓ + the delivery
+   line on truncation ✓ (the REA contract ✓); session-scoped (the owner
+   fence ✓); the qt-irc-test original's surface ported AGENT-ONLY
+   (plans/reference-notes/qt-irc-test.md ✓). The child-tools decision
+   rides with it (children get the reduced set ✓).
+
+7. **[QUEUED — SCOPED BY OPERATOR RULING] web_search — the key rides CONFIG,
+   not env.** VERIFIED 2026-12-31: the tool EXISTS (tools.json +
+   child-tools.json, loaded every boot) but is DEAD for this agent — it
+   requires the `SERPER_API_KEY` environment variable (plugin-side getenv ✓),
+   which is NOT set here; every call errors (the error path live-verified
+   end-to-end ✓). The key lives in `/home/nexus/.bashrc` — user nexus is the
+   qt-irc-test bot's user ✓ (the value stays there; this agent never reads
+   it ✓). OPERATOR RULING: tools that require a key must be configurable
+   WITHOUT extra environment variables — the key rides the config overlay
+   (config.local.json ✓ gitignored ✓ — the project's key convention ✓),
+   config-first with the env as the documented fallback. Also: the success
+   path is UNTESTABLE offline today (the serper URL is hardcoded, no
+   injectable seam ✓) — the rewrite adds the seam (the loopback-fake
+   pattern ✓).
+
+8. **[QUEUED] The patch diff earns REA recovery — one truncation path.**
+   Operator finding (2026-12-31): the patch tool's 200-line diff budget is
+   a bespoke FINAL truncation — "... +N more diff lines omitted" with no
+   spill and no delivery call ✓ — the full diff is UNRECOVERABLE (git
+   recovers only uncommitted edits to tracked files ✓). Fix: mirror the
+   proven REA pattern ✓ — the inline head stays; on overflow the FULL
+   result spills to a nexus-agent-patch-XXXXXX file (the shell's mkstemp
+   convention ✓) + the in-band path notice + lossyDeliveryLine
+   (tool_output.h ✓ — the ONE source ✓); fail-open (a failed spill keeps
+   the honest marker ✓ — never a fake path ✓). Pinned by a dlopen-style
+   suite: the delivery line parses ✓, the page constants are exact ✓, the
+   spill holds the full diff ✓; a small edit emits NO delivery line
+   (absence is the contract ✓). RELATED SURFACE (the operator's "multiple
+   truncation paths" remark — scope is the operator's call ✓): the
+   projection layer (boundToolResult ✓ 16KiB/1000 lines) cuts any tool's
+   result with no spill/delivery ✓; the shell escapes it only because the
+   plugin spills first ✓.
+
+9. **[QUEUED] TUI rendering bug — pgrep tool output swallows the thinking row.**
+   Operator observation: running `pgrep -af ninja|cmake --build` in the
+   shell tool → its result row shows `(error)`, then the row ABOVE it
+   (the thinking block "∴ - Thought: 4.6s") is missing/swallowed — the
+   probe's `… +1 more lines (click to expand)` collapses adjacent thought
+   rows instead of preserving them. Multiple steers to the same file in
+   one turn also show only the FIRST think block — subsequent ones don't
+   appear. Suspect the collapsed-block fold (memberLines ×N logic) or the
+   pending-result hide path eating sibling thought rows. Triage FIRST:
+   distinguish correct collapse behavior from genuine row loss.
+
+10. **[QUEUED] TUI rendering bug — blank lines between reply and tool call.**
+    Operator observation: multiple blank lines appear between the reply row
+    and the next tool call row; they don't display (collapse to nothing).
+    Related to the same collapse/fold family as item 9 — triage together:
+    distinct render paths (collapsed groups vs tool rows vs plain lines)
+    losing vertical space. Triage FIRST: confirm whether it's a real row
+    loss or a render artifact before fixing.
+
+11. **[QUEUED] Long-running shell jobs auto-move to bg instead of timing out.**
+    A shell call that exceeds the 60s tool timeout (or that the operator
+    wants to keep running) should detach into a background job
+    (JobRegistry, staged TERM→KILL, settle notice delivery) rather than
+    failing the turn — the operator gets a settle notice with the output
+    tail and pages the full log via read_file (the REA delivery line ✓).
+    Look at how opencode (~/claude/opencode, src/tui/ reference codebase)
+    handles long-running commands: its shell tool, job persistence, and
+    the resume/session model that lets a command outlive the turn.
+
+12. **[QUEUED] Manual job move-to-bg.** The operator can promote a running
+    foreground shell call into a background job mid-run (and the reverse:
+    attach to a bg job's stream) without restarting it — same JobRegistry
+    id, same settle notice path. Adds a job-control surface to the TUI
+    (the `/jobs` lane or a picker) backed by JobRegistry's existing
+    owner-session fence and staged kill.
+
+13. **[QUEUED] Port opencode's job/resume design for long commands.** Survey
+    ~/claude/opencode (the opencode TUI app reference codebase): its shell
+    tool's background semantics, how it persists command output across
+    sessions, and whether its resume/session model lets a command outlive
+    the turn. Record findings at plans/reference-notes/opencode.md if
+    there's a portable design; otherwise defer until the operator selects
+    an approach.
 
 ## Sequencing constraints
 
