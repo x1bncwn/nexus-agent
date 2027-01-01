@@ -3997,16 +3997,15 @@ int main(int argc, char** argv) {
         curTarget->live.thinkingPara->visible = false;
         curTarget->live.thinkTailPara->visible = false;
         // Preserve whitespace in the reasoning body: models embed code
-        // blocks (fenced, indented) in their thinking. Safe since the
-        // vendored char-count span fix. FIRST LINE FLUSH: the first line of
-        // each paragraph keeps only its own leading whitespace — the TUI
-        // adds no padding on top (first_line_indent = 0). Wrapped
-        // continuations indent 2 (hanging_indent = 2), matching the settled
-        // block (collapseThinking) and the reply beneath. The HEADER is its
-        // own para and stays flush.
+        // blocks (fenced, indented) in their thinking. UNIFORM INDENT: the
+        // body's first line AND its wrapped continuations both indent 2
+        // (first_line_indent == hanging_indent == 2) — the first sentence
+        // lines up with the rest of the body, and the live body matches the
+        // settled block (whose body sits 2 below its header line). The
+        // HEADER is its own para and stays flush.
         for (auto* p : {curTarget->live.thinkingPara.get(), curTarget->live.thinkTailPara.get()}) {
           p->preserve_whitespace = true;
-          p->first_line_indent = 0;
+          p->first_line_indent = 2;
           p->hanging_indent = 2;
         }
         curTarget->live.reasonClosedDirty = false;
@@ -4710,8 +4709,12 @@ int main(int argc, char** argv) {
             turnStart = std::chrono::steady_clock::now();
             curTarget->live.segmentStart = turnStart;
           } else {
-            // Turn complete: collapse the final reasoning segment (same
-            // helper the tool-boundary path uses).
+            // Turn complete: park the live reasoning segment (collapseThinking
+            // settles it into a Thought block). The paras are reset below —
+            // WITHOUT a park here the whole block is DROPPED (the operator's
+            // "still not parking thinking block on interrupt with steer": the
+            // steer+Esc race closes the turn while reasoning is live, and an
+            // unparked reset loses it).
             collapseThinking();
             /// Steer-pin safety: the drain rules keep a steered turn OPEN
             // until the model answers, so pins reaching turn-end mean a
@@ -6175,14 +6178,17 @@ int main(int argc, char** argv) {
       applyFocus();
       return;
     }
-    // Esc WITH a pending steer: park the live thinking block above the steer
-    // line so post-Esc reasoning opens fresh below it, hoist the steer
-    // block to the tail, and give the drain feedback — the second Esc (no
-    // pending steers) closes the turn as before. agent.interrupt() drains
-    // ALL pending steers (coalesced into one user message) and re-arms a
-    // fresh attempt — the turn stays open.
-    if (curTarget->parts.hasPendingSteerPins()) {
-      if (curTarget->live.thinkingPara) collapseThinking();
+    // Esc interrupts a RUNNING turn: park the live reasoning block FIRST
+    // (it settles above whatever follows), then deliver any pinned steer
+    // markers to the registry end. The park is NOT gated on
+    // hasPendingSteerPins() — the delivery echo clears the pins BEFORE the
+    // engine's drain echo arrives, so the pin gate goes false in exactly
+    // the steer+Esc race window and the block would never park. With a
+    // pending steer the engine drains it and re-arms (the turn stays
+    // open); a second Esc (nothing pending) closes it.
+    const bool hadSteerPins = curTarget->parts.hasPendingSteerPins();
+    if (busyNow.load() && curTarget->live.thinkingPara) collapseThinking();
+    if (hadSteerPins) {
       curTarget->remapParts(curTarget->parts.deliverPendingSteers());
       appendLine("·info", "steer draining — escape again cancels the turn");
     }

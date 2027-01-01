@@ -17,15 +17,13 @@ until the memory system is fully ironed out and the operator says so.
    `cab2e6e`; `5d69d17` is not independently buildable — accepted as-is, no
    rewrite (operator veto).
 
-2. **[REOPENED — `774dfa8` INCOMPLETE] Phase 3 — reasoning-body indentation.**
+2. **[FIX LANDED — uncommitted, operator-verified "fixed for now"] Phase 3 — reasoning-body indentation.**
    774dfa8 set the STREAMING body's first_line_indent to 0, but the PARKED
    block indents its whole body 2 (the body sits below the header line, so
-   every body line is a hanging continuation). Result: while streaming the
-   first line is FLUSH (lines up with "Thinking"); on park the same line is
-   indented 2. Still inconsistent — operator: "the reasoning body should be
-   consistently indented whether active or parked." CHECK THE REFERENCE
-   (opencode) for the reasoning-block indent model. Live-test in tmux before
-   commit.
+   every body line is a hanging continuation). Fix: first_line_indent = 2
+   (== hanging_indent) — the first sentence lines up with the rest of the
+   body, active and parked alike. Operator verified live. May warrant a
+   second look against the opencode reference indent model.
 
 3. **[DONE 2026-12-31 — `cf187b1`] H2 — raw-generate robustness (`doRawGenerate`).**
    The unwrap rides a pure seam (`src/core/raw_generate.h` ✓): the
@@ -36,14 +34,19 @@ until the memory system is fully ironed out and the operator says so.
    Pinned by `tests/test_raw_generate.cpp` (ctest `raw_generate` ✓).
    Gate 95/95 ✓.
 
-4. **[REOPENED — `08a5ef7` INCOMPLETE] Interrupt reliability + steer-drain feedback.**
-   08a5ef7 added the Esc-with-pending-steer park (collapseThinking +
-   deliverPendingSteers). Operator: "still not parking thinking block on
-   interrupt with steer … not consistently, anyway." The park fires only
-   when `hasPendingSteerPins()` is true at cancel() — if the steer was
-   already delivered (pins cleared) or the reasoning stream re-opens a live
-   block after the park, it does not hold. Triage the full interrupt+steer
-   path. Live-test in tmux before commit.
+4. **[FIX LANDED — uncommitted, operator-verified live; MAY NEED POLISH] Interrupt reliability + steer-drain feedback.**
+   ROOT CAUSE (reproduced live): the steer DELIVERY echo ("steered into the
+   turn") clears the steer pins BEFORE the engine's drain echo arrives — so
+   at Esc time `hasPendingSteerPins()` was already false, cancel() skipped
+   the park AND printed "steer draining" with nothing pending; the engine
+   then saw no pending steer and closed the turn instead of re-arming.
+   Fix: cancel() parks the live reasoning block on ANY interrupt while busy
+   (not gated on the pins), delivers pins + prints the feedback only when
+   pins existed; turn-end parks the live segment instead of resetting the
+   paras (an unparked reset drops the whole block).
+   POLISH REMAINS: the ordering/feedback semantics around a delivered-but-
+   not-yet-drained steer are heuristic — survey the opencode reference for
+   its interrupt/steer design before calling this final.
 
 5. **[DONE — `0a05287`] Connection hardening — loss/reconnect.**
    DNS cache TTL 60s (was 120s) + TCP keepalive (idle 60s, probe 5s) so
