@@ -12,10 +12,12 @@ over the same tool manifest, sharing one validation path.
 - **Tool calling, one shape** — native OpenAI tool calls by default; a
   schema carrier for providers that need it. Both carriers produce the same
   assistant message shape and the same addressed tool results.
-- **19 dlopen'd tool plugins** — `shell` (argv-only exec, background jobs),
-  `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `todo`, `think`,
-  `web_search`, `web_fetch`, `skill`, `job_output`, `job_list`, `job_kill`,
-  `subagent`, `subagent_status`, `ask_user`, `remember`, `self_prompt`.
+- **21 dlopen'd tool plugins** — `shell` (argv-only exec, background jobs),
+  `read_file`, `write_file`, `edit_file`, `patch` (batch edits in one call),
+  `glob`, `grep`, `todo`, `think`, `history` (read back the session's typed
+  event log), `web_search`, `web_fetch`, `skill`, `job_output`, `job_list`,
+  `job_kill`, `subagent`, `subagent_status`, `ask_user`, `remember`,
+  `self_prompt`.
 - **Memory system** — a content-addressed record store with revision chains,
   an LSH-sketch similarity index, a background distiller that turns finished
   turns into durable facts, scheduled condensation, and hash-committed seed

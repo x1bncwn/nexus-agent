@@ -1720,6 +1720,45 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        if mode == 'thinktool':
+            # A reasoning -> tool -> result turn: stream reasoning deltas,
+            # then a shell call that emits many lines then exits non-zero
+            # (exercises the result fold + the error path), then the final
+            # reply once the request carries the tool result. The round gate
+            # is the request's OWN last message — robust across turns, no
+            # per-server pass counter.
+            try:
+                _req = json.loads(self._raw_req or b'{}')
+                _msgs = _req.get('messages') or []
+                # A post-tool-result round ENDS with the tool result; a new
+                # turn (or a steer) ENDS with a user message. Gating on the
+                # LAST message keeps turn 2+ from short-circuiting on an
+                # older turn's tool result riding in the history.
+                _awaiting_result = bool(_msgs) and isinstance(_msgs[-1], dict) \
+                    and _msgs[-1].get('role') == 'tool'
+            except (ValueError, TypeError, AttributeError):
+                _awaiting_result = False
+            if _awaiting_result:
+                self._send_message(envelope(
+                    'Checked; no matching build process is running.'))
+            else:
+                _reason = ('Checking whether a build is already running '
+                           'before I launch another one. I should look for '
+                           'ninja and cmake processes first.\n')
+                _call = json.dumps({
+                    'content': '',
+                    'tool_calls': [
+                        {'id': 'call_tt', 'type': 'function',
+                         'function': {
+                             'name': 'shell',
+                             'arguments': json.dumps(
+                                 {'bin': 'sh',
+                                  'args': ['-c',
+                                           'seq 1 40; exit 3']})}}
+                    ]})
+                self._send_message(_call, reasoning=_reason,
+                                   reason_pause=0.02)
+            return
         delay = 0.05 if mode == 'drip' else 0.0
         total = 200 * 1024 if mode == 'flood' else 2048
         frag = 2048
