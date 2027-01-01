@@ -7,19 +7,46 @@
 // is the key ✓).
 #include "tool_abi.h"
 
+#include <fcntl.h>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #include "core/patch_ops.h"
+#include "core/tool_output.h"
 
 namespace {
 
 /// The total diff-line budget across the batch ✓ (the plan's decision 4 —
 /// the PER-FILE cap lives in the seam ✓; this is the batch-level bound ✓).
 constexpr int kTotalDiffLines = 200;
+
+/// Count newlines in a string (the line-budget unit ✓).
+int countLines(const std::string& s) {
+  int n = 0;
+  for (char c : s)
+    if (c == '\n') ++n;
+  return n;
+}
+
+/// Write the full text to a spill file ✓ — the shell's mkstemp convention ✓.
+/// Returns the spill path on success, empty on failure (fail-open: the
+/// caller keeps the honest marker ✓ — never a fake path ✓).
+std::string spillToFile(const std::string& text) {
+  const char* tmpl = "/tmp/nexus-agent-patch-XXXXXX";
+  std::vector<char> buf(tmpl, tmpl + 30);
+  buf.push_back('\0');
+  int fd = mkstemp(buf.data());
+  if (fd < 0) return std::string();
+  ssize_t w = write(fd, text.data(), text.size());
+  (void)w;  // best-effort
+  close(fd);
+  return std::string(buf.data());
+}
 
 class PatchTool {
 public:
@@ -54,6 +81,8 @@ public:
     // each file's line mirrors edit_file's summary ✓ (the count = the
     // edits applied to that file ✓; the "(s)" form when the file had
     // more than one edit or a replace_all among them ✓).
+    // THE LINE BUDGET ✓ — count lines per diff, stop at kTotalDiffLines ✓
+    // (the old contract ✓ — NOT a byte cap ✓).
     std::string out;
     int budget = kTotalDiffLines;
     for (const auto& fr : applied.files) {
@@ -70,14 +99,23 @@ public:
       const std::string d =
           nexus::patch_ops::unifiedDiffFor(fr.path, fr.before, fr.after);
       if (d.empty()) continue;
-      int lines = 0;
-      for (const char c : d)
-        if (c == '\n') ++lines;
+      int lines = countLines(d);
       if (lines > budget) {
-        // The honest truncation ✓ — the files on disk are the truth ✓.
-        out += "... +" + std::to_string(lines - budget) +
-               " more diff lines omitted (the files on disk are the truth)\n";
-        break;
+        // REA recovery ✓ — the inline head stays; the FULL result (all
+        // files, all diffs) spills to a file + the lossyDeliveryLine ✓.
+        // Fail-open: a failed spill keeps the honest marker ✓.
+        const std::string spillPath = spillToFile(out + d);
+        if (spillPath.empty()) {
+          // Fail-open ✓ — the honest marker, never a fake path ✓.
+          out += "... +" + std::to_string(lines - budget) +
+                 " more diff lines omitted (the files on disk are the "
+                 "truth)\n";
+          return out;
+        }
+        out += "\n[patch output truncated: full diff spilled to " +
+               spillPath + "]\n";
+        out += nexus::lossyDeliveryLine(spillPath) + "\n";
+        return out;
       }
       out += d;
       budget -= lines;

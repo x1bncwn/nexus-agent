@@ -1070,6 +1070,18 @@ set_target_properties(test_tool_abi_atomic PROPERTIES ENABLE_EXPORTS ON)
 target_link_options(test_tool_abi_atomic PRIVATE "-rdynamic")
 add_test(NAME tool_abi_atomic COMMAND test_tool_abi_atomic)
 
+# THE PATCH TOOL'S REA RECOVERY (item 8, work queue 2026-12-31): the
+# 200-line diff budget spills to a file + the lossyDeliveryLine on
+# overflow ✓. dlopen-style suite ✓ (the plugin .so is the artifact ✓).
+add_executable(test_patch_rea EXCLUDE_FROM_ALL test_patch_rea.cpp)
+add_dependencies(test_patch_rea tool_patch)
+target_include_directories(test_patch_rea PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_patch_rea PRIVATE
+  NEXUS_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  NEXUS_PLUGIN_LIB_DIR="${CMAKE_SOURCE_DIR}/tools/lib")
+target_link_libraries(test_patch_rea PRIVATE rapidjson ${CMAKE_DL_LIBS})
+add_test(NAME patch_rea COMMAND test_patch_rea)
+
 add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server test_mcp_client test_mini_highlight
   test_config_writer test_config_role_models test_config_browser
   test_tool_call_parse test_envelope_text test_length_cut test_transcript_events
@@ -1077,7 +1089,7 @@ add_custom_target(tests DEPENDS test_context_manager test_tools test_mcp_server 
   test_context_compaction test_api_key_rotator test_http_retry
   test_provider_reservation
   test_build_request_body test_sse_adapter test_token_accounting test_model_catalog
-  test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy test_tool_group test_patch_ops
+  test_wrap_spans test_input_multiline test_clickable_paragraph test_skill_manager test_web_policy test_tool_group test_patch_ops test_patch_rea
   test_vt_parser_alt test_vt_parser_reader test_lane_keys test_child_usage test_viewport_geometry test_think_disclosure
   test_job_registry test_subagent test_mb_part test_transcript_buffer test_status_bar
   test_lane_input test_input_readonly test_picker_close test_tap_capture test_row_anchor
